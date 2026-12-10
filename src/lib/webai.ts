@@ -27,6 +27,8 @@ export interface ResultEvent {
   text: string;
   /** 回答裡附的圖片網址（有的話） */
   images?: string[];
+  /** 補充說明（例如生圖卻沒抓到圖時的原因） */
+  note?: string;
 }
 
 export interface SiteState {

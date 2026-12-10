@@ -121,7 +121,12 @@ export default function BrowserPage() {
                   ...r,
                   answers: {
                     ...r.answers,
-                    [d.site]: { state: 'done', text: d.text, note: '', images: d.images ?? [] },
+                    [d.site]: {
+                      state: 'done',
+                      text: d.text,
+                      note: d.note ?? '',
+                      images: d.images ?? [],
+                    },
                   },
                 }
               : r,
@@ -382,6 +387,11 @@ export default function BrowserPage() {
                     </div>
                   ) : null}
                   <div className="msg-text">{a.text}</div>
+                  {a.note ? (
+                    <div className="muted" style={{ fontSize: 12, marginTop: 6 }}>
+                      {a.note}
+                    </div>
+                  ) : null}
                   <div className="msg-actions">
                     <button onClick={() => void onCopy(a.text)}>⧉ 複製</button>
                     <button onClick={() => void openSite(site)}>▣ 開啟對話</button>

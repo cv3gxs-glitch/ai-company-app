@@ -949,7 +949,8 @@ public class WebAIPlugin extends Plugin {
             // 圖片張數連續兩輪不再變，就當它畫完了
             final int nextStableImg = (newImg && imgN == st.lastImgN) ? st.stableImg + 1 : 0;
 
-            final boolean textDone = textReady && nextStable >= 2;
+            // 生圖：文字停下來不代表畫完，多等幾輪看有沒有圖跑出來才收
+            final boolean textDone = textReady && nextStable >= (st.isImage ? 4 : 2);
             final boolean imgDone = newImg && nextStableImg >= 2;
 
             if (textDone || imgDone) {
@@ -980,12 +981,52 @@ public class WebAIPlugin extends Plugin {
     /** 講完了：有圖就先在網頁裡轉成 App 看得到的格式，再交回去 */
     private void finish(final PollState st, final String text, final String imagesJson) {
         if (imagesJson == null || imagesJson.isEmpty() || "[]".equals(imagesJson)) {
+            // 生圖卻一張都沒找到：把頁面上圖片的狀況一併寫出來，下一輪才知道斷在哪
+            if (st.isImage) {
+                diagImages(st, text);
+                return;
+            }
             notifyResult(st.rid, st.site, text, "");
             notifyState(st.rid, st.site, "done", "");
             markFinished(st.site);
             return;
         }
         st.wv.evaluateJavascript(grabImagesJs(imagesJson), r -> waitImages(st, text, 0));
+    }
+
+    /** 抓不到圖時的回報：頁面上有幾張圖、多大、網址開頭是什麼 */
+    private void diagImages(final PollState st, final String text) {
+        st.wv.evaluateJavascript(
+                "(function(){try{var a=document.querySelectorAll('img');var o=[];"
+                        + "for(var i=0;i<a.length&&o.length<4;i++){var e=a[i];"
+                        + "var w=e.naturalWidth||0,h=e.naturalHeight||0;"
+                        + "if(w>0&&h>0&&Math.max(w,h)<200)continue;"
+                        + "o.push(w+'x'+h+' '+(e.currentSrc||e.src||'').slice(0,48));}"
+                        + "return JSON.stringify({n:a.length,l:o});}"
+                        + "catch(e){return JSON.stringify({n:0,l:[]});}})()",
+                raw -> {
+                    String note = "這次沒抓到圖片。";
+                    try {
+                        JSONObject o = new JSONObject(unquote(raw));
+                        int n = o.optInt("n", 0);
+                        JSONArray l = o.optJSONArray("l");
+                        StringBuilder sb = new StringBuilder();
+                        sb.append("這次沒抓到圖片（頁面共 ").append(n).append(" 張）。");
+                        if (l != null && l.length() > 0) {
+                            sb.append(" 可能是：");
+                            for (int i = 0; i < l.length() && i < 3; i++) {
+                                if (i > 0) sb.append("；");
+                                sb.append(l.optString(i, ""));
+                            }
+                        }
+                        note = sb.toString();
+                    } catch (Exception ignored) {
+                        /* 就用預設那句 */
+                    }
+                    notifyResult(st.rid, st.site, text, "", note);
+                    notifyState(st.rid, st.site, "done", "");
+                    markFinished(st.site);
+                });
     }
 
     private void waitImages(final PollState st, final String text, final int tries) {
@@ -1003,7 +1044,12 @@ public class WebAIPlugin extends Plugin {
                     } catch (Exception ignored) {
                         /* 還沒好 */
                     }
-                    if (done || tries >= 25) {
+                    // 大張的圖轉檔比較慢，最多等 40 秒
+                    if (done || tries >= 133) {
+                        if ("[]".equals(imgs) && st.isImage) {
+                            diagImages(st, text);
+                            return;
+                        }
                         notifyResult(st.rid, st.site, text, imgs);
                         notifyState(st.rid, st.site, "done", "");
                         markFinished(st.site);
@@ -1039,10 +1085,15 @@ public class WebAIPlugin extends Plugin {
     }
 
     private void notifyResult(String rid, String site, String text, String imagesJson) {
+        notifyResult(rid, site, text, imagesJson, "");
+    }
+
+    private void notifyResult(String rid, String site, String text, String imagesJson, String note) {
         JSObject o = new JSObject();
         o.put("requestId", rid);
         o.put("site", site);
         o.put("text", text == null ? "" : text);
+        if (note != null && !note.isEmpty()) o.put("note", note);
         if (imagesJson != null && !imagesJson.isEmpty() && !"[]".equals(imagesJson)) {
             try {
                 o.put("images", new JSONArray(imagesJson));
@@ -1284,7 +1335,7 @@ public class WebAIPlugin extends Plugin {
                 + "var imgs=[];var seen={};"
                 + "var put=function(u,w,h){if(!u)return;"
                 + "if(u.indexOf('blob:')!==0&&u.indexOf('data:image')!==0&&u.indexOf('https://')!==0)return;"
-                + "if(w&&h&&w<120&&h<120)return;"
+                + "if(w>0&&h>0&&Math.max(w,h)<200)return;"
                 + "if(u.indexOf('googleusercontent.com/a/')>=0)return;"
                 + "if(seen[u])return;seen[u]=1;imgs.push(u);};"
                 + "var scan=function(root){if(!root||!root.querySelectorAll)return;"
@@ -1295,11 +1346,13 @@ public class WebAIPlugin extends Plugin {
                 + "put(e.currentSrc||e.src||'',e.naturalWidth||0,e.naturalHeight||0);}};"
                 + "if(box)scan(box);"
                 + "if(turns)scan(tn[turns-1]);"
-                // 這一則裡完全沒有圖，才退到整頁的 blob 圖（Gemini 生圖常放在回覆區塊外）
-                + "if(!imgs.length){var any=document.querySelectorAll("
-                + "'img[src^=\"blob:\"],generated-image img,single-image img,.generated-image img');"
-                + "for(var y=0;y<any.length;y++){put(any[y].currentSrc||any[y].src||'',"
-                + "any[y].naturalWidth||0,any[y].naturalHeight||0);}}"
+                // 這一則裡找不到圖，就翻整頁：生圖的圖可能放在回覆區塊外面，
+                // 也不能只認 blob（Google 圖庫是 https 網址）。太小的頭像圖示在上面濾掉了。
+                + "if(!imgs.length){var all=document.querySelectorAll('img');"
+                + "for(var y=0;y<all.length;y++){var ee=all[y];"
+                + "var cls2=String(ee.className||'')+' '+String(ee.getAttribute('alt')||'');"
+                + "if(/avatar|icon|logo|favicon|emoji/i.test(cls2))continue;"
+                + "put(ee.currentSrc||ee.src||'',ee.naturalWidth||0,ee.naturalHeight||0);}}"
                 + "return JSON.stringify({count:n,turns:turns,text:t,len:t.length,"
                 + "imgN:imgs.length,images:imgs.slice(-3)});"
                 + "}catch(e){return JSON.stringify({count:0,turns:0,text:'',len:0,imgN:0,images:[]});}})()";
@@ -1320,7 +1373,9 @@ public class WebAIPlugin extends Plugin {
                 + "for(var i=0;i<u.length;i++){(function(src,idx){"
                 + "try{"
                 + "if(src.indexOf('data:image')===0){window.__webaiImgs[idx]=src;window.__webaiTick();return;}"
-                + "var img=new Image();img.crossOrigin='anonymous';"
+                // 不加 crossOrigin：加了只要對方沒開權限就直接載入失敗，
+                // 變成兩條路都斷。先正常載進來，畫布真的被跨網域擋住再退回原網址。
+                + "var img=new Image();"
                 + "img.onload=function(){try{"
                 + "var w=img.naturalWidth||img.width,h=img.naturalHeight||img.height;"
                 + "var sc=Math.min(1,1000/Math.max(w,h));"
