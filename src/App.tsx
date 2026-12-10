@@ -51,7 +51,7 @@ export default function App() {
         ) : tab === 'local' ? (
           <LocalModelsPage />
         ) : tab === 'browser' ? (
-          <BrowserPage />
+          <BrowserPage keys={keys} settings={settings} />
         ) : (
           <SettingsPage keys={keys} onChange={onKeys} settings={settings} onSettings={onSettings} />
         )}

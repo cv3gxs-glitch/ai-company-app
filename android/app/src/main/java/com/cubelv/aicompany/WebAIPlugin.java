@@ -3,12 +3,16 @@ package com.cubelv.aicompany;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.graphics.Color;
+import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
+import android.util.Base64;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.webkit.CookieManager;
+import android.webkit.ValueCallback;
+import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
@@ -17,6 +21,8 @@ import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+
+import androidx.core.content.FileProvider;
 
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
@@ -27,26 +33,29 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.File;
+import java.io.FileOutputStream;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
 /**
  * 三個網路 AI 的網頁版視窗。
- * 各自一個 WebView 疊在 App 上面，使用者在裡面自己登入；
- * 送出時把同一句話填進三家的輸入框、按下送出，再從畫面上把最新回答讀回來。
  *
- * 關鍵：送出時三個視窗一定要顯示在畫面上。被隱藏起來的 WebView，
- * Android 會把裡面的 JS 節流，回答就不會動、也讀不到。
+ * 每個站一個 WebView，使用者在裡面登入；送出時把同一句話填進輸入框、按下送出，
+ * 再從畫面把最新回答讀回來。三家可以同時送，也可以只送目前這一家。
+ *
+ * 送出時三個視窗一定要「可見」——被隱藏的 WebView，Android 會把裡面的 JS 節流，
+ * 回答不會跑也讀不到。所以上面蓋一層不透明的處理中畫面，底下照樣在跑。
  */
 @CapacitorPlugin(name = "WebAI")
 public class WebAIPlugin extends Plugin {
 
-    /**
-     * 一般 Chrome 手機版的識別碼：帶 wv 的話 Google 會直接擋掉登入；
-     * 也不帶 HeadlessChrome，避免被當成機器人。
-     */
+    /** 一般 Chrome 手機版的識別碼：帶 wv 的話 Google 會擋登入 */
     private static final String UA =
             "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 "
                     + "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
@@ -55,7 +64,6 @@ public class WebAIPlugin extends Plugin {
     private static final long POLL_MS = 1500L;
     private static final long TIMEOUT_MS = 180000L;
     private static final int MAX_POLLS = 120;
-    /** 送出後這麼多輪還沒動靜，就再按一次送出 */
     private static final int RESEND_AFTER_POLLS = 6;
 
     private final Map<String, WebView> views = new HashMap<>();
@@ -65,15 +73,24 @@ public class WebAIPlugin extends Plugin {
     private FrameLayout container;
     private LinearLayout webHolder;
     private TextView titleView;
+
+    private FrameLayout overlay;
+    private final Map<String, TextView> ovRows = new HashMap<>();
+
     private String shown = "chatgpt";
     private AskState askState;
 
+    private Uri attachUri;
+    private String attachName = "";
+
     private static class AskState {
         final String rid;
+        final int total;
         final Set<String> finished = new HashSet<>();
 
-        AskState(String rid) {
+        AskState(String rid, int total) {
             this.rid = rid;
+            this.total = total;
         }
     }
 
@@ -89,6 +106,15 @@ public class WebAIPlugin extends Plugin {
         if ("gemini".equals(site)) return "Gemini";
         if ("deepseek".equals(site)) return "DeepSeek";
         return "ChatGPT";
+    }
+
+    private String stateText(String state) {
+        if ("queued".equals(state)) return "排隊中…";
+        if ("running".equals(state)) return "正在輸入…";
+        if ("sent".equals(state)) return "已送出，等回答…";
+        if ("done".equals(state)) return "完成";
+        if ("error".equals(state)) return "沒有完成";
+        return "";
     }
 
     // ---------------------------------------------------------------- 版面
@@ -173,11 +199,66 @@ public class WebAIPlugin extends Plugin {
 
         col.addView(bar);
         col.addView(webHolder);
+
+        overlay = buildOverlay(act);
+
         container.addView(col);
+        container.addView(overlay);
         root.addView(container);
     }
 
-    /** multi=true 三家同時顯示（送出時）；false 只顯示目前這一家（登入與查看） */
+    /** 送出時蓋在網頁上面的處理中畫面：看不到三個網頁擠在一起，只看到進度 */
+    private FrameLayout buildOverlay(Activity act) {
+        FrameLayout ov = new FrameLayout(act);
+        ov.setBackgroundColor(Color.parseColor("#0F0F12"));
+        ov.setVisibility(View.GONE);
+        ov.setLayoutParams(new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        LinearLayout box = new LinearLayout(act);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setGravity(Gravity.CENTER);
+        FrameLayout.LayoutParams boxLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        boxLp.gravity = Gravity.CENTER;
+        boxLp.leftMargin = dp(28);
+        boxLp.rightMargin = dp(28);
+        box.setLayoutParams(boxLp);
+
+        TextView title = new TextView(act);
+        title.setText("正在發送");
+        title.setTextColor(Color.WHITE);
+        title.setTextSize(20f);
+        title.setGravity(Gravity.CENTER);
+        box.addView(title);
+
+        TextView sub = new TextView(act);
+        sub.setText("三家同時跑，好了會自動收起");
+        sub.setTextColor(Color.parseColor("#8A8A96"));
+        sub.setTextSize(13f);
+        sub.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        subLp.topMargin = dp(8);
+        box.addView(sub, subLp);
+
+        for (String s : SITES) {
+            TextView row = new TextView(act);
+            row.setText(labelOf(s) + " · 排隊中…");
+            row.setTextColor(Color.parseColor("#C9C9D4"));
+            row.setTextSize(15f);
+            row.setGravity(Gravity.CENTER);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.topMargin = dp(14);
+            box.addView(row, lp);
+            ovRows.put(s, row);
+        }
+
+        ov.addView(box);
+        return ov;
+    }
+
     private void layoutViews(boolean multi) {
         for (String s : SITES) {
             WebView wv = views.get(s);
@@ -191,7 +272,7 @@ public class WebAIPlugin extends Plugin {
         ensureContainer();
         for (String s : SITES) ensureView(s);
         shown = site;
-        titleView.setText(labelOf(site));
+        if (titleView != null) titleView.setText(labelOf(site));
         layoutViews(false);
     }
 
@@ -214,8 +295,6 @@ public class WebAIPlugin extends Plugin {
         s.setUserAgentString(UA);
         s.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
         s.setCacheMode(WebSettings.LOAD_DEFAULT);
-        // 背景播放／計時器不要被省電機制掐掉，回答才跑得完
-        s.setLoadsImagesAutomatically(true);
 
         CookieManager cm = CookieManager.getInstance();
         cm.setAcceptCookie(true);
@@ -233,6 +312,19 @@ public class WebAIPlugin extends Plugin {
             @Override
             public void onPageFinished(WebView view, String url) {
                 pageReady.put(site, true);
+            }
+        });
+        wv.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public boolean onShowFileChooser(WebView webView, ValueCallback<Uri[]> callback,
+                                             FileChooserParams params) {
+                // 我們自己有準備好的附件就直接餵給網站；沒有就交回系統處理，
+                // 讓使用者照平常那樣在網頁裡自己選檔。
+                if (attachUri != null) {
+                    callback.onReceiveValue(new Uri[]{ attachUri });
+                    return true;
+                }
+                return false;
             }
         });
         return wv;
@@ -264,6 +356,7 @@ public class WebAIPlugin extends Plugin {
         final String site = call.getString("site", "chatgpt");
         getActivity().runOnUiThread(() -> {
             attach(site);
+            if (overlay != null) overlay.setVisibility(View.GONE);
             container.setVisibility(View.VISIBLE);
         });
         call.resolve();
@@ -289,23 +382,116 @@ public class WebAIPlugin extends Plugin {
         call.resolve();
     }
 
-    /** 一次把同一句話送給三家：三個視窗會同時顯示在畫面上跑 */
+    /** 清除三家網站的登入狀態（換帳號用） */
+    @PluginMethod
+    public void logout(PluginCall call) {
+        getActivity().runOnUiThread(() -> {
+            CookieManager cm = CookieManager.getInstance();
+            cm.removeAllCookies(null);
+            cm.flush();
+            for (String s : SITES) {
+                WebView wv = views.get(s);
+                if (wv != null) {
+                    pageReady.put(s, false);
+                    wv.loadUrl(urlOf(s));
+                }
+            }
+        });
+        call.resolve();
+    }
+
+    /** 三家目前的網址與載入狀態，設定頁用來顯示「已登入／未登入」 */
+    @PluginMethod
+    public void state(PluginCall call) {
+        final JSObject out = new JSObject();
+        getActivity().runOnUiThread(() -> {
+            JSObject list = new JSObject();
+            for (String s : SITES) {
+                WebView wv = views.get(s);
+                JSObject it = new JSObject();
+                String url = wv == null ? "" : String.valueOf(wv.getUrl());
+                it.put("url", url);
+                it.put("ready", Boolean.TRUE.equals(pageReady.get(s)));
+                it.put("loggedIn", url != null && !url.isEmpty()
+                        && !url.contains("login") && !url.contains("accounts.google.com/signin"));
+                list.put(s, it);
+            }
+            out.put("sites", list);
+            call.resolve(out);
+        });
+    }
+
+    /** 準備要附給網站的檔案（前端讀好 base64 傳進來） */
+    @PluginMethod
+    public void setAttachment(PluginCall call) {
+        final String name = call.getString("name", "attach");
+        final String b64 = call.getString("base64", "");
+        if (b64 == null || b64.isEmpty()) {
+            call.reject("沒有檔案內容");
+            return;
+        }
+        try {
+            byte[] bytes = Base64.decode(b64, Base64.DEFAULT);
+            File dir = new File(getActivity().getCacheDir(), "attach");
+            if (!dir.exists() && !dir.mkdirs()) throw new RuntimeException("建立資料夾失敗");
+            File f = new File(dir, name.replaceAll("[^A-Za-z0-9._-]", "_"));
+            FileOutputStream fos = new FileOutputStream(f);
+            fos.write(bytes);
+            fos.close();
+            attachUri = FileProvider.getUriForFile(
+                    getActivity(), getActivity().getPackageName() + ".fileprovider", f);
+            attachName = name;
+            JSObject o = new JSObject();
+            o.put("ok", true);
+            o.put("name", attachName);
+            call.resolve(o);
+        } catch (Exception e) {
+            call.reject("檔案存不下來：" + e.getMessage());
+        }
+    }
+
+    @PluginMethod
+    public void clearAttachment(PluginCall call) {
+        attachUri = null;
+        attachName = "";
+        call.resolve();
+    }
+
+    /**
+     * 送出：only 有值就只送那一家，空白就三家一起送。
+     */
     @PluginMethod
     public void ask(PluginCall call) {
         final String text = call.getString("text", "");
         final String rid = call.getString("requestId", String.valueOf(System.currentTimeMillis()));
+        final String only = call.getString("only", "");
         if (text == null || text.trim().isEmpty()) {
             call.reject("沒有內容");
             return;
         }
+        final List<String> targets = new ArrayList<>();
+        if (only != null && !only.isEmpty() && Arrays.asList(SITES).contains(only)) {
+            targets.add(only);
+        } else {
+            targets.addAll(Arrays.asList(SITES));
+        }
+
         getActivity().runOnUiThread(() -> {
             ensureContainer();
-            askState = new AskState(rid);
-            attach("chatgpt");
-            layoutViews(true);
-            titleView.setText("三家同時送出");
+            askState = new AskState(rid, targets.size());
+            for (String s : SITES) {
+                TextView row = ovRows.get(s);
+                if (row != null) {
+                    row.setVisibility(targets.contains(s) ? View.VISIBLE : View.GONE);
+                    row.setText(labelOf(s) + " · 排隊中…");
+                }
+            }
+            attach(targets.get(0));
+            layoutViews(targets.size() > 1);
+            if (titleView != null) titleView.setText(targets.size() > 1 ? "三家同時送出" : labelOf(targets.get(0)));
+            if (overlay != null) overlay.setVisibility(View.VISIBLE);
             container.setVisibility(View.VISIBLE);
-            for (String site : SITES) startAsk(site, text, rid);
+            for (String site : targets) startAsk(site, text, rid);
         });
         JSObject o = new JSObject();
         o.put("started", true);
@@ -317,7 +503,7 @@ public class WebAIPlugin extends Plugin {
     private void startAsk(final String site, final String text, final String rid) {
         final WebView wv = ensureView(site);
         if (Boolean.TRUE.equals(pageReady.get(site))) {
-            doFill(site, wv, text, rid);
+            beforeFill(site, wv, text, rid);
             return;
         }
         ui.postDelayed(new Runnable() {
@@ -326,7 +512,7 @@ public class WebAIPlugin extends Plugin {
             @Override
             public void run() {
                 if (Boolean.TRUE.equals(pageReady.get(site))) {
-                    doFill(site, wv, text, rid);
+                    beforeFill(site, wv, text, rid);
                 } else if (tries++ > 60) {
                     notifyState(rid, site, "error", "頁面載入逾時，請按「開啟」看看");
                     markFinished(site);
@@ -335,6 +521,17 @@ public class WebAIPlugin extends Plugin {
                 }
             }
         }, 600);
+    }
+
+    /** 有附件就先按網站的上傳鍵，把檔案餵給它，再填字送出 */
+    private void beforeFill(final String site, final WebView wv, final String text, final String rid) {
+        if (attachUri == null) {
+            doFill(site, wv, text, rid);
+            return;
+        }
+        wv.evaluateJavascript(attachJs(site), raw -> {
+            ui.postDelayed(() -> doFill(site, wv, text, rid), 1600L);
+        });
     }
 
     private void doFill(final String site, final WebView wv, final String text, final String rid) {
@@ -385,10 +582,9 @@ public class WebAIPlugin extends Plugin {
                 count = o.optInt("count", 0);
                 t = o.optString("text", "");
             } catch (Exception ignored) {
-                /* 解析不到就當這一輪還沒好 */
+                /* 這輪還沒好 */
             }
 
-            // 送出後一直沒動靜：再按一次送出（有些站要等按鈕變可用）
             final boolean needResend = !resent && polls >= RESEND_AFTER_POLLS && count <= baseline;
             if (needResend) {
                 wv.evaluateJavascript(sendJs(site), null);
@@ -410,13 +606,13 @@ public class WebAIPlugin extends Plugin {
         });
     }
 
-    /** 三家都結束（成功或失敗）就把視窗收起來，回到結果頁 */
     private void markFinished(String site) {
         if (askState == null) return;
         askState.finished.add(site);
-        if (askState.finished.size() < SITES.length) return;
+        if (askState.finished.size() < askState.total) return;
         askState = null;
         ui.postDelayed(() -> {
+            if (overlay != null) overlay.setVisibility(View.GONE);
             if (container != null) container.setVisibility(View.GONE);
             if (titleView != null) titleView.setText("");
             CookieManager.getInstance().flush();
@@ -424,6 +620,9 @@ public class WebAIPlugin extends Plugin {
     }
 
     private void notifyState(String rid, String site, String state, String message) {
+        TextView row = ovRows.get(site);
+        if (row != null) row.setText(labelOf(site) + " · " + stateText(state));
+
         JSObject o = new JSObject();
         o.put("requestId", rid);
         o.put("site", site);
@@ -478,11 +677,6 @@ public class WebAIPlugin extends Plugin {
                 + "'textarea[placeholder]','div[contenteditable=\"true\"]','textarea']";
     }
 
-    /**
-     * 填字：輸入框一律先點一下、聚焦，再清空、再插入。
-     * 清空用 textContent 或選取後刪除，不用 innerHTML——
-     * Gemini 啟用了 Trusted Types，寫 innerHTML 會整支腳本丟錯。
-     */
     private String fillJs(String site, String text) {
         String q = JSONObject.quote(text);
         return "(function(t){try{var s=" + inputSelectors(site) + ";var el=null;"
@@ -507,35 +701,60 @@ public class WebAIPlugin extends Plugin {
                 + "return 'ok';}catch(e){return 'err:'+(e&&e.message?e.message:'unknown');}})(" + q + ")";
     }
 
+    /** 送出：找輸入框右下角最近的那顆按鈕點下去，找不到才退回 Enter */
     private String sendJs(String site) {
-        String common = "(function(){"
-                + "var btns=document.querySelectorAll('button');var hit=null;"
-                + "for(var i=0;i<btns.length;i++){var b=btns[i];var a=(b.getAttribute('aria-label')||'')+' '+(b.getAttribute('data-testid')||'');"
-                + "if(/send|傳送|送出|發送/i.test(a)&&!b.disabled){hit=b;break;}}"
-                + "if(hit){hit.click();return 'clicked';}";
-        if ("deepseek".equals(site)) {
-            return common
-                    + "var el=document.querySelector('textarea#chat-input')||document.querySelector('textarea');"
-                    + "if(!el)return 'nofield';el.focus();"
-                    + "['keydown','keypress','keyup'].forEach(function(k){"
-                    + "el.dispatchEvent(new KeyboardEvent(k,{key:'Enter',code:'Enter',keyCode:13,which:13,bubbles:true,cancelable:true}));});"
-                    + "return 'enter';})()";
-        }
-        return common
-                + "var el=document.querySelector('div[contenteditable=\"true\"]')||document.querySelector('textarea');"
-                + "if(el){el.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',code:'Enter',keyCode:13,which:13,bubbles:true}));return 'enter';}"
-                + "return 'nobutton';})()";
+        String findBox = "var s=" + inputSelectors(site) + ";var el=null;"
+                + "for(var i=0;i<s.length;i++){var c=document.querySelector(s[i]);if(c){el=c;break;}}"
+                + "if(!el)return 'nofield';"
+                + "var r=el.getBoundingClientRect();"
+                + "var all=document.querySelectorAll('button,[role=\"button\"],div[role=\"button\"]');"
+                + "var best=null,bestD=1e9;"
+                + "for(var j=0;j<all.length;j++){var b=all[j];var br=b.getBoundingClientRect();"
+                + "if(br.width<12||br.height<12)continue;"
+                + "var cx=br.left+br.width/2,cy=br.top+br.height/2;"
+                + "if(cy<r.top-40||cy>r.bottom+40)continue;"
+                + "if(cx<r.right-r.width*0.55)continue;"
+                + "var d=Math.abs(cx-(r.right-16))+Math.abs(cy-(r.bottom-16));"
+                + "if(d<bestD){bestD=d;best=b;}}"
+                + "if(best&&bestD<180){best.click();return 'clicked';}";
+        String enter = "el.focus();"
+                + "['keydown','keypress','keyup'].forEach(function(k){"
+                + "el.dispatchEvent(new KeyboardEvent(k,{key:'Enter',code:'Enter',keyCode:13,which:13,bubbles:true,cancelable:true}));});"
+                + "return 'enter';";
+        return "(function(){" + findBox + enter + "})()";
     }
 
+    /** 點網站自己的上傳鍵（輸入框左側那顆） */
+    private String attachJs(String site) {
+        return "(function(){try{var s=" + inputSelectors(site) + ";var el=null;"
+                + "for(var i=0;i<s.length;i++){var c=document.querySelector(s[i]);if(c){el=c;break;}}"
+                + "if(!el)return 'nofield';var r=el.getBoundingClientRect();"
+                + "var all=document.querySelectorAll('button,[role=\"button\"],div[role=\"button\"]');"
+                + "var best=null,bestD=1e9;"
+                + "for(var j=0;j<all.length;j++){var b=all[j];var br=b.getBoundingClientRect();"
+                + "if(br.width<12||br.height<12)continue;"
+                + "var cx=br.left+br.width/2,cy=br.top+br.height/2;"
+                + "if(cy<r.top-20||cy>r.bottom+20)continue;"
+                + "if(cx>r.left+r.width*0.45)continue;"
+                + "var d=Math.abs(cx-r.left)+Math.abs(cy-(r.top+r.height/2));"
+                + "if(d<bestD){bestD=d;best=b;}}"
+                + "if(best&&bestD<200){best.click();return 'clicked';}"
+                + "return 'nobutton';}catch(e){return 'err';}})()";
+    }
+
+    /**
+     * 讀回答：先找標記回答的區塊，找不到就退到「對話裡最後一則有內容的訊息」。
+     * ChatGPT 的畫面改版過好幾次，靠 class 名稱很容易整組失效，靠位置比較穩。
+     */
     private String readSelectors(String site) {
         if ("gemini".equals(site)) {
             return "['model-response','message-content','.model-response-text','div.markdown']";
         }
         if ("deepseek".equals(site)) {
-            return "['div[class*=\"ds-markdown\"]','div[class*=\"markdown\"]','.ds-markdown']";
+            return "['div[class*=\"ds-markdown\"]','div[class*=\"markdown\"]','.markdown']";
         }
         return "['[data-message-author-role=\"assistant\"]',"
-                + "'article[data-testid^=\"conversation-turn\"] .markdown']";
+                + "'article[data-testid^=\"conversation-turn\"]','article','div.markdown']";
     }
 
     private String readJs(String site) {
