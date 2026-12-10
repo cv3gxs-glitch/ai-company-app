@@ -7,8 +7,8 @@ android {
         applicationId "com.cubelv.aicompany"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 5
-        versionName "0.3.0"
+        versionCode 6
+        versionName "0.4.0"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
@@ -16,7 +16,20 @@ android {
             ignoreAssetsPattern '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
         }
     }
+    // 固定簽章：同一把金鑰簽出來的 APK 才能覆蓋安裝，不必每次先移除舊版
+    signingConfigs {
+        debug {
+            storeFile file("../../keystore/ai-company.p12")
+            storeType "PKCS12"
+            storePassword "aicompany2026"
+            keyAlias "ai-company"
+            keyPassword "aicompany2026"
+        }
+    }
     buildTypes {
+        debug {
+            signingConfig signingConfigs.debug
+        }
         release {
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'

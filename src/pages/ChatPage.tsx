@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { Browser } from '@capacitor/browser';
 import { readImageDataUrl } from '../lib/image';
 import { copyText, saveImage } from '../lib/save';
 import { generateImage, imageSearch, type ImageHit } from '../lib/web';
@@ -150,19 +151,8 @@ export default function ChatPage({ keys, settings }: Props) {
 
   return (
     <div className="chat-wrap">
-      <div className="chat-head">
-        <button className="ghost small" onClick={() => setHeadOpen(!headOpen)}>
-          {headOpen ? '▾' : '▸'} {active ? active.label : '選模型'}
-        </button>
-        <div className="grow" />
-        <button className="ghost small" onClick={() => setConfirmClear(true)} disabled={state.busy || state.messages.length === 0}>
-          清除
-        </button>
-      </div>
-
       {headOpen ? (
-        <div className="card head-open">
-          <label>用哪一組模型</label>
+        <div className="chat-head">
           <select value={active?.id ?? ''} onChange={(e) => setSelectedKey(e.target.value)}>
             <option value="">（自動選第一組有金鑰的）</option>
             {keys.map((k) => (
@@ -171,9 +161,15 @@ export default function ChatPage({ keys, settings }: Props) {
               </option>
             ))}
           </select>
-          {keys.length === 0 ? <p className="muted">還沒有任何模型，先到「設定」新增。</p> : null}
+          <button className="ghost small" onClick={() => setHeadOpen(false)}>
+            收起
+          </button>
         </div>
-      ) : null}
+      ) : (
+        <button className="bar-collapsed" onClick={() => setHeadOpen(true)}>
+          {active ? active.label : '選模型'} ⌄
+        </button>
+      )}
 
       {confirmClear ? (
         <div className="card confirm">
@@ -220,14 +216,19 @@ export default function ChatPage({ keys, settings }: Props) {
             {m.text ? <div className="msg-text">{m.text}</div> : null}
 
             {m.sources.length > 0 ? (
-              <div className="sources">
-                <div className="muted">這次查到的網路資料</div>
+              <details className="sources">
+                <summary>網路資料來源（{m.sources.length} 筆）</summary>
                 {m.sources.map((s, i) => (
-                  <div key={i} className="source">
+                  <button
+                    key={i}
+                    className="source"
+                    onClick={() => void Browser.open({ url: s.url }).catch(() => undefined)}
+                  >
                     {i + 1}. {s.title || s.url}
-                  </div>
+                    <span className="src-host">{s.source || ''}</span>
+                  </button>
                 ))}
-              </div>
+              </details>
             ) : null}
 
             <div className="msg-actions">
@@ -322,13 +323,20 @@ export default function ChatPage({ keys, settings }: Props) {
             <button className={'tool' + (useWeb ? ' on' : '')} onClick={() => setUseWeb(!useWeb)}>
               🌐 查網路{useWeb ? '・開' : ''}
             </button>
+            <button
+              className="tool"
+              disabled={state.busy || state.messages.length === 0}
+              onClick={() => setConfirmClear(true)}
+            >
+              🗑 清除
+            </button>
             <button className="tool" onClick={() => setToolsOpen(false)}>
-              收起 ⌄
+              收起 ⌃
             </button>
           </div>
         ) : (
-          <button className="tool-collapsed" onClick={() => setToolsOpen(true)}>
-            工具 ⌃
+          <button className="bar-collapsed" onClick={() => setToolsOpen(true)}>
+            工具列（圖・生圖・搜圖・查網路・清除）⌄
           </button>
         )}
         <div className="row">
