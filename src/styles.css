@@ -259,3 +259,12 @@ button.source {
   font-size: 11px; line-height: 1.5; white-space: pre-wrap; word-break: break-all;
   color: var(--muted); max-height: 180px; overflow: auto;
 }
+
+/* 選單與面板現在放在底部輸入區裡，往上長；對話再長也一定看得見 */
+.composer > .card,
+.composer > .pending {
+  margin: 0;
+  max-height: 46vh;
+  overflow-y: auto;
+}
+.composer > .pending { padding: 0 0 2px; }

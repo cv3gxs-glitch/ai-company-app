@@ -61,8 +61,6 @@ export default function BrowserPage() {
   const [confirmClear, setConfirmClear] = useState(false);
   const [plusOpen, setPlusOpen] = useState(false);
   const [attach, setAttach] = useState<{ name: string; preview: string } | null>(null);
-  const [diag, setDiag] = useState<{ site: WebSite; raw: string } | null>(null);
-  const [diagBusy, setDiagBusy] = useState<'' | WebSite>('');
 
   const bottomRef = useRef<HTMLDivElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
@@ -229,21 +227,6 @@ export default function BrowserPage() {
     await runAsk('請幫我生成一張圖片：' + p, site, { forceSingle: true, image: true });
   }
 
-  async function runDiagnose(target: WebSite) {
-    if (!isNative()) {
-      setErr('要裝到手機上才有東西可診斷。');
-      return;
-    }
-    setDiagBusy(target);
-    try {
-      const r = await WebAI.diagnose({ site: target });
-      setDiag({ site: target, raw: r.raw });
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : '診斷失敗');
-    } finally {
-      setDiagBusy('');
-    }
-  }
 
   async function pickFile(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
@@ -387,9 +370,10 @@ export default function BrowserPage() {
         {running > 0 ? <div className="muted center">還有 {running} 家在跑，可以先切分頁看別家。</div> : null}
         {notice ? <div className="muted center">{notice}</div> : null}
         {err ? <div className="err">{err}</div> : null}
-        <div ref={bottomRef} />
       </div>
 
+      {/* 選單放在底部輸入區裡面，才會往上長、不會被它自己蓋住 */}
+      <div className="composer">
       {settingsOpen ? (
         <div className="card panel-sheet">
           <div className="row">
@@ -416,28 +400,9 @@ export default function BrowserPage() {
                 >
                   重新載入
                 </button>
-                <button
-                  className="ghost small"
-                  disabled={diagBusy === s.id}
-                  onClick={() => void runDiagnose(s.id)}
-                >
-                  {diagBusy === s.id ? '檢查中…' : '診斷'}
-                </button>
               </div>
             );
           })}
-          {diag ? (
-            <div className="diag">
-              <div className="row">
-                <div className="grow">
-                  {SITES.find((s) => s.id === diag.site)?.name} 的狀態
-                </div>
-                <button className="ghost small" onClick={() => void onCopy(diag.raw)}>複製</button>
-                <button className="ghost small" onClick={() => setDiag(null)}>收起</button>
-              </div>
-              <pre className="diag-body">{diag.raw}</pre>
-            </div>
-          ) : null}
           <div className="row" style={{ marginTop: 10 }}>
             <button className="danger small" onClick={() => void doLogout()}>清除三家登入</button>
           </div>
@@ -491,7 +456,6 @@ export default function BrowserPage() {
         </div>
       ) : null}
 
-      <div className="composer">
         {toolsOpen ? (
           <div className="tools" onTouchStart={onBarTouchStart} onTouchEnd={onBarTouchEnd}>
             <button className="tool" onClick={() => void openSite(site)}>
@@ -529,6 +493,9 @@ export default function BrowserPage() {
           </button>
         </div>
       </div>
+
+      {/* 這個錨點放在整頁最末端：面板（＋、設定、清除）出現時才不會被底部輸入框蓋住 */}
+      <div ref={bottomRef} />
 
       <input
         ref={fileRef}

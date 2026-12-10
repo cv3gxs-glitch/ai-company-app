@@ -580,18 +580,29 @@ public class WebAIPlugin extends Plugin {
 
     private void doFill(final String site, final WebView wv, final String text, final String rid) {
         notifyState(rid, site, "running", "");
+        // 視窗被進度畫面蓋著時，元素常常拿不到焦點，字就打不進去
+        wv.requestFocus();
         wv.evaluateJavascript(readJs(site), raw -> {
             final int baseline = countOf(unquote(raw));
-            wv.evaluateJavascript(fillJs(site, text), raw2 -> {
-                final String r = unquote(raw2);
-                if ("empty".equals(r)) {
-                    notifyState(rid, site, "error", "字填不進去，這家要按「開啟」自己打");
-                    markFinished(site);
-                    return;
+            // Gemini 的編輯器要先把舊內容清掉才打得進去；ChatGPT 清了反而會壞
+            final boolean clear = "gemini".equals(site);
+            wv.evaluateJavascript(fillJs(site, text, clear), raw2 -> {
+                final String rawRes = unquote(raw2);
+                String code = "err";
+                int filled = 0;
+                boolean focused = false;
+                try {
+                    JSONObject jo = new JSONObject(rawRes);
+                    code = jo.optString("r", "err");
+                    filled = jo.optInt("len", 0);
+                    focused = jo.optBoolean("active", false);
+                } catch (Exception e) {
+                    code = rawRes;
                 }
-                if (!"ok".equals(r)) {
+                if (!"ok".equals(code)) {
                     notifyState(rid, site, "error",
-                            "找不到輸入框（" + r + "），請按「開啟」確認已登入");
+                            "字填不進去（填入 " + filled + " 字、焦點 " + (focused ? "有" : "沒有")
+                                    + "），這家請按「開啟」自己打");
                     markFinished(site);
                     return;
                 }
@@ -639,7 +650,7 @@ public class WebAIPlugin extends Plugin {
             final boolean needResend = !resent && polls >= RESEND_AFTER_POLLS && count <= baseline;
             if (needResend) {
                 // 送了卻沒動靜：重新填一次字再按送出（只按送出鍵沒用，字可能根本沒進去）
-                wv.evaluateJavascript(fillJs(site, text), null);
+                wv.evaluateJavascript(fillJs(site, text, "gemini".equals(site)), null);
                 ui.postDelayed(() -> wv.evaluateJavascript(sendJs(site), null), 700L);
             }
             final boolean retried = resent || needResend;
@@ -742,30 +753,34 @@ public class WebAIPlugin extends Plugin {
      * 之後打的字它就不認，所以改成「全選 → 直接輸入」，不清空。
      * 填完一定要回報實際進去的字數，填不進去就不要假裝送出。
      */
-    private String fillJs(String site, String text) {
+    private String fillJs(String site, String text, boolean clear) {
         String q = JSONObject.quote(text);
         return "(function(t){try{var s=" + inputSelectors(site) + ";var el=null;"
                 + "for(var i=0;i<s.length;i++){var c=document.querySelector(s[i]);if(c){el=c;break;}}"
-                + "if(!el)return 'nofield';"
+                + "if(!el)return JSON.stringify({r:'nofield',len:0,active:false});"
                 + "try{el.click();}catch(e0){}"
                 + "el.focus();"
+                + "var active=(document.activeElement===el);"
                 + "if(el.tagName==='TEXTAREA'||el.tagName==='INPUT'){"
                 + "var proto=el.tagName==='TEXTAREA'?window.HTMLTextAreaElement.prototype:window.HTMLInputElement.prototype;"
                 + "var setter=Object.getOwnPropertyDescriptor(proto,'value').set;"
                 + "setter.call(el,t);"
                 + "el.dispatchEvent(new Event('input',{bubbles:true}));"
                 + "el.dispatchEvent(new Event('change',{bubbles:true}));"
-                + "return (el.value||'').length>0?'ok':'empty';}"
+                + "var L0=(el.value||'').length;"
+                + "return JSON.stringify({r:L0>0?'ok':'empty',len:L0,active:active});}"
                 + "function typed(){return ((el.innerText||el.textContent||'').trim()).length;}"
                 + "var sel=window.getSelection();var r=document.createRange();"
                 + "r.selectNodeContents(el);sel.removeAllRanges();sel.addRange(r);"
+                + (clear ? "try{document.execCommand('delete',false,null);}catch(e9){}" : "")
                 + "try{document.execCommand('insertText',false,t);}catch(e1){}"
                 + "if(typed()<1){try{var dt=new DataTransfer();dt.setData('text/plain',t);"
                 + "el.dispatchEvent(new ClipboardEvent('paste',{clipboardData:dt,bubbles:true,cancelable:true}));}catch(e2){}}"
                 + "if(typed()<1){try{el.textContent=t;"
                 + "el.dispatchEvent(new InputEvent('input',{bubbles:true,data:t,inputType:'insertText'}));}catch(e3){}}"
-                + "return typed()>0?'ok':'empty';"
-                + "}catch(e){return 'err:'+(e&&e.message?e.message:'unknown');}})(" + q + ")";
+                + "var N=typed();"
+                + "return JSON.stringify({r:N>0?'ok':'empty',len:N,active:(document.activeElement===el)});"
+                + "}catch(e){return JSON.stringify({r:'err',msg:String(e),len:0,active:false});}})(" + q + ")";
     }
 
     /**
