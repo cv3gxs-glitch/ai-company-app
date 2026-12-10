@@ -403,9 +403,9 @@ public class WebAIPlugin extends Plugin {
                 return;
             }
             final String next = t;
+            final int nextStable = count > baseline ? newStable : 0;
             ui.postDelayed(
-                    () -> poll(site, wv, rid, baseline, startAt, next,
-                            count > baseline ? newStable : 0, polls + 1, retried),
+                    () -> poll(site, wv, rid, baseline, startAt, next, nextStable, polls + 1, retried),
                     POLL_MS);
         });
     }
