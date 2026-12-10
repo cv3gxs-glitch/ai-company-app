@@ -127,6 +127,17 @@ export default function BrowserPage() {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
   }, [rounds.length, site]);
 
+  // 面板一打開就把畫面推到最底，不然對話滿的時候面板會藏在下面看不到
+  useEffect(() => {
+    if (settingsOpen || plusOpen) {
+      const t = setTimeout(() => {
+        bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+      }, 80);
+      return () => clearTimeout(t);
+    }
+    return undefined;
+  }, [settingsOpen, plusOpen]);
+
   const activeSite = useMemo(() => SITES.find((s) => s.id === site) ?? SITES[0], [site]);
 
   function onBarTouchStart(e: React.TouchEvent) {
@@ -192,18 +203,17 @@ export default function BrowserPage() {
     await runAsk(text, only);
   }
 
-  /** ＋ 裡的生成圖片／生成影片：當成一句話交給目前這家網站，用網站自己的能力做 */
-  async function askImageOrVideo(kind: 'image' | 'video') {
+  /** ＋ 裡的生成圖片：當成一句話交給目前這家網站，用網站自己的能力做，只送這一家 */
+  async function askImage() {
     const p = input.trim();
     setPlusOpen(false);
     if (!p) {
-      setErr(kind === 'image' ? '先打一句你想生什麼畫面，再按生成圖片。' : '先打一句你想做什麼影片，再按生成影片。');
+      setErr('先打一句你想生什麼畫面，再按生成圖片。');
       return;
     }
-    const text = kind === 'image' ? '請幫我生成一張圖片：' + p : '請幫我生成一段影片：' + p;
     setInput('');
     setMode('single');
-    await runAsk(text, site);
+    await runAsk('請幫我生成一張圖片：' + p, site);
   }
 
   async function pickFile(e: React.ChangeEvent<HTMLInputElement>) {
@@ -416,18 +426,11 @@ export default function BrowserPage() {
 
       {plusOpen ? (
         <div className="card plus-menu">
-          <button className="plus-item" onClick={() => void askImageOrVideo('image')}>
+          <button className="plus-item" onClick={() => void askImage()}>
             <span className="plus-ico">🖼</span>
             <span>
               生成圖片
-              <em>用下面打的字，交給 {activeSite.name} 做</em>
-            </span>
-          </button>
-          <button className="plus-item" onClick={() => void askImageOrVideo('video')}>
-            <span className="plus-ico">🎬</span>
-            <span>
-              生成影片
-              <em>用下面打的字，交給 {activeSite.name} 做</em>
+              <em>用下面打的字，只交給 {activeSite.name} 做</em>
             </span>
           </button>
           <button className="plus-item" onClick={() => fileRef.current?.click()}>

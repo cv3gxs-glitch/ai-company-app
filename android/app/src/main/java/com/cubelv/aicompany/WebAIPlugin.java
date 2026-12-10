@@ -529,15 +529,16 @@ public class WebAIPlugin extends Plugin {
         }, 600);
     }
 
-    /** 有附件就先按網站的上傳鍵，把檔案餵給它，再填字送出 */
+    /** 有附件就先按網站的上傳鍵（＋ → 上傳照片），把檔案餵給它，再填字送出 */
     private void beforeFill(final String site, final WebView wv, final String text, final String rid) {
         if (attachUri == null) {
             doFill(site, wv, text, rid);
             return;
         }
-        wv.evaluateJavascript(attachJs(site), raw -> {
-            ui.postDelayed(() -> doFill(site, wv, text, rid), 1600L);
-        });
+        wv.evaluateJavascript(attachOpenJs(site), r1 -> ui.postDelayed(
+                () -> wv.evaluateJavascript(attachPickJs(), r2 -> ui.postDelayed(
+                        () -> doFill(site, wv, text, rid), 1800L)),
+                800L));
     }
 
     private void doFill(final String site, final WebView wv, final String text, final String rid) {
@@ -601,7 +602,8 @@ public class WebAIPlugin extends Plugin {
 
             // 還停在「正在思考」這種字樣，或字數一直跳，都算還沒講完
             final boolean notReady = len < 4
-                    || t.contains("正在思考") || t.contains("Thinking")
+                    || t.contains("正在思考") || t.contains("Thinking") || t.contains("Thought for")
+                    || t.contains("思考中") || t.contains("搜尋中") || t.contains("Searching")
                     || t.contains("停止生成") || t.contains("Stop generating");
             final int newStable = (!notReady && lastLen > 0 && Math.abs(len - lastLen) <= 3) ? stable + 1 : 0;
 
@@ -745,8 +747,8 @@ public class WebAIPlugin extends Plugin {
         return "(function(){" + findBox + enter + "})()";
     }
 
-    /** 點網站自己的上傳鍵（輸入框左側那顆） */
-    private String attachJs(String site) {
+    /** 第一步：點輸入框左邊那顆＋／迴紋針，把上傳選單叫出來 */
+    private String attachOpenJs(String site) {
         return "(function(){try{var s=" + inputSelectors(site) + ";var el=null;"
                 + "for(var i=0;i<s.length;i++){var c=document.querySelector(s[i]);if(c){el=c;break;}}"
                 + "if(!el)return 'nofield';var r=el.getBoundingClientRect();"
@@ -763,13 +765,29 @@ public class WebAIPlugin extends Plugin {
                 + "return 'nobutton';}catch(e){return 'err';}})()";
     }
 
+    /** 第二步：在跳出來的選單裡點「上傳照片／檔案」那一項 */
+    private String attachPickJs() {
+        return "(function(){try{"
+                + "var all=document.querySelectorAll('[role=\"menuitem\"],button,[role=\"button\"],li,a');"
+                + "var best=null;"
+                + "for(var i=0;i<all.length;i++){var b=all[i];var br=b.getBoundingClientRect();"
+                + "if(br.width<10||br.height<10)continue;"
+                + "var txt=((b.innerText||b.textContent||'')+' '+(b.getAttribute('aria-label')||'')).toLowerCase();"
+                + "if(/上傳|照片|相片|檔案|圖片|upload|photo|file|image|attach|camera|相機/.test(txt)){best=b;break;}}"
+                + "if(best){best.click();return 'picked';}"
+                + "return 'nomenu';}catch(e){return 'err';}})()";
+    }
+
     /**
      * 讀回答：先找標記回答的區塊，找不到就退到「對話裡最後一則有內容的訊息」。
      * ChatGPT 的畫面改版過好幾次，靠 class 名稱很容易整組失效，靠位置比較穩。
      */
     private String readSelectors(String site) {
         if ("gemini".equals(site)) {
-            return "['model-response','message-content','.model-response-text','div.markdown']";
+            // Gemini 的 model-response 裡面包了思考過程與「Gemini 說了」標籤，
+            // 直接讀整塊會抓到那些字，所以先找回答本體（.markdown）。
+            return "['model-response .markdown','message-content .markdown',"
+                    + "'model-response','message-content','.model-response-text']";
         }
         if ("deepseek".equals(site)) {
             return "['div[class*=\"ds-markdown\"]','div[class*=\"markdown\"]','.markdown']";
@@ -787,9 +805,12 @@ public class WebAIPlugin extends Plugin {
                 + "for(var i=0;i<s.length;i++){var f=document.querySelectorAll(s[i]);if(f&&f.length){nodes=f;break;}}"
                 + "var n=nodes?nodes.length:0;var t='';"
                 + "if(n){var last=nodes[n-1];var c=last.cloneNode(true);"
-                + "var junk=c.querySelectorAll('button,svg,[aria-hidden=\"true\"],mat-icon,.mat-icon');"
+                + "var junk=c.querySelectorAll('button,svg,[aria-hidden=\"true\"],mat-icon,.mat-icon,"
+                + "[class*=\"thought\"],[class*=\"Thought\"],[class*=\"reasoning\"],[class*=\"Reasoning\"],"
+                + "[class*=\"thinking\"],[class*=\"Thinking\"]');"
                 + "for(var k=junk.length-1;k>=0;k--){if(junk[k].parentNode)junk[k].parentNode.removeChild(junk[k]);}"
-                + "t=(c.innerText||c.textContent||'').replace(/\\s+/g,' ').trim();}"
+                + "t=(c.innerText||c.textContent||'').replace(/\\s+/g,' ').trim();"
+                + "t=t.replace(/Gemini 說了|Gemini said|顯示思考過程|隱藏思考過程|Show thinking|Hide thinking/g,'').trim();}"
                 + "return JSON.stringify({count:n,text:t,len:t.length});"
                 + "}catch(e){return JSON.stringify({count:0,text:'',len:0});}})()";
     }
