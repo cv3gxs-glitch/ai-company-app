@@ -32,3 +32,18 @@ export async function readImageBase64(file: File, maxSide = 768): Promise<string
   const dataUrl = await readImageDataUrl(file, maxSide);
   return dataUrl.slice(dataUrl.indexOf(',') + 1);
 }
+
+/** 圖片以外的檔案（PDF、文字、音訊、影片…）原樣讀成 data URL。 */
+export function readFileDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('讀不到這個檔案'));
+    reader.readAsDataURL(file);
+  });
+}
+
+/** 檔案是不是圖片 */
+export function isImageFile(file: File): boolean {
+  return /^image\//.test(file.type) || /\.(png|jpe?g|webp|gif|bmp|heic|heif)$/i.test(file.name);
+}

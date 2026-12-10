@@ -2,6 +2,8 @@ package com.cubelv.aicompany;
 
 import android.annotation.SuppressLint;
 import android.app.Activity;
+import android.content.ClipData;
+import android.content.Intent;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.Handler;
@@ -83,6 +85,14 @@ public class WebAIPlugin extends Plugin {
 
     private Uri attachUri;
     private String attachName = "";
+    private String attachMime = "image/jpeg";
+    /** 直接塞進網頁檔案欄位用的內容（不必經過系統選擇器） */
+    private String attachB64 = "";
+
+    /** 網頁裡按「附加檔案」時，系統選擇器的請求代號 */
+    public static final int REQ_FILE = 0x5A11;
+    /** 系統選擇器還沒回來的那個回呼，一定要確實交回去，不然之後再點會沒反應 */
+    private static ValueCallback<Uri[]> pendingFileCb;
 
     private static class AskState {
         final String rid;
@@ -330,13 +340,62 @@ public class WebAIPlugin extends Plugin {
             @Override
             public boolean onShowFileChooser(WebView webView, ValueCallback<Uri[]> callback,
                                              FileChooserParams params) {
-                // 我們自己有準備好的附件就直接餵給網站；沒有就交回系統處理，
-                // 讓使用者照平常那樣在網頁裡自己選檔。
+                // 這裡一定要接住並把結果交回去。
+                // 回 false 在 WebView 等於「這個程式不處理」，而 WebView 自己又沒有內建選擇器，
+                // 結果就是網頁裡按了附加檔案完全沒反應，而且那個回呼沒清掉之後再點也一樣。
+                final Activity act = getActivity();
+
                 if (attachUri != null) {
-                    callback.onReceiveValue(new Uri[]{ attachUri });
+                    // 我們已經幫使用者準備好檔案（＋ → 附加檔案），直接交給網站
+                    Uri u = attachUri;
+                    attachUri = null;
+                    try {
+                        act.grantUriPermission(act.getPackageName(), u,
+                                Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    } catch (Exception ignored) {
+                        /* 授權失敗就算了，下面還是交給它 */
+                    }
+                    callback.onReceiveValue(new Uri[]{ u });
                     return true;
                 }
-                return false;
+
+                // 沒有預先準備的檔案：交給系統的檔案選擇器，讓使用者自己選
+                if (pendingFileCb != null) {
+                    try {
+                        pendingFileCb.onReceiveValue(null);
+                    } catch (Exception ignored) {
+                        /* 舊的作廢 */
+                    }
+                    pendingFileCb = null;
+                }
+                pendingFileCb = callback;
+                try {
+                    Intent i = new Intent(Intent.ACTION_GET_CONTENT);
+                    i.addCategory(Intent.CATEGORY_OPENABLE);
+                    ArrayList<String> mimes = new ArrayList<>();
+                    String[] types = params == null ? null : params.getAcceptTypes();
+                    if (types != null) {
+                        for (String t : types) {
+                            if (t != null && t.contains("/")) mimes.add(t);
+                        }
+                    }
+                    if (mimes.size() == 1) {
+                        i.setType(mimes.get(0));
+                    } else {
+                        i.setType("*/*");
+                        if (!mimes.isEmpty()) {
+                            i.putExtra(Intent.EXTRA_MIME_TYPES, mimes.toArray(new String[0]));
+                        }
+                    }
+                    if (params != null && params.getMode() == FileChooserParams.MODE_OPEN_MULTIPLE) {
+                        i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                    }
+                    act.startActivityForResult(i, REQ_FILE);
+                } catch (Exception e) {
+                    pendingFileCb = null;
+                    callback.onReceiveValue(null);
+                }
+                return true;
             }
         });
         return wv;
@@ -433,26 +492,61 @@ public class WebAIPlugin extends Plugin {
         });
     }
 
+    /**
+     * 系統檔案選擇器回來時由 MainActivity 轉進來：
+     * 把使用者選到的檔案交回給等著的網頁。回傳 true 表示這個請求是我們的。
+     */
+    public static boolean deliverActivityResult(int requestCode, int resultCode, Intent data) {
+        if (requestCode != REQ_FILE) return false;
+        ValueCallback<Uri[]> cb = pendingFileCb;
+        pendingFileCb = null;
+        if (cb == null) return true;
+        if (resultCode != Activity.RESULT_OK || data == null) {
+            cb.onReceiveValue(null);
+            return true;
+        }
+        ArrayList<Uri> out = new ArrayList<>();
+        ClipData clip = data.getClipData();
+        if (clip != null) {
+            for (int i = 0; i < clip.getItemCount(); i++) {
+                Uri u = clip.getItemAt(i).getUri();
+                if (u != null) out.add(u);
+            }
+        } else if (data.getData() != null) {
+            out.add(data.getData());
+        }
+        cb.onReceiveValue(out.isEmpty() ? null : out.toArray(new Uri[0]));
+        return true;
+    }
+
     /** 準備要附給網站的檔案（前端讀好 base64 傳進來） */
     @PluginMethod
     public void setAttachment(PluginCall call) {
         final String name = call.getString("name", "attach");
+        final String mime = call.getString("mime", "image/jpeg");
         final String b64 = call.getString("base64", "");
         if (b64 == null || b64.isEmpty()) {
             call.reject("沒有檔案內容");
+            return;
+        }
+        // base64 一條字串塞進網頁會吃掉記憶體，太大就別走這條路
+        if (b64.length() > 11000000) {
+            call.reject("這個檔案太大（超過 8MB），請換小一點的");
             return;
         }
         try {
             byte[] bytes = Base64.decode(b64, Base64.DEFAULT);
             File dir = new File(getActivity().getCacheDir(), "attach");
             if (!dir.exists() && !dir.mkdirs()) throw new RuntimeException("建立資料夾失敗");
-            File f = new File(dir, name.replaceAll("[^A-Za-z0-9._-]", "_"));
+            File f = new File(dir, name.replaceAll("[^A-Za-z0-9._\\-]", "_"));
             FileOutputStream fos = new FileOutputStream(f);
             fos.write(bytes);
             fos.close();
             attachUri = FileProvider.getUriForFile(
                     getActivity(), getActivity().getPackageName() + ".fileprovider", f);
             attachName = name;
+            attachMime = (mime == null || mime.isEmpty()) ? "image/jpeg" : mime;
+            attachB64 = b64;
             JSObject o = new JSObject();
             o.put("ok", true);
             o.put("name", attachName);
@@ -466,6 +560,7 @@ public class WebAIPlugin extends Plugin {
     public void clearAttachment(PluginCall call) {
         attachUri = null;
         attachName = "";
+        attachB64 = "";
         call.resolve();
     }
 
@@ -584,7 +679,7 @@ public class WebAIPlugin extends Plugin {
                         notifyState(rid, site, "sent", "");
                     }
                     if (tries++ >= 6) {
-                        poll(site, wv, rid, "", 0, System.currentTimeMillis(), 0, 0, 0, false);
+                        startPoll(site, wv, rid, "", 0, 0, false);
                         return;
                     }
                 } else if (tries++ > 60) {
@@ -626,22 +721,86 @@ public class WebAIPlugin extends Plugin {
      */
     private void beforeFill(final String site, final WebView wv, final String text,
                             final String rid, final boolean image) {
-        if (image || attachUri == null) {
-            doFill(site, wv, text, rid);
+        if (image || attachUri == null || attachB64 == null || attachB64.isEmpty()) {
+            doFill(site, wv, text, rid, image);
             return;
         }
-        wv.evaluateJavascript(fileInputJs(), r0 -> {
-            final String res = unquote(r0);
-            if ("clicked".equals(res)) {
-                ui.postDelayed(() -> doFill(site, wv, text, rid), 2600L);
+        // 先直接把檔案的內容塞進網頁的檔案欄位（不必經過系統選擇器，最穩），
+        // 塞不進去才退回「點頁面上的檔案元素 → 系統選擇器」。
+        injectFile(wv, ok -> {
+            if (ok) {
+                ui.postDelayed(() -> doFill(site, wv, text, rid, image), 2400L);
                 return;
             }
-            // 頁面上沒有現成的選檔案元素，才退回「＋ → 選單」
-            wv.evaluateJavascript(attachOpenJs(site), r1 -> ui.postDelayed(
-                    () -> wv.evaluateJavascript(attachPickJs(), r2 -> ui.postDelayed(
-                            () -> doFill(site, wv, text, rid), 2600L)),
-                    1100L));
+            wv.evaluateJavascript(fileInputJs(), r0 -> {
+                final String res = unquote(r0);
+                if ("clicked".equals(res)) {
+                    ui.postDelayed(() -> doFill(site, wv, text, rid, image), 2600L);
+                    return;
+                }
+                // 頁面上沒有現成的選檔案元素，才退回「＋ → 選單」
+                wv.evaluateJavascript(attachOpenJs(site), r1 -> ui.postDelayed(
+                        () -> wv.evaluateJavascript(attachPickJs(), r2 -> ui.postDelayed(
+                                () -> doFill(site, wv, text, rid, image), 2600L)),
+                        1100L));
+            });
         });
+    }
+
+    private interface InjectCb {
+        void done(boolean ok);
+    }
+
+    /**
+     * 把附件直接塞進網頁的檔案欄位：base64 太長，一條一條接上去，
+     * 最後做成 File 物件、設定到 input 再觸發 change，網站就會當成自己選了檔案。
+     */
+    private void injectFile(final WebView wv, final InjectCb cb) {
+        final String b64 = attachB64;
+        if (b64 == null || b64.isEmpty()) {
+            cb.done(false);
+            return;
+        }
+        wv.evaluateJavascript("window.__webaiB64='';'1'", null);
+        final int chunk = 180000;
+        final int[] pos = { 0 };
+        ui.post(new Runnable() {
+            @Override
+            public void run() {
+                if (pos[0] >= b64.length()) {
+                    wv.evaluateJavascript(injectCommitJs(), r -> cb.done("ok".equals(unquote(r))));
+                    return;
+                }
+                int end = Math.min(b64.length(), pos[0] + chunk);
+                String part = b64.substring(pos[0], end);
+                pos[0] = end;
+                wv.evaluateJavascript("window.__webaiB64+=" + JSONObject.quote(part) + ";'1'", null);
+                ui.postDelayed(this, 50L);
+            }
+        });
+    }
+
+    private String injectCommitJs() {
+        return "(function(){try{"
+                + "var b64=window.__webaiB64||'';if(!b64)return 'empty';"
+                + "var bin=atob(b64),n=bin.length,arr=new Uint8Array(n);"
+                + "for(var i=0;i<n;i++)arr[i]=bin.charCodeAt(i);"
+                + "var name=" + JSONObject.quote(attachName == null ? "attach" : attachName) + ";"
+                + "var mime=" + JSONObject.quote(attachMime == null ? "image/jpeg" : attachMime) + ";"
+                + "var file=new File([arr],name,{type:mime});"
+                + "var dt=new DataTransfer();dt.items.add(file);"
+                + "var ins=document.querySelectorAll('input[type=file]');"
+                + "if(!ins.length)return 'nofile';"
+                + "var family=mime.split('/')[0];var pick=null;"
+                + "for(var j=0;j<ins.length;j++){var el=ins[j];if(el.disabled)continue;"
+                + "var ac=String(el.getAttribute('accept')||'').toLowerCase();"
+                + "if(!ac||ac.indexOf('*')>=0||ac.indexOf(family)>=0){pick=el;}}"
+                + "if(!pick)pick=ins[ins.length-1];"
+                + "try{pick.files=dt.files;}catch(e){return 'setfail';}"
+                + "pick.dispatchEvent(new Event('input',{bubbles:true}));"
+                + "pick.dispatchEvent(new Event('change',{bubbles:true}));"
+                + "window.__webaiB64='';"
+                + "return 'ok';}catch(e){return 'err';}})()";
     }
 
     /** 頁面上那個隱藏的「選檔案」元素，點它就會跳出檔案選擇器 */
@@ -655,12 +814,22 @@ public class WebAIPlugin extends Plugin {
                 + "return 'clicked';}catch(e){return 'err';}})()";
     }
 
-    private void doFill(final String site, final WebView wv, final String text, final String rid) {
+    private void doFill(final String site, final WebView wv, final String text, final String rid,
+                        final boolean image) {
         notifyState(rid, site, "running", "");
         // 視窗被進度畫面蓋著時，元素常常拿不到焦點，字就打不進去
         wv.requestFocus();
         wv.evaluateJavascript(readJs(site), raw -> {
-            final int baseline = countOf(unquote(raw));
+            // 送出前先記住「現在有幾則回覆、幾張圖」，之後才知道是不是多了新的
+            int baseTurns = 0;
+            int baseImgs = 0;
+            try {
+                JSONObject b = new JSONObject(unquote(raw));
+                baseTurns = b.optInt("turns", 0);
+                baseImgs = b.optInt("imgN", 0);
+            } catch (Exception ignored) {
+                /* 讀不到就當 0 */
+            }
             // Gemini 認「先清空、再插入」這一種；其他站用全選覆蓋
             final boolean legacy = "gemini".equals(site);
             wv.evaluateJavascript(fillJs(site, text, legacy), raw2 -> {
@@ -691,34 +860,71 @@ public class WebAIPlugin extends Plugin {
                         return;
                     }
                     notifyState(rid, site, "sent", "");
-                    poll(site, wv, rid, text, baseline, System.currentTimeMillis(), 0, 0, 0, false);
+                    startPoll(site, wv, rid, text, baseTurns, baseImgs, image);
                 }), 800L);
             });
         });
     }
 
-    private void poll(final String site, final WebView wv, final String rid, final String text,
-                      final int baseline, final long startAt, final int lastLen, final int stable,
-                      final int polls, final boolean resent) {
-        if (System.currentTimeMillis() - startAt > TIMEOUT_MS) {
-            notifyState(rid, site, "error", "等太久沒有回答，請按「開啟」自己看");
-            markFinished(site);
+    /** 一次送出期間要記住的東西：上一輪讀到多少字、幾張圖，才判斷得出「已經講完了」 */
+    private static class PollState {
+        final String site;
+        final WebView wv;
+        final String rid;
+        final String text;
+        final int baseTurns;
+        final int baseImgs;
+        final boolean isImage;
+        final long startAt = System.currentTimeMillis();
+
+        int lastLen;
+        int stable;
+        int lastImgN;
+        int stableImg;
+        int polls;
+        boolean resent;
+        String lastText = "";
+        String lastImages = "[]";
+
+        PollState(String site, WebView wv, String rid, String text,
+                  int baseTurns, int baseImgs, boolean isImage) {
+            this.site = site;
+            this.wv = wv;
+            this.rid = rid;
+            this.text = text;
+            this.baseTurns = baseTurns;
+            this.baseImgs = baseImgs;
+            this.isImage = isImage;
+            this.lastImgN = baseImgs;
+        }
+    }
+
+    private void startPoll(String site, WebView wv, String rid, String text,
+                           int baseTurns, int baseImgs, boolean isImage) {
+        poll(new PollState(site, wv, rid, text, baseTurns, baseImgs, isImage));
+    }
+
+    private void poll(final PollState st) {
+        if (System.currentTimeMillis() - st.startAt > TIMEOUT_MS || st.polls > MAX_POLLS) {
+            // 等太久了：只要中間已經讀到東西，就當作完成，不要讓使用者一直看它在跑
+            if (st.lastLen > 0 || st.lastImgN > st.baseImgs) {
+                finish(st, st.lastText, st.lastImages);
+            } else {
+                notifyState(st.rid, st.site, "error", "等太久沒有回答，請按「開啟」自己看");
+                markFinished(st.site);
+            }
             return;
         }
-        if (polls > MAX_POLLS) {
-            notifyState(rid, site, "error", "讀不到回答，請按「開啟」自己看");
-            markFinished(site);
-            return;
-        }
-        wv.evaluateJavascript(readJs(site), raw -> {
-            final String u = unquote(raw);
-            int count = 0;
-            String t = "";
+        st.wv.evaluateJavascript(readJs(st.site), raw -> {
+            int turns = 0;
+            int imgN = 0;
             int len = 0;
-            String imgsJson = "";
+            String t = "";
+            String imgsJson = "[]";
             try {
-                JSONObject o = new JSONObject(u);
-                count = o.optInt("count", 0);
+                JSONObject o = new JSONObject(unquote(raw));
+                turns = o.optInt("turns", 0);
+                imgN = o.optInt("imgN", 0);
                 t = o.optString("text", "");
                 len = o.optInt("len", t.length());
                 JSONArray ia = o.optJSONArray("images");
@@ -727,34 +933,82 @@ public class WebAIPlugin extends Plugin {
                 /* 這輪還沒好 */
             }
 
-            final boolean needResend = !resent && polls >= RESEND_AFTER_POLLS && count <= baseline;
-            if (needResend) {
-                // 送了卻沒動靜：重新填一次字再按送出（只按送出鍵沒用，字可能根本沒進去）
-                wv.evaluateJavascript(fillJs(site, text, "gemini".equals(site)), null);
-                ui.postDelayed(() -> wv.evaluateJavascript(sendJs(site), null), 700L);
-            }
-            final boolean retried = resent || needResend;
-
-            // 還停在「正在思考」這種字樣，或字數一直跳，都算還沒講完
-            final boolean notReady = len < 4
-                    || t.contains("正在思考") || t.contains("Thinking") || t.contains("Thought for")
-                    || t.contains("思考中") || t.contains("搜尋中") || t.contains("Searching")
+            final boolean newTurn = turns > st.baseTurns;
+            final boolean newImg = imgN > st.baseImgs;
+            // 還停在「正在思考」這種字樣就算還沒講完
+            final boolean thinking = t.contains("正在思考") || t.contains("Thinking")
+                    || t.contains("Thought for") || t.contains("思考中")
+                    || t.contains("搜尋中") || t.contains("Searching")
                     || t.contains("停止生成") || t.contains("Stop generating");
-            final int newStable = (!notReady && lastLen > 0 && Math.abs(len - lastLen) <= 3) ? stable + 1 : 0;
+            final boolean textReady = newTurn && len >= 4 && !thinking;
 
-            if (count > baseline && !notReady && newStable >= 2) {
-                notifyResult(rid, site, t, imgsJson);
-                notifyState(rid, site, "done", "");
-                markFinished(site);
+            final int nextStable = (textReady && st.lastLen > 0
+                    && Math.abs(len - st.lastLen) <= 3) ? st.stable + 1 : 0;
+            // 圖片張數連續兩輪不再變，就當它畫完了
+            final int nextStableImg = (newImg && imgN == st.lastImgN) ? st.stableImg + 1 : 0;
+
+            final boolean textDone = textReady && nextStable >= 2;
+            final boolean imgDone = newImg && nextStableImg >= 2;
+
+            if (textDone || imgDone) {
+                finish(st, t, imgsJson);
                 return;
             }
-            final int nextLen = len;
-            final int nextStable = count > baseline ? newStable : 0;
-            ui.postDelayed(
-                    () -> poll(site, wv, rid, text, baseline, startAt, nextLen, nextStable,
-                            polls + 1, retried),
-                    POLL_MS);
+
+            // 送了卻沒動靜：重新填一次字再按送出。
+            // 生圖不重送，同一句送兩次會生出兩張圖。
+            final boolean needResend = !st.resent && !st.isImage
+                    && st.polls >= RESEND_AFTER_POLLS && turns <= st.baseTurns;
+            if (needResend) {
+                st.wv.evaluateJavascript(fillJs(st.site, st.text, "gemini".equals(st.site)), null);
+                ui.postDelayed(() -> st.wv.evaluateJavascript(sendJs(st.site), null), 700L);
+            }
+            st.resent = st.resent || needResend;
+            st.lastLen = len;
+            st.stable = nextStable;
+            st.lastImgN = imgN;
+            st.stableImg = nextStableImg;
+            st.lastText = t;
+            st.lastImages = imgsJson;
+            st.polls++;
+            ui.postDelayed(() -> poll(st), POLL_MS);
         });
+    }
+
+    /** 講完了：有圖就先在網頁裡轉成 App 看得到的格式，再交回去 */
+    private void finish(final PollState st, final String text, final String imagesJson) {
+        if (imagesJson == null || imagesJson.isEmpty() || "[]".equals(imagesJson)) {
+            notifyResult(st.rid, st.site, text, "");
+            notifyState(st.rid, st.site, "done", "");
+            markFinished(st.site);
+            return;
+        }
+        st.wv.evaluateJavascript(grabImagesJs(imagesJson), r -> waitImages(st, text, 0));
+    }
+
+    private void waitImages(final PollState st, final String text, final int tries) {
+        st.wv.evaluateJavascript(
+                "JSON.stringify({done:!!window.__webaiImgDone,"
+                        + "imgs:(window.__webaiImgs||[]).filter(function(x){return !!x;})})",
+                raw -> {
+                    boolean done = false;
+                    String imgs = "[]";
+                    try {
+                        JSONObject o = new JSONObject(unquote(raw));
+                        done = o.optBoolean("done", false);
+                        JSONArray a = o.optJSONArray("imgs");
+                        if (a != null) imgs = a.toString();
+                    } catch (Exception ignored) {
+                        /* 還沒好 */
+                    }
+                    if (done || tries >= 25) {
+                        notifyResult(st.rid, st.site, text, imgs);
+                        notifyState(st.rid, st.site, "done", "");
+                        markFinished(st.site);
+                        return;
+                    }
+                    ui.postDelayed(() -> waitImages(st, text, tries + 1), 300L);
+                });
     }
 
     private void markFinished(String site) {
@@ -977,21 +1231,108 @@ public class WebAIPlugin extends Plugin {
      * 讀回答：最後一則的內容先複製一份，把按鈕、圖示、螢幕閱讀器專用字全刪掉再取文字。
      * 不刪的話，「複製／讚／倒讚」這些字一直變，永遠判定成「還沒講完」。
      */
+    /**
+     * 算「有幾則回覆」用的選擇器，比讀文字的寬鬆。
+     * 生圖那種回覆不一定有 .markdown 這一層，用讀文字的選擇器會整則看不到。
+     */
+    private String turnSelectors(String site) {
+        if ("gemini".equals(site)) {
+            return "['model-response','message-content','.conversation-container']";
+        }
+        if ("deepseek".equals(site)) {
+            return "['div[class*=\"ds-markdown\"]','div[class*=\"markdown\"]']";
+        }
+        return "['[data-message-author-role=\"assistant\"]',"
+                + "'article[data-testid^=\"conversation-turn\"]']";
+    }
+
+    /**
+     * 讀回答：最後一則的內容先複製一份，把按鈕、圖示、螢幕閱讀器專用字全刪掉再取文字。
+     * 不刪的話，「複製／讚／倒讚」這些字一直變，永遠判定成「還沒講完」。
+     *
+     * 圖片：Gemini 生在網頁裡的圖是 blob: 開頭（瀏覽器內的暫存圖），
+     * 只認 https 的話會整張漏掉，所以 blob、data、https 都收；
+     * 太小的（頭像、圖示）與大頭貼網址濾掉。
+     */
     private String readJs(String site) {
-        return "(function(){try{var s=" + readSelectors(site) + ";var nodes=null;"
-                + "for(var i=0;i<s.length;i++){var f=document.querySelectorAll(s[i]);if(f&&f.length){nodes=f;break;}}"
-                + "var n=nodes?nodes.length:0;var t='';var imgs=[];"
-                + "if(n){var last=nodes[n-1];var c=last.cloneNode(true);"
+        return "(function(){try{"
+                // 回合數（寬鬆）
+                + "var ts=" + turnSelectors(site) + ";var tn=null;"
+                + "for(var i=0;i<ts.length;i++){var f=document.querySelectorAll(ts[i]);if(f&&f.length){tn=f;break;}}"
+                + "var turns=tn?tn.length:0;"
+                // 文字（精準）
+                + "var ss=" + readSelectors(site) + ";var nodes=null;"
+                + "for(var j=0;j<ss.length;j++){var g=document.querySelectorAll(ss[j]);if(g&&g.length){nodes=g;break;}}"
+                + "var n=nodes?nodes.length:0;"
+                + "var box=null;if(n){box=nodes[n-1];}else if(turns){box=tn[turns-1];}"
+                + "var t='';"
+                + "if(box){var c=box.cloneNode(true);"
                 + "var junk=c.querySelectorAll('button,svg,[aria-hidden=\"true\"],mat-icon,.mat-icon,"
                 + "[class*=\"thought\"],[class*=\"Thought\"],[class*=\"reasoning\"],[class*=\"Reasoning\"],"
                 + "[class*=\"thinking\"],[class*=\"Thinking\"]');"
                 + "for(var k=junk.length-1;k>=0;k--){if(junk[k].parentNode)junk[k].parentNode.removeChild(junk[k]);}"
                 + "t=(c.innerText||c.textContent||'').replace(/\\s+/g,' ').trim();"
-                + "t=t.replace(/Gemini 說了|Gemini said|顯示思考過程|隱藏思考過程|Show thinking|Hide thinking/g,'').trim();"
-                + "var im=last.querySelectorAll('img');"
-                + "for(var q=0;q<im.length;q++){var src=im[q].currentSrc||im[q].src||'';"
-                + "if(src.indexOf('https://')===0||src.indexOf('data:image')===0){imgs.push(src);}}}"
-                + "return JSON.stringify({count:n,text:t,len:t.length,images:imgs.slice(-2)});"
-                + "}catch(e){return JSON.stringify({count:0,text:'',len:0,images:[]});}})()";
+                + "t=t.replace(/Gemini 說了|Gemini said|顯示思考過程|隱藏思考過程|Show thinking|Hide thinking/g,'').trim();}"
+                // 這一則真的沒有文字（純圖片回覆）時，改讀整個回合
+                + "if(!t&&turns){try{var c2=tn[turns-1].cloneNode(true);"
+                + "var j2=c2.querySelectorAll('button,svg,[aria-hidden=\"true\"],[class*=\"thought\"]');"
+                + "for(var m=j2.length-1;m>=0;m--){if(j2[m].parentNode)j2[m].parentNode.removeChild(j2[m]);}"
+                + "t=(c2.innerText||c2.textContent||'').replace(/\\s+/g,' ').trim();}catch(e6){}}"
+                // 圖片
+                + "var imgs=[];var seen={};"
+                + "var put=function(u,w,h){if(!u)return;"
+                + "if(u.indexOf('blob:')!==0&&u.indexOf('data:image')!==0&&u.indexOf('https://')!==0)return;"
+                + "if(w&&h&&w<120&&h<120)return;"
+                + "if(u.indexOf('googleusercontent.com/a/')>=0)return;"
+                + "if(seen[u])return;seen[u]=1;imgs.push(u);};"
+                + "var scan=function(root){if(!root||!root.querySelectorAll)return;"
+                + "var im=root.querySelectorAll('img');"
+                + "for(var z=0;z<im.length;z++){var e=im[z];"
+                + "var cls=String(e.className||'')+' '+String(e.getAttribute('alt')||'');"
+                + "if(/avatar|icon|logo|favicon|emoji/i.test(cls))continue;"
+                + "put(e.currentSrc||e.src||'',e.naturalWidth||0,e.naturalHeight||0);}};"
+                + "if(box)scan(box);"
+                + "if(turns)scan(tn[turns-1]);"
+                // 這一則裡完全沒有圖，才退到整頁的 blob 圖（Gemini 生圖常放在回覆區塊外）
+                + "if(!imgs.length){var any=document.querySelectorAll("
+                + "'img[src^=\"blob:\"],generated-image img,single-image img,.generated-image img');"
+                + "for(var y=0;y<any.length;y++){put(any[y].currentSrc||any[y].src||'',"
+                + "any[y].naturalWidth||0,any[y].naturalHeight||0);}}"
+                + "return JSON.stringify({count:n,turns:turns,text:t,len:t.length,"
+                + "imgN:imgs.length,images:imgs.slice(-3)});"
+                + "}catch(e){return JSON.stringify({count:0,turns:0,text:'',len:0,imgN:0,images:[]});}})()";
+    }
+
+    /**
+     * 把圖片轉成 App 看得到的格式。
+     * 網頁裡的 blob: 圖直接拿到 App 是打不開的，一定要在網頁裡讀成資料再傳出來；
+     * 順便縮到最寬 1000px 的 JPEG，免得好幾 MB 塞爆畫面。
+     */
+    private String grabImagesJs(String urlsJson) {
+        return "(function(){try{"
+                + "var u=" + urlsJson + ";"
+                + "window.__webaiImgs=[];window.__webaiLeft=u.length;"
+                + "window.__webaiImgDone=(u.length===0);"
+                + "window.__webaiTick=function(){window.__webaiLeft--;"
+                + "if(window.__webaiLeft<=0)window.__webaiImgDone=true;};"
+                + "for(var i=0;i<u.length;i++){(function(src,idx){"
+                + "try{"
+                + "if(src.indexOf('data:image')===0){window.__webaiImgs[idx]=src;window.__webaiTick();return;}"
+                + "var img=new Image();img.crossOrigin='anonymous';"
+                + "img.onload=function(){try{"
+                + "var w=img.naturalWidth||img.width,h=img.naturalHeight||img.height;"
+                + "var sc=Math.min(1,1000/Math.max(w,h));"
+                + "var cw=Math.max(1,Math.round(w*sc)),ch=Math.max(1,Math.round(h*sc));"
+                + "var cv=document.createElement('canvas');cv.width=cw;cv.height=ch;"
+                + "cv.getContext('2d').drawImage(img,0,0,cw,ch);"
+                + "window.__webaiImgs[idx]=cv.toDataURL('image/jpeg',0.85);"
+                + "}catch(e){window.__webaiImgs[idx]=(src.indexOf('https://')===0?src:'');}"
+                + "window.__webaiTick();};"
+                + "img.onerror=function(){window.__webaiImgs[idx]=(src.indexOf('https://')===0?src:'');"
+                + "window.__webaiTick();};"
+                + "img.src=src;"
+                + "}catch(e){window.__webaiTick();}"
+                + "})(u[i],i);}"
+                + "return 'started';}catch(e){return 'err';}})()";
     }
 }

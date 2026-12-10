@@ -42,7 +42,11 @@ export interface WebAIPlugin {
   reset(options: { site: WebSite }): Promise<void>;
   logout(): Promise<void>;
   state(): Promise<{ sites: Record<string, SiteState> }>;
-  setAttachment(options: { name: string; base64: string }): Promise<{ ok: boolean; name?: string }>;
+  setAttachment(options: {
+    name: string;
+    base64: string;
+    mime?: string;
+  }): Promise<{ ok: boolean; name?: string }>;
   clearAttachment(): Promise<void>;
   diagnose(options: { site: WebSite }): Promise<{ site: string; raw: string }>;
   ask(options: {

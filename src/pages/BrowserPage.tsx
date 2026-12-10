@@ -1,7 +1,7 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import { isNative } from '../lib/native';
 import { copyText } from '../lib/save';
-import { readImageDataUrl } from '../lib/image';
+import { isImageFile, readFileDataUrl, readImageDataUrl } from '../lib/image';
 import {
   SITES,
   WebAI,
@@ -61,7 +61,9 @@ export default function BrowserPage() {
   const [siteStates, setSiteStates] = useState<Record<string, SiteState> | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
   const [plusOpen, setPlusOpen] = useState(false);
-  const [attach, setAttach] = useState<{ name: string; preview: string } | null>(null);
+  const [attach, setAttach] = useState<{ name: string; preview: string; isImage: boolean } | null>(
+    null,
+  );
 
   const bottomRef = useRef<HTMLDivElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
@@ -70,7 +72,16 @@ export default function BrowserPage() {
 
   useEffect(() => {
     try {
-      localStorage.setItem(STORE_KEY, JSON.stringify({ rounds: rounds.slice(-40) }));
+      // 圖片只是這次開著能看：base64 存進手機的暫存會很快爆掉，整個列表都會變慢
+      const slim = rounds.slice(-40).map((r) => ({
+        ...r,
+        answers: {
+          chatgpt: { ...r.answers.chatgpt, images: undefined },
+          gemini: { ...r.answers.gemini, images: undefined },
+          deepseek: { ...r.answers.deepseek, images: undefined },
+        },
+      }));
+      localStorage.setItem(STORE_KEY, JSON.stringify({ rounds: slim }));
     } catch {
       /* 存不下就算了 */
     }
@@ -240,12 +251,21 @@ export default function BrowserPage() {
     e.target.value = '';
     setPlusOpen(false);
     if (!file) return;
+    // 檔案內容要整包塞進網頁，太大會拖垮 App
+    if (file.size > 8 * 1024 * 1024) {
+      setErr('這個檔案 ' + (file.size / 1048576).toFixed(1) + 'MB，超過 8MB，請換小一點的。');
+      return;
+    }
     try {
-      const dataUrl = await readImageDataUrl(file, 1400, 0.9);
+      const img = isImageFile(file);
+      const dataUrl = img ? await readImageDataUrl(file, 1400, 0.9) : await readFileDataUrl(file);
       const b64 = dataUrl.slice(dataUrl.indexOf(',') + 1);
-      const name = file.name || 'image.jpg';
-      if (isNative()) await WebAI.setAttachment({ name, base64: b64 });
-      setAttach({ name, preview: dataUrl });
+      const name = img
+        ? (file.name || 'image').replace(/\.[^.]+$/, '') + '.jpg'
+        : file.name || 'file';
+      const mime = img ? 'image/jpeg' : file.type || 'application/octet-stream';
+      if (isNative()) await WebAI.setAttachment({ name, base64: b64, mime });
+      setAttach({ name, preview: img ? dataUrl : '', isImage: img });
       setMode('single');
       setNotice('已附上，發送只會給 ' + activeSite.name);
       setTimeout(() => setNotice(''), 3000);
@@ -444,7 +464,11 @@ export default function BrowserPage() {
       {attach ? (
         <div className="pending">
           <div className="pending-item">
-            <img src={attach.preview} alt="待送出" />
+            {attach.isImage ? (
+              <img src={attach.preview} alt="待送出" />
+            ) : (
+              <span className="pending-file">📄</span>
+            )}
             <button onClick={() => void removeAttach()}>✕</button>
           </div>
           <div className="muted" style={{ alignSelf: 'center' }}>{attach.name}</div>
@@ -464,7 +488,7 @@ export default function BrowserPage() {
             <span className="plus-ico">📎</span>
             <span>
               附加檔案
-              <em>上傳給 {activeSite.name}，只送這一家</em>
+              <em>圖片、PDF、文件、影音都行，只送 {activeSite.name}</em>
             </span>
           </button>
         </div>
@@ -514,7 +538,7 @@ export default function BrowserPage() {
       <input
         ref={fileRef}
         type="file"
-        accept="image/*"
+        accept="image/*,.pdf,.txt,.md,.csv,.tsv,.json,.xml,.html,.rtf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.mp3,.wav,.m4a,.aac,.ogg,.flac,.mp4,.mov,.webm,.mkv,.avi"
         style={{ display: 'none' }}
         onChange={(e) => void pickFile(e)}
       />

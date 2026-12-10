@@ -1,5 +1,6 @@
 package com.cubelv.aicompany;
 
+import android.content.Intent;
 import android.os.Bundle;
 
 import com.getcapacitor.BridgeActivity;
@@ -10,5 +11,15 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(LocalModelPlugin.class);
         registerPlugin(WebAIPlugin.class);
         super.onCreate(savedInstanceState);
+    }
+
+    /**
+     * 網頁裡按附加檔案時，系統選擇器選完的結果要先交回給我們的網頁外掛。
+     * 沒接住的話，網站那邊的檔案欄位會一直卡在「等選擇」的狀態。
+     */
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        if (WebAIPlugin.deliverActivityResult(requestCode, resultCode, data)) return;
+        super.onActivityResult(requestCode, resultCode, data);
     }
 }

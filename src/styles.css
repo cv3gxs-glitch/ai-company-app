@@ -272,3 +272,16 @@ button.source {
 /* 回答裡附的圖 */
 .msg-images { display: flex; flex-direction: column; gap: 6px; margin-bottom: 8px; }
 .msg-img { width: 100%; border-radius: 10px; display: block; background: #fff; }
+
+/* 非圖片附件（PDF、文件、影音）的預覽格 */
+.pending-file {
+  width: 72px;
+  height: 72px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 30px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--card);
+}
