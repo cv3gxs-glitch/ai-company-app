@@ -1,0 +1,33 @@
+# 依賴
+node_modules/
+
+# 前端打包產物
+dist/
+out/
+*.tsbuildinfo
+
+# 安裝檔
+*.apk
+*.aab
+
+# Android 建置產物
+android/.gradle/
+android/build/
+android/app/build/
+android/capacitor-cordova-android-plugins/build/
+android/local.properties
+android/.idea/
+android/app/release/
+
+# cap sync 產生的網頁檔（每次建置前會重新產生）
+android/app/src/main/assets/public/
+
+# 簽章檔：絕對不要進版控
+*.jks
+*.keystore
+keystore.properties
+
+# 編輯器與系統檔
+.DS_Store
+*.iml
+.vscode/
