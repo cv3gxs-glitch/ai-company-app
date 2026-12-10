@@ -821,15 +821,17 @@ public class WebAIPlugin extends Plugin {
         wv.requestFocus();
         wv.evaluateJavascript(readJs(site), raw -> {
             // 送出前先記住「現在有幾則回覆、幾張圖」，之後才知道是不是多了新的
-            int baseTurns = 0;
-            int baseImgs = 0;
+            int bt = 0;
+            int bi = 0;
             try {
                 JSONObject b = new JSONObject(unquote(raw));
-                baseTurns = b.optInt("turns", 0);
-                baseImgs = b.optInt("imgN", 0);
+                bt = b.optInt("turns", 0);
+                bi = b.optInt("imgN", 0);
             } catch (Exception ignored) {
                 /* 讀不到就當 0 */
             }
+            final int baseTurns = bt;
+            final int baseImgs = bi;
             // Gemini 認「先清空、再插入」這一種；其他站用全選覆蓋
             final boolean legacy = "gemini".equals(site);
             wv.evaluateJavascript(fillJs(site, text, legacy), raw2 -> {
