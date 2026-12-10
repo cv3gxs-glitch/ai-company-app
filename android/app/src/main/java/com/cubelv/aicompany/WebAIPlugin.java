@@ -466,12 +466,18 @@ public class WebAIPlugin extends Plugin {
         final String text = call.getString("text", "");
         final String rid = call.getString("requestId", String.valueOf(System.currentTimeMillis()));
         final String only = call.getString("only", "");
+        final boolean forceSingle = Boolean.TRUE.equals(call.getBoolean("forceSingle", false));
+        final boolean image = Boolean.TRUE.equals(call.getBoolean("image", false));
         if (text == null || text.trim().isEmpty()) {
             call.reject("沒有內容");
             return;
         }
         final List<String> targets = new ArrayList<>();
-        if (only != null && !only.isEmpty() && Arrays.asList(SITES).contains(only)) {
+        if (forceSingle) {
+            // 生圖、附檔這類「網站自己的功能」一律只作用在目前這一家
+            String t = (only != null && !only.isEmpty() && Arrays.asList(SITES).contains(only)) ? only : shown;
+            targets.add(t);
+        } else if (only != null && !only.isEmpty() && Arrays.asList(SITES).contains(only)) {
             targets.add(only);
         } else {
             targets.addAll(Arrays.asList(SITES));
@@ -497,19 +503,47 @@ public class WebAIPlugin extends Plugin {
             }
             if (overlay != null) overlay.setVisibility(View.VISIBLE);
             container.setVisibility(View.VISIBLE);
-            for (String site : targets) startAsk(site, text, rid);
+            for (String site : targets) startAsk(site, text, rid, image);
         });
         JSObject o = new JSObject();
         o.put("started", true);
+        o.put("count", targets.size());
         call.resolve(o);
+    }
+
+    /** 回報這家現在停在哪、輸入框與送出鍵找不找得到，用來看它卡在哪一步 */
+    @PluginMethod
+    public void diagnose(PluginCall call) {
+        final String site = call.getString("site", "chatgpt");
+        getActivity().runOnUiThread(() -> {
+            final WebView wv = ensureView(site);
+            String js = "(function(){try{"
+                    + "var qs=" + inputSelectors(site) + ";var inputs=0;"
+                    + "for(var i=0;i<qs.length;i++){inputs+=document.querySelectorAll(qs[i]).length;}"
+                    + "var named=[];var all=document.querySelectorAll('button,[role=\"button\"]');"
+                    + "for(var j=0;j<all.length;j++){var a=all[j].getAttribute('aria-label')||'';"
+                    + "var d=all[j].getAttribute('data-testid')||'';"
+                    + "if(a||d){named.push((a||d).slice(0,24));}if(named.length>=10)break;}"
+                    + "var rs=" + readSelectors(site) + ";var msgs=0;"
+                    + "for(var k=0;k<rs.length;k++){var c=document.querySelectorAll(rs[k]).length;if(c>0){msgs=c;break;}}"
+                    + "return JSON.stringify({url:location.href,title:document.title,"
+                    + "inputs:inputs,msgs:msgs,buttons:named,ready:document.readyState});"
+                    + "}catch(e){return JSON.stringify({err:String(e)});}})()";
+            wv.evaluateJavascript(js, raw -> {
+                JSObject o = new JSObject();
+                o.put("site", site);
+                o.put("raw", unquote(raw));
+                call.resolve(o);
+            });
+        });
     }
 
     // ---------------------------------------------------------------- 送出流程
 
-    private void startAsk(final String site, final String text, final String rid) {
+    private void startAsk(final String site, final String text, final String rid, final boolean image) {
         final WebView wv = ensureView(site);
         if (Boolean.TRUE.equals(pageReady.get(site))) {
-            beforeFill(site, wv, text, rid);
+            beforeFill(site, wv, text, rid, image);
             return;
         }
         ui.postDelayed(new Runnable() {
@@ -518,7 +552,7 @@ public class WebAIPlugin extends Plugin {
             @Override
             public void run() {
                 if (Boolean.TRUE.equals(pageReady.get(site))) {
-                    beforeFill(site, wv, text, rid);
+                    beforeFill(site, wv, text, rid, image);
                 } else if (tries++ > 60) {
                     notifyState(rid, site, "error", "頁面載入逾時，請按「開啟」看看");
                     markFinished(site);
@@ -529,16 +563,19 @@ public class WebAIPlugin extends Plugin {
         }, 600);
     }
 
-    /** 有附件就先按網站的上傳鍵（＋ → 上傳照片），把檔案餵給它，再填字送出 */
-    private void beforeFill(final String site, final WebView wv, final String text, final String rid) {
-        if (attachUri == null) {
+    /** 生圖先走網站自己的生圖入口、有附件先按上傳鍵；都沒有就直接填字送出 */
+    private void beforeFill(final String site, final WebView wv, final String text,
+                            final String rid, final boolean image) {
+        if (!image && attachUri == null) {
             doFill(site, wv, text, rid);
             return;
         }
+        final String pick = image ? imagePickJs() : attachPickJs();
+        final long waitAfter = image ? 900L : 1800L;
         wv.evaluateJavascript(attachOpenJs(site), r1 -> ui.postDelayed(
-                () -> wv.evaluateJavascript(attachPickJs(), r2 -> ui.postDelayed(
-                        () -> doFill(site, wv, text, rid), 1800L)),
-                800L));
+                () -> wv.evaluateJavascript(pick, r2 -> ui.postDelayed(
+                        () -> doFill(site, wv, text, rid), waitAfter)),
+                850L));
     }
 
     private void doFill(final String site, final WebView wv, final String text, final String rid) {
@@ -768,12 +805,27 @@ public class WebAIPlugin extends Plugin {
     /** 第二步：在跳出來的選單裡點「上傳照片／檔案」那一項 */
     private String attachPickJs() {
         return "(function(){try{"
-                + "var all=document.querySelectorAll('[role=\"menuitem\"],button,[role=\"button\"],li,a');"
+                + "var all=document.querySelectorAll('[role=\"menuitem\"],[role=\"menuitemcheckbox\"],"
+                + "button,[role=\"button\"],li,a,div[tabindex],[data-test-id]');"
                 + "var best=null;"
                 + "for(var i=0;i<all.length;i++){var b=all[i];var br=b.getBoundingClientRect();"
                 + "if(br.width<10||br.height<10)continue;"
                 + "var txt=((b.innerText||b.textContent||'')+' '+(b.getAttribute('aria-label')||'')).toLowerCase();"
                 + "if(/上傳|照片|相片|檔案|圖片|upload|photo|file|image|attach|camera|相機/.test(txt)){best=b;break;}}"
+                + "if(best){best.click();return 'picked';}"
+                + "return 'nomenu';}catch(e){return 'err';}})()";
+    }
+
+    /** 第二步（生圖）：在選單裡點網站自己的「生成圖片／建立圖片」 */
+    private String imagePickJs() {
+        return "(function(){try{"
+                + "var all=document.querySelectorAll('[role=\"menuitem\"],[role=\"menuitemcheckbox\"],"
+                + "button,[role=\"button\"],li,a,div[tabindex],[data-test-id]');"
+                + "var best=null;"
+                + "for(var i=0;i<all.length;i++){var b=all[i];var br=b.getBoundingClientRect();"
+                + "if(br.width<10||br.height<10)continue;"
+                + "var txt=((b.innerText||b.textContent||'')+' '+(b.getAttribute('aria-label')||'')).toLowerCase();"
+                + "if(/建立圖片|生成圖片|產生圖片|畫一張|create image|generate image|imagine/.test(txt)){best=b;break;}}"
                 + "if(best){best.click();return 'picked';}"
                 + "return 'nomenu';}catch(e){return 'err';}})()";
     }

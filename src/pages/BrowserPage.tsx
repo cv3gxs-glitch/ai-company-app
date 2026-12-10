@@ -61,6 +61,8 @@ export default function BrowserPage() {
   const [confirmClear, setConfirmClear] = useState(false);
   const [plusOpen, setPlusOpen] = useState(false);
   const [attach, setAttach] = useState<{ name: string; preview: string } | null>(null);
+  const [diag, setDiag] = useState<{ site: WebSite; raw: string } | null>(null);
+  const [diagBusy, setDiagBusy] = useState<'' | WebSite>('');
 
   const bottomRef = useRef<HTMLDivElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
@@ -164,13 +166,18 @@ export default function BrowserPage() {
     setToolsOpen((v) => !v);
   }
 
-  async function runAsk(text: string, only: WebSite | '') {
+  async function runAsk(
+    text: string,
+    only: WebSite | '',
+    opts?: { forceSingle?: boolean; image?: boolean },
+  ) {
     if (!isNative()) {
       setErr('三個網路 AI 是網頁版視窗，要裝到手機上才打得開。');
       return;
     }
     const id = 'r' + Date.now();
-    const targets: WebSite[] = only ? [only] : SITES.map((s) => s.id);
+    const single = opts?.forceSingle ? (only || site) : only;
+    const targets: WebSite[] = single ? [single] : SITES.map((s) => s.id);
     const answers = blankAnswers();
     for (const t of targets) answers[t] = { state: 'running', text: '', note: '' };
 
@@ -179,13 +186,19 @@ export default function BrowserPage() {
     setNotice('');
     setBusy(true);
     try {
-      await WebAI.ask({ text, requestId: id, only });
+      await WebAI.ask({
+        text,
+        requestId: id,
+        only: single,
+        forceSingle: opts?.forceSingle,
+        image: opts?.image,
+      });
       if (attach) {
         void WebAI.clearAttachment().catch(() => undefined);
         setAttach(null);
       }
-      const nameOf = SITES.find((s) => s.id === only)?.name ?? '';
-      setNotice(targets.length > 1 ? '三家都送出去了。' : '已送給 ' + nameOf + '。');
+      const nameOf = SITES.find((s) => s.id === single)?.name ?? '';
+      setNotice(targets.length > 1 ? '三家都送出去了。' : '只送給 ' + nameOf + '。');
       setTimeout(() => setNotice(''), 2500);
     } catch (e) {
       setErr(e instanceof Error ? e.message : '送不出去');
@@ -213,7 +226,23 @@ export default function BrowserPage() {
     }
     setInput('');
     setMode('single');
-    await runAsk('請幫我生成一張圖片：' + p, site);
+    await runAsk('請幫我生成一張圖片：' + p, site, { forceSingle: true, image: true });
+  }
+
+  async function runDiagnose(target: WebSite) {
+    if (!isNative()) {
+      setErr('要裝到手機上才有東西可診斷。');
+      return;
+    }
+    setDiagBusy(target);
+    try {
+      const r = await WebAI.diagnose({ site: target });
+      setDiag({ site: target, raw: r.raw });
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : '診斷失敗');
+    } finally {
+      setDiagBusy('');
+    }
   }
 
   async function pickFile(e: React.ChangeEvent<HTMLInputElement>) {
@@ -387,9 +416,28 @@ export default function BrowserPage() {
                 >
                   重新載入
                 </button>
+                <button
+                  className="ghost small"
+                  disabled={diagBusy === s.id}
+                  onClick={() => void runDiagnose(s.id)}
+                >
+                  {diagBusy === s.id ? '檢查中…' : '診斷'}
+                </button>
               </div>
             );
           })}
+          {diag ? (
+            <div className="diag">
+              <div className="row">
+                <div className="grow">
+                  {SITES.find((s) => s.id === diag.site)?.name} 的狀態
+                </div>
+                <button className="ghost small" onClick={() => void onCopy(diag.raw)}>複製</button>
+                <button className="ghost small" onClick={() => setDiag(null)}>收起</button>
+              </div>
+              <pre className="diag-body">{diag.raw}</pre>
+            </div>
+          ) : null}
           <div className="row" style={{ marginTop: 10 }}>
             <button className="danger small" onClick={() => void doLogout()}>清除三家登入</button>
           </div>

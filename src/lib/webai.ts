@@ -42,7 +42,14 @@ export interface WebAIPlugin {
   state(): Promise<{ sites: Record<string, SiteState> }>;
   setAttachment(options: { name: string; base64: string }): Promise<{ ok: boolean; name?: string }>;
   clearAttachment(): Promise<void>;
-  ask(options: { text: string; requestId: string; only?: string }): Promise<{ started?: boolean }>;
+  diagnose(options: { site: WebSite }): Promise<{ site: string; raw: string }>;
+  ask(options: {
+    text: string;
+    requestId: string;
+    only?: string;
+    forceSingle?: boolean;
+    image?: boolean;
+  }): Promise<{ started?: boolean; count?: number }>;
   addListener(
     eventName: 'progress',
     listener: (data: ProgressEvent) => void,

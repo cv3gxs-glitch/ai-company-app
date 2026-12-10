@@ -251,3 +251,11 @@ button.source {
 
 /* 我們自己生的圖 */
 .pic { width: 100%; border-radius: 10px; display: block; background: #fff; }
+
+/* 設定裡的診斷結果 */
+.diag { margin-top: 10px; border-top: 1px solid var(--border); padding-top: 8px; }
+.diag-body {
+  margin: 6px 0 0; padding: 8px; border-radius: 8px; background: var(--card);
+  font-size: 11px; line-height: 1.5; white-space: pre-wrap; word-break: break-all;
+  color: var(--muted); max-height: 180px; overflow: auto;
+}
