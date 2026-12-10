@@ -183,10 +183,11 @@ export default function SettingsPage({ keys, onChange, settings, onSettings }: P
           value={settings.imageSource}
           onChange={(e) => void patchSettings({ imageSource: e.target.value as AppSettings['imageSource'] })}
         >
-          <option value="free">免費服務（Pollinations，免金鑰，慢一點）</option>
-          <option value="key">用我的金鑰（品質好、快）</option>
+          <option value="auto">自動：有 Agnes／Gemini 金鑰就用，沒有就用免費服務</option>
+          <option value="key">一定用我的金鑰（沒填就報錯，不會偷偷降級）</option>
+          <option value="free">一定用免費服務（Pollinations，免金鑰，慢一點）</option>
         </select>
-        {settings.imageSource === 'key' ? (
+        {settings.imageSource !== 'free' ? (
           <>
             <label style={{ marginTop: 8 }}>用哪一組金鑰生圖</label>
             <select value={settings.imageKeyId} onChange={(e) => void patchSettings({ imageKeyId: e.target.value })}>

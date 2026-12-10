@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { Preferences } from '@capacitor/preferences';
 import {
   LocalModel,
   isNative,
@@ -7,12 +8,17 @@ import {
   type DownloadProgress,
   type ModelInfo,
 } from '../lib/native';
+import { disablePro, enableTrial, loadLicense, type License } from '../lib/pro';
 
 /** 網頁預覽時沒有原生層，用這份固定清單讓畫面還是看得懂。 */
 const FALLBACK: ModelInfo[] = [
   { id: 'mobilenet', name: '圖片分類（EfficientNet-Lite0）', kind: '認圖片', bytes: 18582189, hasSource: true, downloaded: false, downloadedBytes: 0 },
   { id: 'modnet', name: '人像去背（Selfie Multiclass）', kind: '去背', bytes: 0, hasSource: true, downloaded: false, downloadedBytes: 0 },
-  { id: 'swin2sr', name: 'Swin2SR x2', kind: '放大', bytes: 0, hasSource: false, downloaded: false, downloadedBytes: 0 },
+  { id: 'vosr2', name: 'VOSR 2.0', kind: '圖片放大', bytes: 0, hasSource: false, downloaded: false, downloadedBytes: 0 },
+  { id: 'sheetsage2', name: 'SheetSage 2', kind: '聽歌轉樂譜', bytes: 0, hasSource: false, downloaded: false, downloadedBytes: 0 },
+  { id: 'gemma4e4b', name: 'Gemma 4 E4B', kind: '離線大腦', bytes: 0, hasSource: false, downloaded: false, downloadedBytes: 0 },
+  { id: 'whisper', name: 'Whisper 小型', kind: '即時聽打', bytes: 0, hasSource: false, downloaded: false, downloadedBytes: 0 },
+  { id: 'translate', name: '離線翻譯（OPUS-MT）', kind: '即時翻譯', bytes: 0, hasSource: false, downloaded: false, downloadedBytes: 0 },
   { id: 'clip', name: 'CLIP ViT-B/32', kind: '用文字找圖', bytes: 0, hasSource: false, downloaded: false, downloadedBytes: 0 },
   { id: 'flux2-klein', name: 'FLUX.2 klein 4B', kind: '生圖', bytes: 0, hasSource: false, downloaded: false, downloadedBytes: 0 },
   { id: 'qwen-image', name: 'Qwen-Image 2.1', kind: '生圖', bytes: 0, hasSource: false, downloaded: false, downloadedBytes: 0 },
@@ -21,7 +27,93 @@ const FALLBACK: ModelInfo[] = [
   { id: 'yue2', name: 'YuE2', kind: '生音樂', bytes: 0, hasSource: false, downloaded: false, downloadedBytes: 0 },
 ];
 
+/** 這幾顆目前手機上有原生推論可用；其餘已列進清單，推論要等原生層接上。 */
 const READY_IDS = ['mobilenet', 'modnet'];
+
+/** 每顆模型跑得動的記憶體門檻（MB）與說明 */
+const NEEDS: Record<string, { ramMb: number; note: string }> = {
+  mobilenet: { ramMb: 512, note: '很輕，幾乎所有手機都能跑' },
+  modnet: { ramMb: 1024, note: '需要 1 GB 可用記憶體' },
+  vosr2: { ramMb: 3072, note: '1.4B，建議 6 GB 以上機型，放大要幾十秒' },
+  sheetsage2: { ramMb: 2048, note: '約 229 MB 模型，中階機可跑，一首歌一到兩分鐘' },
+  gemma4e4b: { ramMb: 6144, note: '離線大型語言模型，建議 8 GB 以上、預留 6 GB 空間' },
+  whisper: { ramMb: 2048, note: '即時聽打，中階機即可' },
+  translate: { ramMb: 1024, note: '離線翻譯，很輕' },
+  clip: { ramMb: 2048, note: '用文字找圖，需要先建索引' },
+  'flux2-klein': { ramMb: 8192, note: '4B 生圖，旗艦機才跑得動，一張約一到三分鐘' },
+  'qwen-image': { ramMb: 8192, note: '4B 生圖，同上' },
+  'minimax-h3': { ramMb: 12288, note: '影片生成在手機上非常吃緊，多數機型跑不動' },
+  fasth3: { ramMb: 12288, note: '同上，文字生影片' },
+  yue2: { ramMb: 8192, note: '生音樂，旗艦機慢速可跑' },
+};
+
+interface FieldDef {
+  key: string;
+  label: string;
+  type: 'select' | 'number' | 'text';
+  options?: string[];
+  def: string;
+  hint?: string;
+}
+
+/** 每顆模型的細項設定（預設收合，點開才看到） */
+const SETTINGS_DEF: Record<string, FieldDef[]> = {
+  mobilenet: [
+    { key: 'threads', label: '執行緒數', type: 'select', options: ['1', '2', '4'], def: '2', hint: '越小越省電，越大越快' },
+    { key: 'topk', label: '顯示前幾名', type: 'select', options: ['3', '5', '10'], def: '5' },
+  ],
+  modnet: [
+    { key: 'size', label: '處理尺寸', type: 'select', options: ['512', '768', '1024'], def: '768', hint: '越大邊緣越細，越慢' },
+    { key: 'feather', label: '邊緣羽化', type: 'select', options: ['0', '1', '2'], def: '1' },
+  ],
+  vosr2: [
+    { key: 'scale', label: '放大倍率', type: 'select', options: ['2', '4'], def: '2' },
+    { key: 'steps', label: '生成步數', type: 'select', options: ['1', '2', '4'], def: '1', hint: '這是單步模型，1 步通常就夠' },
+    { key: 'tile', label: '分塊大小', type: 'select', options: ['256', '512', '768'], def: '512' },
+  ],
+  sheetsage2: [
+    { key: 'output', label: '輸出格式', type: 'select', options: ['簡譜', '五線譜', 'MIDI'], def: '簡譜' },
+    { key: 'parts', label: '抓哪些部分', type: 'select', options: ['旋律', '旋律＋和弦', '全部（含節拍調性）'], def: '全部（含節拍調性）' },
+  ],
+  gemma4e4b: [
+    { key: 'temp', label: '創意度', type: 'select', options: ['0.2', '0.5', '0.7', '1.0'], def: '0.7' },
+    { key: 'maxtok', label: '最長回覆', type: 'select', options: ['256', '512', '1024', '2048'], def: '1024' },
+    { key: 'ctx', label: '記憶長度', type: 'select', options: ['2K', '4K', '8K'], def: '4K', hint: '越長越吃記憶體' },
+  ],
+  whisper: [
+    { key: 'lang', label: '語言', type: 'select', options: ['自動', '中文', '英文', '日文'], def: '自動' },
+    { key: 'live', label: '即時模式', type: 'select', options: ['開', '關'], def: '開', hint: '開＝邊說邊出字，較耗電' },
+  ],
+  translate: [
+    { key: 'from', label: '來源語言', type: 'select', options: ['自動', '中文', '英文'], def: '自動' },
+    { key: 'to', label: '翻成', type: 'select', options: ['英文', '中文', '日文'], def: '英文' },
+  ],
+  clip: [
+    { key: 'index', label: '索引範圍', type: 'select', options: ['這台裝置的圖片', 'App 內的圖'], def: '這台裝置的圖片' },
+  ],
+  'flux2-klein': [
+    { key: 'steps', label: '生成步數', type: 'select', options: ['4', '8', '16'], def: '8', hint: '步數越多越細，也越慢' },
+    { key: 'size', label: '尺寸', type: 'select', options: ['512', '768', '1024'], def: '768' },
+  ],
+  'qwen-image': [
+    { key: 'steps', label: '生成步數', type: 'select', options: ['8', '20', '30'], def: '20' },
+    { key: 'size', label: '尺寸', type: 'select', options: ['512', '768', '1024'], def: '768' },
+  ],
+  'minimax-h3': [
+    { key: 'seconds', label: '影片長度', type: 'select', options: ['2', '4', '6'], def: '2' },
+    { key: 'fps', label: '影格率', type: 'select', options: ['8', '12', '24'], def: '12' },
+  ],
+  fasth3: [
+    { key: 'seconds', label: '影片長度', type: 'select', options: ['2', '4'], def: '2' },
+    { key: 'fps', label: '影格率', type: 'select', options: ['8', '12'], def: '8' },
+  ],
+  yue2: [
+    { key: 'seconds', label: '音樂長度', type: 'select', options: ['10', '20', '30'], def: '20' },
+    { key: 'style', label: '風格', type: 'text', def: '', hint: '例：lo-fi、鋼琴、電影配樂' },
+  ],
+};
+
+const SETTINGS_KEY = 'ai_company_model_settings_v1';
 
 function formatSize(bytes: number): string {
   if (!bytes) return '';
@@ -29,10 +121,6 @@ function formatSize(bytes: number): string {
   return mb >= 1024 ? (mb / 1024).toFixed(1) + ' GB' : Math.round(mb) + ' MB';
 }
 
-/**
- * 選進來的圖先縮小再送給原生。
- * 手機的相機照一張就 5MB，base64 後更大，直接塞過橋會把 WebView 壓垮。
- */
 function readImageBase64(file: File, maxSide = 768): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -68,9 +156,12 @@ export default function LocalModelsPage() {
   const [progress, setProgress] = useState<Record<string, DownloadProgress>>({});
   const [busy, setBusy] = useState('');
   const [err, setErr] = useState('');
-  const resultRef = useRef<HTMLDivElement | null>(null);
+  const [license, setLicense] = useState<License>({ pro: false, source: '', orderNo: '', paidAt: '' });
+  const [openSettings, setOpenSettings] = useState<string>('');
+  const [modelSettings, setModelSettings] = useState<Record<string, Record<string, string>>>({});
   const [preview, setPreview] = useState('');
   const [result, setResult] = useState('');
+  const resultRef = useRef<HTMLDivElement | null>(null);
 
   const refresh = useCallback(async () => {
     if (!isNative()) {
@@ -88,6 +179,15 @@ export default function LocalModelsPage() {
   useEffect(() => {
     void refresh();
     void nativeDiagnose().then(setDiag);
+    void loadLicense().then(setLicense);
+    void Preferences.get({ key: SETTINGS_KEY }).then(({ value }) => {
+      if (!value) return;
+      try {
+        setModelSettings(JSON.parse(value) as Record<string, Record<string, string>>);
+      } catch {
+        /* 壞掉就用預設 */
+      }
+    });
     if (!isNative()) return;
     let handle: { remove: () => void } | null = null;
     void LocalModel.addListener('modelProgress', (p) => {
@@ -104,7 +204,17 @@ export default function LocalModelsPage() {
     if (preview || err) resultRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   }, [preview, err]);
 
+  async function saveModelSetting(id: string, key: string, value: string) {
+    const next = { ...modelSettings, [id]: { ...(modelSettings[id] ?? {}), [key]: value } };
+    setModelSettings(next);
+    await Preferences.set({ key: SETTINGS_KEY, value: JSON.stringify(next) });
+  }
+
   async function download(id: string) {
+    if (!license.pro) {
+      setErr('地端模型要解鎖後才能下載。');
+      return;
+    }
     setBusy(id);
     setErr('');
     try {
@@ -136,6 +246,12 @@ export default function LocalModelsPage() {
     }
   }
 
+  function ramOk(id: string): boolean {
+    const need = NEEDS[id]?.ramMb ?? 1024;
+    if (!diag) return true;
+    return diag.availMemMb >= need;
+  }
+
   const fileRef = useRef<HTMLInputElement>(null);
   const [pendingAction, setPendingAction] = useState<'classify' | 'bg' | null>(null);
 
@@ -159,7 +275,7 @@ export default function LocalModelsPage() {
       setPreview('data:image/png;base64,' + b64);
       if (action === 'classify') {
         const r = await LocalModel.classifyImage({ imageBase64: b64 });
-        const lines = r.top.map((t, i) => (i + 1) + '. ' + t.label + '（' + t.score.toFixed(1) + '%）');
+        const lines = r.top.map((t, i) => i + 1 + '. ' + t.label + '（' + t.score.toFixed(1) + '%）');
         setResult('這張圖最像：\n' + lines.join('\n'));
       } else {
         const r = await LocalModel.removeBackground({ imageBase64: b64 });
@@ -176,13 +292,45 @@ export default function LocalModelsPage() {
   return (
     <div className="page">
       <div className="card">
+        <h3>{license.pro ? '已解鎖' : '地端模型要解鎖才能用'}</h3>
+        {license.pro ? (
+          <>
+            <p className="muted">
+              解鎖來源：{license.source === 'trial' ? '測試解鎖' : '藍新付款'}
+              {license.paidAt ? '（' + new Date(license.paidAt).toLocaleDateString('zh-TW') + '）' : ''}
+            </p>
+            <button className="ghost small" onClick={() => void disablePro().then(setLicense)}>
+              取消解鎖
+            </button>
+          </>
+        ) : (
+          <>
+            <p className="muted">
+              一次買斷 99 元，解鎖後所有地端模型都能下載、在手機上跑，不上網也能用、不扣任何點數。
+            </p>
+            <div className="row" style={{ marginTop: 8 }}>
+              <button className="primary" disabled>
+                買斷 99 元（藍新付款，下一版開放）
+              </button>
+              <button className="ghost small" onClick={() => void enableTrial().then(setLicense)}>
+                測試解鎖
+              </button>
+            </div>
+          </>
+        )}
+      </div>
+
+      <div className="card">
         <h3>這台手機跑不跑得動</h3>
         {diag ? (
           <div className="mono" style={{ display: 'grid', gap: 4 }}>
             <div>裝置：{diag.deviceModel || '未知'}</div>
-            <div>記憶體：總 {Math.round(diag.totalMemMb / 1024)} GB · 可用 {Math.round(diag.availMemMb / 1024)} GB · {diag.cores} 核心</div>
             <div>
-              原生推論：<span className={diag.litertAvailable ? 'badge ok' : 'badge bad'}>
+              記憶體：總 {Math.round(diag.totalMemMb / 1024)} GB · 可用 {Math.round(diag.availMemMb / 1024)} GB · {diag.cores} 核心
+            </div>
+            <div>
+              原生推論：
+              <span className={diag.litertAvailable ? 'badge ok' : 'badge bad'}>
                 {diag.litertAvailable ? '可用' : '不可用'}
               </span>
             </div>
@@ -196,9 +344,7 @@ export default function LocalModelsPage() {
       {busy === 'classify' || busy === 'bg' ? (
         <div className="card">
           <h3>處理中</h3>
-          <p className="muted">
-            {busy === 'classify' ? '正在看這張圖是什麼，第一次會慢一點…' : '正在把背景拿掉，第一次會慢一點…'}
-          </p>
+          <p className="muted">{busy === 'classify' ? '正在看這張圖是什麼…' : '正在把背景拿掉…'}</p>
         </div>
       ) : null}
 
@@ -212,17 +358,15 @@ export default function LocalModelsPage() {
         </div>
       ) : null}
 
-      <input
-        ref={fileRef}
-        type="file"
-        accept="image/*"
-        style={{ display: 'none' }}
-        onChange={(e) => void onFile(e)}
-      />
+      <input ref={fileRef} type="file" accept="image/*" style={{ display: 'none' }} onChange={(e) => void onFile(e)} />
 
       {models.map((m) => {
         const p = progress[m.id];
         const ready = READY_IDS.includes(m.id);
+        const need = NEEDS[m.id];
+        const fits = ramOk(m.id);
+        const defs = SETTINGS_DEF[m.id] ?? [];
+        const open = openSettings === m.id;
         return (
           <div className="card" key={m.id}>
             <div className="row">
@@ -234,7 +378,10 @@ export default function LocalModelsPage() {
                   {m.downloaded ? ' · 已下載 ' + formatSize(m.downloadedBytes) : ''}
                 </div>
               </div>
+              <span className={fits ? 'badge ok' : 'badge bad'}>{fits ? '跑得動' : '記憶體不足'}</span>
             </div>
+
+            {need ? <div className="muted" style={{ marginTop: 4 }}>{need.note}</div> : null}
 
             {p ? (
               <div style={{ marginTop: 8 }}>
@@ -256,10 +403,18 @@ export default function LocalModelsPage() {
               {!m.downloaded ? (
                 <button
                   className="primary"
-                  disabled={busy === m.id || !m.hasSource}
+                  disabled={busy === m.id || !m.hasSource || !license.pro || !fits}
                   onClick={() => void download(m.id)}
                 >
-                  {!m.hasSource ? '接續開發中' : busy === m.id ? '下載中…' : '下載'}
+                  {!license.pro
+                    ? '🔒 未解鎖'
+                    : !fits
+                      ? '記憶體不足'
+                      : !m.hasSource
+                        ? '尚未上架模型檔'
+                        : busy === m.id
+                          ? '下載中…'
+                          : '下載'}
                 </button>
               ) : (
                 <>
@@ -273,15 +428,51 @@ export default function LocalModelsPage() {
                       {busy === 'bg' ? '處理中…' : '選一張圖去背'}
                     </button>
                   ) : null}
-                  <button className="ghost" disabled={busy === m.id} onClick={() => void remove(m.id)}>
+                  <button className="ghost small" disabled={busy === m.id} onClick={() => void remove(m.id)}>
                     刪除
                   </button>
                 </>
               )}
+              {defs.length > 0 ? (
+                <button className="ghost small" onClick={() => setOpenSettings(open ? '' : m.id)}>
+                  {open ? '收起設定' : '⚙ 細項設定'}
+                </button>
+              ) : null}
             </div>
 
-            {!ready && m.hasSource ? (
-              <p className="muted" style={{ marginTop: 6 }}>這顆已能下載，推論接續開發中。</p>
+            {open ? (
+              <div className="model-settings">
+                {defs.map((f) => (
+                  <div key={f.key}>
+                    <label>{f.label}</label>
+                    {f.type === 'select' ? (
+                      <select
+                        value={modelSettings[m.id]?.[f.key] ?? f.def}
+                        onChange={(e) => void saveModelSetting(m.id, f.key, e.target.value)}
+                      >
+                        {(f.options ?? []).map((o) => (
+                          <option key={o} value={o}>
+                            {o}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <input
+                        value={modelSettings[m.id]?.[f.key] ?? f.def}
+                        onChange={(e) => void saveModelSetting(m.id, f.key, e.target.value)}
+                        placeholder={f.hint}
+                      />
+                    )}
+                    {f.hint && f.type === 'select' ? <div className="muted">{f.hint}</div> : null}
+                  </div>
+                ))}
+              </div>
+            ) : null}
+
+            {m.downloaded && !ready ? (
+              <p className="muted" style={{ marginTop: 8 }}>
+                這顆的推論還在原生層施工中，模型已經可以下載。
+              </p>
             ) : null}
           </div>
         );

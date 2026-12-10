@@ -1,9 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { generateImageWithKey } from '../lib/llm';
 import { readImageDataUrl } from '../lib/image';
-import { addFavorite } from '../lib/favorites';
 import { copyText, saveImage } from '../lib/save';
-import { freeImageUrl, imageSearch, type ImageHit } from '../lib/web';
+import { generateImage, imageSearch, type ImageHit } from '../lib/web';
 import {
   clearChat,
   deleteMessage,
@@ -21,6 +19,14 @@ interface Props {
 }
 
 type Panel = 'none' | 'image' | 'search';
+type GenProvider = 'agnes' | 'gemini' | 'other' | 'none';
+
+function providerOf(entry: KeyEntry | null): GenProvider {
+  if (!entry) return 'none';
+  if (entry.provider === 'agnes') return 'agnes';
+  if (entry.provider === 'gemini') return 'gemini';
+  return 'other';
+}
 
 export default function ChatPage({ keys, settings }: Props) {
   const state = useChatState();
@@ -34,6 +40,8 @@ export default function ChatPage({ keys, settings }: Props) {
   const [toolMsg, setToolMsg] = useState('');
   const [toolErr, setToolErr] = useState('');
   const [confirmClear, setConfirmClear] = useState(false);
+  const [headOpen, setHeadOpen] = useState(false);
+  const [toolsOpen, setToolsOpen] = useState(true);
 
   const fileRef = useRef<HTMLInputElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
@@ -69,7 +77,7 @@ export default function ChatPage({ keys, settings }: Props) {
     const text = input.trim();
     if (!text && pendingImages.length === 0) return;
     if (!text) {
-      setToolErr('先打一句話，或直接把圖附上再問。');
+      setToolErr('先打一句話，或把圖附上再問。');
       return;
     }
     setToolErr('');
@@ -85,18 +93,14 @@ export default function ChatPage({ keys, settings }: Props) {
     if (!p) return;
     setToolErr('');
     setToolBusy('generate');
-    setToolMsg('生圖中，免費服務大約要 5～20 秒…');
+    const useKey = settings.imageSource !== 'free' && imageKey;
+    setToolMsg(useKey ? '用 ' + imageKey.label + ' 生圖中…' : '免費服務生圖中，大約 10～30 秒…');
     try {
-      if (settings.imageSource === 'key' && imageKey) {
-        const r = await generateImageWithKey(imageKey, p);
-        pushNote('這是我照「' + p + '」生的圖（' + r.via + '）。', [r.url]);
-      } else {
-        const url = freeImageUrl(p);
-        // 先確認圖真的生出來了再寫進對話，避免留下一張壞掉的圖
-        const probe = await fetch(url);
-        if (!probe.ok) throw new Error('免費生圖服務忙碌中（' + probe.status + '），等一下再試或到設定換成你的金鑰');
-        pushNote('這是我照「' + p + '」生的圖（免費服務）。', [url]);
-      }
+      const r = await generateImage(p, {
+        provider: useKey ? providerOf(imageKey) : 'none',
+        key: useKey ? imageKey.apiKey : '',
+      });
+      pushNote('這是我照「' + p + '」生的圖（' + r.via + '）。', [r.url]);
       setPanel('none');
       setPromptText('');
       setToolMsg('');
@@ -116,7 +120,7 @@ export default function ChatPage({ keys, settings }: Props) {
     try {
       const r = await imageSearch(q, settings);
       setHits(r);
-      if (r.length === 0) setToolErr('找不到圖，換個關鍵字試試（中文找不到就試英文）。');
+      if (r.length === 0) setToolErr('找不到圖，換個關鍵字試試（中文找不到就換英文）。');
     } catch (e) {
       setToolErr(e instanceof Error ? e.message : '搜圖失敗');
     } finally {
@@ -147,18 +151,29 @@ export default function ChatPage({ keys, settings }: Props) {
   return (
     <div className="chat-wrap">
       <div className="chat-head">
-        <select value={active?.id ?? ''} onChange={(e) => setSelectedKey(e.target.value)}>
-          <option value="">（自動選第一組有金鑰的）</option>
-          {keys.map((k) => (
-            <option key={k.id} value={k.id}>
-              {k.label} · {k.model || '未填模型'}
-            </option>
-          ))}
-        </select>
+        <button className="ghost small" onClick={() => setHeadOpen(!headOpen)}>
+          {headOpen ? '▾' : '▸'} {active ? active.label : '選模型'}
+        </button>
+        <div className="grow" />
         <button className="ghost small" onClick={() => setConfirmClear(true)} disabled={state.busy || state.messages.length === 0}>
           清除
         </button>
       </div>
+
+      {headOpen ? (
+        <div className="card head-open">
+          <label>用哪一組模型</label>
+          <select value={active?.id ?? ''} onChange={(e) => setSelectedKey(e.target.value)}>
+            <option value="">（自動選第一組有金鑰的）</option>
+            {keys.map((k) => (
+              <option key={k.id} value={k.id}>
+                {k.label} · {k.model || '未填模型'}
+              </option>
+            ))}
+          </select>
+          {keys.length === 0 ? <p className="muted">還沒有任何模型，先到「設定」新增。</p> : null}
+        </div>
+      ) : null}
 
       {confirmClear ? (
         <div className="card confirm">
@@ -184,8 +199,6 @@ export default function ChatPage({ keys, settings }: Props) {
         {state.messages.length === 0 ? (
           <div className="empty">
             直接問，或用下面的工具：附一張圖、生一張圖、搜圖、查網路。
-            <br />
-            收藏庫裡的資料也會自動被引用。
           </div>
         ) : null}
 
@@ -206,10 +219,6 @@ export default function ChatPage({ keys, settings }: Props) {
 
             {m.text ? <div className="msg-text">{m.text}</div> : null}
 
-            {m.citedTitles.length > 0 ? (
-              <div className="cite">引用了收藏：{m.citedTitles.join('、')}</div>
-            ) : null}
-
             {m.sources.length > 0 ? (
               <div className="sources">
                 <div className="muted">這次查到的網路資料</div>
@@ -223,17 +232,6 @@ export default function ChatPage({ keys, settings }: Props) {
 
             <div className="msg-actions">
               <button onClick={() => void onCopy(m.text)}>⧉ 複製</button>
-              {m.role === 'assistant' && m.text ? (
-                <button
-                  onClick={() =>
-                    void addFavorite({ title: m.text.slice(0, 24), body: m.text, url: '', tags: [] }).then(() =>
-                      setToolMsg('已存進收藏'),
-                    )
-                  }
-                >
-                  ⭐ 收藏
-                </button>
-              ) : null}
               <button onClick={() => deleteMessage(m.id)}>✕ 刪除</button>
             </div>
           </div>
@@ -272,8 +270,8 @@ export default function ChatPage({ keys, settings }: Props) {
           </div>
           <div className="muted" style={{ marginTop: 6 }}>
             {panel === 'image'
-              ? settings.imageSource === 'key' && imageKey
-                ? '用你的金鑰（' + imageKey.label + '）生圖'
+              ? settings.imageSource !== 'free' && imageKey
+                ? '用你的金鑰生圖（' + imageKey.label + '）'
                 : '用免費服務生圖（免金鑰，慢一點）'
               : '點一張圖就會附在下一則訊息裡，可以直接問「這張是什麼」'}
           </div>
@@ -310,20 +308,29 @@ export default function ChatPage({ keys, settings }: Props) {
       ) : null}
 
       <div className="composer">
-        <div className="tools">
-          <button className="tool" onClick={() => fileRef.current?.click()}>
-            📎 圖
+        {toolsOpen ? (
+          <div className="tools">
+            <button className="tool" onClick={() => fileRef.current?.click()}>
+              📎 圖
+            </button>
+            <button className="tool" onClick={() => setPanel(panel === 'image' ? 'none' : 'image')}>
+              🖼 生圖
+            </button>
+            <button className="tool" onClick={() => setPanel(panel === 'search' ? 'none' : 'search')}>
+              🔍 搜圖
+            </button>
+            <button className={'tool' + (useWeb ? ' on' : '')} onClick={() => setUseWeb(!useWeb)}>
+              🌐 查網路{useWeb ? '・開' : ''}
+            </button>
+            <button className="tool" onClick={() => setToolsOpen(false)}>
+              收起 ⌄
+            </button>
+          </div>
+        ) : (
+          <button className="tool-collapsed" onClick={() => setToolsOpen(true)}>
+            工具 ⌃
           </button>
-          <button className="tool" onClick={() => setPanel(panel === 'image' ? 'none' : 'image')}>
-            🖼 生圖
-          </button>
-          <button className="tool" onClick={() => setPanel(panel === 'search' ? 'none' : 'search')}>
-            🔍 搜圖
-          </button>
-          <button className={'tool' + (useWeb ? ' on' : '')} onClick={() => setUseWeb(!useWeb)}>
-            🌐 查網路{useWeb ? '・開' : ''}
-          </button>
-        </div>
+        )}
         <div className="row">
           <textarea
             value={input}

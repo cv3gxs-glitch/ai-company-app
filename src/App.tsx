@@ -2,18 +2,16 @@ import { useEffect, useState } from 'react';
 import ChatPage from './pages/ChatPage';
 import RoundtablePage from './pages/RoundtablePage';
 import LocalModelsPage from './pages/LocalModelsPage';
-import FavoritesPage from './pages/FavoritesPage';
 import SettingsPage from './pages/SettingsPage';
 import { hydrateChat } from './lib/chatStore';
 import { loadKeys, loadSettings, saveKeys, saveSettings, type AppSettings, type KeyEntry } from './lib/store';
 
-type Tab = 'chat' | 'roundtable' | 'local' | 'fav' | 'settings';
+type Tab = 'chat' | 'roundtable' | 'local' | 'settings';
 
 const TABS: Array<{ id: Tab; label: string; icon: string }> = [
   { id: 'chat', label: '對談', icon: '💬' },
   { id: 'roundtable', label: '圓桌', icon: '🗣' },
   { id: 'local', label: '地端模型', icon: '📱' },
-  { id: 'fav', label: '收藏', icon: '⭐' },
   { id: 'settings', label: '設定', icon: '⚙️' },
 ];
 
@@ -50,8 +48,6 @@ export default function App() {
           <RoundtablePage keys={keys} />
         ) : tab === 'local' ? (
           <LocalModelsPage />
-        ) : tab === 'fav' ? (
-          <FavoritesPage />
         ) : (
           <SettingsPage keys={keys} onChange={onKeys} settings={settings} onSettings={onSettings} />
         )}

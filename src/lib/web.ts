@@ -1,10 +1,12 @@
-// 三個上網工具：生圖、搜圖、查網路。
-// 每個都有「免金鑰」與「金鑰」兩條路，設定頁可切；金鑰那條失敗會自動退回免金鑰。
+// 上網工具：查網路、搜圖、生圖、抓網頁正文。
+// 做法照「AI智能公司」插件：DuckDuckGo 的 html／lite 兩版當主力、Google 新聞當後備。
+// App 裡一般網頁沒有 CORS 標頭，所以 capacitor.config.ts 打開了 CapacitorHttp，由原生層發請求。
 
 export interface SearchHit {
   title: string;
   snippet: string;
   url: string;
+  source?: string;
 }
 
 export interface ImageHit {
@@ -12,101 +14,115 @@ export interface ImageHit {
   full: string;
   title: string;
   source: string;
-  /** Openverse 需要標示授權 */
-  license?: string;
 }
 
 export interface WebToolSettings {
-  /** 生圖來源：free＝Pollinations（免金鑰）、key＝用使用者的金鑰 */
-  imageSource: 'free' | 'key';
-  /** 哪一組金鑰用來生圖（KeyEntry.id） */
+  /** 生圖來源：auto＝有金鑰就用金鑰、沒有就用免費服務 */
+  imageSource: 'free' | 'key' | 'auto';
   imageKeyId: string;
-  /** 搜尋來源：free＝Wikipedia／DuckDuckGo（免金鑰）、key＝Google 自訂搜尋 */
   searchSource: 'free' | 'key';
   googleKey: string;
   googleCx: string;
 }
 
 export const DEFAULT_WEB_SETTINGS: WebToolSettings = {
-  imageSource: 'free',
+  imageSource: 'auto',
   imageKeyId: '',
   searchSource: 'free',
   googleKey: '',
   googleCx: '',
 };
 
-function withTimeout(ms: number): { signal: AbortSignal; done: () => void } {
+const UA =
+  'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36';
+
+function timeout(ms: number): { signal: AbortSignal; done: () => void } {
   const c = new AbortController();
   const t = setTimeout(() => c.abort(), ms);
   return { signal: c.signal, done: () => clearTimeout(t) };
 }
 
-/** 免金鑰生圖：Pollinations 直接吃網址，回傳就是圖片。 */
-export function freeImageUrl(prompt: string, size = 1024): string {
-  const seed = Math.floor(Math.random() * 1_000_000);
-  return (
-    'https://image.pollinations.ai/prompt/' +
-    encodeURIComponent(prompt) +
-    '?width=' + size + '&height=' + size + '&nologo=true&seed=' + seed
-  );
+function decodeEntities(s: string): string {
+  return s
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&#x27;/g, "'")
+    .replace(/&#(\d+);/g, (_, d) => String.fromCharCode(Number(d)));
 }
 
-async function ddgInstant(q: string): Promise<SearchHit[]> {
-  const { signal, done } = withTimeout(12000);
-  try {
-    const url =
-      'https://api.duckduckgo.com/?q=' + encodeURIComponent(q) + '&format=json&no_html=1&skip_disambig=1';
-    const res = await fetch(url, { signal });
-    if (!res.ok) return [];
-    const data = await res.json();
-    const hits: SearchHit[] = [];
-    if (data?.AbstractText) {
-      hits.push({
-        title: String(data.Heading || q),
-        snippet: String(data.AbstractText),
-        url: String(data.AbstractURL || ''),
-      });
-    }
-    const related = Array.isArray(data?.RelatedTopics) ? data.RelatedTopics : [];
-    for (const r of related) {
-      const first = r?.Topics?.[0] ?? r;
-      if (first?.Text && first?.FirstURL && hits.length < 6) {
-        hits.push({ title: String(first.Text).slice(0, 60), snippet: String(first.Text), url: String(first.FirstURL) });
-      }
-    }
-    return hits;
-  } catch {
-    return [];
-  } finally {
-    done();
-  }
+function stripTags(s: string): string {
+  return decodeEntities(String(s || '').replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim());
 }
 
-async function wikipediaSearch(q: string): Promise<SearchHit[]> {
-  const langs = ['zh', 'en'];
-  for (const lang of langs) {
-    const { signal, done } = withTimeout(12000);
+function unwrapDdgLink(href: string): string {
+  let h = decodeEntities(href).trim();
+  if (h.startsWith('//')) h = 'https:' + h;
+  const m = /[?&]uddg=([^&]+)/.exec(h);
+  if (m) {
     try {
-      const url =
-        'https://' + lang + '.wikipedia.org/w/api.php?action=query&list=search&srsearch=' +
-        encodeURIComponent(q) +
-        '&format=json&origin=*&srlimit=5';
-      const res = await fetch(url, { signal });
+      return decodeURIComponent(m[1]);
+    } catch {
+      /* 編碼壞掉就回原字串 */
+    }
+  }
+  return h;
+}
+
+function parseDdg(html: string, max: number, linkClass: RegExp): SearchHit[] {
+  const out: SearchHit[] = [];
+  const re = new RegExp('<a\\b([^>]*class=["\']' + linkClass.source + '["\'][^>]*)>([\\s\\S]*?)<\\/a>', 'gi');
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(html)) && out.length < max) {
+    const hrefM = /href=["']([^"']+)["']/i.exec(m[1]);
+    if (!hrefM) continue;
+    const rawHref = hrefM[1];
+    const target = unwrapDdgLink(rawHref);
+    if (!/^https?:\/\//i.test(target)) continue;
+    if (/duckduckgo\.com\/y\.js|ad_provider=|ad_domain=/i.test(rawHref)) continue;
+    try {
+      if (new URL(target).hostname.endsWith('duckduckgo.com')) continue;
+    } catch {
+      /* 網址怪掉就跳過 */
+    }
+    const title = stripTags(m[2]).slice(0, 120);
+    if (title.length < 2) continue;
+    const rest = html.slice(re.lastIndex, re.lastIndex + 6000);
+    const cut = rest.search(new RegExp('<a\\b[^>]*class=["\']' + linkClass.source + '["\']', 'i'));
+    const scope = cut >= 0 ? rest.slice(0, cut) : rest;
+    const snM = /class=["']result[-_]{0,2}snippet["'][^>]*>([\s\S]*?)<\/(?:a|td)>/i.exec(scope);
+    const snippet = snM ? stripTags(snM[1]).slice(0, 300) : '';
+    let source = '';
+    try {
+      source = new URL(target).hostname.replace(/^www\./, '');
+    } catch {
+      /* 留空 */
+    }
+    out.push({ title, url: target, snippet, source });
+  }
+  return out;
+}
+
+async function duckSearch(query: string, max: number): Promise<SearchHit[]> {
+  const endpoints = [
+    { url: 'https://html.duckduckgo.com/html/?q=' + encodeURIComponent(query) + '&kl=tw-tzh', cls: /result__a/ },
+    { url: 'https://lite.duckduckgo.com/lite/?q=' + encodeURIComponent(query) + '&kl=tw-tzh', cls: /result-link/ },
+  ];
+  for (const ep of endpoints) {
+    const { signal, done } = timeout(15000);
+    try {
+      const res = await fetch(ep.url, {
+        signal,
+        headers: { 'User-Agent': UA, Accept: 'text/html', 'Accept-Language': 'zh-TW,zh;q=0.9,en;q=0.8' },
+      });
       if (!res.ok) continue;
-      const data = await res.json();
-      const rows = data?.query?.search ?? [];
-      const hits: SearchHit[] = [];
-      for (const row of rows) {
-        hits.push({
-          title: String(row.title),
-          snippet: String(row.snippet || '').replace(/<[^>]+>/g, ''),
-          url:
-            'https://' + lang + '.wikipedia.org/wiki/' + encodeURIComponent(String(row.title).replace(/ /g, '_')),
-        });
-      }
+      const hits = parseDdg(await res.text(), max, ep.cls);
       if (hits.length > 0) return hits;
     } catch {
-      // 換下一個語言再試
+      /* 換下一版 */
     } finally {
       done();
     }
@@ -114,13 +130,35 @@ async function wikipediaSearch(q: string): Promise<SearchHit[]> {
   return [];
 }
 
-/** 有金鑰就走 Google 自訂搜尋，沒有或失敗就退回免金鑰那條。 */
-async function googleSearch(q: string, key: string, cx: string): Promise<SearchHit[]> {
-  const { signal, done } = withTimeout(12000);
+async function googleNews(query: string, max: number): Promise<SearchHit[]> {
+  const { signal, done } = timeout(15000);
+  try {
+    const url =
+      'https://news.google.com/rss/search?q=' + encodeURIComponent(query) + '&hl=zh-TW&gl=TW&ceid=TW:zh-Hant';
+    const res = await fetch(url, { signal, headers: { 'User-Agent': UA } });
+    if (!res.ok) return [];
+    const xml = await res.text();
+    const items = xml.split('<item>').slice(1, max + 1);
+    return items.map((it) => {
+      const title = stripTags((/<title>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/title>/.exec(it) ?? [])[1] ?? '');
+      const link = ((/<link>([\s\S]*?)<\/link>/.exec(it) ?? [])[1] ?? '').trim();
+      const date = ((/<pubDate>([\s\S]*?)<\/pubDate>/.exec(it) ?? [])[1] ?? '').trim();
+      return { title, url: link, snippet: date, source: 'Google 新聞' };
+    }).filter((h) => h.title && h.url);
+  } catch {
+    return [];
+  } finally {
+    done();
+  }
+}
+
+async function googleCse(q: string, key: string, cx: string, max: number, images = false): Promise<SearchHit[]> {
+  const { signal, done } = timeout(15000);
   try {
     const url =
       'https://www.googleapis.com/customsearch/v1?key=' + encodeURIComponent(key) +
-      '&cx=' + encodeURIComponent(cx) + '&num=8&q=' + encodeURIComponent(q);
+      '&cx=' + encodeURIComponent(cx) + '&num=' + max + (images ? '&searchType=image' : '') +
+      '&q=' + encodeURIComponent(q);
     const res = await fetch(url, { signal });
     if (!res.ok) return [];
     const data = await res.json();
@@ -129,6 +167,7 @@ async function googleSearch(q: string, key: string, cx: string): Promise<SearchH
       title: String(it.title || ''),
       snippet: String(it.snippet || ''),
       url: String(it.link || ''),
+      source: String(it.displayLink || 'Google'),
     }));
   } catch {
     return [];
@@ -137,39 +176,73 @@ async function googleSearch(q: string, key: string, cx: string): Promise<SearchH
   }
 }
 
-export async function webSearch(q: string, settings: WebToolSettings): Promise<SearchHit[]> {
+/** 查網路：Google CSE（有金鑰）→ DuckDuckGo → Google 新聞，三條依序試。 */
+export async function webSearch(q: string, settings: WebToolSettings, max = 5): Promise<SearchHit[]> {
+  const query = q.trim();
+  if (!query) return [];
   if (settings.searchSource === 'key' && settings.googleKey && settings.googleCx) {
-    const r = await googleSearch(q, settings.googleKey, settings.googleCx);
+    const r = await googleCse(query, settings.googleKey, settings.googleCx, max);
     if (r.length > 0) return r;
   }
-  const [ddg, wiki] = await Promise.all([ddgInstant(q), wikipediaSearch(q)]);
-  const seen = new Set<string>();
+  const ddg = await duckSearch(query, max);
+  if (ddg.length > 0) return ddg;
+  return googleNews(query, max);
+}
+
+/** 把幾筆結果的正文抓下來，讓模型真的讀得到內容（不是只看摘要）。 */
+export async function enrichHits(hits: SearchHit[], perPage = 900, howMany = 3): Promise<SearchHit[]> {
   const out: SearchHit[] = [];
-  for (const hit of [...ddg, ...wiki]) {
-    if (!hit.url || seen.has(hit.url)) continue;
-    seen.add(hit.url);
-    out.push(hit);
-    if (out.length >= 5) break;
+  for (let i = 0; i < hits.length; i += 1) {
+    const h = hits[i];
+    if (i < howMany) {
+      const text = await fetchPageText(h.url, perPage);
+      out.push(text ? { ...h, snippet: (h.snippet ? h.snippet + ' ' : '') + text } : h);
+    } else {
+      out.push(h);
+    }
   }
   return out;
 }
 
-async function openverseImages(q: string): Promise<ImageHit[]> {
-  const { signal, done } = withTimeout(15000);
+/** DuckDuckGo 圖片：先拿 vqd 權杖，再打 i.js。 */
+export async function imageSearch(q: string, settings: WebToolSettings): Promise<ImageHit[]> {
+  const query = q.trim();
+  if (!query) return [];
+
+  if (settings.searchSource === 'key' && settings.googleKey && settings.googleCx) {
+    const hits = await googleCse(query, settings.googleKey, settings.googleCx, 20, true);
+    if (hits.length > 0) {
+      return hits.map((h) => ({ thumb: h.url, full: h.url, title: h.title, source: 'Google' }));
+    }
+  }
+
+  const { signal, done } = timeout(15000);
   try {
-    const url = 'https://api.openverse.org/v1/images/?q=' + encodeURIComponent(q) + '&page_size=20';
-    const res = await fetch(url, { signal });
+    const landing = await fetch('https://duckduckgo.com/?q=' + encodeURIComponent(query) + '&iax=images&ia=images', {
+      signal,
+      headers: { 'User-Agent': UA, Accept: 'text/html' },
+    });
+    const html = await landing.text();
+    const vqd =
+      (/vqd=["']?([-\d]+)["']?/.exec(html) ?? [])[1] ||
+      (/vqd=([\d-]+)&/.exec(html) ?? [])[1] ||
+      '';
+    if (!vqd) return [];
+    const res = await fetch(
+      'https://duckduckgo.com/i.js?l=wt-wt&o=json&q=' + encodeURIComponent(query) + '&vqd=' + encodeURIComponent(vqd) + '&f=,,,&p=1',
+      { signal, headers: { 'User-Agent': UA, Accept: 'application/json', Referer: 'https://duckduckgo.com/' } },
+    );
     if (!res.ok) return [];
     const data = await res.json();
     const rows = Array.isArray(data?.results) ? data.results : [];
     return rows
-      .filter((r: any) => r?.thumbnail && r?.url)
+      .filter((r: any) => r?.thumbnail && r?.image)
+      .slice(0, 24)
       .map((r: any) => ({
         thumb: String(r.thumbnail),
-        full: String(r.url),
+        full: String(r.image),
         title: String(r.title || ''),
-        source: String(r.source || 'Openverse'),
-        license: String(r.license || ''),
+        source: String(r.source || ''),
       }));
   } catch {
     return [];
@@ -178,97 +251,141 @@ async function openverseImages(q: string): Promise<ImageHit[]> {
   }
 }
 
-async function commonsImages(q: string): Promise<ImageHit[]> {
-  const { signal, done } = withTimeout(15000);
+/** 只用來讀公開頁面的正文（給查網路補充內容用）。 */
+export async function fetchPageText(url: string, maxChars = 1500): Promise<string> {
+  const { signal, done } = timeout(12000);
   try {
-    const url =
-      'https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrsearch=' +
-      encodeURIComponent(q) +
-      '&gsrnamespace=6&gsrlimit=20&prop=imageinfo&iiprop=url&iiurlwidth=400&format=json&origin=*';
-    const res = await fetch(url, { signal });
-    if (!res.ok) return [];
-    const data = await res.json();
-    const pages = data?.query?.pages ?? {};
-    const out: ImageHit[] = [];
-    for (const key of Object.keys(pages)) {
-      const p = pages[key];
-      const info = p?.imageinfo?.[0];
-      if (!info?.url) continue;
-      out.push({
-        thumb: String(info.thumburl || info.url),
-        full: String(info.url),
-        title: String(p.title || '').replace(/^File:/, ''),
-        source: 'Wikimedia Commons',
-      });
-    }
-    return out;
-  } catch {
-    return [];
-  } finally {
-    done();
-  }
-}
-
-/** 搜圖：有 Google 金鑰時先試 Google 圖片，其餘走 Openverse ＋ Wikimedia。 */
-export async function imageSearch(q: string, settings: WebToolSettings): Promise<ImageHit[]> {
-  if (settings.searchSource === 'key' && settings.googleKey && settings.googleCx) {
-    const { signal, done } = withTimeout(15000);
-    try {
-      const url =
-        'https://www.googleapis.com/customsearch/v1?key=' + encodeURIComponent(settings.googleKey) +
-        '&cx=' + encodeURIComponent(settings.googleCx) + '&searchType=image&num=20&q=' + encodeURIComponent(q);
-      const res = await fetch(url, { signal });
-      if (res.ok) {
-        const data = await res.json();
-        const items = Array.isArray(data?.items) ? data.items : [];
-        if (items.length > 0) {
-          return items.map((it: any) => ({
-            thumb: String(it.image?.thumbnailLink || it.link || ''),
-            full: String(it.link || ''),
-            title: String(it.title || ''),
-            source: String(it.displayLink || 'Google'),
-          }));
-        }
-      }
-    } catch {
-      // 退回免金鑰
-    } finally {
-      done();
-    }
-  }
-  const [open, commons] = await Promise.all([openverseImages(q), commonsImages(q)]);
-  const seen = new Set<string>();
-  const out: ImageHit[] = [];
-  for (const hit of [...open, ...commons]) {
-    if (!hit.full || seen.has(hit.full)) continue;
-    seen.add(hit.full);
-    out.push(hit);
-    if (out.length >= 24) break;
-  }
-  return out;
-}
-
-/** 把一段網頁內容抓成純文字（給「查網路」用）。只抓得到公開頁面。 */
-export async function fetchPageText(url: string, maxChars = 1200): Promise<string> {
-  const { signal, done } = withTimeout(15000);
-  try {
-    const res = await fetch(url, { signal });
+    const res = await fetch(url, { signal, headers: { 'User-Agent': UA } });
     if (!res.ok) return '';
     const html = await res.text();
-    const text = html
-      .replace(/<script[\s\S]*?<\/script>/gi, ' ')
-      .replace(/<style[\s\S]*?<\/style>/gi, ' ')
-      .replace(/<[^>]+>/g, ' ')
-      .replace(/&nbsp;/g, ' ')
-      .replace(/&amp;/g, '&')
-      .replace(/&lt;/g, '<')
-      .replace(/&gt;/g, '>')
-      .replace(/\s+/g, ' ')
-      .trim();
+    const text = decodeEntities(
+      html
+        .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+        .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+        .replace(/<nav[\s\S]*?<\/nav>/gi, ' ')
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim(),
+    );
     return text.slice(0, maxChars);
   } catch {
     return '';
   } finally {
     done();
   }
+}
+
+// ---- 生圖 ----
+
+export interface GeneratedImage {
+  url: string;
+  via: string;
+}
+
+const AGNES_URL = 'https://apihub.agnes-ai.com/v1/images/generations';
+const AGNES_MODEL = 'agnes-image-2.5-flash';
+const GEMINI_IMAGE_MODEL = 'gemini-2.5-flash-image';
+
+async function agnesImage(key: string, prompt: string, ratio?: string): Promise<GeneratedImage> {
+  const { signal, done } = timeout(60000);
+  try {
+    const body: Record<string, unknown> = {
+      model: AGNES_MODEL,
+      prompt,
+      extra_body: { response_format: 'b64_json' },
+    };
+    if (ratio) body.ratio = ratio;
+    else body.size = '1K';
+    const res = await fetch(AGNES_URL, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal,
+    });
+    if (!res.ok) {
+      const t = await res.text().catch(() => '');
+      throw new Error('Agnes 生圖失敗 ' + res.status + '：' + t.slice(0, 140));
+    }
+    const data = await res.json();
+    const raw = data?.data?.[0]?.b64_json || data?.data?.[0]?.url;
+    if (!raw) throw new Error('Agnes 沒有回圖');
+    const url = String(raw).startsWith('http') ? String(raw) : 'data:image/png;base64,' + String(raw);
+    return { url, via: 'Agnes' };
+  } finally {
+    done();
+  }
+}
+
+async function geminiImage(key: string, prompt: string, ratio?: string): Promise<GeneratedImage> {
+  const { signal, done } = timeout(60000);
+  try {
+    const url =
+      'https://generativelanguage.googleapis.com/v1beta/models/' + GEMINI_IMAGE_MODEL + ':generateContent?key=' + encodeURIComponent(key);
+    const gen: Record<string, unknown> = { responseModalities: ['IMAGE', 'TEXT'] };
+    if (ratio) gen.imageConfig = { aspectRatio: ratio };
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }], generationConfig: gen }),
+      signal,
+    });
+    if (!res.ok) {
+      const t = await res.text().catch(() => '');
+      throw new Error('Gemini 生圖失敗 ' + res.status + '：' + t.slice(0, 140));
+    }
+    const data = await res.json();
+    const parts = data?.candidates?.[0]?.content?.parts ?? [];
+    for (const p of parts) {
+      if (p?.inlineData?.data) {
+        const mime = p.inlineData.mimeType || 'image/png';
+        return { url: 'data:' + mime + ';base64,' + p.inlineData.data, via: 'Gemini' };
+      }
+    }
+    throw new Error('Gemini 沒有回圖');
+  } finally {
+    done();
+  }
+}
+
+/** 免金鑰生圖：Pollinations，直接吃網址。 */
+export function freeImageUrl(prompt: string, size = 1024): string {
+  const seed = Math.floor(Math.random() * 1_000_000);
+  return (
+    'https://image.pollinations.ai/prompt/' + encodeURIComponent(prompt) +
+    '?width=' + size + '&height=' + size + '&nologo=true&seed=' + seed
+  );
+}
+
+export async function checkFreeImage(url: string): Promise<boolean> {
+  const { signal, done } = timeout(45000);
+  try {
+    const res = await fetch(url, { signal });
+    return res.ok;
+  } catch {
+    return false;
+  } finally {
+    done();
+  }
+}
+
+/**
+ * 生圖：Agnes（使用者金鑰）→ Gemini（使用者金鑰）→ Pollinations（免費）。
+ * 使用者選「用我的金鑰」時失敗會直接報錯，不會偷偷換掉畫質。
+ */
+export async function generateImage(
+  prompt: string,
+  opts: { provider: 'agnes' | 'gemini' | 'other' | 'none'; key: string; ratio?: string },
+): Promise<GeneratedImage> {
+  if (opts.provider === 'agnes' && opts.key) return agnesImage(opts.key, prompt, opts.ratio);
+  if (opts.provider === 'gemini' && opts.key) return geminiImage(opts.key, prompt, opts.ratio);
+
+  if (opts.key && opts.provider === 'other') {
+    // 其他家走 OpenAI 相容的 /images/generations
+    throw new Error('這組金鑰沒有生圖端點，請改用 Agnes 或 Gemini');
+  }
+
+  const url = freeImageUrl(prompt);
+  const ok = await checkFreeImage(url);
+  if (!ok) throw new Error('免費生圖服務現在很忙，等一下再試，或到設定填 Agnes／Gemini 金鑰');
+  return { url, via: '免費服務' };
 }

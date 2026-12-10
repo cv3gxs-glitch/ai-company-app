@@ -1,8 +1,7 @@
 import { useSyncExternalStore } from 'react';
 import { Preferences } from '@capacitor/preferences';
 import { chat, type ChatMessage } from './llm';
-import { pickRelevant, loadFavorites } from './favorites';
-import { webSearch, type SearchHit } from './web';
+import { enrichHits, webSearch, type SearchHit } from './web';
 import type { AppSettings, KeyEntry } from './store';
 
 export interface ChatMsg {
@@ -12,7 +11,6 @@ export interface ChatMsg {
   /** dataURL 或 https 網址；使用者附的圖與 AI 生的圖都放這裡 */
   images: string[];
   sources: SearchHit[];
-  citedTitles: string[];
   at: number;
   failed?: boolean;
 }
@@ -59,8 +57,7 @@ export function useChatState(): ChatState {
 }
 
 async function persist(): Promise<void> {
-  const slim = state.messages.slice(-MAX_STORED);
-  await Preferences.set({ key: STORAGE, value: JSON.stringify(slim) });
+  await Preferences.set({ key: STORAGE, value: JSON.stringify(state.messages.slice(-MAX_STORED)) });
 }
 
 export async function hydrateChat(): Promise<void> {
@@ -96,7 +93,7 @@ export function stopChat(): void {
   set({ busy: false, stage: '' });
 }
 
-/** 把外部工具（生圖、搜圖）得到的結果寫進對話串，让它跟一般對話一起留下來。 */
+/** 工具（生圖、搜圖）的結果也寫進對話串，讓它跟一般對話一起留下來。 */
 export function pushNote(text: string, images: string[] = [], sources: SearchHit[] = []): void {
   const msg: ChatMsg = {
     id: makeId(),
@@ -104,7 +101,6 @@ export function pushNote(text: string, images: string[] = [], sources: SearchHit
     text,
     images,
     sources,
-    citedTitles: [],
     at: Date.now(),
   };
   set({ messages: [...state.messages, msg] });
@@ -114,28 +110,23 @@ export function pushNote(text: string, images: string[] = [], sources: SearchHit
 export interface SendOptions {
   text: string;
   images?: string[];
-  /** 這次要不要查網路（工具列按鈕或設定裡的預設） */
   useWeb?: boolean;
 }
 
-function buildSystem(settings: AppSettings, sources: SearchHit[], cited: { title: string; body: string }[]): string {
+function buildSystem(settings: AppSettings, sources: SearchHit[]): string {
   const parts: string[] = [];
   if (settings.systemPrompt.trim()) parts.push(settings.systemPrompt.trim());
   parts.push(
-    '你在 AI智能公司的手機 App 裡回答問題。用繁體中文、台灣用語，直接講重點，不要客套。' +
-      '如果不確定就說不確定，不要自己編造數字或來源。',
+    '你在 AI智能公司的手機 App 裡回答問題。用繁體中文、台灣用語，先給結論再說明，不要客套。' +
+      '不確定的地方直接說不確定，不要編造數字或來源。',
   );
-  if (cited.length > 0) {
-    parts.push(
-      '使用者收藏的資料如下，回答時優先採用；有引用就在句子後面標（收藏：標題）。\n\n' +
-        cited.map((c, i) => '[' + (i + 1) + '] ' + c.title + '\n' + c.body.slice(0, 1200)).join('\n\n'),
-    );
-  }
   if (sources.length > 0) {
     parts.push(
-      '以下是剛剛從網路上查到的資料，請整合進答案；用到哪一筆就在句子後面標（來源：標題）。\n\n' +
+      '【網路查到的資料】下面這些是剛剛即時查到的內容，請把其中跟問題有關的部分整合進答案，' +
+        '不要只照你自己的記憶回答；用到哪一筆就在那句話後面標（來源：標題）。' +
+        '如果這些資料跟你的認知衝突，以資料為準並說明差異。\n\n' +
         sources
-          .map((s, i) => '[' + (i + 1) + '] ' + s.title + '\n' + s.snippet + '\n' + s.url)
+          .map((s, i) => '[' + (i + 1) + '] ' + s.title + '\n' + (s.snippet || '') + '\n' + s.url)
           .join('\n\n'),
     );
   }
@@ -156,7 +147,6 @@ export async function sendMessage(entry: KeyEntry | null, settings: AppSettings,
     text,
     images: opts.images ?? [],
     sources: [],
-    citedTitles: [],
     at: Date.now(),
   };
   set({ messages: [...state.messages, userMsg], busy: true, error: '', stage: '準備中…' });
@@ -169,11 +159,12 @@ export async function sendMessage(entry: KeyEntry | null, settings: AppSettings,
     let sources: SearchHit[] = [];
     if (opts.useWeb) {
       set({ stage: '查網路…' });
-      sources = await webSearch(text, settings);
+      const hits = await webSearch(text, settings, 5);
+      if (hits.length > 0) {
+        set({ stage: '讀取網頁內容…' });
+        sources = await enrichHits(hits, 900, 3);
+      }
     }
-
-    const favorites = await loadFavorites();
-    const relevant = pickRelevant(text, favorites, 2);
 
     set({ stage: '思考中…' });
 
@@ -183,7 +174,7 @@ export async function sendMessage(entry: KeyEntry | null, settings: AppSettings,
       .map((m) => ({ role: m.role, content: m.text }));
 
     const res = await chat(entry, history, {
-      systemPrompt: buildSystem(settings, sources, relevant.map((f) => ({ title: f.title, body: f.body }))),
+      systemPrompt: buildSystem(settings, sources),
       images: opts.images,
       signal,
     });
@@ -194,7 +185,6 @@ export async function sendMessage(entry: KeyEntry | null, settings: AppSettings,
       text: res.text,
       images: [],
       sources,
-      citedTitles: relevant.map((f) => f.title),
       at: Date.now(),
     };
     set({ messages: [...state.messages, aiMsg], busy: false, stage: '' });
@@ -204,14 +194,8 @@ export async function sendMessage(entry: KeyEntry | null, settings: AppSettings,
       set({ busy: false, stage: '' });
       return;
     }
-    const message = e instanceof Error ? e.message : '呼叫失敗';
-    set({ busy: false, stage: '', error: message });
+    set({ busy: false, stage: '', error: e instanceof Error ? e.message : '呼叫失敗' });
   } finally {
     abort = null;
   }
-}
-
-/** 生圖：把結果直接寫回對話串（附下載鍵在畫面上）。 */
-export async function appendGeneratedImage(url: string, prompt: string, via: string): Promise<void> {
-  pushNote('這是我照「' + prompt + '」生的圖（' + via + '）。', [url]);
 }
