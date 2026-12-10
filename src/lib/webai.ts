@@ -25,6 +25,8 @@ export interface ResultEvent {
   requestId: string;
   site: WebSite;
   text: string;
+  /** 回答裡附的圖片網址（有的話） */
+  images?: string[];
 }
 
 export interface SiteState {

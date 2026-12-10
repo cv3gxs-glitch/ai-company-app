@@ -151,8 +151,8 @@ public class WebAIPlugin extends Plugin {
         bar.setGravity(Gravity.CENTER_VERTICAL);
         bar.setBackgroundColor(Color.parseColor("#15151A"));
         int pad = dp(10);
-        // 只留一列：狀態列高度 + 一行按鈕，不要兩層
-        bar.setPadding(pad, statusBarHeight(act) + dp(2), pad, dp(2));
+        // App 本身已經讓開狀態列了，這裡只要一行文字的高度
+        bar.setPadding(pad, dp(4), pad, dp(4));
 
         Button done = new Button(act);
         done.setText("完成");
@@ -620,19 +620,39 @@ public class WebAIPlugin extends Plugin {
         }, 600);
     }
 
-    /** 生圖先走網站自己的生圖入口、有附件先按上傳鍵；都沒有就直接填字送出 */
+    /**
+     * 生圖：不點它任何選單，直接把要求送出去（亂點選單反而會打亂流程）。
+     * 附件：直接點頁面上那個選檔案的元素，比在選單裡找上傳項目可靠得多。
+     */
     private void beforeFill(final String site, final WebView wv, final String text,
                             final String rid, final boolean image) {
-        if (!image && attachUri == null) {
+        if (image || attachUri == null) {
             doFill(site, wv, text, rid);
             return;
         }
-        final String pick = image ? imagePickJs() : attachPickJs();
-        final long waitAfter = image ? 900L : 1800L;
-        wv.evaluateJavascript(attachOpenJs(site), r1 -> ui.postDelayed(
-                () -> wv.evaluateJavascript(pick, r2 -> ui.postDelayed(
-                        () -> doFill(site, wv, text, rid), waitAfter)),
-                1100L));
+        wv.evaluateJavascript(fileInputJs(), r0 -> {
+            final String res = unquote(r0);
+            if ("clicked".equals(res)) {
+                ui.postDelayed(() -> doFill(site, wv, text, rid), 2600L);
+                return;
+            }
+            // 頁面上沒有現成的選檔案元素，才退回「＋ → 選單」
+            wv.evaluateJavascript(attachOpenJs(site), r1 -> ui.postDelayed(
+                    () -> wv.evaluateJavascript(attachPickJs(), r2 -> ui.postDelayed(
+                            () -> doFill(site, wv, text, rid), 2600L)),
+                    1100L));
+        });
+    }
+
+    /** 頁面上那個隱藏的「選檔案」元素，點它就會跳出檔案選擇器 */
+    private String fileInputJs() {
+        return "(function(){try{"
+                + "var F=document.querySelectorAll('input[type=file]');"
+                + "if(!F.length)return 'nofile';"
+                + "var f=F[F.length-1];"
+                + "try{f.click();}catch(e){"
+                + "f.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true,view:window}));}"
+                + "return 'clicked';}catch(e){return 'err';}})()";
     }
 
     private void doFill(final String site, final WebView wv, final String text, final String rid) {
@@ -695,11 +715,14 @@ public class WebAIPlugin extends Plugin {
             int count = 0;
             String t = "";
             int len = 0;
+            String imgsJson = "";
             try {
                 JSONObject o = new JSONObject(u);
                 count = o.optInt("count", 0);
                 t = o.optString("text", "");
                 len = o.optInt("len", t.length());
+                JSONArray ia = o.optJSONArray("images");
+                if (ia != null) imgsJson = ia.toString();
             } catch (Exception ignored) {
                 /* 這輪還沒好 */
             }
@@ -720,7 +743,7 @@ public class WebAIPlugin extends Plugin {
             final int newStable = (!notReady && lastLen > 0 && Math.abs(len - lastLen) <= 3) ? stable + 1 : 0;
 
             if (count > baseline && !notReady && newStable >= 2) {
-                notifyResult(rid, site, t);
+                notifyResult(rid, site, t, imgsJson);
                 notifyState(rid, site, "done", "");
                 markFinished(site);
                 return;
@@ -759,11 +782,18 @@ public class WebAIPlugin extends Plugin {
         notifyListeners("progress", o);
     }
 
-    private void notifyResult(String rid, String site, String text) {
+    private void notifyResult(String rid, String site, String text, String imagesJson) {
         JSObject o = new JSObject();
         o.put("requestId", rid);
         o.put("site", site);
         o.put("text", text == null ? "" : text);
+        if (imagesJson != null && !imagesJson.isEmpty() && !"[]".equals(imagesJson)) {
+            try {
+                o.put("images", new JSONArray(imagesJson));
+            } catch (Exception ignored) {
+                /* 圖片格式不對就只給文字 */
+            }
+        }
         notifyListeners("result", o);
     }
 
@@ -950,15 +980,18 @@ public class WebAIPlugin extends Plugin {
     private String readJs(String site) {
         return "(function(){try{var s=" + readSelectors(site) + ";var nodes=null;"
                 + "for(var i=0;i<s.length;i++){var f=document.querySelectorAll(s[i]);if(f&&f.length){nodes=f;break;}}"
-                + "var n=nodes?nodes.length:0;var t='';"
+                + "var n=nodes?nodes.length:0;var t='';var imgs=[];"
                 + "if(n){var last=nodes[n-1];var c=last.cloneNode(true);"
                 + "var junk=c.querySelectorAll('button,svg,[aria-hidden=\"true\"],mat-icon,.mat-icon,"
                 + "[class*=\"thought\"],[class*=\"Thought\"],[class*=\"reasoning\"],[class*=\"Reasoning\"],"
                 + "[class*=\"thinking\"],[class*=\"Thinking\"]');"
                 + "for(var k=junk.length-1;k>=0;k--){if(junk[k].parentNode)junk[k].parentNode.removeChild(junk[k]);}"
                 + "t=(c.innerText||c.textContent||'').replace(/\\s+/g,' ').trim();"
-                + "t=t.replace(/Gemini 說了|Gemini said|顯示思考過程|隱藏思考過程|Show thinking|Hide thinking/g,'').trim();}"
-                + "return JSON.stringify({count:n,text:t,len:t.length});"
-                + "}catch(e){return JSON.stringify({count:0,text:'',len:0});}})()";
+                + "t=t.replace(/Gemini 說了|Gemini said|顯示思考過程|隱藏思考過程|Show thinking|Hide thinking/g,'').trim();"
+                + "var im=last.querySelectorAll('img');"
+                + "for(var q=0;q<im.length;q++){var src=im[q].currentSrc||im[q].src||'';"
+                + "if(src.indexOf('https://')===0||src.indexOf('data:image')===0){imgs.push(src);}}}"
+                + "return JSON.stringify({count:n,text:t,len:t.length,images:imgs.slice(-2)});"
+                + "}catch(e){return JSON.stringify({count:0,text:'',len:0,images:[]});}})()";
     }
 }

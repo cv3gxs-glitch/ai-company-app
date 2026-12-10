@@ -18,6 +18,7 @@ interface Answer {
   state: AnswerState;
   text: string;
   note: string;
+  images?: string[];
 }
 
 interface Round {
@@ -105,7 +106,13 @@ export default function BrowserPage() {
         setRounds((prev) =>
           prev.map((r) =>
             r.id === d.requestId
-              ? { ...r, answers: { ...r.answers, [d.site]: { state: 'done', text: d.text, note: '' } } }
+              ? {
+                  ...r,
+                  answers: {
+                    ...r.answers,
+                    [d.site]: { state: 'done', text: d.text, note: '', images: d.images ?? [] },
+                  },
+                }
               : r,
           ),
         );
@@ -347,6 +354,13 @@ export default function BrowserPage() {
                 <div className="msg ai muted">已送出，等 {activeSite.name} 回答…</div>
               ) : a.state === 'done' ? (
                 <div className="msg ai">
+                  {a.images && a.images.length ? (
+                    <div className="msg-images">
+                      {a.images.map((src, i) => (
+                        <img key={i} className="msg-img" src={src} alt="" />
+                      ))}
+                    </div>
+                  ) : null}
                   <div className="msg-text">{a.text}</div>
                   <div className="msg-actions">
                     <button onClick={() => void onCopy(a.text)}>⧉ 複製</button>
