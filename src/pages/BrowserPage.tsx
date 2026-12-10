@@ -56,7 +56,8 @@ export default function BrowserPage() {
   const [err, setErr] = useState('');
   const [notice, setNotice] = useState('');
   const [toolsOpen, setToolsOpen] = useState(false);
-  const [mode, setMode] = useState<SendMode>('all');
+  // 預設單次發送：只送目前這一家
+  const [mode, setMode] = useState<SendMode>('single');
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [siteStates, setSiteStates] = useState<Record<string, SiteState> | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
@@ -370,10 +371,12 @@ export default function BrowserPage() {
 
         {rounds.map((r) => {
           const a = r.answers[site];
+          // 這一句沒送給這一家，就整輪不顯示（不然切到別家會看到不屬於它的對話）
+          if (a.state === 'idle') return null;
           return (
             <Fragment key={r.id}>
               <div className="msg user">{r.q}</div>
-              {a.state === 'idle' ? null : a.state === 'running' ? (
+              {a.state === 'running' ? (
                 <div className="msg ai muted">正在輸入…</div>
               ) : a.state === 'sent' ? (
                 <div className="msg ai muted">已送出，等 {activeSite.name} 回答…</div>

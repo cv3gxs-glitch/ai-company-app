@@ -2,12 +2,19 @@ package com.cubelv.aicompany;
 
 import android.annotation.SuppressLint;
 import android.app.Activity;
+import android.app.DownloadManager;
 import android.content.ClipData;
+import android.content.ContentValues;
 import android.content.Intent;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
 import android.graphics.Color;
 import android.net.Uri;
+import android.os.Build;
+import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.MediaStore;
 import android.util.Base64;
 import android.view.Gravity;
 import android.view.View;
@@ -35,8 +42,10 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.OutputStream;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -296,6 +305,16 @@ public class WebAIPlugin extends Plugin {
         shown = site;
         if (titleView != null) titleView.setText(labelOf(site));
         layoutViews(false);
+        // ChatGPT 平常是用網址帶問題送出的，回來時先回首頁，
+        // 左邊的對話紀錄才載得進來
+        if ("chatgpt".equals(site)) {
+            WebView wv = views.get(site);
+            String cur = wv == null ? "" : String.valueOf(wv.getUrl());
+            if (cur.contains("?q=")) {
+                pageReady.put(site, false);
+                wv.loadUrl("https://chatgpt.com/");
+            }
+        }
     }
 
     // ---------------------------------------------------------------- WebView
@@ -336,6 +355,9 @@ public class WebAIPlugin extends Plugin {
                 pageReady.put(site, true);
             }
         });
+        // 網頁裡按下載時由我們接手：暫存檔（blob）要就地讀出來才存得到
+        wv.setDownloadListener((url, userAgent, contentDisposition, mimeType, contentLength) ->
+                handleDownload(wv, url, mimeType, contentDisposition));
         wv.setWebChromeClient(new WebChromeClient() {
             @Override
             public boolean onShowFileChooser(WebView webView, ValueCallback<Uri[]> callback,
@@ -563,6 +585,127 @@ public class WebAIPlugin extends Plugin {
         attachB64 = "";
         call.resolve();
     }
+
+    // ---------------------------------------------------------------- 下載
+
+    /**
+     * 網頁裡按下載。
+     * WebView 自己不會存檔，所以一定要接住；而且 Gemini 的下載多半是瀏覽器內的暫存檔
+     * （blob:），那種連系統下載器也抓不到，得先在網頁裡讀成資料再寫進手機。
+     */
+    private void handleDownload(final WebView wv, final String url, final String mime,
+                                final String disposition) {
+        if (url == null) return;
+        final String dmime = (mime == null || mime.isEmpty()) ? "image/jpeg" : mime;
+        final String name = fileNameFrom(disposition, dmime);
+
+        if (url.startsWith("data:")) {
+            try {
+                int comma = url.indexOf(',');
+                saveDownload(Base64.decode(url.substring(comma + 1), Base64.DEFAULT), name, dmime);
+            } catch (Exception ignored) {
+                /* 內容不完整就算了 */
+            }
+            return;
+        }
+        if (url.startsWith("blob:")) {
+            wv.evaluateJavascript("window.__webaiDl='';'1'", null);
+            wv.evaluateJavascript(blobFetchJs(url), null);
+            pollDownload(wv, name, dmime, 0);
+            return;
+        }
+        try {
+            DownloadManager dm = (DownloadManager) getActivity().getSystemService(Activity.DOWNLOAD_SERVICE);
+            DownloadManager.Request req = new DownloadManager.Request(Uri.parse(url));
+            String cookie = CookieManager.getInstance().getCookie(url);
+            if (cookie != null && !cookie.isEmpty()) req.addRequestHeader("Cookie", cookie);
+            req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+            req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, name);
+            req.setMimeType(dmime);
+            dm.enqueue(req);
+        } catch (Exception ignored) {
+            /* 交不出下載就安靜失敗，不要害 App 掛掉 */
+        }
+    }
+
+    private void pollDownload(final WebView wv, final String name, final String mime, final int tries) {
+        ui.postDelayed(() -> wv.evaluateJavascript("String(window.__webaiDl||'')", raw -> {
+            final String r = unquote(raw);
+            if (r != null && r.startsWith("data:")) {
+                try {
+                    int comma = r.indexOf(',');
+                    saveDownload(Base64.decode(r.substring(comma + 1), Base64.DEFAULT), name, mime);
+                } catch (Exception ignored) {
+                    /* 解不開 */
+                }
+                return;
+            }
+            if (tries < 40) pollDownload(wv, name, mime, tries + 1);
+        }), 250L);
+    }
+
+    private String blobFetchJs(String url) {
+        return "(function(){try{fetch(" + JSONObject.quote(url) + ",{credentials:'include'})"
+                + ".then(function(r){return r.blob();})"
+                + ".then(function(b){var fr=new FileReader();"
+                + "fr.onload=function(){window.__webaiDl=fr.result;};"
+                + "fr.onerror=function(){window.__webaiDl='';};"
+                + "fr.readAsDataURL(b);})"
+                + ".catch(function(){window.__webaiDl='';});"
+                + "return 'started';}catch(e){return 'err';}})()";
+    }
+
+    /** 存到手機的「下載」資料夾，事後在檔案管理員找得到 */
+    private void saveDownload(byte[] bytes, String name, String mime) {
+        if (bytes == null || bytes.length == 0) return;
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ContentValues v = new ContentValues();
+                v.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+                v.put(MediaStore.MediaColumns.MIME_TYPE, mime);
+                v.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+                Uri uri = getActivity().getContentResolver()
+                        .insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+                if (uri != null) {
+                    OutputStream os = getActivity().getContentResolver().openOutputStream(uri);
+                    if (os != null) {
+                        os.write(bytes);
+                        os.close();
+                    }
+                }
+            } else {
+                File dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+                if (!dir.exists() && !dir.mkdirs()) return;
+                File f = new File(dir, name);
+                FileOutputStream fos = new FileOutputStream(f);
+                fos.write(bytes);
+                fos.close();
+            }
+        } catch (Exception ignored) {
+            /* 沒權限就只留網頁上的那份 */
+        }
+    }
+
+    private String fileNameFrom(String disposition, String mime) {
+        String ext = ".jpg";
+        if ("image/png".equals(mime)) ext = ".png";
+        else if ("image/webp".equals(mime)) ext = ".webp";
+        else if ("application/pdf".equals(mime)) ext = ".pdf";
+        else if (mime != null && mime.startsWith("video/")) ext = ".mp4";
+        else if (mime != null && mime.startsWith("audio/")) ext = ".mp3";
+        if (disposition != null) {
+            int i = disposition.indexOf("filename=");
+            if (i >= 0) {
+                String n = disposition.substring(i + 9).replace("\"", "").trim();
+                int semi = n.indexOf(';');
+                if (semi > 0) n = n.substring(0, semi);
+                if (n.length() > 0) return n;
+            }
+        }
+        return "ai-image-" + System.currentTimeMillis() + ext;
+    }
+
+    // ---------------------------------------------------------------- 送出
 
     /**
      * 送出：only 有值就只送那一家，空白就三家一起送。
@@ -1008,9 +1151,9 @@ public class WebAIPlugin extends Plugin {
     private void finish(final PollState st, final String text, final String imagesJson) {
         final String shown = cleanAnswer(text);
         if (imagesJson == null || imagesJson.isEmpty() || "[]".equals(imagesJson)) {
-            // 生圖卻一張都沒找到：把頁面上圖片的狀況一併寫出來，下一輪才知道斷在哪
+            // 生圖卻一張都沒找到：退到「把畫面截下來」，這條幾乎一定拿得到
             if (st.isImage) {
-                diagImages(st, shown);
+                shotImage(st, shown, 0);
                 return;
             }
             notifyResult(st.rid, st.site, shown, "");
@@ -1019,6 +1162,104 @@ public class WebAIPlugin extends Plugin {
             return;
         }
         st.wv.evaluateJavascript(grabImagesJs(imagesJson), r -> waitImages(st, shown, 0));
+    }
+
+    /**
+     * 最後一招：把畫面截下來。
+     * 生圖的圖不管是用什麼格式存在網頁裡，只要畫面上看得到就截得到，
+     * 不受跨網域、格式或暫存檔的限制。先把那張圖捲到看得見的位置再截。
+     */
+    private void shotImage(final PollState st, final String text, final int tries) {
+        st.wv.evaluateJavascript(shotRectJs(), raw -> {
+            int x = 0;
+            int y = 0;
+            int w = 0;
+            int h = 0;
+            double dpr = 1;
+            try {
+                JSONObject o = new JSONObject(unquote(raw));
+                x = o.optInt("x", 0);
+                y = o.optInt("y", 0);
+                w = o.optInt("w", 0);
+                h = o.optInt("h", 0);
+                dpr = o.optDouble("dpr", 1);
+            } catch (Exception ignored) {
+                /* 讀不到位置 */
+            }
+            if (w < 16 || h < 16) {
+                if (tries >= 6) {
+                    diagImages(st, text);
+                    return;
+                }
+                ui.postDelayed(() -> shotImage(st, text, tries + 1), 900L);
+                return;
+            }
+            final int fx = x;
+            final int fy = y;
+            final int fw = w;
+            final int fh = h;
+            final double fd = dpr <= 0 ? 1 : dpr;
+            // 等捲動到位再截
+            ui.postDelayed(() -> cropShot(st, text, fx, fy, fw, fh, fd), 700L);
+        });
+    }
+
+    private void cropShot(final PollState st, final String text, int x, int y, int w, int h, double dpr) {
+        try {
+            final int vw = st.wv.getWidth();
+            final int vh = st.wv.getHeight();
+            if (vw <= 0 || vh <= 0) {
+                diagImages(st, text);
+                return;
+            }
+            Bitmap full = Bitmap.createBitmap(vw, vh, Bitmap.Config.ARGB_8888);
+            st.wv.draw(new Canvas(full));
+
+            int cx = (int) Math.round(x * dpr);
+            int cy = (int) Math.round(y * dpr);
+            int cw = (int) Math.round(w * dpr);
+            int ch = (int) Math.round(h * dpr);
+            cx = Math.max(0, Math.min(cx, vw - 1));
+            cy = Math.max(0, Math.min(cy, vh - 1));
+            cw = Math.max(1, Math.min(cw, vw - cx));
+            ch = Math.max(1, Math.min(ch, vh - cy));
+
+            Bitmap crop = Bitmap.createBitmap(full, cx, cy, cw, ch);
+            int max = Math.max(cw, ch);
+            if (max > 1000) {
+                float sc = 1000f / max;
+                crop = Bitmap.createScaledBitmap(crop,
+                        Math.max(1, Math.round(cw * sc)), Math.max(1, Math.round(ch * sc)), true);
+            }
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            crop.compress(Bitmap.CompressFormat.JPEG, 85, bos);
+            String b64 = Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP);
+            notifyResult(st.rid, st.site, text,
+                    "[\"data:image/jpeg;base64," + b64 + "\"]", "這張是把畫面截下來的。");
+            notifyState(st.rid, st.site, "done", "");
+            markFinished(st.site);
+        } catch (Throwable t) {
+            diagImages(st, text);
+        }
+    }
+
+    /** 找出畫面上最大的那張圖，捲到中間，回報它的位置 */
+    private String shotRectJs() {
+        return "(function(){try{var best=null,bestA=0;"
+                + "var im=document.querySelectorAll('img');"
+                + "for(var i=0;i<im.length;i++){var e=im[i];"
+                + "var w=e.naturalWidth||0,h=e.naturalHeight||0;"
+                + "if(w<200||h<200)continue;"
+                + "var cls=String(e.className||'')+' '+String(e.getAttribute('alt')||'');"
+                + "if(/avatar|icon|logo|favicon|emoji/i.test(cls))continue;"
+                + "var a=w*h;if(a>bestA){bestA=a;best=e;}}"
+                + "if(!best)return JSON.stringify({x:0,y:0,w:0,h:0,dpr:1});"
+                + "try{best.scrollIntoView({block:'center'});}catch(e){}"
+                + "var r=best.getBoundingClientRect();"
+                + "return JSON.stringify({x:Math.round(r.left),y:Math.round(r.top),"
+                + "w:Math.round(r.width),h:Math.round(r.height),"
+                + "dpr:(window.devicePixelRatio||1)});"
+                + "}catch(e){return JSON.stringify({x:0,y:0,w:0,h:0,dpr:1});}})()";
     }
 
     /** 抓不到圖時的回報：頁面上有幾張圖、多大、網址開頭是什麼 */
@@ -1074,7 +1315,7 @@ public class WebAIPlugin extends Plugin {
                     // 大張的圖轉檔比較慢，最多等 40 秒
                     if (done || tries >= 133) {
                         if ("[]".equals(imgs) && st.isImage) {
-                            diagImages(st, text);
+                            shotImage(st, text, 0);
                             return;
                         }
                         notifyResult(st.rid, st.site, text, imgs);

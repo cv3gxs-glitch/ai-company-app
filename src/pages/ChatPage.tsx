@@ -273,58 +273,6 @@ export default function ChatPage({ keys, settings }: Props) {
         <div ref={bottomRef} />
       </div>
 
-      {panel !== 'none' ? (
-        <div className="card panel">
-          <div className="row">
-            <div className="grow" style={{ fontWeight: 600 }}>
-              {panel === 'image' ? '生一張圖' : '搜圖'}
-            </div>
-            <button className="ghost small" onClick={() => setPanel('none')}>
-              收起
-            </button>
-          </div>
-          <div className="row" style={{ marginTop: 8 }}>
-            <input
-              value={promptText}
-              onChange={(e) => setPromptText(e.target.value)}
-              placeholder={panel === 'image' ? '形容你想要的畫面' : '要找什麼圖？'}
-            />
-            <button
-              className="primary"
-              disabled={toolBusy !== ''}
-              onClick={() => void (panel === 'image' ? runGenerate() : runImageSearch())}
-            >
-              {toolBusy ? '處理中…' : panel === 'image' ? '生圖' : '找圖'}
-            </button>
-          </div>
-          <div className="muted" style={{ marginTop: 6 }}>
-            {panel === 'image'
-              ? settings.imageSource !== 'free' && imageKey
-                ? '用你的金鑰生圖（' + imageKey.label + '）'
-                : '用免費服務生圖（免金鑰，慢一點）'
-              : '點一張圖就會附在下一則訊息裡，可以直接問「這張是什麼」'}
-          </div>
-
-          {hits.length > 0 ? (
-            <div className="grid">
-              {hits.map((h, i) => (
-                <button
-                  key={i}
-                  className="thumb"
-                  onClick={() => {
-                    setPendingImages((prev) => [...prev, h.full].slice(0, 4));
-                    setPanel('none');
-                    setToolMsg('已附上一張圖');
-                  }}
-                >
-                  <img src={h.thumb} alt={h.title} loading="lazy" />
-                </button>
-              ))}
-            </div>
-          ) : null}
-        </div>
-      ) : null}
-
       {pendingImages.length > 0 ? (
         <div className="pending">
           {pendingImages.map((src, i) => (
@@ -337,26 +285,95 @@ export default function ChatPage({ keys, settings }: Props) {
       ) : null}
 
       <div className="composer">
+        {panel !== 'none' ? (
+          <div className="card panel">
+            <div className="row">
+              <div className="grow" style={{ fontWeight: 600 }}>
+                {panel === 'image' ? '生一張圖' : '搜圖'}
+              </div>
+              <button className="ghost small" onClick={() => setPanel('none')}>
+                收起
+              </button>
+            </div>
+            <div className="row" style={{ marginTop: 8 }}>
+              <input
+                value={promptText}
+                onChange={(e) => setPromptText(e.target.value)}
+                placeholder={panel === 'image' ? '形容你想要的畫面' : '要找什麼圖？'}
+              />
+              <button
+                className="primary"
+                disabled={toolBusy !== ''}
+                onClick={() => void (panel === 'image' ? runGenerate() : runImageSearch())}
+              >
+                {toolBusy ? '處理中…' : panel === 'image' ? '生圖' : '找圖'}
+              </button>
+            </div>
+            <div className="muted" style={{ marginTop: 6 }}>
+              {panel === 'image'
+                ? settings.imageSource !== 'free' && imageKey
+                  ? '用你的金鑰生圖（' + imageKey.label + '）'
+                  : '用免費服務生圖（免金鑰，慢一點）'
+                : '點一張圖就會附在下一則訊息裡，可以直接問「這張是什麼」'}
+            </div>
+
+            {hits.length > 0 ? (
+              <div className="grid">
+                {hits.map((h, i) => (
+                  <button
+                    key={i}
+                    className="thumb"
+                    onClick={() => {
+                      setPendingImages((prev) => [...prev, h.full].slice(0, 4));
+                      setPanel('none');
+                      setToolMsg('已附上一張圖');
+                    }}
+                  >
+                    <img src={h.thumb} alt={h.title} loading="lazy" />
+                  </button>
+                ))}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+
         {toolsOpen ? (
           <div className="tools" onTouchStart={onBarTouchStart} onTouchEnd={onBarTouchEnd}>
-            <button className="tool" onClick={() => fileRef.current?.click()}>
-              📎 圖
-            </button>
-            <button className="tool" onClick={() => setPanel(panel === 'image' ? 'none' : 'image')}>
-              🖼 生圖
-            </button>
-            <button className="tool" onClick={() => setPanel(panel === 'search' ? 'none' : 'search')}>
-              🔍 搜圖
-            </button>
-            <button className={'tool' + (useWeb ? ' on' : '')} onClick={() => setUseWeb(!useWeb)}>
-              🌐 查網路{useWeb ? '・開' : ''}
+            <button className="tool" aria-label="附加圖片" title="附加圖片" onClick={() => fileRef.current?.click()}>
+              📎
             </button>
             <button
               className="tool"
+              aria-label="生成圖片"
+              title="生成圖片"
+              onClick={() => setPanel(panel === 'image' ? 'none' : 'image')}
+            >
+              🖼
+            </button>
+            <button
+              className="tool"
+              aria-label="搜尋圖片"
+              title="搜尋圖片"
+              onClick={() => setPanel(panel === 'search' ? 'none' : 'search')}
+            >
+              🔍
+            </button>
+            <button
+              className={'tool' + (useWeb ? ' on' : '')}
+              aria-label={useWeb ? '查網路：開' : '查網路：關'}
+              title={useWeb ? '查網路：開' : '查網路：關'}
+              onClick={() => setUseWeb(!useWeb)}
+            >
+              🌐
+            </button>
+            <button
+              className="tool"
+              aria-label="清除對話"
+              title="清除對話"
               disabled={state.busy || state.messages.length === 0}
               onClick={() => setConfirmClear(true)}
             >
-              🗑 清除
+              🗑
             </button>
           </div>
         ) : null}
