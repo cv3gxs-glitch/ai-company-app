@@ -937,11 +937,18 @@ public class WebAIPlugin extends Plugin {
 
             final boolean newTurn = turns > st.baseTurns;
             final boolean newImg = imgN > st.baseImgs;
+            // 「正在使用 Nano Banana 3 生成圖片」這種是狀態提示，不是答案
+            final String low = t.toLowerCase();
+            final boolean genBusy = len < 80 && (t.contains("正在使用")
+                    || t.contains("正在生成") || t.contains("Nano Banana")
+                    || t.contains("Imagen")
+                    || low.contains("generating image") || low.contains("creating image"));
             // 還停在「正在思考」這種字樣就算還沒講完
             final boolean thinking = t.contains("正在思考") || t.contains("Thinking")
                     || t.contains("Thought for") || t.contains("思考中")
                     || t.contains("搜尋中") || t.contains("Searching")
-                    || t.contains("停止生成") || t.contains("Stop generating");
+                    || t.contains("停止生成") || t.contains("Stop generating")
+                    || genBusy;
             final boolean textReady = newTurn && len >= 4 && !thinking;
 
             final int nextStable = (textReady && st.lastLen > 0
@@ -949,11 +956,15 @@ public class WebAIPlugin extends Plugin {
             // 圖片張數連續兩輪不再變，就當它畫完了
             final int nextStableImg = (newImg && imgN == st.lastImgN) ? st.stableImg + 1 : 0;
 
-            // 生圖：文字停下來不代表畫完，多等幾輪看有沒有圖跑出來才收
-            final boolean textDone = textReady && nextStable >= (st.isImage ? 4 : 2);
+            // 生圖只認圖：文字停下來不代表畫完，要等 40 秒（約 27 輪）還沒圖才收手
+            final boolean textDone = textReady && nextStable >= 2
+                    && (!st.isImage || st.polls >= 27);
             final boolean imgDone = newImg && nextStableImg >= 2;
 
-            if (textDone || imgDone) {
+            // 生圖等 60 秒還沒圖就不再空等，直接收手並寫出頁面狀況
+            final boolean imageGiveUp = st.isImage && st.polls >= 40 && !newImg;
+
+            if (textDone || imgDone || imageGiveUp) {
                 finish(st, t, imgsJson);
                 return;
             }
@@ -978,20 +989,36 @@ public class WebAIPlugin extends Plugin {
         });
     }
 
+    /** 「正在使用 Nano Banana 3 生成圖片」這種只是狀態，不該當成回答顯示 */
+    private String cleanAnswer(String t) {
+        if (t == null) return "";
+        String s = t.trim();
+        if (s.length() < 80) {
+            String low = s.toLowerCase();
+            if (s.contains("正在使用") || s.contains("正在生成")
+                    || s.contains("Nano Banana") || low.contains("generating image")
+                    || low.contains("creating image")) {
+                return "";
+            }
+        }
+        return s;
+    }
+
     /** 講完了：有圖就先在網頁裡轉成 App 看得到的格式，再交回去 */
     private void finish(final PollState st, final String text, final String imagesJson) {
+        final String shown = cleanAnswer(text);
         if (imagesJson == null || imagesJson.isEmpty() || "[]".equals(imagesJson)) {
             // 生圖卻一張都沒找到：把頁面上圖片的狀況一併寫出來，下一輪才知道斷在哪
             if (st.isImage) {
-                diagImages(st, text);
+                diagImages(st, shown);
                 return;
             }
-            notifyResult(st.rid, st.site, text, "");
+            notifyResult(st.rid, st.site, shown, "");
             notifyState(st.rid, st.site, "done", "");
             markFinished(st.site);
             return;
         }
-        st.wv.evaluateJavascript(grabImagesJs(imagesJson), r -> waitImages(st, text, 0));
+        st.wv.evaluateJavascript(grabImagesJs(imagesJson), r -> waitImages(st, shown, 0));
     }
 
     /** 抓不到圖時的回報：頁面上有幾張圖、多大、網址開頭是什麼 */
@@ -1370,24 +1397,45 @@ public class WebAIPlugin extends Plugin {
                 + "window.__webaiImgDone=(u.length===0);"
                 + "window.__webaiTick=function(){window.__webaiLeft--;"
                 + "if(window.__webaiLeft<=0)window.__webaiImgDone=true;};"
-                + "for(var i=0;i<u.length;i++){(function(src,idx){"
-                + "try{"
-                + "if(src.indexOf('data:image')===0){window.__webaiImgs[idx]=src;window.__webaiTick();return;}"
-                // 不加 crossOrigin：加了只要對方沒開權限就直接載入失敗，
-                // 變成兩條路都斷。先正常載進來，畫布真的被跨網域擋住再退回原網址。
-                + "var img=new Image();"
-                + "img.onload=function(){try{"
-                + "var w=img.naturalWidth||img.width,h=img.naturalHeight||img.height;"
+                + "var shrink=function(el,idx){"
+                + "try{var w=el.naturalWidth||el.width,h=el.naturalHeight||el.height;"
                 + "var sc=Math.min(1,1000/Math.max(w,h));"
                 + "var cw=Math.max(1,Math.round(w*sc)),ch=Math.max(1,Math.round(h*sc));"
                 + "var cv=document.createElement('canvas');cv.width=cw;cv.height=ch;"
-                + "cv.getContext('2d').drawImage(img,0,0,cw,ch);"
+                + "cv.getContext('2d').drawImage(el,0,0,cw,ch);"
                 + "window.__webaiImgs[idx]=cv.toDataURL('image/jpeg',0.85);"
-                + "}catch(e){window.__webaiImgs[idx]=(src.indexOf('https://')===0?src:'');}"
+                + "}catch(e){window.__webaiImgs[idx]='';}};"
+                // 第二條路：像平常顯示那樣載進來，畫布被跨網域擋住就退回原網址
+                + "var byTag=function(src,idx){"
+                + "var img=new Image();"
+                + "img.onload=function(){shrink(img,idx);"
+                + "if(!window.__webaiImgs[idx]&&src.indexOf('https://')===0)window.__webaiImgs[idx]=src;"
                 + "window.__webaiTick();};"
                 + "img.onerror=function(){window.__webaiImgs[idx]=(src.indexOf('https://')===0?src:'');"
                 + "window.__webaiTick();};"
-                + "img.src=src;"
+                + "img.src=src;};"
+                // 第一條路：用已登入的身分把圖抓下來（不受顯示上的跨網域限制）
+                + "var byFetch=function(src,idx){"
+                + "try{fetch(src,{credentials:'include'}).then(function(r){"
+                + "if(!r.ok)throw new Error('bad');return r.blob();"
+                + "}).then(function(b){"
+                + "var url=URL.createObjectURL(b);var im=new Image();"
+                + "im.onload=function(){shrink(im,idx);URL.revokeObjectURL(url);"
+                + "if(!window.__webaiImgs[idx]){"
+                + "var fr=new FileReader();"
+                + "fr.onload=function(){window.__webaiImgs[idx]=fr.result;window.__webaiTick();};"
+                + "fr.onerror=function(){window.__webaiImgs[idx]=(src.indexOf('https://')===0?src:'');"
+                + "window.__webaiTick();};"
+                + "fr.readAsDataURL(b);return;}"
+                + "window.__webaiTick();};"
+                + "im.onerror=function(){URL.revokeObjectURL(url);byTag(src,idx);};"
+                + "im.src=url;"
+                + "}).catch(function(){byTag(src,idx);});"
+                + "}catch(e){byTag(src,idx);}};"
+                + "for(var i=0;i<u.length;i++){(function(src,idx){"
+                + "try{"
+                + "if(src.indexOf('data:image')===0){window.__webaiImgs[idx]=src;window.__webaiTick();return;}"
+                + "byFetch(src,idx);"
                 + "}catch(e){window.__webaiTick();}"
                 + "})(u[i],i);}"
                 + "return 'started';}catch(e){return 'err';}})()";

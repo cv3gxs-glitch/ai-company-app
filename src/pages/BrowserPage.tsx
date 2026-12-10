@@ -491,7 +491,7 @@ export default function BrowserPage() {
             <span className="plus-ico">🖼</span>
             <span>
               生成圖片
-              <em>用下面打的字，只交給 {activeSite.name} 做</em>
+              <em>先在下面打一句話，再按這裡；只交給 {activeSite.name} 做</em>
             </span>
           </button>
           <button className="plus-item" onClick={() => fileRef.current?.click()}>
