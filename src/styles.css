@@ -182,3 +182,38 @@ button.source {
   text-decoration: underline; text-underline-offset: 2px;
 }
 .src-host { display: block; color: var(--muted); text-decoration: none; font-size: 11px; }
+
+/* 工具列收合：收起來只剩一條線，沒有任何文字 */
+.tools-handle {
+  height: 22px; display: flex; align-items: center; justify-content: center;
+  cursor: pointer; touch-action: none; -webkit-user-select: none; user-select: none;
+}
+.tools-handle::after {
+  content: '';
+  display: block; width: 46px; height: 4px; border-radius: 999px;
+  background: var(--border);
+}
+.tools-handle:active::after { background: var(--muted); }
+
+/* 瀏覽器頁：三個網路 AI */
+.sites {
+  display: flex; gap: 6px;
+  padding: calc(8px + env(safe-area-inset-top)) 12px 8px;
+  background: var(--bg); border-bottom: 1px solid var(--border);
+  position: sticky; top: 0; z-index: 10;
+}
+.site {
+  flex: 1; display: flex; align-items: center; justify-content: center; gap: 6px;
+  padding: 8px 6px; font-size: 13px; font-family: inherit;
+  background: transparent; color: var(--fg);
+  border: 1px solid var(--border); border-radius: 999px;
+}
+.site.active { background: var(--primary); color: var(--primary-fg); border-color: var(--primary); }
+.dot { width: 6px; height: 6px; border-radius: 999px; background: var(--border); flex: 0 0 auto; }
+.dot.running, .dot.sent { background: #f59e0b; }
+.dot.done { background: var(--ok); }
+.dot.error { background: var(--danger); }
+.site.active .dot { box-shadow: 0 0 0 2px rgba(255, 255, 255, .4); }
+.guide { margin: 4px 0; }
+.guide h3 { margin-bottom: 6px; }
+.guide p { margin: 6px 0 0; line-height: 1.7; }

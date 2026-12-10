@@ -42,10 +42,12 @@ export default function ChatPage({ keys, settings }: Props) {
   const [toolErr, setToolErr] = useState('');
   const [confirmClear, setConfirmClear] = useState(false);
   const [headOpen, setHeadOpen] = useState(false);
-  const [toolsOpen, setToolsOpen] = useState(true);
+  const [toolsOpen, setToolsOpen] = useState(false);
 
   const fileRef = useRef<HTMLInputElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
+  const touchY = useRef(0);
+  const swiped = useRef(false);
 
   const active = useMemo(() => {
     if (state.selectedKeyId) return keys.find((k) => k.id === state.selectedKeyId) ?? null;
@@ -72,6 +74,30 @@ export default function ChatPage({ keys, settings }: Props) {
     } catch (err) {
       setToolErr(err instanceof Error ? err.message : '讀不到這張圖');
     }
+  }
+
+  function onBarTouchStart(e: React.TouchEvent) {
+    touchY.current = e.touches[0]?.clientY ?? 0;
+    swiped.current = false;
+  }
+
+  function onBarTouchEnd(e: React.TouchEvent) {
+    const dy = (e.changedTouches[0]?.clientY ?? touchY.current) - touchY.current;
+    if (dy < -24) {
+      swiped.current = true;
+      setToolsOpen(true);
+    } else if (dy > 24) {
+      swiped.current = true;
+      setToolsOpen(false);
+    }
+  }
+
+  function onHandleClick() {
+    if (swiped.current) {
+      swiped.current = false;
+      return;
+    }
+    setToolsOpen((v) => !v);
   }
 
   async function send(): Promise<void> {
@@ -231,10 +257,12 @@ export default function ChatPage({ keys, settings }: Props) {
               </details>
             ) : null}
 
-            <div className="msg-actions">
-              <button onClick={() => void onCopy(m.text)}>⧉ 複製</button>
-              <button onClick={() => deleteMessage(m.id)}>✕ 刪除</button>
-            </div>
+            {m.role === 'assistant' ? (
+              <div className="msg-actions">
+                <button onClick={() => void onCopy(m.text)}>⧉ 複製</button>
+                <button onClick={() => deleteMessage(m.id)}>✕ 刪除</button>
+              </div>
+            ) : null}
           </div>
         ))}
 
@@ -310,7 +338,7 @@ export default function ChatPage({ keys, settings }: Props) {
 
       <div className="composer">
         {toolsOpen ? (
-          <div className="tools">
+          <div className="tools" onTouchStart={onBarTouchStart} onTouchEnd={onBarTouchEnd}>
             <button className="tool" onClick={() => fileRef.current?.click()}>
               📎 圖
             </button>
@@ -330,15 +358,14 @@ export default function ChatPage({ keys, settings }: Props) {
             >
               🗑 清除
             </button>
-            <button className="tool" onClick={() => setToolsOpen(false)}>
-              收起 ⌃
-            </button>
           </div>
-        ) : (
-          <button className="bar-collapsed" onClick={() => setToolsOpen(true)}>
-            工具列（圖・生圖・搜圖・查網路・清除）⌄
-          </button>
-        )}
+        ) : null}
+        <div
+          className="tools-handle"
+          onTouchStart={onBarTouchStart}
+          onTouchEnd={onBarTouchEnd}
+          onClick={onHandleClick}
+        />
         <div className="row">
           <textarea
             value={input}
