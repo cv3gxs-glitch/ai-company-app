@@ -1,95 +1,349 @@
-import { useMemo, useState } from 'react';
-import { chat, type ChatMessage } from '../lib/llm';
-import type { KeyEntry } from '../lib/store';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { generateImageWithKey } from '../lib/llm';
+import { readImageDataUrl } from '../lib/image';
+import { addFavorite } from '../lib/favorites';
+import { copyText, saveImage } from '../lib/save';
+import { freeImageUrl, imageSearch, type ImageHit } from '../lib/web';
+import {
+  clearChat,
+  deleteMessage,
+  pushNote,
+  sendMessage,
+  setSelectedKey,
+  stopChat,
+  useChatState,
+} from '../lib/chatStore';
+import type { AppSettings, KeyEntry } from '../lib/store';
 
 interface Props {
   keys: KeyEntry[];
+  settings: AppSettings;
 }
 
-export default function ChatPage({ keys }: Props) {
-  const [selected, setSelected] = useState('');
-  const [msgs, setMsgs] = useState<ChatMessage[]>([]);
+type Panel = 'none' | 'image' | 'search';
+
+export default function ChatPage({ keys, settings }: Props) {
+  const state = useChatState();
   const [input, setInput] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [err, setErr] = useState('');
+  const [pendingImages, setPendingImages] = useState<string[]>([]);
+  const [useWeb, setUseWeb] = useState(settings.autoWeb);
+  const [panel, setPanel] = useState<Panel>('none');
+  const [promptText, setPromptText] = useState('');
+  const [hits, setHits] = useState<ImageHit[]>([]);
+  const [toolBusy, setToolBusy] = useState('');
+  const [toolMsg, setToolMsg] = useState('');
+  const [toolErr, setToolErr] = useState('');
+  const [confirmClear, setConfirmClear] = useState(false);
+
+  const fileRef = useRef<HTMLInputElement>(null);
+  const bottomRef = useRef<HTMLDivElement>(null);
 
   const active = useMemo(() => {
-    if (selected) return keys.find((k) => k.id === selected) ?? null;
+    if (state.selectedKeyId) return keys.find((k) => k.id === state.selectedKeyId) ?? null;
     return keys.find((k) => k.apiKey) ?? null;
-  }, [keys, selected]);
+  }, [keys, state.selectedKeyId]);
 
-  async function send() {
+  const imageKey = useMemo(
+    () => keys.find((k) => k.id === settings.imageKeyId) ?? keys.find((k) => k.apiKey) ?? null,
+    [keys, settings.imageKeyId],
+  );
+
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+  }, [state.messages.length, state.busy, panel]);
+
+  async function onPickFile(e: React.ChangeEvent<HTMLInputElement>) {
+    const files = Array.from(e.target.files ?? []);
+    e.target.value = '';
+    if (files.length === 0) return;
+    try {
+      const urls: string[] = [];
+      for (const f of files.slice(0, 4)) urls.push(await readImageDataUrl(f));
+      setPendingImages((prev) => [...prev, ...urls].slice(0, 4));
+    } catch (err) {
+      setToolErr(err instanceof Error ? err.message : '讀不到這張圖');
+    }
+  }
+
+  async function send(): Promise<void> {
     const text = input.trim();
-    if (!text || busy) return;
-    if (!active) {
-      setErr('還沒設定可以用的模型，先到「設定」加一組模型與金鑰。');
+    if (!text && pendingImages.length === 0) return;
+    if (!text) {
+      setToolErr('先打一句話，或直接把圖附上再問。');
       return;
     }
-    const next: ChatMessage[] = [...msgs, { role: 'user', content: text }];
-    setMsgs(next);
+    setToolErr('');
+    setToolMsg('');
+    const images = pendingImages;
     setInput('');
-    setErr('');
-    setBusy(true);
+    setPendingImages([]);
+    await sendMessage(active, settings, { text, images, useWeb });
+  }
+
+  async function runGenerate() {
+    const p = promptText.trim();
+    if (!p) return;
+    setToolErr('');
+    setToolBusy('generate');
+    setToolMsg('生圖中，免費服務大約要 5～20 秒…');
     try {
-      const r = await chat(active, next);
-      setMsgs([...next, { role: 'assistant', content: r.text }]);
+      if (settings.imageSource === 'key' && imageKey) {
+        const r = await generateImageWithKey(imageKey, p);
+        pushNote('這是我照「' + p + '」生的圖（' + r.via + '）。', [r.url]);
+      } else {
+        const url = freeImageUrl(p);
+        // 先確認圖真的生出來了再寫進對話，避免留下一張壞掉的圖
+        const probe = await fetch(url);
+        if (!probe.ok) throw new Error('免費生圖服務忙碌中（' + probe.status + '），等一下再試或到設定換成你的金鑰');
+        pushNote('這是我照「' + p + '」生的圖（免費服務）。', [url]);
+      }
+      setPanel('none');
+      setPromptText('');
+      setToolMsg('');
     } catch (e) {
-      setErr(e instanceof Error ? e.message : '呼叫失敗');
+      setToolErr(e instanceof Error ? e.message : '生圖失敗');
     } finally {
-      setBusy(false);
+      setToolBusy('');
+    }
+  }
+
+  async function runImageSearch() {
+    const q = promptText.trim();
+    if (!q) return;
+    setToolErr('');
+    setToolBusy('search');
+    setHits([]);
+    try {
+      const r = await imageSearch(q, settings);
+      setHits(r);
+      if (r.length === 0) setToolErr('找不到圖，換個關鍵字試試（中文找不到就試英文）。');
+    } catch (e) {
+      setToolErr(e instanceof Error ? e.message : '搜圖失敗');
+    } finally {
+      setToolBusy('');
+    }
+  }
+
+  async function onCopy(text: string) {
+    try {
+      await copyText(text);
+      setToolMsg('已複製');
+      setTimeout(() => setToolMsg(''), 1500);
+    } catch {
+      setToolErr('複製失敗，長按文字自己選取');
+    }
+  }
+
+  async function onDownload(url: string) {
+    setToolErr('');
+    try {
+      const r = await saveImage(url);
+      setToolMsg(r.where);
+    } catch (e) {
+      setToolErr(e instanceof Error ? e.message : '存不下來');
     }
   }
 
   return (
-    <div>
-      <div className="page" style={{ paddingBottom: 0 }}>
-        <div className="card">
-          <div className="row">
-            <div className="grow">
-              <label>用哪一組模型</label>
-              <select value={active?.id ?? ''} onChange={(e) => setSelected(e.target.value)}>
-                <option value="">（自動選第一組有金鑰的）</option>
-                {keys.map((k) => (
-                  <option key={k.id} value={k.id}>
-                    {k.label} · {k.model || '未填模型'}
-                  </option>
+    <div className="chat-wrap">
+      <div className="chat-head">
+        <select value={active?.id ?? ''} onChange={(e) => setSelectedKey(e.target.value)}>
+          <option value="">（自動選第一組有金鑰的）</option>
+          {keys.map((k) => (
+            <option key={k.id} value={k.id}>
+              {k.label} · {k.model || '未填模型'}
+            </option>
+          ))}
+        </select>
+        <button className="ghost small" onClick={() => setConfirmClear(true)} disabled={state.busy || state.messages.length === 0}>
+          清除
+        </button>
+      </div>
+
+      {confirmClear ? (
+        <div className="card confirm">
+          <div>要清掉整段對話嗎？清除後救不回來。</div>
+          <div className="row" style={{ marginTop: 8 }}>
+            <button
+              className="danger"
+              onClick={() => {
+                clearChat();
+                setConfirmClear(false);
+              }}
+            >
+              全部清除
+            </button>
+            <button className="ghost" onClick={() => setConfirmClear(false)}>
+              取消
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      <div className="thread">
+        {state.messages.length === 0 ? (
+          <div className="empty">
+            直接問，或用下面的工具：附一張圖、生一張圖、搜圖、查網路。
+            <br />
+            收藏庫裡的資料也會自動被引用。
+          </div>
+        ) : null}
+
+        {state.messages.map((m) => (
+          <div key={m.id} className={'msg ' + (m.role === 'user' ? 'user' : 'ai')}>
+            {m.images.length > 0 ? (
+              <div className="msg-images">
+                {m.images.map((src, i) => (
+                  <div className="msg-image" key={i}>
+                    <img src={src} alt="圖片" />
+                    <button className="imgbtn" onClick={() => void onDownload(src)}>
+                      ⬇ 下載
+                    </button>
+                  </div>
                 ))}
-              </select>
+              </div>
+            ) : null}
+
+            {m.text ? <div className="msg-text">{m.text}</div> : null}
+
+            {m.citedTitles.length > 0 ? (
+              <div className="cite">引用了收藏：{m.citedTitles.join('、')}</div>
+            ) : null}
+
+            {m.sources.length > 0 ? (
+              <div className="sources">
+                <div className="muted">這次查到的網路資料</div>
+                {m.sources.map((s, i) => (
+                  <div key={i} className="source">
+                    {i + 1}. {s.title || s.url}
+                  </div>
+                ))}
+              </div>
+            ) : null}
+
+            <div className="msg-actions">
+              <button onClick={() => void onCopy(m.text)}>⧉ 複製</button>
+              {m.role === 'assistant' && m.text ? (
+                <button
+                  onClick={() =>
+                    void addFavorite({ title: m.text.slice(0, 24), body: m.text, url: '', tags: [] }).then(() =>
+                      setToolMsg('已存進收藏'),
+                    )
+                  }
+                >
+                  ⭐ 收藏
+                </button>
+              ) : null}
+              <button onClick={() => deleteMessage(m.id)}>✕ 刪除</button>
             </div>
           </div>
-          {keys.length === 0 ? (
-            <p className="muted" style={{ marginTop: 8 }}>
-              還沒有任何模型，先到「設定」新增一組。
-            </p>
+        ))}
+
+        {state.busy ? <div className="msg ai muted">{state.stage || '處理中…'}</div> : null}
+        {state.error ? <div className="err">{state.error}</div> : null}
+        {toolMsg ? <div className="muted center">{toolMsg}</div> : null}
+        {toolErr ? <div className="err">{toolErr}</div> : null}
+        <div ref={bottomRef} />
+      </div>
+
+      {panel !== 'none' ? (
+        <div className="card panel">
+          <div className="row">
+            <div className="grow" style={{ fontWeight: 600 }}>
+              {panel === 'image' ? '生一張圖' : '搜圖'}
+            </div>
+            <button className="ghost small" onClick={() => setPanel('none')}>
+              收起
+            </button>
+          </div>
+          <div className="row" style={{ marginTop: 8 }}>
+            <input
+              value={promptText}
+              onChange={(e) => setPromptText(e.target.value)}
+              placeholder={panel === 'image' ? '形容你想要的畫面' : '要找什麼圖？'}
+            />
+            <button
+              className="primary"
+              disabled={toolBusy !== ''}
+              onClick={() => void (panel === 'image' ? runGenerate() : runImageSearch())}
+            >
+              {toolBusy ? '處理中…' : panel === 'image' ? '生圖' : '找圖'}
+            </button>
+          </div>
+          <div className="muted" style={{ marginTop: 6 }}>
+            {panel === 'image'
+              ? settings.imageSource === 'key' && imageKey
+                ? '用你的金鑰（' + imageKey.label + '）生圖'
+                : '用免費服務生圖（免金鑰，慢一點）'
+              : '點一張圖就會附在下一則訊息裡，可以直接問「這張是什麼」'}
+          </div>
+
+          {hits.length > 0 ? (
+            <div className="grid">
+              {hits.map((h, i) => (
+                <button
+                  key={i}
+                  className="thumb"
+                  onClick={() => {
+                    setPendingImages((prev) => [...prev, h.full].slice(0, 4));
+                    setPanel('none');
+                    setToolMsg('已附上一張圖');
+                  }}
+                >
+                  <img src={h.thumb} alt={h.title} loading="lazy" />
+                </button>
+              ))}
+            </div>
           ) : null}
+        </div>
+      ) : null}
+
+      {pendingImages.length > 0 ? (
+        <div className="pending">
+          {pendingImages.map((src, i) => (
+            <div key={i} className="pending-item">
+              <img src={src} alt="待送出" />
+              <button onClick={() => setPendingImages((prev) => prev.filter((_, j) => j !== i))}>✕</button>
+            </div>
+          ))}
+        </div>
+      ) : null}
+
+      <div className="composer">
+        <div className="tools">
+          <button className="tool" onClick={() => fileRef.current?.click()}>
+            📎 圖
+          </button>
+          <button className="tool" onClick={() => setPanel(panel === 'image' ? 'none' : 'image')}>
+            🖼 生圖
+          </button>
+          <button className="tool" onClick={() => setPanel(panel === 'search' ? 'none' : 'search')}>
+            🔍 搜圖
+          </button>
+          <button className={'tool' + (useWeb ? ' on' : '')} onClick={() => setUseWeb(!useWeb)}>
+            🌐 查網路{useWeb ? '・開' : ''}
+          </button>
+        </div>
+        <div className="row">
+          <textarea
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+            placeholder="問 AI智能公司…"
+            rows={1}
+          />
+          {state.busy ? (
+            <button className="danger" onClick={stopChat}>
+              停止
+            </button>
+          ) : (
+            <button className="primary" onClick={() => void send()}>
+              送出
+            </button>
+          )}
         </div>
       </div>
 
-      <div className="thread">
-        {msgs.length === 0 ? (
-          <div className="empty">直接問，或先到「圓桌」開一場討論。</div>
-        ) : (
-          msgs.map((m, i) => (
-            <div key={i} className={'msg ' + (m.role === 'user' ? 'user' : 'ai')}>
-              {m.content}
-            </div>
-          ))
-        )}
-        {busy ? <div className="msg ai muted">思考中…</div> : null}
-        {err ? <div className="err">{err}</div> : null}
-      </div>
-
-      <div className="composer">
-        <textarea
-          value={input}
-          onChange={(e) => setInput(e.target.value)}
-          placeholder="問 AI智能公司…"
-          rows={1}
-        />
-        <button className="primary" onClick={() => void send()} disabled={busy}>
-          送出
-        </button>
-      </div>
+      <input ref={fileRef} type="file" accept="image/*" multiple style={{ display: 'none' }} onChange={(e) => void onPickFile(e)} />
     </div>
   );
 }

@@ -1,7 +1,7 @@
 {
   "name": "ai-company-app",
   "private": true,
-  "version": "0.1.2",
+  "version": "0.2.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -12,8 +12,11 @@
   },
   "dependencies": {
     "@capacitor/android": "^7.0.0",
+    "@capacitor/clipboard": "^7.0.4",
     "@capacitor/core": "^7.0.0",
+    "@capacitor/filesystem": "^7.1.9",
     "@capacitor/preferences": "^7.0.0",
+    "@capacitor/share": "^7.0.4",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   },

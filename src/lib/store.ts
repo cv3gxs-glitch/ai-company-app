@@ -1,19 +1,30 @@
 import { Preferences } from '@capacitor/preferences';
+import { DEFAULT_WEB_SETTINGS, type WebToolSettings } from './web';
+
+export type ProviderId =
+  | 'agnes'
+  | 'gemini'
+  | 'groq'
+  | 'nvidia'
+  | 'cohere'
+  | 'openai'
+  | 'anthropic'
+  | 'deepseek'
+  | 'xai'
+  | 'openrouter'
+  | 'custom';
 
 export interface KeyEntry {
   id: string;
   label: string;
-  provider: 'agnes' | 'gemini' | 'groq' | 'nvidia' | 'custom';
+  provider: ProviderId;
   model: string;
   baseUrl: string;
   apiKey: string;
   createdAt: number;
 }
 
-export const PROVIDER_PRESETS: Record<
-  Exclude<KeyEntry['provider'], 'custom'>,
-  { name: string; baseUrl: string; model: string }
-> = {
+export const PROVIDER_PRESETS: Record<Exclude<ProviderId, 'custom'>, { name: string; baseUrl: string; model: string }> = {
   agnes: { name: 'Agnes', baseUrl: 'https://api.agnes.ai/v1', model: 'agnes-3.0-flash' },
   gemini: {
     name: 'Gemini',
@@ -22,12 +33,19 @@ export const PROVIDER_PRESETS: Record<
   },
   groq: { name: 'Groq', baseUrl: 'https://api.groq.com/openai/v1', model: 'llama-3.3-70b-versatile' },
   nvidia: { name: 'NVIDIA', baseUrl: 'https://integrate.api.nvidia.com/v1', model: 'nvidia/nemotron-3.5-lightning' },
+  cohere: { name: 'Cohere', baseUrl: 'https://api.cohere.ai/compatibility/v1', model: 'command-a-03-2025' },
+  openai: { name: 'OpenAI', baseUrl: 'https://api.openai.com/v1', model: 'gpt-5.1-mini' },
+  anthropic: { name: 'Claude', baseUrl: 'https://api.anthropic.com/v1', model: 'claude-sonnet-5-5' },
+  deepseek: { name: 'DeepSeek', baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
+  xai: { name: 'Grok', baseUrl: 'https://api.x.ai/v1', model: 'grok-4' },
+  openrouter: { name: 'OpenRouter', baseUrl: 'https://openrouter.ai/api/v1', model: 'anthropic/claude-sonnet-5-5' },
 };
 
 const KEYS_STORAGE = 'ai_company_keys_v1';
+const SETTINGS_STORAGE = 'ai_company_settings_v1';
 
-function makeId(): string {
-  return 'k_' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+function makeId(prefix = 'k_'): string {
+  return prefix + Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
 }
 
 export async function loadKeys(): Promise<KeyEntry[]> {
@@ -45,7 +63,7 @@ export async function saveKeys(keys: KeyEntry[]): Promise<void> {
   await Preferences.set({ key: KEYS_STORAGE, value: JSON.stringify(keys) });
 }
 
-export function newKeyEntry(provider: KeyEntry['provider']): KeyEntry {
+export function newKeyEntry(provider: ProviderId): KeyEntry {
   const preset = provider === 'custom' ? null : PROVIDER_PRESETS[provider];
   return {
     id: makeId(),
@@ -56,4 +74,36 @@ export function newKeyEntry(provider: KeyEntry['provider']): KeyEntry {
     apiKey: '',
     createdAt: Date.now(),
   };
+}
+
+// ---- 設定（工具來源、系統提示、背景行為） ----
+
+export interface AppSettings extends WebToolSettings {
+  /** 每次送出前自動查網路（也可以只針對單次按一下 🔍） */
+  autoWeb: boolean;
+  /** 系統提示：App 每次都會帶在對話最前面 */
+  systemPrompt: string;
+  /** 需要看圖、去背這類工作時，先試地端模型 */
+  preferLocal: boolean;
+}
+
+export const DEFAULT_SETTINGS: AppSettings = {
+  ...DEFAULT_WEB_SETTINGS,
+  autoWeb: false,
+  systemPrompt: '',
+  preferLocal: true,
+};
+
+export async function loadSettings(): Promise<AppSettings> {
+  const { value } = await Preferences.get({ key: SETTINGS_STORAGE });
+  if (!value) return { ...DEFAULT_SETTINGS };
+  try {
+    return { ...DEFAULT_SETTINGS, ...(JSON.parse(value) as Partial<AppSettings>) };
+  } catch {
+    return { ...DEFAULT_SETTINGS };
+  }
+}
+
+export async function saveSettings(s: AppSettings): Promise<void> {
+  await Preferences.set({ key: SETTINGS_STORAGE, value: JSON.stringify(s) });
 }
