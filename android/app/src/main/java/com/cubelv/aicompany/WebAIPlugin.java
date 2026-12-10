@@ -151,14 +151,20 @@ public class WebAIPlugin extends Plugin {
         bar.setGravity(Gravity.CENTER_VERTICAL);
         bar.setBackgroundColor(Color.parseColor("#15151A"));
         int pad = dp(10);
-        bar.setPadding(pad, dp(6) + statusBarHeight(act), pad, dp(6));
+        // 只留一列：狀態列高度 + 一行按鈕，不要兩層
+        bar.setPadding(pad, statusBarHeight(act) + dp(2), pad, dp(2));
 
         Button done = new Button(act);
         done.setText("完成");
         done.setAllCaps(false);
         done.setTextColor(Color.WHITE);
+        done.setTextSize(14f);
         done.setBackgroundColor(Color.TRANSPARENT);
-        done.setPadding(dp(6), dp(2), dp(10), dp(2));
+        done.setPadding(dp(4), 0, dp(10), 0);
+        done.setMinWidth(0);
+        done.setMinimumWidth(0);
+        done.setMinHeight(0);
+        done.setMinimumHeight(0);
         done.setOnClickListener(v -> {
             if (container != null) container.setVisibility(View.GONE);
             CookieManager.getInstance().flush();
@@ -167,12 +173,12 @@ public class WebAIPlugin extends Plugin {
             notifyListeners("ui", o);
         });
         bar.addView(done, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)));
 
         titleView = new TextView(act);
         titleView.setText("");
         titleView.setTextColor(Color.WHITE);
-        titleView.setTextSize(15f);
+        titleView.setTextSize(14f);
         titleView.setGravity(Gravity.CENTER_VERTICAL);
         bar.addView(titleView, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
@@ -181,8 +187,13 @@ public class WebAIPlugin extends Plugin {
         reload.setText("重新載入");
         reload.setAllCaps(false);
         reload.setTextColor(Color.parseColor("#B9C6FF"));
+        reload.setTextSize(13f);
         reload.setBackgroundColor(Color.TRANSPARENT);
-        reload.setPadding(dp(8), dp(2), dp(6), dp(2));
+        reload.setPadding(dp(6), 0, dp(2), 0);
+        reload.setMinWidth(0);
+        reload.setMinimumWidth(0);
+        reload.setMinHeight(0);
+        reload.setMinimumHeight(0);
         reload.setOnClickListener(v -> {
             WebView wv = views.get(shown);
             if (wv != null) {
@@ -191,7 +202,7 @@ public class WebAIPlugin extends Plugin {
             }
         });
         bar.addView(reload, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)));
 
         webHolder = new LinearLayout(act);
         webHolder.setOrientation(LinearLayout.VERTICAL);
@@ -503,7 +514,15 @@ public class WebAIPlugin extends Plugin {
             }
             if (overlay != null) overlay.setVisibility(View.VISIBLE);
             container.setVisibility(View.VISIBLE);
-            for (String site : targets) startAsk(site, text, rid, image);
+            for (String site : targets) {
+                // ChatGPT 的編輯器不接受程式塞字，改用它支援的網址直接帶問題過去；
+                // 有附件時才退回填字流程（網址帶不了檔案）
+                if ("chatgpt".equals(site) && attachUri == null) {
+                    startAskByUrl(site, text, rid);
+                } else {
+                    startAsk(site, text, rid, image);
+                }
+            }
         });
         JSObject o = new JSObject();
         o.put("started", true);
@@ -539,6 +558,44 @@ public class WebAIPlugin extends Plugin {
     }
 
     // ---------------------------------------------------------------- 送出流程
+
+    /** ChatGPT 專用：用它自己的 ?q= 網址，等於開一個新對話並自動送出，不需要模擬輸入 */
+    private void startAskByUrl(final String site, final String text, final String rid) {
+        final WebView wv = ensureView(site);
+        notifyState(rid, site, "running", "");
+        try {
+            String url = urlOf(site) + "?q=" + java.net.URLEncoder.encode(text, "UTF-8");
+            pageReady.put(site, false);
+            wv.loadUrl(url);
+        } catch (Exception e) {
+            notifyState(rid, site, "error", "打不開：" + e.getMessage());
+            markFinished(site);
+            return;
+        }
+        ui.postDelayed(new Runnable() {
+            int tries = 0;
+            boolean sentState = false;
+
+            @Override
+            public void run() {
+                if (Boolean.TRUE.equals(pageReady.get(site))) {
+                    if (!sentState) {
+                        sentState = true;
+                        notifyState(rid, site, "sent", "");
+                    }
+                    if (tries++ >= 6) {
+                        poll(site, wv, rid, "", 0, System.currentTimeMillis(), 0, 0, 0, false);
+                        return;
+                    }
+                } else if (tries++ > 60) {
+                    notifyState(rid, site, "error", "頁面一直沒載入完成");
+                    markFinished(site);
+                    return;
+                }
+                ui.postDelayed(this, 500);
+            }
+        }, 900);
+    }
 
     private void startAsk(final String site, final String text, final String rid, final boolean image) {
         final WebView wv = ensureView(site);
@@ -584,9 +641,9 @@ public class WebAIPlugin extends Plugin {
         wv.requestFocus();
         wv.evaluateJavascript(readJs(site), raw -> {
             final int baseline = countOf(unquote(raw));
-            // Gemini 的編輯器要先把舊內容清掉才打得進去；ChatGPT 清了反而會壞
-            final boolean clear = "gemini".equals(site);
-            wv.evaluateJavascript(fillJs(site, text, clear), raw2 -> {
+            // Gemini 認「先清空、再插入」這一種；其他站用全選覆蓋
+            final boolean legacy = "gemini".equals(site);
+            wv.evaluateJavascript(fillJs(site, text, legacy), raw2 -> {
                 final String rawRes = unquote(raw2);
                 String code = "err";
                 int filled = 0;
@@ -753,7 +810,7 @@ public class WebAIPlugin extends Plugin {
      * 之後打的字它就不認，所以改成「全選 → 直接輸入」，不清空。
      * 填完一定要回報實際進去的字數，填不進去就不要假裝送出。
      */
-    private String fillJs(String site, String text, boolean clear) {
+    private String fillJs(String site, String text, boolean legacy) {
         String q = JSONObject.quote(text);
         return "(function(t){try{var s=" + inputSelectors(site) + ";var el=null;"
                 + "for(var i=0;i<s.length;i++){var c=document.querySelector(s[i]);if(c){el=c;break;}}"
@@ -770,14 +827,22 @@ public class WebAIPlugin extends Plugin {
                 + "var L0=(el.value||'').length;"
                 + "return JSON.stringify({r:L0>0?'ok':'empty',len:L0,active:active});}"
                 + "function typed(){return ((el.innerText||el.textContent||'').trim()).length;}"
-                + "var sel=window.getSelection();var r=document.createRange();"
-                + "r.selectNodeContents(el);sel.removeAllRanges();sel.addRange(r);"
-                + (clear ? "try{document.execCommand('delete',false,null);}catch(e9){}" : "")
-                + "try{document.execCommand('insertText',false,t);}catch(e1){}"
-                + "if(typed()<1){try{var dt=new DataTransfer();dt.setData('text/plain',t);"
-                + "el.dispatchEvent(new ClipboardEvent('paste',{clipboardData:dt,bubbles:true,cancelable:true}));}catch(e2){}}"
-                + "if(typed()<1){try{el.textContent=t;"
-                + "el.dispatchEvent(new InputEvent('input',{bubbles:true,data:t,inputType:'insertText'}));}catch(e3){}}"
+                + (legacy
+                    // Gemini 認這一種：先清空、游標放最後、再插入（0.5.1～0.6.3 就是這樣成功的）
+                    ? "try{el.textContent='';}catch(e1){try{el.innerHTML='';}catch(e2){}}"
+                      + "var r0=document.createRange();r0.selectNodeContents(el);r0.collapse(false);"
+                      + "var s0=window.getSelection();s0.removeAllRanges();s0.addRange(r0);"
+                      + "try{document.execCommand('insertText',false,t);}catch(e3){}"
+                      + "if(typed()<1){try{el.textContent=t;}catch(e4){}}"
+                      + "try{el.dispatchEvent(new InputEvent('input',{bubbles:true,data:t,inputType:'insertText'}));}catch(e5){}"
+                    // 其他站：全選後覆蓋
+                    : "var sel=window.getSelection();var r=document.createRange();"
+                      + "r.selectNodeContents(el);sel.removeAllRanges();sel.addRange(r);"
+                      + "try{document.execCommand('insertText',false,t);}catch(e1){}"
+                      + "if(typed()<1){try{var dt=new DataTransfer();dt.setData('text/plain',t);"
+                      + "el.dispatchEvent(new ClipboardEvent('paste',{clipboardData:dt,bubbles:true,cancelable:true}));}catch(e2){}}"
+                      + "if(typed()<1){try{el.textContent=t;"
+                      + "el.dispatchEvent(new InputEvent('input',{bubbles:true,data:t,inputType:'insertText'}));}catch(e3){}}")
                 + "var N=typed();"
                 + "return JSON.stringify({r:N>0?'ok':'empty',len:N,active:(document.activeElement===el)});"
                 + "}catch(e){return JSON.stringify({r:'err',msg:String(e),len:0,active:false});}})(" + q + ")";
