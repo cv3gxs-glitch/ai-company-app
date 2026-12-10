@@ -1,8 +1,6 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import { isNative } from '../lib/native';
-import { copyText, saveImage } from '../lib/save';
-import { readImageDataUrl } from '../lib/image';
-import { generateImage } from '../lib/web';
+import { copyText } from '../lib/save';
 import {
   SITES,
   WebAI,
@@ -11,7 +9,6 @@ import {
   type SiteState,
   type WebSite,
 } from '../lib/webai';
-import type { AppSettings, KeyEntry } from '../lib/store';
 
 type AnswerState = 'idle' | 'running' | 'sent' | 'done' | 'error';
 type SendMode = 'all' | 'single';
@@ -28,18 +25,6 @@ interface Round {
   answers: Record<WebSite, Answer>;
 }
 
-interface Picture {
-  id: string;
-  prompt: string;
-  url: string;
-  via: string;
-}
-
-interface Props {
-  keys: KeyEntry[];
-  settings: AppSettings;
-}
-
 const STORE_KEY = 'ai_company_browser_v1';
 
 function blank(): Answer {
@@ -50,52 +35,42 @@ function blankAnswers(): Record<WebSite, Answer> {
   return { chatgpt: blank(), gemini: blank(), deepseek: blank() };
 }
 
-function loadSaved(): { rounds: Round[]; pictures: Picture[] } {
+function loadSaved(): Round[] {
   try {
     const raw = localStorage.getItem(STORE_KEY);
-    if (!raw) return { rounds: [], pictures: [] };
-    const o = JSON.parse(raw) as { rounds?: Round[]; pictures?: Picture[] };
-    return { rounds: Array.isArray(o.rounds) ? o.rounds : [], pictures: Array.isArray(o.pictures) ? o.pictures : [] };
+    if (!raw) return [];
+    const o = JSON.parse(raw) as { rounds?: Round[] };
+    return Array.isArray(o.rounds) ? o.rounds : [];
   } catch {
-    return { rounds: [], pictures: [] };
+    return [];
   }
 }
 
-export default function BrowserPage({ keys, settings }: Props) {
+export default function BrowserPage() {
   const [site, setSite] = useState<WebSite>('chatgpt');
-  const [rounds, setRounds] = useState<Round[]>(() => loadSaved().rounds);
-  const [pictures, setPictures] = useState<Picture[]>(() => loadSaved().pictures);
+  const [rounds, setRounds] = useState<Round[]>(() => loadSaved());
   const [input, setInput] = useState('');
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
   const [notice, setNotice] = useState('');
   const [toolsOpen, setToolsOpen] = useState(false);
   const [mode, setMode] = useState<SendMode>('all');
-  const [plusOpen, setPlusOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [siteStates, setSiteStates] = useState<Record<string, SiteState> | null>(null);
-  const [attach, setAttach] = useState<{ name: string; preview: string; base64: string } | null>(null);
-  const [genBusy, setGenBusy] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
 
   const bottomRef = useRef<HTMLDivElement>(null);
-  const fileRef = useRef<HTMLInputElement>(null);
   const touchY = useRef(0);
   const swiped = useRef(false);
 
-  // ---- 存檔 ----
   useEffect(() => {
     try {
-      localStorage.setItem(
-        STORE_KEY,
-        JSON.stringify({ rounds: rounds.slice(-40), pictures: pictures.slice(-20) }),
-      );
+      localStorage.setItem(STORE_KEY, JSON.stringify({ rounds: rounds.slice(-40) }));
     } catch {
       /* 存不下就算了 */
     }
-  }, [rounds, pictures]);
+  }, [rounds]);
 
-  // ---- 原生事件 ----
   useEffect(() => {
     if (!isNative()) return;
     let pa: { remove: () => void } | null = null;
@@ -149,10 +124,6 @@ export default function BrowserPage({ keys, settings }: Props) {
   }, [rounds.length, site]);
 
   const activeSite = useMemo(() => SITES.find((s) => s.id === site) ?? SITES[0], [site]);
-  const imageKey = useMemo(
-    () => keys.find((k) => k.id === settings.imageKeyId) ?? keys.find((k) => k.apiKey) ?? null,
-    [keys, settings.imageKeyId],
-  );
 
   function onBarTouchStart(e: React.TouchEvent) {
     touchY.current = e.touches[0]?.clientY ?? 0;
@@ -187,10 +158,9 @@ export default function BrowserPage({ keys, settings }: Props) {
     }
     const id = 'r' + Date.now();
     const only = mode === 'single' ? site : '';
-    const targets: WebSite[] = only ? [only as WebSite] : SITES.map((s) => s.id);
+    const targets: WebSite[] = only ? [only] : SITES.map((s) => s.id);
 
     const answers = blankAnswers();
-    for (const s of SITES) answers[s.id] = { state: 'idle', text: '', note: '' };
     for (const t of targets) answers[t] = { state: 'running', text: '', note: '' };
 
     setRounds((prev) => [...prev, { id, q: text, answers }]);
@@ -200,10 +170,6 @@ export default function BrowserPage({ keys, settings }: Props) {
     setBusy(true);
     try {
       await WebAI.ask({ text, requestId: id, only });
-      if (attach) {
-        void WebAI.clearAttachment().catch(() => undefined);
-        setAttach(null);
-      }
       setNotice(targets.length > 1 ? '三家都送出去了。' : '已送給 ' + activeSite.name + '。');
       setTimeout(() => setNotice(''), 2500);
     } catch (e) {
@@ -226,7 +192,6 @@ export default function BrowserPage({ keys, settings }: Props) {
   }
 
   async function openSettings() {
-    setPlusOpen(false);
     setSettingsOpen(true);
     if (!isNative()) return;
     try {
@@ -245,58 +210,6 @@ export default function BrowserPage({ keys, settings }: Props) {
       setNotice('三家的登入都清掉了，重新按「開啟」登入。');
     } catch (e) {
       setErr(e instanceof Error ? e.message : '清不掉');
-    }
-  }
-
-  async function pickFile(e: React.ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    setPlusOpen(false);
-    if (!file) return;
-    try {
-      const dataUrl = await readImageDataUrl(file, 1400, 0.9);
-      const b64 = dataUrl.slice(dataUrl.indexOf(',') + 1);
-      const name = file.name || 'image.jpg';
-      if (isNative()) {
-        await WebAI.setAttachment({ name, base64: b64 });
-      }
-      setAttach({ name, preview: dataUrl, base64: b64 });
-      setNotice('已附上 ' + name + '，發送時會一起給網站。');
-    } catch (e2) {
-      setErr(e2 instanceof Error ? e2.message : '讀不到這個檔案');
-    }
-  }
-
-  async function removeAttach() {
-    setAttach(null);
-    if (isNative()) void WebAI.clearAttachment().catch(() => undefined);
-  }
-
-  async function generatePicture() {
-    const p = input.trim();
-    setPlusOpen(false);
-    if (!p) {
-      setErr('先在下面打一句你想生的畫面，再按「生成圖片」。');
-      return;
-    }
-    setGenBusy(true);
-    setErr('');
-    try {
-      const useKey = settings.imageSource !== 'free' && imageKey;
-      const provider = !useKey
-        ? 'none'
-        : imageKey.provider === 'agnes'
-          ? 'agnes'
-          : imageKey.provider === 'gemini'
-            ? 'gemini'
-            : 'other';
-      const r = await generateImage(p, { provider, key: useKey ? imageKey.apiKey : '' });
-      setPictures((prev) => [...prev, { id: 'p' + Date.now(), prompt: p, url: r.url, via: r.via }]);
-      setInput('');
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : '生圖失敗');
-    } finally {
-      setGenBusy(false);
     }
   }
 
@@ -337,27 +250,18 @@ export default function BrowserPage({ keys, settings }: Props) {
       </div>
 
       <div className="thread">
-        {rounds.length === 0 && pictures.length === 0 ? (
+        {rounds.length === 0 ? (
           <div className="card guide">
             <h3>三個網路 AI，一次問完</h3>
             <p className="muted">
               第一次使用：按下面的「開啟 {activeSite.name}」在視窗裡登入一次，另外兩家也各做一次。
               之後打一句話按「發送」，同一句會同時給三家；回來後點上面的分頁切換看三家的回答。
             </p>
-            <p className="muted">工具列最右邊可以切成「單次發送」，就只送目前這個分頁這一家。</p>
+            <p className="muted">
+              要用網站自己的功能（上傳檔案、生圖那些），切到「單次發送」，就只作用在目前這一家。
+            </p>
           </div>
         ) : null}
-
-        {pictures.map((p) => (
-          <div className="msg ai" key={p.id}>
-            <img src={p.url} alt={p.prompt} className="pic" />
-            <div className="cite">「{p.prompt}」· {p.via}</div>
-            <div className="msg-actions">
-              <button onClick={() => void saveImage(p.url).catch(() => setErr('存不下來'))}>⬇ 下載</button>
-              <button onClick={() => setPictures((prev) => prev.filter((x) => x.id !== p.id))}>✕ 刪除</button>
-            </div>
-          </div>
-        ))}
 
         {rounds.map((r) => {
           const a = r.answers[site];
@@ -439,7 +343,6 @@ export default function BrowserPage({ keys, settings }: Props) {
               className="danger"
               onClick={() => {
                 setRounds([]);
-                setPictures([]);
                 setConfirmClear(false);
               }}
             >
@@ -447,49 +350,6 @@ export default function BrowserPage({ keys, settings }: Props) {
             </button>
             <button className="ghost" onClick={() => setConfirmClear(false)}>取消</button>
           </div>
-        </div>
-      ) : null}
-
-      {attach ? (
-        <div className="pending">
-          <div className="pending-item">
-            <img src={attach.preview} alt="待送出" />
-            <button onClick={() => void removeAttach()}>✕</button>
-          </div>
-          <div className="muted" style={{ alignSelf: 'center' }}>{attach.name}</div>
-        </div>
-      ) : null}
-
-      {plusOpen ? (
-        <div className="card plus-menu">
-          <button className="plus-item" onClick={() => void generatePicture()}>
-            <span className="plus-ico">🖼</span>
-            <span>
-              生成圖片
-              <em>{genBusy ? '生成中…' : '用下面打的那句當提示詞'}</em>
-            </span>
-          </button>
-          <button
-            className="plus-item"
-            onClick={() => {
-              setPlusOpen(false);
-              setNotice('生影片要接上地端模型才能用，這版還不行。');
-              setTimeout(() => setNotice(''), 3000);
-            }}
-          >
-            <span className="plus-ico">🎬</span>
-            <span>
-              生成影片
-              <em>尚未支援</em>
-            </span>
-          </button>
-          <button className="plus-item" onClick={() => fileRef.current?.click()}>
-            <span className="plus-ico">📎</span>
-            <span>
-              附加檔案
-              <em>照片或檔案，發送時一起給網站</em>
-            </span>
-          </button>
         </div>
       ) : null}
 
@@ -502,7 +362,7 @@ export default function BrowserPage({ keys, settings }: Props) {
             <button className="tool" onClick={() => void openSettings()}>⚙ 設定</button>
             <button
               className="tool"
-              disabled={rounds.length === 0 && pictures.length === 0}
+              disabled={rounds.length === 0}
               onClick={() => setConfirmClear(true)}
             >
               🗑 清除
@@ -517,13 +377,6 @@ export default function BrowserPage({ keys, settings }: Props) {
         ) : null}
         <div className="tools-handle" onTouchStart={onBarTouchStart} onTouchEnd={onBarTouchEnd} onClick={onHandleClick} />
         <div className="row">
-          <button
-            className="plus-btn"
-            onClick={() => setPlusOpen((v) => !v)}
-            aria-label="更多功能"
-          >
-            ＋
-          </button>
           <textarea
             value={input}
             onChange={(e) => setInput(e.target.value)}
@@ -535,14 +388,6 @@ export default function BrowserPage({ keys, settings }: Props) {
           </button>
         </div>
       </div>
-
-      <input
-        ref={fileRef}
-        type="file"
-        accept="image/*"
-        style={{ display: 'none' }}
-        onChange={(e) => void pickFile(e)}
-      />
     </div>
   );
 }
