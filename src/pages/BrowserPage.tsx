@@ -1,6 +1,7 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import { isNative } from '../lib/native';
 import { copyText } from '../lib/save';
+import { readImageDataUrl } from '../lib/image';
 import {
   SITES,
   WebAI,
@@ -58,8 +59,11 @@ export default function BrowserPage() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [siteStates, setSiteStates] = useState<Record<string, SiteState> | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
+  const [plusOpen, setPlusOpen] = useState(false);
+  const [attach, setAttach] = useState<{ name: string; preview: string } | null>(null);
 
   const bottomRef = useRef<HTMLDivElement>(null);
+  const fileRef = useRef<HTMLInputElement>(null);
   const touchY = useRef(0);
   const swiped = useRef(false);
 
@@ -149,34 +153,81 @@ export default function BrowserPage() {
     setToolsOpen((v) => !v);
   }
 
-  async function send() {
-    const text = input.trim();
-    if (!text || busy) return;
+  async function runAsk(text: string, only: WebSite | '') {
     if (!isNative()) {
       setErr('三個網路 AI 是網頁版視窗，要裝到手機上才打得開。');
       return;
     }
     const id = 'r' + Date.now();
-    const only = mode === 'single' ? site : '';
     const targets: WebSite[] = only ? [only] : SITES.map((s) => s.id);
-
     const answers = blankAnswers();
     for (const t of targets) answers[t] = { state: 'running', text: '', note: '' };
 
     setRounds((prev) => [...prev, { id, q: text, answers }]);
-    setInput('');
     setErr('');
     setNotice('');
     setBusy(true);
     try {
       await WebAI.ask({ text, requestId: id, only });
-      setNotice(targets.length > 1 ? '三家都送出去了。' : '已送給 ' + activeSite.name + '。');
+      if (attach) {
+        void WebAI.clearAttachment().catch(() => undefined);
+        setAttach(null);
+      }
+      const nameOf = SITES.find((s) => s.id === only)?.name ?? '';
+      setNotice(targets.length > 1 ? '三家都送出去了。' : '已送給 ' + nameOf + '。');
       setTimeout(() => setNotice(''), 2500);
     } catch (e) {
       setErr(e instanceof Error ? e.message : '送不出去');
     } finally {
       setBusy(false);
     }
+  }
+
+  async function send() {
+    const text = input.trim();
+    if (!text || busy) return;
+    // 有附檔案時只能送當下這一家：附件是那家網站自己的上傳功能
+    const only: WebSite | '' = mode === 'single' || attach ? site : '';
+    setInput('');
+    await runAsk(text, only);
+  }
+
+  /** ＋ 裡的生成圖片／生成影片：當成一句話交給目前這家網站，用網站自己的能力做 */
+  async function askImageOrVideo(kind: 'image' | 'video') {
+    const p = input.trim();
+    setPlusOpen(false);
+    if (!p) {
+      setErr(kind === 'image' ? '先打一句你想生什麼畫面，再按生成圖片。' : '先打一句你想做什麼影片，再按生成影片。');
+      return;
+    }
+    const text = kind === 'image' ? '請幫我生成一張圖片：' + p : '請幫我生成一段影片：' + p;
+    setInput('');
+    setMode('single');
+    await runAsk(text, site);
+  }
+
+  async function pickFile(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    setPlusOpen(false);
+    if (!file) return;
+    try {
+      const dataUrl = await readImageDataUrl(file, 1400, 0.9);
+      const b64 = dataUrl.slice(dataUrl.indexOf(',') + 1);
+      const name = file.name || 'image.jpg';
+      if (isNative()) await WebAI.setAttachment({ name, base64: b64 });
+      setAttach({ name, preview: dataUrl });
+      setMode('single');
+      setNotice('已附上，發送只會給 ' + activeSite.name);
+      setTimeout(() => setNotice(''), 3000);
+    } catch (e2) {
+      setErr(e2 instanceof Error ? e2.message : '讀不到這個檔案');
+    }
+  }
+
+  async function removeAttach() {
+    setAttach(null);
+    if (isNative()) void WebAI.clearAttachment().catch(() => undefined);
   }
 
   async function openSite(target: WebSite) {
@@ -353,6 +404,42 @@ export default function BrowserPage() {
         </div>
       ) : null}
 
+      {attach ? (
+        <div className="pending">
+          <div className="pending-item">
+            <img src={attach.preview} alt="待送出" />
+            <button onClick={() => void removeAttach()}>✕</button>
+          </div>
+          <div className="muted" style={{ alignSelf: 'center' }}>{attach.name}</div>
+        </div>
+      ) : null}
+
+      {plusOpen ? (
+        <div className="card plus-menu">
+          <button className="plus-item" onClick={() => void askImageOrVideo('image')}>
+            <span className="plus-ico">🖼</span>
+            <span>
+              生成圖片
+              <em>用下面打的字，交給 {activeSite.name} 做</em>
+            </span>
+          </button>
+          <button className="plus-item" onClick={() => void askImageOrVideo('video')}>
+            <span className="plus-ico">🎬</span>
+            <span>
+              生成影片
+              <em>用下面打的字，交給 {activeSite.name} 做</em>
+            </span>
+          </button>
+          <button className="plus-item" onClick={() => fileRef.current?.click()}>
+            <span className="plus-ico">📎</span>
+            <span>
+              附加檔案
+              <em>上傳給 {activeSite.name}，只送這一家</em>
+            </span>
+          </button>
+        </div>
+      ) : null}
+
       <div className="composer">
         {toolsOpen ? (
           <div className="tools" onTouchStart={onBarTouchStart} onTouchEnd={onBarTouchEnd}>
@@ -377,6 +464,9 @@ export default function BrowserPage() {
         ) : null}
         <div className="tools-handle" onTouchStart={onBarTouchStart} onTouchEnd={onBarTouchEnd} onClick={onHandleClick} />
         <div className="row">
+          <button className="plus-btn" onClick={() => setPlusOpen((v) => !v)} aria-label="更多功能">
+            ＋
+          </button>
           <textarea
             value={input}
             onChange={(e) => setInput(e.target.value)}
@@ -388,6 +478,14 @@ export default function BrowserPage() {
           </button>
         </div>
       </div>
+
+      <input
+        ref={fileRef}
+        type="file"
+        accept="image/*"
+        style={{ display: 'none' }}
+        onChange={(e) => void pickFile(e)}
+      />
     </div>
   );
 }
