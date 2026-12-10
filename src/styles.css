@@ -185,12 +185,18 @@ button.source {
 
 /* 工具列收合：收起來只剩一條線，沒有任何文字 */
 .tools-handle {
-  height: 22px; display: flex; align-items: center; justify-content: center;
+  position: relative;
+  height: 5px; display: flex; align-items: center; justify-content: center;
   cursor: pointer; touch-action: none; -webkit-user-select: none; user-select: none;
+}
+/* 看得到的只有 5px 那條線；手指的感應區往上多留一點，不然按不到 */
+.tools-handle::before {
+  content: '';
+  position: absolute; left: 0; right: 0; top: -14px; height: 26px;
 }
 .tools-handle::after {
   content: '';
-  display: block; width: 46px; height: 4px; border-radius: 999px;
+  display: block; width: 40px; height: 3px; border-radius: 999px;
   background: var(--border);
 }
 .tools-handle:active::after { background: var(--muted); }

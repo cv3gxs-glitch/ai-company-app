@@ -28,17 +28,25 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * 三個網路 AI 的網頁版視窗。
  * 各自一個 WebView 疊在 App 上面，使用者在裡面自己登入；
  * 送出時把同一句話填進三家的輸入框、按下送出，再從畫面上把最新回答讀回來。
+ *
+ * 關鍵：送出時三個視窗一定要顯示在畫面上。被隱藏起來的 WebView，
+ * Android 會把裡面的 JS 節流，回答就不會動、也讀不到。
  */
 @CapacitorPlugin(name = "WebAI")
 public class WebAIPlugin extends Plugin {
 
-    /** 一般 Chrome 手機版的識別碼：帶 wv 的話 Google 會直接擋掉登入 */
+    /**
+     * 一般 Chrome 手機版的識別碼：帶 wv 的話 Google 會直接擋掉登入；
+     * 也不帶 HeadlessChrome，避免被當成機器人。
+     */
     private static final String UA =
             "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 "
                     + "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
@@ -46,14 +54,28 @@ public class WebAIPlugin extends Plugin {
     private static final String[] SITES = {"chatgpt", "gemini", "deepseek"};
     private static final long POLL_MS = 1500L;
     private static final long TIMEOUT_MS = 180000L;
+    private static final int MAX_POLLS = 120;
+    /** 送出後這麼多輪還沒動靜，就再按一次送出 */
+    private static final int RESEND_AFTER_POLLS = 6;
 
     private final Map<String, WebView> views = new HashMap<>();
     private final Map<String, Boolean> pageReady = new HashMap<>();
     private final Handler ui = new Handler(Looper.getMainLooper());
 
     private FrameLayout container;
-    private FrameLayout webHolder;
+    private LinearLayout webHolder;
     private TextView titleView;
+    private String shown = "chatgpt";
+    private AskState askState;
+
+    private static class AskState {
+        final String rid;
+        final Set<String> finished = new HashSet<>();
+
+        AskState(String rid) {
+            this.rid = rid;
+        }
+    }
 
     // ---------------------------------------------------------------- 站點設定
 
@@ -69,13 +91,17 @@ public class WebAIPlugin extends Plugin {
         return "ChatGPT";
     }
 
-    // ---------------------------------------------------------------- 生命週期
+    // ---------------------------------------------------------------- 版面
 
     private int dp(int v) {
         return (int) (v * getActivity().getResources().getDisplayMetrics().density + 0.5f);
     }
 
-    @SuppressLint("SetJavaScriptEnabled")
+    private int statusBarHeight(Activity act) {
+        int id = act.getResources().getIdentifier("status_bar_height", "dimen", "android");
+        return id > 0 ? act.getResources().getDimensionPixelSize(id) : dp(24);
+    }
+
     private void ensureContainer() {
         if (container != null) return;
         Activity act = getActivity();
@@ -103,7 +129,7 @@ public class WebAIPlugin extends Plugin {
         Button done = new Button(act);
         done.setText("完成");
         done.setAllCaps(false);
-        done.setTextColor(Color.parseColor("#FFFFFF"));
+        done.setTextColor(Color.WHITE);
         done.setBackgroundColor(Color.TRANSPARENT);
         done.setPadding(dp(6), dp(2), dp(10), dp(2));
         done.setOnClickListener(v -> {
@@ -118,13 +144,11 @@ public class WebAIPlugin extends Plugin {
 
         titleView = new TextView(act);
         titleView.setText("");
-        titleView.setTextColor(Color.parseColor("#FFFFFF"));
+        titleView.setTextColor(Color.WHITE);
         titleView.setTextSize(15f);
-        LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        titleView.setLayoutParams(titleLp);
         titleView.setGravity(Gravity.CENTER_VERTICAL);
-        bar.addView(titleView);
+        bar.addView(titleView, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         Button reload = new Button(act);
         reload.setText("重新載入");
@@ -133,16 +157,17 @@ public class WebAIPlugin extends Plugin {
         reload.setBackgroundColor(Color.TRANSPARENT);
         reload.setPadding(dp(8), dp(2), dp(6), dp(2));
         reload.setOnClickListener(v -> {
-            WebView wv = views.get(currentSite());
+            WebView wv = views.get(shown);
             if (wv != null) {
-                pageReady.put(currentSite(), false);
-                wv.loadUrl(urlOf(currentSite()));
+                pageReady.put(shown, false);
+                wv.loadUrl(urlOf(shown));
             }
         });
         bar.addView(reload, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        webHolder = new FrameLayout(act);
+        webHolder = new LinearLayout(act);
+        webHolder.setOrientation(LinearLayout.VERTICAL);
         webHolder.setLayoutParams(new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
@@ -152,15 +177,22 @@ public class WebAIPlugin extends Plugin {
         root.addView(container);
     }
 
-    private int statusBarHeight(Activity act) {
-        int id = act.getResources().getIdentifier("status_bar_height", "dimen", "android");
-        return id > 0 ? act.getResources().getDimensionPixelSize(id) : dp(24);
+    /** multi=true 三家同時顯示（送出時）；false 只顯示目前這一家（登入與查看） */
+    private void layoutViews(boolean multi) {
+        for (String s : SITES) {
+            WebView wv = views.get(s);
+            if (wv == null) continue;
+            boolean show = multi || s.equals(shown);
+            wv.setVisibility(show ? View.VISIBLE : View.GONE);
+        }
     }
 
-    private String shown = "chatgpt";
-
-    private String currentSite() {
-        return shown;
+    private void attach(String site) {
+        ensureContainer();
+        for (String s : SITES) ensureView(s);
+        shown = site;
+        titleView.setText(labelOf(site));
+        layoutViews(false);
     }
 
     // ---------------------------------------------------------------- WebView
@@ -182,13 +214,15 @@ public class WebAIPlugin extends Plugin {
         s.setUserAgentString(UA);
         s.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
         s.setCacheMode(WebSettings.LOAD_DEFAULT);
+        // 背景播放／計時器不要被省電機制掐掉，回答才跑得完
+        s.setLoadsImagesAutomatically(true);
 
         CookieManager cm = CookieManager.getInstance();
         cm.setAcceptCookie(true);
         cm.setAcceptThirdPartyCookies(wv, true);
 
-        wv.setLayoutParams(new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        wv.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         wv.setBackgroundColor(Color.WHITE);
         wv.setWebViewClient(new WebViewClient() {
             @Override
@@ -216,16 +250,6 @@ public class WebAIPlugin extends Plugin {
         return wv;
     }
 
-    private void attach(String site) {
-        ensureContainer();
-        for (String s : SITES) {
-            WebView wv = views.get(s);
-            if (wv != null) wv.setVisibility(s.equals(site) ? View.VISIBLE : View.GONE);
-        }
-        shown = site;
-        titleView.setText(labelOf(site));
-    }
-
     // ---------------------------------------------------------------- 前端方法
 
     @PluginMethod
@@ -239,7 +263,6 @@ public class WebAIPlugin extends Plugin {
     public void show(PluginCall call) {
         final String site = call.getString("site", "chatgpt");
         getActivity().runOnUiThread(() -> {
-            ensureView(site);
             attach(site);
             container.setVisibility(View.VISIBLE);
         });
@@ -266,7 +289,7 @@ public class WebAIPlugin extends Plugin {
         call.resolve();
     }
 
-    /** 一次把同一句話送給三家 */
+    /** 一次把同一句話送給三家：三個視窗會同時顯示在畫面上跑 */
     @PluginMethod
     public void ask(PluginCall call) {
         final String text = call.getString("text", "");
@@ -276,6 +299,12 @@ public class WebAIPlugin extends Plugin {
             return;
         }
         getActivity().runOnUiThread(() -> {
+            ensureContainer();
+            askState = new AskState(rid);
+            attach("chatgpt");
+            layoutViews(true);
+            titleView.setText("三家同時送出");
+            container.setVisibility(View.VISIBLE);
             for (String site : SITES) startAsk(site, text, rid);
         });
         JSObject o = new JSObject();
@@ -300,6 +329,7 @@ public class WebAIPlugin extends Plugin {
                     doFill(site, wv, text, rid);
                 } else if (tries++ > 60) {
                     notifyState(rid, site, "error", "頁面載入逾時，請按「開啟」看看");
+                    markFinished(site);
                 } else {
                     ui.postDelayed(this, 500);
                 }
@@ -316,29 +346,34 @@ public class WebAIPlugin extends Plugin {
                 if (!"ok".equals(r)) {
                     notifyState(rid, site, "error",
                             "找不到輸入框（" + r + "），請按「開啟」確認已登入");
+                    markFinished(site);
                     return;
                 }
                 ui.postDelayed(() -> wv.evaluateJavascript(sendJs(site), raw3 -> {
                     final String r3 = unquote(raw3);
-                    if ("nofield".equals(r3) || "nobutton".equals(r3)) {
-                        notifyState(rid, site, "error", "送不出去（" + r3 + "）");
+                    if ("nofield".equals(r3)) {
+                        notifyState(rid, site, "error", "找不到輸入框，請按「開啟」確認已登入");
+                        markFinished(site);
                         return;
                     }
                     notifyState(rid, site, "sent", "");
-                    poll(site, wv, rid, baseline, System.currentTimeMillis(), "", 0, 0);
-                }), 600L);
+                    poll(site, wv, rid, baseline, System.currentTimeMillis(), "", 0, 0, false);
+                }), 800L);
             });
         });
     }
 
     private void poll(final String site, final WebView wv, final String rid, final int baseline,
-                      final long startAt, final String lastText, final int stable, final int polls) {
+                      final long startAt, final String lastText, final int stable, final int polls,
+                      final boolean resent) {
         if (System.currentTimeMillis() - startAt > TIMEOUT_MS) {
             notifyState(rid, site, "error", "等太久沒有回答，請按「開啟」自己看");
+            markFinished(site);
             return;
         }
-        if (polls > 120) {
+        if (polls > MAX_POLLS) {
             notifyState(rid, site, "error", "讀不到回答，請按「開啟」自己看");
+            markFinished(site);
             return;
         }
         wv.evaluateJavascript(readJs(site), raw -> {
@@ -352,15 +387,40 @@ public class WebAIPlugin extends Plugin {
             } catch (Exception ignored) {
                 /* 解析不到就當這一輪還沒好 */
             }
+
+            // 送出後一直沒動靜：再按一次送出（有些站要等按鈕變可用）
+            final boolean needResend = !resent && polls >= RESEND_AFTER_POLLS && count <= baseline;
+            if (needResend) {
+                wv.evaluateJavascript(sendJs(site), null);
+            }
+            final boolean retried = resent || needResend;
+
             final int newStable = (t.length() > 2 && t.equals(lastText)) ? stable + 1 : 0;
             if (count > baseline && newStable >= 2) {
                 notifyResult(rid, site, t);
                 notifyState(rid, site, "done", "");
+                markFinished(site);
                 return;
             }
             final String next = t;
-            ui.postDelayed(() -> poll(site, wv, rid, baseline, startAt, next, newStable, polls + 1), POLL_MS);
+            ui.postDelayed(
+                    () -> poll(site, wv, rid, baseline, startAt, next,
+                            count > baseline ? newStable : 0, polls + 1, retried),
+                    POLL_MS);
         });
+    }
+
+    /** 三家都結束（成功或失敗）就把視窗收起來，回到結果頁 */
+    private void markFinished(String site) {
+        if (askState == null) return;
+        askState.finished.add(site);
+        if (askState.finished.size() < SITES.length) return;
+        askState = null;
+        ui.postDelayed(() -> {
+            if (container != null) container.setVisibility(View.GONE);
+            if (titleView != null) titleView.setText("");
+            CookieManager.getInstance().flush();
+        }, 1500);
     }
 
     private void notifyState(String rid, String site, String state, String message) {
@@ -408,44 +468,60 @@ public class WebAIPlugin extends Plugin {
         if ("gemini".equals(site)) {
             return "['rich-textarea div[contenteditable=\"true\"]',"
                     + "'div.ql-editor[contenteditable=\"true\"]',"
-                    + "'div[contenteditable=\"true\"]','textarea']";
+                    + "'textarea[aria-label]','div[contenteditable=\"true\"]','textarea']";
         }
         if ("deepseek".equals(site)) {
-            return "['textarea#chat-input','textarea','div[contenteditable=\"true\"]']";
+            return "['textarea#chat-input','textarea[placeholder]','textarea',"
+                    + "'div[contenteditable=\"true\"]']";
         }
         return "['#prompt-textarea','div[contenteditable=\"true\"].ProseMirror',"
-                + "'div[contenteditable=\"true\"]','textarea']";
+                + "'textarea[placeholder]','div[contenteditable=\"true\"]','textarea']";
     }
 
+    /**
+     * 填字：輸入框一律先點一下、聚焦，再清空、再插入。
+     * 清空用 textContent 或選取後刪除，不用 innerHTML——
+     * Gemini 啟用了 Trusted Types，寫 innerHTML 會整支腳本丟錯。
+     */
     private String fillJs(String site, String text) {
         String q = JSONObject.quote(text);
         return "(function(t){try{var s=" + inputSelectors(site) + ";var el=null;"
                 + "for(var i=0;i<s.length;i++){var c=document.querySelector(s[i]);if(c){el=c;break;}}"
-                + "if(!el)return 'nofield';el.focus();"
+                + "if(!el)return 'nofield';"
+                + "try{el.click();}catch(e0){}"
+                + "el.focus();"
                 + "if(el.tagName==='TEXTAREA'||el.tagName==='INPUT'){"
                 + "var proto=el.tagName==='TEXTAREA'?window.HTMLTextAreaElement.prototype:window.HTMLInputElement.prototype;"
-                + "var setter=Object.getOwnPropertyDescriptor(proto,'value').set;setter.call(el,t);"
+                + "var setter=Object.getOwnPropertyDescriptor(proto,'value').set;"
+                + "setter.call(el,t);"
                 + "el.dispatchEvent(new Event('input',{bubbles:true}));"
-                + "}else{el.innerHTML='';var r=document.createRange();r.selectNodeContents(el);r.collapse(true);"
+                + "el.dispatchEvent(new Event('change',{bubbles:true}));"
+                + "}else{"
+                + "try{el.textContent='';}catch(e1){try{el.innerHTML='';}catch(e2){}}"
+                + "var r=document.createRange();r.selectNodeContents(el);r.collapse(false);"
                 + "var sel=window.getSelection();sel.removeAllRanges();sel.addRange(r);"
-                + "document.execCommand('insertText',false,t);"
-                + "el.dispatchEvent(new InputEvent('input',{bubbles:true,data:t,inputType:'insertText'}));}"
+                + "var ok=document.execCommand('insertText',false,t);"
+                + "if(!ok){el.textContent=t;}"
+                + "el.dispatchEvent(new InputEvent('input',{bubbles:true,data:t,inputType:'insertText'}));"
+                + "}"
                 + "return 'ok';}catch(e){return 'err:'+(e&&e.message?e.message:'unknown');}})(" + q + ")";
     }
 
     private String sendJs(String site) {
+        String common = "(function(){"
+                + "var btns=document.querySelectorAll('button');var hit=null;"
+                + "for(var i=0;i<btns.length;i++){var b=btns[i];var a=(b.getAttribute('aria-label')||'')+' '+(b.getAttribute('data-testid')||'');"
+                + "if(/send|傳送|送出|發送/i.test(a)&&!b.disabled){hit=b;break;}}"
+                + "if(hit){hit.click();return 'clicked';}";
         if ("deepseek".equals(site)) {
-            return "(function(){var el=document.querySelector('textarea#chat-input')"
-                    + "||document.querySelector('textarea');if(!el)return 'nofield';el.focus();"
+            return common
+                    + "var el=document.querySelector('textarea#chat-input')||document.querySelector('textarea');"
+                    + "if(!el)return 'nofield';el.focus();"
                     + "['keydown','keypress','keyup'].forEach(function(k){"
                     + "el.dispatchEvent(new KeyboardEvent(k,{key:'Enter',code:'Enter',keyCode:13,which:13,bubbles:true,cancelable:true}));});"
                     + "return 'enter';})()";
         }
-        return "(function(){var b=document.querySelector('button[data-testid=\"send-button\"]')"
-                + "||document.querySelector('button[aria-label*=\"Send\"]')"
-                + "||document.querySelector('button[aria-label*=\"傳送\"]')"
-                + "||document.querySelector('button[aria-label*=\"送\"]');"
-                + "if(b&&!b.disabled){b.click();return 'clicked';}"
+        return common
                 + "var el=document.querySelector('div[contenteditable=\"true\"]')||document.querySelector('textarea');"
                 + "if(el){el.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',code:'Enter',keyCode:13,which:13,bubbles:true}));return 'enter';}"
                 + "return 'nobutton';})()";
@@ -453,12 +529,13 @@ public class WebAIPlugin extends Plugin {
 
     private String readSelectors(String site) {
         if ("gemini".equals(site)) {
-            return "['model-response','message-content','.model-response-text']";
+            return "['model-response','message-content','.model-response-text','div.markdown']";
         }
         if ("deepseek".equals(site)) {
-            return "['.ds-markdown','div[class*=\"markdown\"]','.markdown']";
+            return "['div[class*=\"ds-markdown\"]','div[class*=\"markdown\"]','.ds-markdown']";
         }
-        return "['[data-message-author-role=\"assistant\"]']";
+        return "['[data-message-author-role=\"assistant\"]',"
+                + "'article[data-testid^=\"conversation-turn\"] .markdown']";
     }
 
     private String readJs(String site) {
