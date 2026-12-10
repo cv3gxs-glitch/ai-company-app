@@ -76,6 +76,7 @@ public class WebAIPlugin extends Plugin {
 
     private FrameLayout overlay;
     private final Map<String, TextView> ovRows = new HashMap<>();
+    private TextView ovSub;
 
     private String shown = "chatgpt";
     private AskState askState;
@@ -232,15 +233,15 @@ public class WebAIPlugin extends Plugin {
         title.setGravity(Gravity.CENTER);
         box.addView(title);
 
-        TextView sub = new TextView(act);
-        sub.setText("三家同時跑，好了會自動收起");
-        sub.setTextColor(Color.parseColor("#8A8A96"));
-        sub.setTextSize(13f);
-        sub.setGravity(Gravity.CENTER);
+        ovSub = new TextView(act);
+        ovSub.setText("三家同時跑，好了會自動收起");
+        ovSub.setTextColor(Color.parseColor("#8A8A96"));
+        ovSub.setTextSize(13f);
+        ovSub.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         subLp.topMargin = dp(8);
-        box.addView(sub, subLp);
+        box.addView(ovSub, subLp);
 
         for (String s : SITES) {
             TextView row = new TextView(act);
@@ -489,6 +490,11 @@ public class WebAIPlugin extends Plugin {
             attach(targets.get(0));
             layoutViews(targets.size() > 1);
             if (titleView != null) titleView.setText(targets.size() > 1 ? "三家同時送出" : labelOf(targets.get(0)));
+            if (ovSub != null) {
+                ovSub.setText(targets.size() > 1
+                        ? "三家同時跑，好了會自動收起"
+                        : "只送給 " + labelOf(targets.get(0)) + "，好了會自動收起");
+            }
             if (overlay != null) overlay.setVisibility(View.VISIBLE);
             container.setVisibility(View.VISIBLE);
             for (String site : targets) startAsk(site, text, rid);
@@ -554,14 +560,14 @@ public class WebAIPlugin extends Plugin {
                         return;
                     }
                     notifyState(rid, site, "sent", "");
-                    poll(site, wv, rid, baseline, System.currentTimeMillis(), "", 0, 0, false);
+                    poll(site, wv, rid, baseline, System.currentTimeMillis(), 0, 0, 0, false);
                 }), 800L);
             });
         });
     }
 
     private void poll(final String site, final WebView wv, final String rid, final int baseline,
-                      final long startAt, final String lastText, final int stable, final int polls,
+                      final long startAt, final int lastLen, final int stable, final int polls,
                       final boolean resent) {
         if (System.currentTimeMillis() - startAt > TIMEOUT_MS) {
             notifyState(rid, site, "error", "等太久沒有回答，請按「開啟」自己看");
@@ -577,10 +583,12 @@ public class WebAIPlugin extends Plugin {
             final String u = unquote(raw);
             int count = 0;
             String t = "";
+            int len = 0;
             try {
                 JSONObject o = new JSONObject(u);
                 count = o.optInt("count", 0);
                 t = o.optString("text", "");
+                len = o.optInt("len", t.length());
             } catch (Exception ignored) {
                 /* 這輪還沒好 */
             }
@@ -591,17 +599,22 @@ public class WebAIPlugin extends Plugin {
             }
             final boolean retried = resent || needResend;
 
-            final int newStable = (t.length() > 2 && t.equals(lastText)) ? stable + 1 : 0;
-            if (count > baseline && newStable >= 2) {
+            // 還停在「正在思考」這種字樣，或字數一直跳，都算還沒講完
+            final boolean notReady = len < 4
+                    || t.contains("正在思考") || t.contains("Thinking")
+                    || t.contains("停止生成") || t.contains("Stop generating");
+            final int newStable = (!notReady && lastLen > 0 && Math.abs(len - lastLen) <= 3) ? stable + 1 : 0;
+
+            if (count > baseline && !notReady && newStable >= 2) {
                 notifyResult(rid, site, t);
                 notifyState(rid, site, "done", "");
                 markFinished(site);
                 return;
             }
-            final String next = t;
+            final int nextLen = len;
             final int nextStable = count > baseline ? newStable : 0;
             ui.postDelayed(
-                    () -> poll(site, wv, rid, baseline, startAt, next, nextStable, polls + 1, retried),
+                    () -> poll(site, wv, rid, baseline, startAt, nextLen, nextStable, polls + 1, retried),
                     POLL_MS);
         });
     }
@@ -701,22 +714,30 @@ public class WebAIPlugin extends Plugin {
                 + "return 'ok';}catch(e){return 'err:'+(e&&e.message?e.message:'unknown');}})(" + q + ")";
     }
 
-    /** 送出：找輸入框右下角最近的那顆按鈕點下去，找不到才退回 Enter */
+    /**
+     * 送出：先按名字認送出鍵（Gemini、ChatGPT 的送出鈕都有名字），
+     * 認不到才看「離輸入框右下角最近」那顆，最後才模擬 Enter。
+     * 只看位置的話，Gemini 會被點到旁邊的按鈕而送不出去。
+     */
     private String sendJs(String site) {
         String findBox = "var s=" + inputSelectors(site) + ";var el=null;"
                 + "for(var i=0;i<s.length;i++){var c=document.querySelector(s[i]);if(c){el=c;break;}}"
                 + "if(!el)return 'nofield';"
                 + "var r=el.getBoundingClientRect();"
                 + "var all=document.querySelectorAll('button,[role=\"button\"],div[role=\"button\"]');"
-                + "var best=null,bestD=1e9;"
+                + "var named=null,near=null,nearD=1e9;"
                 + "for(var j=0;j<all.length;j++){var b=all[j];var br=b.getBoundingClientRect();"
                 + "if(br.width<12||br.height<12)continue;"
                 + "var cx=br.left+br.width/2,cy=br.top+br.height/2;"
                 + "if(cy<r.top-40||cy>r.bottom+40)continue;"
+                + "var nm=((b.getAttribute('aria-label')||'')+' '+(b.getAttribute('data-testid')||'')"
+                + "+' '+(b.getAttribute('title')||'')).toLowerCase();"
+                + "if(!named&&!b.disabled&&/send|submit|傳送|送出|發送/.test(nm)){named=b;}"
                 + "if(cx<r.right-r.width*0.55)continue;"
                 + "var d=Math.abs(cx-(r.right-16))+Math.abs(cy-(r.bottom-16));"
-                + "if(d<bestD){bestD=d;best=b;}}"
-                + "if(best&&bestD<180){best.click();return 'clicked';}";
+                + "if(d<nearD){nearD=d;near=b;}}"
+                + "if(named){named.click();return 'named';}"
+                + "if(near&&nearD<180){near.click();return 'near';}";
         String enter = "el.focus();"
                 + "['keydown','keypress','keyup'].forEach(function(k){"
                 + "el.dispatchEvent(new KeyboardEvent(k,{key:'Enter',code:'Enter',keyCode:13,which:13,bubbles:true,cancelable:true}));});"
@@ -757,10 +778,19 @@ public class WebAIPlugin extends Plugin {
                 + "'article[data-testid^=\"conversation-turn\"]','article','div.markdown']";
     }
 
+    /**
+     * 讀回答：最後一則的內容先複製一份，把按鈕、圖示、螢幕閱讀器專用字全刪掉再取文字。
+     * 不刪的話，「複製／讚／倒讚」這些字一直變，永遠判定成「還沒講完」。
+     */
     private String readJs(String site) {
         return "(function(){try{var s=" + readSelectors(site) + ";var nodes=null;"
                 + "for(var i=0;i<s.length;i++){var f=document.querySelectorAll(s[i]);if(f&&f.length){nodes=f;break;}}"
-                + "var n=nodes?nodes.length:0;var t='';if(n){var last=nodes[n-1];t=(last.innerText||last.textContent||'');}"
-                + "return JSON.stringify({count:n,text:t});}catch(e){return JSON.stringify({count:0,text:''});}})()";
+                + "var n=nodes?nodes.length:0;var t='';"
+                + "if(n){var last=nodes[n-1];var c=last.cloneNode(true);"
+                + "var junk=c.querySelectorAll('button,svg,[aria-hidden=\"true\"],mat-icon,.mat-icon');"
+                + "for(var k=junk.length-1;k>=0;k--){if(junk[k].parentNode)junk[k].parentNode.removeChild(junk[k]);}"
+                + "t=(c.innerText||c.textContent||'').replace(/\\s+/g,' ').trim();}"
+                + "return JSON.stringify({count:n,text:t,len:t.length});"
+                + "}catch(e){return JSON.stringify({count:0,text:'',len:0});}})()";
     }
 }
