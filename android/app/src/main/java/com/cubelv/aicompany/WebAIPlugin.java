@@ -575,7 +575,7 @@ public class WebAIPlugin extends Plugin {
         wv.evaluateJavascript(attachOpenJs(site), r1 -> ui.postDelayed(
                 () -> wv.evaluateJavascript(pick, r2 -> ui.postDelayed(
                         () -> doFill(site, wv, text, rid), waitAfter)),
-                850L));
+                1100L));
     }
 
     private void doFill(final String site, final WebView wv, final String text, final String rid) {
@@ -584,6 +584,11 @@ public class WebAIPlugin extends Plugin {
             final int baseline = countOf(unquote(raw));
             wv.evaluateJavascript(fillJs(site, text), raw2 -> {
                 final String r = unquote(raw2);
+                if ("empty".equals(r)) {
+                    notifyState(rid, site, "error", "字填不進去，這家要按「開啟」自己打");
+                    markFinished(site);
+                    return;
+                }
                 if (!"ok".equals(r)) {
                     notifyState(rid, site, "error",
                             "找不到輸入框（" + r + "），請按「開啟」確認已登入");
@@ -598,15 +603,15 @@ public class WebAIPlugin extends Plugin {
                         return;
                     }
                     notifyState(rid, site, "sent", "");
-                    poll(site, wv, rid, baseline, System.currentTimeMillis(), 0, 0, 0, false);
+                    poll(site, wv, rid, text, baseline, System.currentTimeMillis(), 0, 0, 0, false);
                 }), 800L);
             });
         });
     }
 
-    private void poll(final String site, final WebView wv, final String rid, final int baseline,
-                      final long startAt, final int lastLen, final int stable, final int polls,
-                      final boolean resent) {
+    private void poll(final String site, final WebView wv, final String rid, final String text,
+                      final int baseline, final long startAt, final int lastLen, final int stable,
+                      final int polls, final boolean resent) {
         if (System.currentTimeMillis() - startAt > TIMEOUT_MS) {
             notifyState(rid, site, "error", "等太久沒有回答，請按「開啟」自己看");
             markFinished(site);
@@ -633,7 +638,9 @@ public class WebAIPlugin extends Plugin {
 
             final boolean needResend = !resent && polls >= RESEND_AFTER_POLLS && count <= baseline;
             if (needResend) {
-                wv.evaluateJavascript(sendJs(site), null);
+                // 送了卻沒動靜：重新填一次字再按送出（只按送出鍵沒用，字可能根本沒進去）
+                wv.evaluateJavascript(fillJs(site, text), null);
+                ui.postDelayed(() -> wv.evaluateJavascript(sendJs(site), null), 700L);
             }
             final boolean retried = resent || needResend;
 
@@ -653,7 +660,8 @@ public class WebAIPlugin extends Plugin {
             final int nextLen = len;
             final int nextStable = count > baseline ? newStable : 0;
             ui.postDelayed(
-                    () -> poll(site, wv, rid, baseline, startAt, nextLen, nextStable, polls + 1, retried),
+                    () -> poll(site, wv, rid, text, baseline, startAt, nextLen, nextStable,
+                            polls + 1, retried),
                     POLL_MS);
         });
     }
@@ -729,6 +737,11 @@ public class WebAIPlugin extends Plugin {
                 + "'textarea[placeholder]','div[contenteditable=\"true\"]','textarea']";
     }
 
+    /**
+     * 填字。ChatGPT 的輸入框是它自己的編輯器，先把內容清空會把它打亂、
+     * 之後打的字它就不認，所以改成「全選 → 直接輸入」，不清空。
+     * 填完一定要回報實際進去的字數，填不進去就不要假裝送出。
+     */
     private String fillJs(String site, String text) {
         String q = JSONObject.quote(text);
         return "(function(t){try{var s=" + inputSelectors(site) + ";var el=null;"
@@ -742,15 +755,17 @@ public class WebAIPlugin extends Plugin {
                 + "setter.call(el,t);"
                 + "el.dispatchEvent(new Event('input',{bubbles:true}));"
                 + "el.dispatchEvent(new Event('change',{bubbles:true}));"
-                + "}else{"
-                + "try{el.textContent='';}catch(e1){try{el.innerHTML='';}catch(e2){}}"
-                + "var r=document.createRange();r.selectNodeContents(el);r.collapse(false);"
-                + "var sel=window.getSelection();sel.removeAllRanges();sel.addRange(r);"
-                + "var ok=document.execCommand('insertText',false,t);"
-                + "if(!ok){el.textContent=t;}"
-                + "el.dispatchEvent(new InputEvent('input',{bubbles:true,data:t,inputType:'insertText'}));"
-                + "}"
-                + "return 'ok';}catch(e){return 'err:'+(e&&e.message?e.message:'unknown');}})(" + q + ")";
+                + "return (el.value||'').length>0?'ok':'empty';}"
+                + "function typed(){return ((el.innerText||el.textContent||'').trim()).length;}"
+                + "var sel=window.getSelection();var r=document.createRange();"
+                + "r.selectNodeContents(el);sel.removeAllRanges();sel.addRange(r);"
+                + "try{document.execCommand('insertText',false,t);}catch(e1){}"
+                + "if(typed()<1){try{var dt=new DataTransfer();dt.setData('text/plain',t);"
+                + "el.dispatchEvent(new ClipboardEvent('paste',{clipboardData:dt,bubbles:true,cancelable:true}));}catch(e2){}}"
+                + "if(typed()<1){try{el.textContent=t;"
+                + "el.dispatchEvent(new InputEvent('input',{bubbles:true,data:t,inputType:'insertText'}));}catch(e3){}}"
+                + "return typed()>0?'ok':'empty';"
+                + "}catch(e){return 'err:'+(e&&e.message?e.message:'unknown');}})(" + q + ")";
     }
 
     /**
