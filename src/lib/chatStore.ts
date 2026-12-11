@@ -4,6 +4,7 @@ import type { Brain } from './brains';
 import { chat, type ChatMessage } from './llm';
 import { isNative, LocalModel } from './native';
 import { enrichHits, webSearch, type SearchHit } from './web';
+import { looksLikeAction, parseToolJson, runTool, toolPrompt, toolSpecs } from './tools';
 import type { AppSettings, KeyEntry } from './store';
 
 export interface ChatMsg {
@@ -153,6 +154,13 @@ export interface SendOptions {
   images?: string[];
   useWeb?: boolean;
   via?: string;
+  /** 讓語言模型自己挑工具（去背、放大、翻譯、生圖、查網路…） */
+  allowTools?: boolean;
+  /** 生圖工具要用到哪些雲端金鑰 */
+  keys?: KeyEntry[];
+  /** 本機生圖、影片模型下載好了沒（沒好就不要讓模型叫它） */
+  localImageReady?: boolean;
+  videoReady?: boolean;
 }
 
 /** 把 dataURL 的頭拿掉，原生端只要純 base64 */
@@ -227,6 +235,24 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
     }
     const via = '地端 · Gemma 4 E2B' + (images.length > 0 ? '（看圖）' : '');
     set({ stage: '地端大腦準備中…', streamingVia: via });
+
+    // 地端大腦也能查網路：先抓資料，塞進系統提示，回覆下面照樣列來源。
+    let sources: SearchHit[] = [];
+    if (opts.useWeb && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+      try {
+        set({ stage: '查網路…' });
+        const hits = await webSearch(text, settings, 5);
+        if (hits.length > 0) {
+          set({ stage: '讀取網頁內容…' });
+          const rich = await enrichHits(hits, 900, 2);
+          // 地端只有 4K 記憶長度，太長的來源會把上下文塞爆
+          sources = rich.map((h) => ({ ...h, snippet: (h.snippet || '').slice(0, 600) }));
+        }
+      } catch {
+        sources = [];
+      }
+    }
+
     let handle: { remove: () => void } | null = null;
     try {
       handle = await LocalModel.addListener('llmToken', (d) => {
@@ -236,21 +262,45 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
       handle = null;
     }
     try {
+      const sys =
+        buildSystem(settings, sources) +
+        (opts.allowTools ? '\n\n' + toolPrompt({ localImage: !!opts.localImageReady, video: !!opts.videoReady }) : '');
       const r = await LocalModel.localChat({
         text,
-        system: buildSystem(settings, []),
+        system: sys,
         maxNumTokens: 4096,
         imageBase64: images.length > 0 ? stripDataUrl(images[0]) : '',
       });
       const tps = r.ms > 0 && r.tokens > 0 ? Math.round((r.tokens / (r.ms / 1000)) * 10) / 10 : 0;
+
+      // 地端大腦如果要做事，會回一段 <tools>…</tools>，這裡接手執行
+      if (opts.allowTools) {
+        const call = parseToolJson(r.text);
+        if (call) {
+          set({ stage: '執行能力…' });
+          const res = await runTool(call.name, call.args, {
+            settings,
+            keys: opts.keys ?? [],
+            image: images[0] ?? null,
+            online: typeof navigator === 'undefined' || navigator.onLine !== false,
+          });
+          pushNote(res.text, res.images ?? [], res.sources ?? [], res.via);
+          set({ busy: false, stage: '', streaming: '', tps });
+          await persist();
+          return;
+        }
+      }
       const aiMsg: ChatMsg = {
         id: makeId(),
         role: 'assistant',
         text: r.text,
         images: [],
-        sources: [],
+        sources,
         at: Date.now(),
-        via: via + '（' + (r.ms / 1000).toFixed(1) + ' 秒' + (tps > 0 ? ' · ' + tps + ' tok/s' : '') + '）',
+        via:
+          via +
+          (sources.length > 0 ? '（已查網路）' : '') +
+          '（' + (r.ms / 1000).toFixed(1) + ' 秒' + (tps > 0 ? ' · ' + tps + ' tok/s' : '') + '）',
       };
       set({ messages: [...state.messages, aiMsg], busy: false, stage: '', streaming: '', tps });
       await persist();
@@ -282,12 +332,58 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
       }
     }
 
-    set({ stage: '思考中…', streamingVia: opts.via || '雲端 · ' + (entry.label || entry.model) });
-
     const history: ChatMessage[] = state.messages
       .filter((m) => !m.failed)
       .slice(-12)
       .map((m) => ({ role: m.role, content: m.text }));
+
+    // 先讓模型挑工具（只在這句話像要動手時才花這一次呼叫）
+    if (opts.allowTools && looksLikeAction(text, images.length > 0)) {
+      set({ stage: '判斷要用哪個能力…', streamingVia: '雲端 · ' + (entry.label || entry.model) });
+      try {
+        const t = await chat(entry, history, {
+          systemPrompt: buildSystem(settings, sources),
+          images,
+          signal,
+          maxTokens: 400,
+          tools: toolSpecs({ localImage: !!opts.localImageReady, video: !!opts.videoReady }),
+        });
+        if (t.toolCalls && t.toolCalls.length > 0) {
+          const ctx = {
+            settings,
+            keys: opts.keys ?? [],
+            image: images[0] ?? null,
+            online: typeof navigator === 'undefined' || navigator.onLine !== false,
+          };
+          for (const call of t.toolCalls.slice(0, 1)) {
+            set({ stage: '執行 ' + call.name + '…' });
+            const res = await runTool(call.name, call.args, ctx);
+            pushNote(res.text, res.images ?? [], res.sources ?? [], res.via);
+          }
+          set({ busy: false, stage: '', streaming: '', tps: 0 });
+          await persist();
+          return;
+        }
+        if (t.text.trim()) {
+          const aiMsg: ChatMsg = {
+            id: makeId(),
+            role: 'assistant',
+            text: t.text,
+            images: [],
+            sources,
+            at: Date.now(),
+            via: opts.via || '雲端 · ' + (entry.label || entry.model),
+          };
+          set({ messages: [...state.messages, aiMsg], busy: false, stage: '', streaming: '', tps: t.tps ?? 0 });
+          await persist();
+          return;
+        }
+      } catch {
+        // 這家不支援工具就照原本的路走
+      }
+    }
+
+    set({ stage: '思考中…', streamingVia: opts.via || '雲端 · ' + (entry.label || entry.model) });
 
     const res = await chat(entry, history, {
       systemPrompt: buildSystem(settings, sources),

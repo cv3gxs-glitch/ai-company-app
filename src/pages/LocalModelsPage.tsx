@@ -21,29 +21,27 @@ const FALLBACK: ModelInfo[] = [
   { id: 'modnet', name: '人像去背（Selfie Multiclass）', kind: '去背', bytes: 0, hasSource: true, downloaded: false, downloadedBytes: 0 },
   { id: 'gemma4e2b', name: 'Gemma 4 E2B（離線大腦）', kind: '離線聊天', bytes: 2588147712, hasSource: true, downloaded: false, downloadedBytes: 0 },
   { id: 'whisper', name: 'Whisper 小型', kind: '即時聽打（地端）', bytes: 41116288, hasSource: true, downloaded: false, downloadedBytes: 0 },
-  { id: 'swin2sr', name: 'Swin2SR x2', kind: '圖片放大', bytes: 0, hasSource: false, downloaded: false, downloadedBytes: 0 },
-  { id: 'clip', name: 'CLIP ViT-B/32', kind: '用文字找圖', bytes: 0, hasSource: false, downloaded: false, downloadedBytes: 0 },
+  { id: 'esrgan', name: 'Real-ESRGAN x4plus（圖片放大）', kind: '放大', bytes: 67024900, hasSource: true, downloaded: false, downloadedBytes: 0 },
   { id: 'flux2-klein', name: 'FLUX.2 klein 4B', kind: '生圖', bytes: 0, hasSource: false, downloaded: false, downloadedBytes: 0 },
-  { id: 'qwen-image', name: 'Qwen-Image 2.1', kind: '生圖', bytes: 0, hasSource: false, downloaded: false, downloadedBytes: 0 },
-  { id: 'minimax-h3', name: 'MiniMax-H3', kind: '圖片生影片', bytes: 0, hasSource: false, downloaded: false, downloadedBytes: 0 },
+  { id: 'z-image', name: 'Z-Image Turbo', kind: '生圖', bytes: 0, hasSource: false, downloaded: false, downloadedBytes: 0 },
+  { id: 'ltx-video', name: 'LTX-Video 2B', kind: '圖片生影片', bytes: 0, hasSource: false, downloaded: false, downloadedBytes: 0 },
 ];
 
 /** 這幾顆目前手機上有原生推論可用；其餘已列進清單，推論要等原生層接上。 */
-const READY_IDS = ['modnet', 'whisper', 'gemma4e2b'];
+const READY_IDS = ['modnet', 'whisper', 'gemma4e2b', 'esrgan'];
 
 /** 每顆模型跑得動的記憶體門檻（MB）與說明 */
 const NEEDS: Record<string, { ramMb: number; note: string }> = {
   modnet: { ramMb: 1024, note: '需要 1 GB 可用記憶體' },
-  swin2sr: { ramMb: 3072, note: '建議 6 GB 以上機型，放大要幾十秒' },
+  esrgan: { ramMb: 2048, note: '4 倍放大，大圖分塊跑，約十幾秒到一分鐘' },
   gemma4e2b: {
     ramMb: 5120,
     note: '沒網路時的對談大腦。下載 2.4 GB，跑起來占用約 3 GB 記憶體，建議 8 GB 以上機型',
   },
   whisper: { ramMb: 2048, note: '即時聽打，中階機即可；第一次要下載 41 MB' },
-  clip: { ramMb: 2048, note: '用文字找圖，需要先建索引' },
-  'flux2-klein': { ramMb: 8192, note: '4B 生圖，旗艦機才跑得動，一張約一到三分鐘' },
-  'qwen-image': { ramMb: 8192, note: '4B 生圖，同上' },
-  'minimax-h3': { ramMb: 12288, note: '影片生成在手機上非常吃緊，多數機型跑不動' },
+  'flux2-klein': { ramMb: 12288, note: '4B 生圖，下載約 7 GB，建議 12 GB 以上機型，一張約一到三分鐘' },
+  'z-image': { ramMb: 8192, note: '6B 生圖，下載約 9.5 GB，中文文字較強，8 GB 機型可跑' },
+  'ltx-video': { ramMb: 8192, note: '影片生成，只支援驍龍 8 Gen 2 以上／天璣 9300 以上等機型' },
 };
 
 interface FieldDef {
@@ -61,10 +59,8 @@ const SETTINGS_DEF: Record<string, FieldDef[]> = {
     { key: 'size', label: '處理尺寸', type: 'select', options: ['512', '768', '1024'], def: '768', hint: '越大邊緣越細，越慢' },
     { key: 'feather', label: '邊緣羽化', type: 'select', options: ['0', '1', '2'], def: '1' },
   ],
-  swin2sr: [
-    { key: 'scale', label: '放大倍率', type: 'select', options: ['2', '4'], def: '2' },
-    { key: 'steps', label: '生成步數', type: 'select', options: ['1', '2', '4'], def: '1', hint: '這是單步模型，1 步通常就夠' },
-    { key: 'tile', label: '分塊大小', type: 'select', options: ['256', '512', '768'], def: '512' },
+  esrgan: [
+    { key: 'scale', label: '放大倍率', type: 'select', options: ['4'], def: '4', hint: '這顆固定 4 倍' },
   ],
   gemma4e2b: [
     { key: 'maxtok', label: '最長回覆', type: 'select', options: ['256', '512', '1024', '2048'], def: '1024' },
@@ -74,20 +70,17 @@ const SETTINGS_DEF: Record<string, FieldDef[]> = {
     { key: 'lang', label: '語言', type: 'select', options: ['自動', '中文', '英文', '日文'], def: '自動' },
     { key: 'live', label: '即時模式', type: 'select', options: ['開', '關'], def: '開', hint: '開＝邊說邊出字，較耗電' },
   ],
-  clip: [
-    { key: 'index', label: '索引範圍', type: 'select', options: ['這台裝置的圖片', 'App 內的圖'], def: '這台裝置的圖片' },
-  ],
   'flux2-klein': [
     { key: 'steps', label: '生成步數', type: 'select', options: ['4', '8', '16'], def: '8', hint: '步數越多越細，也越慢' },
     { key: 'size', label: '尺寸', type: 'select', options: ['512', '768', '1024'], def: '768' },
   ],
-  'qwen-image': [
-    { key: 'steps', label: '生成步數', type: 'select', options: ['8', '20', '30'], def: '20' },
-    { key: 'size', label: '尺寸', type: 'select', options: ['512', '768', '1024'], def: '768' },
+  'z-image': [
+    { key: 'steps', label: '生成步數', type: 'select', options: ['8', '12', '20'], def: '8' },
+    { key: 'size', label: '尺寸', type: 'select', options: ['256'], def: '256', hint: '原生 256，會自動再放大' },
   ],
-  'minimax-h3': [
-    { key: 'seconds', label: '影片長度', type: 'select', options: ['2', '4', '6'], def: '2' },
-    { key: 'fps', label: '影格率', type: 'select', options: ['8', '12', '24'], def: '12' },
+  'ltx-video': [
+    { key: 'seconds', label: '影片長度', type: 'select', options: ['1', '5'], def: '1' },
+    { key: 'size', label: '尺寸', type: 'select', options: ['768x512', '512x320'], def: '768x512' },
   ],
 };
 
@@ -408,9 +401,9 @@ export default function LocalModelsPage() {
   }
 
   const fileRef = useRef<HTMLInputElement>(null);
-  const [pendingAction, setPendingAction] = useState<'bg' | null>(null);
+  const [pendingAction, setPendingAction] = useState<'bg' | 'upscale' | null>(null);
 
-  function pickImage(action: 'bg') {
+  function pickImage(action: 'bg' | 'upscale') {
     setPendingAction(action);
     setResult('');
     setPreview('');
@@ -428,9 +421,15 @@ export default function LocalModelsPage() {
     try {
       const b64 = await readImageBase64(file);
       setPreview('data:image/png;base64,' + b64);
-      const r = await LocalModel.removeBackground({ imageBase64: b64 });
-      setPreview('data:image/png;base64,' + r.imageBase64);
-      setResult('去背完成，背景已變成透明。長按上面那張圖可以存下來。');
+      if (action === 'bg') {
+        const r = await LocalModel.removeBackground({ imageBase64: b64 });
+        setPreview('data:image/png;base64,' + r.imageBase64);
+        setResult('去背完成，背景已變成透明。長按上面那張圖可以存下來。');
+      } else {
+        const r = await LocalModel.upscale({ imageBase64: b64 });
+        setPreview('data:image/png;base64,' + r.imageBase64);
+        setResult('放大完成（' + r.width + '×' + r.height + '）。長按上面那張圖可以存下來。');
+      }
     } catch (err2) {
       setErr(err2 instanceof Error ? err2.message : '執行失敗');
     } finally {
@@ -763,6 +762,11 @@ export default function LocalModelsPage() {
                   {m.id === 'modnet' ? (
                     <button className="primary" disabled={busy === 'bg'} onClick={() => pickImage('bg')}>
                       {busy === 'bg' ? '處理中…' : '選一張圖去背'}
+                    </button>
+                  ) : null}
+                  {m.id === 'esrgan' ? (
+                    <button className="primary" disabled={busy === 'upscale'} onClick={() => pickImage('upscale')}>
+                      {busy === 'upscale' ? '放大中…' : '選一張圖放大'}
                     </button>
                   ) : null}
                   <button className="ghost small" disabled={busy === m.id} onClick={() => void remove(m.id)}>

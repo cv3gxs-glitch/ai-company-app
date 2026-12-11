@@ -29,10 +29,6 @@ export interface DownloadProgress {
   totalBytes: number;
 }
 
-export interface ClassifyResult {
-  top: Array<{ label: string; score: number }>;
-}
-
 export interface LiveStatus {
   modelReady: boolean;
   micReady: boolean;
@@ -69,8 +65,8 @@ export interface LocalModelPlugin {
   deleteModel(options: { id: string }): Promise<{ ok: boolean }>;
   storageInfo(): Promise<{ usedBytes: number; freeBytes: number }>;
   clearAllModels(): Promise<{ freed: number }>;
-  classifyImage(options: { imageBase64: string }): Promise<ClassifyResult>;
   removeBackground(options: { imageBase64: string }): Promise<{ imageBase64: string }>;
+  upscale(options: { imageBase64: string }): Promise<{ imageBase64: string; width: number; height: number }>;
   liveStatus(): Promise<LiveStatus>;
   liveStart(options: { from: string; to: string }): Promise<{ ok: boolean }>;
   liveStop(): Promise<{ ok: boolean }>;

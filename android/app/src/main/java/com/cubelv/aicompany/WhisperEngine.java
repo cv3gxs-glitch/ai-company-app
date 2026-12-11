@@ -94,11 +94,19 @@ final class WhisperEngine {
         if (!new String(magic, StandardCharsets.US_ASCII).equals("WHV1")) {
             throw new Exception("字典檔格式不對");
         }
+        // 產生字典的程式用小端序寫數量與每筆長度（99 CA 00 00 = 51865）；
+        // 舊版這裡用大端序讀，第一筆就把 1 讀成 256，整份錯位後 EOF。
         int n = Integer.reverseBytes(din.readInt());
+        if (n < 1000 || n > 300000) {
+            throw new Exception("字典檔筆數不對（" + n + "），檔案可能損壞");
+        }
         String[] arr = new String[n];
         byte[] buf = new byte[1024];
         for (int i = 0; i < n; i++) {
-            int len = ((din.readUnsignedByte() << 8) | din.readUnsignedByte());
+            int len = din.readUnsignedByte() | (din.readUnsignedByte() << 8);
+            if (len > 512) {
+                throw new Exception("字典檔第 " + i + " 筆長度不對（" + len + "）");
+            }
             if (len > buf.length) buf = new byte[len];
             din.readFully(buf, 0, len);
             arr[i] = new String(buf, 0, len, StandardCharsets.UTF_8);

@@ -48,6 +48,7 @@ export default function ChatPage({ keys, settings }: Props) {
   const [llmMsg, setLlmMsg] = useState('');
   const [choice, setChoice] = useState('');
   const [localStat, setLocalStat] = useState<LlmStatus>({ ready: false, loaded: false, bytes: 0 });
+  const [localReady, setLocalReady] = useState({ image: false, video: false });
 
   const fileRef = useRef<HTMLInputElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
@@ -94,6 +95,12 @@ export default function ChatPage({ keys, settings }: Props) {
   useEffect(() => {
     if (!isNative()) return;
     void LocalModel.llmStatus().then(setLocalStat).catch(() => undefined);
+    void LocalModel.listModels()
+      .then((r) => {
+        const ids = new Set(r.models.filter((m) => m.downloaded).map((m) => m.id));
+        setLocalReady({ image: ids.has('flux2-klein') || ids.has('z-image'), video: ids.has('ltx-video') });
+      })
+      .catch(() => undefined);
   }, [online, choice]);
 
   async function onPickFile(e: React.ChangeEvent<HTMLInputElement>) {
@@ -140,15 +147,6 @@ export default function ChatPage({ keys, settings }: Props) {
       setToolErr('地端能力要裝到手機才能用（網頁預覽沒有原生層）。');
       return;
     }
-    if (tool === 'upscale' || tool === 'find') {
-      pushNote(
-        (tool === 'upscale' ? '圖片放大' : '用文字找圖') + '這顆還在施工中，接好會直接變可用。',
-        [],
-        [],
-        TOOL_LABEL[tool],
-      );
-      return;
-    }
     if (tool === 'listen') {
       pushNote('到「地端模型」分頁最上面按「開始聽」，就會邊聽邊出中文字幕。', [], [], TOOL_LABEL.listen);
       return;
@@ -158,16 +156,21 @@ export default function ChatPage({ keys, settings }: Props) {
       await runGenerate(body);
       return;
     }
-    if (images.length === 0) {
-      setToolErr('要去背要先附一張圖。');
+    if ((tool === 'bg' || tool === 'upscale') && images.length === 0) {
+      setToolErr(tool === 'bg' ? '要去背要先附一張圖。' : '要放大要先附一張圖。');
       return;
     }
-    const b64 = images[0].includes(',') ? images[0].slice(images[0].indexOf(',') + 1) : images[0];
+    const b64 = images.length > 0 ? (images[0].includes(',') ? images[0].slice(images[0].indexOf(',') + 1) : images[0]) : '';
     setToolBusy(tool);
     try {
       if (tool === 'bg') {
         const r = await LocalModel.removeBackground({ imageBase64: b64 });
         pushNote('去背完成，背景已變成透明。長按上面那張圖可以存下來。', ['data:image/png;base64,' + r.imageBase64], [], TOOL_LABEL.bg);
+      } else if (tool === 'upscale') {
+        setToolMsg('放大中，大圖要分塊跑，可能要一分鐘…');
+        const r = await LocalModel.upscale({ imageBase64: b64 });
+        pushNote('放大了（' + r.width + '×' + r.height + '）。長按上面那張圖可以存下來。', ['data:image/png;base64,' + r.imageBase64], [], TOOL_LABEL.upscale);
+        setToolMsg('');
       } else if (tool === 'translate') {
         if (!body.trim()) {
           setToolErr('要翻譯要先打一段文字，例如「/翻譯 Good morning」。');
@@ -238,7 +241,11 @@ export default function ChatPage({ keys, settings }: Props) {
     await sendMessage(pick.brain, settings, {
       text: r.text,
       images,
-      useWeb: useWeb && pick.brain.kind === 'cloud',
+      useWeb,
+      allowTools: settings.autoRoute,
+      keys,
+      localImageReady: localReady.image,
+      videoReady: localReady.video,
     });
   }
 

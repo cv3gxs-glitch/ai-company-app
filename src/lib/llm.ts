@@ -9,6 +9,12 @@ export interface ChatMessage {
   content: string | ContentPart[];
 }
 
+export interface LLMToolCall {
+  id?: string;
+  name: string;
+  args: Record<string, unknown>;
+}
+
 export interface ChatResult {
   text: string;
   model: string;
@@ -17,6 +23,8 @@ export interface ChatResult {
   seconds?: number;
   /** 每秒幾個 token */
   tps?: number;
+  /** 模型決定要呼叫的工具（有值時 text 通常是空的） */
+  toolCalls?: LLMToolCall[];
 }
 
 export interface ChatOptions {
@@ -28,6 +36,8 @@ export interface ChatOptions {
   signal?: AbortSignal;
   /** 有給就會用串流，邊回邊呼叫（第二個參數是目前為止的 tok/s） */
   onDelta?: (text: string, tps: number) => void;
+  /** 有給就讓模型自己挑工具（OpenAI 相容的 tools 格式）；這輪不串流 */
+  tools?: unknown[];
 }
 
 function joinUrl(base: string, path: string): string {
@@ -65,7 +75,8 @@ export async function chat(
   if (opts.systemPrompt) full.push({ role: 'system', content: opts.systemPrompt });
   full.push(...withImages(messages, opts.images ?? []));
 
-  const streaming = !!opts.onDelta;
+  const hasTools = Array.isArray(opts.tools) && opts.tools.length > 0;
+  const streaming = !!opts.onDelta && !hasTools;
   const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
   const res = await fetch(joinUrl(entry.baseUrl, '/chat/completions'), {
     method: 'POST',
@@ -78,6 +89,7 @@ export async function chat(
       messages: full,
       temperature: opts.temperature ?? 0.7,
       max_tokens: opts.maxTokens ?? 2048,
+      ...(hasTools ? { tools: opts.tools, tool_choice: 'auto' } : {}),
       ...(streaming ? { stream: true, stream_options: { include_usage: true } } : {}),
     }),
     signal: opts.signal,
@@ -142,8 +154,23 @@ export async function chat(
   }
 
   const data = await res.json();
-  const text: string = data?.choices?.[0]?.message?.content ?? '';
-  if (!text) throw new Error(entry.label + ' 沒有回傳內容');
+  const msg = data?.choices?.[0]?.message ?? {};
+  const text: string = typeof msg?.content === 'string' ? msg.content : '';
+  const rawCalls = Array.isArray(msg?.tool_calls) ? msg.tool_calls : [];
+  const toolCalls: LLMToolCall[] = [];
+  for (const c of rawCalls) {
+    const fn = c?.function ?? {};
+    const name = String(fn.name ?? '');
+    if (!name) continue;
+    let args: Record<string, unknown> = {};
+    try {
+      args = typeof fn.arguments === 'string' ? JSON.parse(fn.arguments || '{}') : (fn.arguments ?? {});
+    } catch {
+      args = {};
+    }
+    toolCalls.push({ id: typeof c?.id === 'string' ? c.id : undefined, name, args });
+  }
+  if (!text.trim() && toolCalls.length === 0) throw new Error(entry.label + ' 沒有回傳內容');
   const sec = elapsed();
   const tokens = Number(data?.usage?.completion_tokens) || 0;
   return {
@@ -152,6 +179,7 @@ export async function chat(
     tokens: tokens || undefined,
     seconds: Math.round(sec * 10) / 10,
     tps: tokens > 0 && sec > 0 ? Math.round((tokens / sec) * 10) / 10 : undefined,
+    toolCalls: toolCalls.length ? toolCalls : undefined,
   };
 }
 

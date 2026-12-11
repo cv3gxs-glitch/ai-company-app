@@ -72,11 +72,13 @@ public class LocalModelPlugin extends Plugin {
                     "gemma-4-E2B-it.litertlm",
                     "https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/main/gemma-4-E2B-it.litertlm",
                     2588147712L),
-            new ModelDef("swin2sr", "Swin2SR x2", "放大", "", "", 0L),
-            new ModelDef("clip", "CLIP ViT-B/32", "用文字找圖", "", "", 0L),
+            new ModelDef("esrgan", "Real-ESRGAN x4plus（圖片放大）", "放大",
+                    "real_esrgan_x4plus.tflite",
+                    "https://cdn.cubelv.com/uploads/6a46f1f3013d79e6f40868/6b1b974e01afa14ca94fc5ef.tflite",
+                    67024900L),
             new ModelDef("flux2-klein", "FLUX.2 klein 4B", "生圖", "", "", 0L),
-            new ModelDef("qwen-image", "Qwen-Image 2.1", "生圖", "", "", 0L),
-            new ModelDef("minimax-h3", "MiniMax-H3", "圖片生影片", "", "", 0L)
+            new ModelDef("z-image", "Z-Image Turbo", "生圖", "", "", 0L),
+            new ModelDef("ltx-video", "LTX-Video 2B", "圖片生影片", "", "", 0L)
     );
 
     private File modelDir() {
@@ -803,6 +805,128 @@ public class LocalModelPlugin extends Plugin {
         } catch (Exception e) {
             Log.e("LocalModel", "removeBackground failed", e);
             call.reject("去背失敗：" + (e.getMessage() == null ? "未知錯誤" : e.getMessage()));
+        }
+    }
+
+    /** 圖片放大：Real-ESRGAN x4plus，128×128 進、512×512 出，大圖切成有重疊的小塊跑。 */
+    @PluginMethod
+    public void upscale(final PluginCall call) {
+        final String b64 = call.getString("imageBase64", "");
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                doUpscale(call, b64);
+            }
+        }).start();
+    }
+
+    private void doUpscale(PluginCall call, String b64) {
+        File modelFile = new File(modelDir(), "real_esrgan_x4plus.tflite");
+        if (!modelFile.exists()) {
+            call.reject("還沒有下載圖片放大的模型");
+            return;
+        }
+        Interpreter interp = null;
+        try {
+            byte[] bytes = Base64.decode(b64, Base64.DEFAULT);
+            Bitmap src = BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
+            if (src == null) {
+                call.reject("這張圖讀不進來");
+                return;
+            }
+            // 太小的圖先放大到 128，太大的先縮到 768（4 倍後 3072，手機還吃得下）
+            int sw = src.getWidth();
+            int sh = src.getHeight();
+            int longSide = Math.max(sw, sh);
+            if (longSide < 128 || longSide > 768) {
+                float k = longSide < 128 ? 128f / longSide : 768f / longSide;
+                src = Bitmap.createScaledBitmap(src, Math.max(1, Math.round(sw * k)),
+                        Math.max(1, Math.round(sh * k)), true);
+                sw = src.getWidth();
+                sh = src.getHeight();
+            }
+
+            final int TILE = 128;
+            final int OVER = 16;   // 重疊，避免接縫
+            final int STRIDE = TILE - OVER;
+            int cols = Math.max(1, (sw - OVER + STRIDE - 1) / STRIDE);
+            int rows = Math.max(1, (sh - OVER + STRIDE - 1) / STRIDE);
+            int ow = sw * 4;
+            int oh = sh * 4;
+            Bitmap outBmp = Bitmap.createBitmap(ow, oh, Bitmap.Config.ARGB_8888);
+            int[] srcPx = new int[sw * sh];
+            src.getPixels(srcPx, 0, sw, 0, 0, sw, sh);
+            int[] dstPx = new int[ow * oh];
+
+            Interpreter.Options opt = new Interpreter.Options();
+            opt.setNumThreads(2);
+            interp = new Interpreter(modelFile, opt);
+            ByteBuffer in = ByteBuffer.allocateDirect(TILE * TILE * 3 * 4).order(ByteOrder.nativeOrder());
+            float[][][][] out = new float[1][TILE * 4][TILE * 4][3];
+
+            for (int ty = 0; ty < rows; ty++) {
+                for (int tx = 0; tx < cols; tx++) {
+                    int ox = tx * STRIDE;
+                    int oy = ty * STRIDE;
+                    in.clear();
+                    for (int y = 0; y < TILE; y++) {
+                        int sy = Math.min(sh - 1, oy + y);
+                        for (int x = 0; x < TILE; x++) {
+                            int sx = Math.min(sw - 1, ox + x);
+                            int p = srcPx[sy * sw + sx];
+                            in.putFloat(((p >> 16) & 0xFF) / 255f);
+                            in.putFloat(((p >> 8) & 0xFF) / 255f);
+                            in.putFloat((p & 0xFF) / 255f);
+                        }
+                    }
+                    in.rewind();
+                    interp.run(in, out);
+
+                    // 只貼這一塊「不跟隔壁重疊」的中央區域，接縫才會不見
+                    int c0 = tx == 0 ? 0 : OVER / 2;
+                    int c1 = TILE - (tx == cols - 1 ? 0 : OVER / 2);
+                    int r0 = ty == 0 ? 0 : OVER / 2;
+                    int r1 = TILE - (ty == rows - 1 ? 0 : OVER / 2);
+                    for (int y = r0; y < r1; y++) {
+                        int dy = (oy + y) * 4;
+                        if (dy < 0 || dy >= oh) continue;
+                        for (int x = c0; x < c1; x++) {
+                            int dx = (ox + x) * 4;
+                            if (dx < 0 || dx >= ow) continue;
+                            float[] px = out[0][y * 4][x * 4];
+                            int r = (int) Math.max(0, Math.min(255, Math.round(px[0] * 255)));
+                            int g = (int) Math.max(0, Math.min(255, Math.round(px[1] * 255)));
+                            int b = (int) Math.max(0, Math.min(255, Math.round(px[2] * 255)));
+                            for (int yy = 0; yy < 4 && dy + yy < oh; yy++) {
+                                int row = (dy + yy) * ow;
+                                for (int xx = 0; xx < 4 && dx + xx < ow; xx++) {
+                                    dstPx[row + dx + xx] = 0xFF000000 | (r << 16) | (g << 8) | b;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            outBmp.setPixels(dstPx, 0, ow, 0, 0, ow, oh);
+
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            outBmp.compress(Bitmap.CompressFormat.PNG, 100, bos);
+            JSObject ret = new JSObject();
+            ret.put("imageBase64", Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP));
+            ret.put("width", ow);
+            ret.put("height", oh);
+            call.resolve(ret);
+        } catch (Throwable e) {
+            Log.e("LocalModel", "upscale failed", e);
+            writeLiveError("upscale", e);
+            call.reject("放大失敗：" + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()));
+        } finally {
+            if (interp != null) {
+                try {
+                    interp.close();
+                } catch (Throwable ignored) {
+                }
+            }
         }
     }
 }
