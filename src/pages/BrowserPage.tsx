@@ -111,10 +111,12 @@ export default function BrowserPage() {
               ...r,
               answers: {
                 ...r.answers,
+                // 只換狀態，已收到的文字、圖片、原始網址都要留著。
+                // 結果與「完成」是兩個事件，整筆重組會把剛收到的圖蓋掉。
                 [d.site]: {
+                  ...cur,
                   state: d.state,
-                  text: cur.text,
-                  note: d.state === 'error' ? d.message || '沒有完成' : '',
+                  note: d.state === 'error' ? d.message || '沒有完成' : cur.note,
                 },
               },
             };
