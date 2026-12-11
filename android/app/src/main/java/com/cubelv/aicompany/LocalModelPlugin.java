@@ -1105,6 +1105,8 @@ public class LocalModelPlugin extends Plugin {
             whisperBroken = true;
             return false;
         }
+        // 重新下載成完整檔之後就恢復可用
+        whisperBroken = false;
         return true;
     }
 
