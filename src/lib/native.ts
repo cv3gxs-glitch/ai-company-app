@@ -67,6 +67,13 @@ export interface LocalModelPlugin {
   clearAllModels(): Promise<{ freed: number }>;
   removeBackground(options: { imageBase64: string }): Promise<{ imageBase64: string }>;
   upscale(options: { imageBase64: string }): Promise<{ imageBase64: string; width: number; height: number }>;
+  bonsaiStatus(): Promise<{ ready: boolean; running: boolean }>;
+  bonsaiGenerate(options: {
+    prompt: string;
+    steps?: number;
+    seed?: number;
+  }): Promise<{ imageBase64: string; width: number; height: number; ms: number; seed: number }>;
+  bonsaiCancel(): Promise<{ ok: boolean }>;
   liveStatus(): Promise<LiveStatus>;
   liveStart(options: { from: string; to: string }): Promise<{ ok: boolean }>;
   liveStop(): Promise<{ ok: boolean }>;
@@ -101,6 +108,10 @@ export interface LocalModelPlugin {
   addListener(
     eventName: 'liveState',
     listener: (data: LiveStateEvent) => void,
+  ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: 'imageProgress',
+    listener: (data: { stage: string; message: string; percent: number }) => void,
   ): Promise<PluginListenerHandle>;
 }
 

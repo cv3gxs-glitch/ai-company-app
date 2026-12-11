@@ -98,7 +98,7 @@ export default function ChatPage({ keys, settings }: Props) {
     void LocalModel.listModels()
       .then((r) => {
         const ids = new Set(r.models.filter((m) => m.downloaded).map((m) => m.id));
-        setLocalReady({ image: ids.has('flux2-klein') || ids.has('z-image'), video: ids.has('ltx-video') });
+        setLocalReady({ image: ids.has('bonsai') || ids.has('z-image'), video: ids.has('ltx-video') });
       })
       .catch(() => undefined);
   }, [online, choice]);

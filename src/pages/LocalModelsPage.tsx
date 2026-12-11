@@ -22,13 +22,21 @@ const FALLBACK: ModelInfo[] = [
   { id: 'gemma4e2b', name: 'Gemma 4 E2B（離線大腦）', kind: '離線聊天', bytes: 2588147712, hasSource: true, downloaded: false, downloadedBytes: 0 },
   { id: 'whisper', name: 'Whisper 小型', kind: '即時聽打（地端）', bytes: 41116288, hasSource: true, downloaded: false, downloadedBytes: 0 },
   { id: 'esrgan', name: 'Real-ESRGAN x4plus（圖片放大）', kind: '放大', bytes: 67024900, hasSource: true, downloaded: false, downloadedBytes: 0 },
-  { id: 'flux2-klein', name: 'FLUX.2 klein 4B', kind: '生圖', bytes: 0, hasSource: false, downloaded: false, downloadedBytes: 0 },
+  {
+    id: 'bonsai',
+    name: '本機生圖 · Bonsai 4B（FLUX 架構）',
+    kind: '生圖',
+    bytes: 4264853504,
+    hasSource: true,
+    downloaded: false,
+    downloadedBytes: 0,
+  },
   { id: 'z-image', name: 'Z-Image Turbo', kind: '生圖', bytes: 0, hasSource: false, downloaded: false, downloadedBytes: 0 },
   { id: 'ltx-video', name: 'LTX-Video 2B', kind: '圖片生影片', bytes: 0, hasSource: false, downloaded: false, downloadedBytes: 0 },
 ];
 
 /** 這幾顆目前手機上有原生推論可用；其餘已列進清單，推論要等原生層接上。 */
-const READY_IDS = ['modnet', 'whisper', 'gemma4e2b', 'esrgan'];
+const READY_IDS = ['modnet', 'whisper', 'gemma4e2b', 'esrgan', 'bonsai'];
 
 /** 每顆模型跑得動的記憶體門檻（MB）與說明 */
 const NEEDS: Record<string, { ramMb: number; note: string }> = {
@@ -39,7 +47,10 @@ const NEEDS: Record<string, { ramMb: number; note: string }> = {
     note: '沒網路時的對談大腦。下載 2.4 GB，跑起來占用約 3 GB 記憶體，建議 8 GB 以上機型',
   },
   whisper: { ramMb: 2048, note: '即時聽打，中階機即可；第一次要下載 41 MB' },
-  'flux2-klein': { ramMb: 12288, note: '4B 生圖，下載約 7 GB，建議 12 GB 以上機型，一張約一到三分鐘' },
+  bonsai: {
+    ramMb: 4096,
+    note: '下載約 4 GB，512×512 生圖，一張 4 步約一分鐘；跑起來尖峰約 3 GB 記憶體，建議 8 GB 以上機型',
+  },
   'z-image': { ramMb: 8192, note: '6B 生圖，下載約 9.5 GB，中文文字較強，8 GB 機型可跑' },
   'ltx-video': { ramMb: 8192, note: '影片生成，只支援驍龍 8 Gen 2 以上／天璣 9300 以上等機型' },
 };
@@ -70,9 +81,8 @@ const SETTINGS_DEF: Record<string, FieldDef[]> = {
     { key: 'lang', label: '語言', type: 'select', options: ['自動', '中文', '英文', '日文'], def: '自動' },
     { key: 'live', label: '即時模式', type: 'select', options: ['開', '關'], def: '開', hint: '開＝邊說邊出字，較耗電' },
   ],
-  'flux2-klein': [
-    { key: 'steps', label: '生成步數', type: 'select', options: ['4', '8', '16'], def: '8', hint: '步數越多越細，也越慢' },
-    { key: 'size', label: '尺寸', type: 'select', options: ['512', '768', '1024'], def: '768' },
+  bonsai: [
+    { key: 'steps', label: '生成步數', type: 'select', options: ['4', '6', '8'], def: '4', hint: '4 步就成形；多加步數會慢，細部不一定更好' },
   ],
   'z-image': [
     { key: 'steps', label: '生成步數', type: 'select', options: ['8', '12', '20'], def: '8' },
@@ -149,6 +159,10 @@ export default function LocalModelsPage() {
   const [llmStage, setLlmStage] = useState('');
   const [llmBusy, setLlmBusy] = useState(false);
   const [errLog, setErrLog] = useState('');
+  // 本機生圖（Bonsai 4B）
+  const [genPrompt, setGenPrompt] = useState('');
+  const [genBusy, setGenBusy] = useState(false);
+  const [genStage, setGenStage] = useState('');
   const resultRef = useRef<HTMLDivElement | null>(null);
 
   const refresh = useCallback(async () => {
@@ -217,10 +231,18 @@ export default function LocalModelsPage() {
     }).then((h) => {
       h3 = h;
     });
+    let h4: { remove: () => void } | null = null;
+    void LocalModel.addListener('imageProgress', (d) => {
+      const pct = d.percent >= 0 && d.percent <= 1 ? ' ' + Math.round(d.percent * 100) + '%' : '';
+      setGenStage((d.message || '生圖中…') + pct);
+    }).then((h) => {
+      h4 = h;
+    });
     return () => {
       h1?.remove();
       h2?.remove();
       h3?.remove();
+      h4?.remove();
       void LocalModel.liveStop().catch(() => {});
     };
   }, []);
@@ -382,6 +404,41 @@ export default function LocalModelsPage() {
       }
     }
     await refreshStorage();
+  }
+
+  async function genImage() {
+    const prompt = genPrompt.trim();
+    if (!prompt) {
+      setErr('先打一句要生圖的描述');
+      return;
+    }
+    setErr('');
+    setPreview('');
+    setResult('');
+    setGenBusy(true);
+    setGenStage('載入生圖模型…');
+    try {
+      const steps = Number(modelSettings['bonsai']?.steps ?? '4') || 4;
+      const r = await LocalModel.bonsaiGenerate({ prompt, steps });
+      setPreview('data:image/png;base64,' + r.imageBase64);
+      setResult(
+        '生圖完成（' + Math.round(r.ms / 1000) + ' 秒，' + steps + ' 步，種子 ' + r.seed + '）。長按上面那張圖可以存下來。',
+      );
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : '生圖失敗');
+    } finally {
+      setGenBusy(false);
+      setGenStage('');
+    }
+  }
+
+  async function cancelGen() {
+    try {
+      await LocalModel.bonsaiCancel();
+      setGenStage('已停止');
+    } catch {
+      /* 停不下來就算了 */
+    }
   }
 
   async function freeLlm() {
@@ -807,6 +864,29 @@ export default function LocalModelsPage() {
                     {f.hint && f.type === 'select' ? <div className="muted">{f.hint}</div> : null}
                   </div>
                 ))}
+              </div>
+            ) : null}
+
+            {m.id === 'bonsai' && m.downloaded ? (
+              <div style={{ marginTop: 10 }}>
+                <textarea
+                  value={genPrompt}
+                  onChange={(e) => setGenPrompt(e.target.value)}
+                  rows={2}
+                  placeholder="描述你要的畫面，例如：一隻戴著草帽的柴犬坐在夏日海邊，插畫風"
+                />
+                <div className="row wrap" style={{ marginTop: 8 }}>
+                  {!genBusy ? (
+                    <button className="primary" disabled={!isNative()} onClick={() => void genImage()}>
+                      生一張圖
+                    </button>
+                  ) : (
+                    <button className="danger" onClick={() => void cancelGen()}>
+                      停止
+                    </button>
+                  )}
+                </div>
+                {genStage ? <div className="muted" style={{ marginTop: 6 }}>{genStage}</div> : null}
               </div>
             ) : null}
 

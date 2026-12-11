@@ -32,6 +32,8 @@ export interface ToolCtx {
   /** 這一則使用者附的圖（dataURL）；沒有就 null */
   image?: string | null;
   online: boolean;
+  /** 回報目前做到哪（顯示在對話的進度那行） */
+  stage?: (text: string) => void;
 }
 
 function stripDataUrl(s: string): string {
@@ -178,7 +180,50 @@ export async function runTool(name: string, rawArgs: Record<string, unknown>, ct
     const prompt = String(args.prompt ?? '').trim();
     if (!prompt) return { text: '沒有生圖的描述。', via: '生圖' };
     if (name === 'generate_image_local') {
-      return { text: '本機生圖模型還沒下載，先到「地端模型」下載 FLUX 或 Z-Image。', via: '本機生圖' };
+      if (!isNative()) return { text: '本機生圖要手機 App 才能用。', via: '本機生圖' };
+      let ready = false;
+      try {
+        ready = (await LocalModel.bonsaiStatus()).ready;
+      } catch {
+        ready = false;
+      }
+      if (!ready) {
+        return {
+          text: '本機生圖模型還沒下載。到「設定 → 地端模型」找到「本機生圖 · Bonsai 4B」按安裝，下載完就能離線生圖。',
+          via: '本機生圖',
+        };
+      }
+      ctx.stage?.('本機生圖中…（第一張要載入模型，約 1 分鐘）');
+      let handle: { remove: () => void } | null = null;
+      try {
+        handle = await LocalModel.addListener('imageProgress', (d) => {
+          if (d?.message) ctx.stage?.('本機生圖：' + d.message);
+        });
+      } catch {
+        handle = null;
+      }
+      try {
+        const r = await LocalModel.bonsaiGenerate({ prompt, steps: 4 });
+        return {
+          text:
+            '這是我在地端算的圖（' +
+            prompt +
+            '，' +
+            Math.round(r.ms / 1000) +
+            ' 秒，種子 ' +
+            r.seed +
+            '）。長按這張圖可以存下來。',
+          images: ['data:image/png;base64,' + r.imageBase64],
+          via: '本機生圖 · Bonsai 4B',
+        };
+      } catch (e) {
+        return {
+          text: '本機生圖失敗：' + (e instanceof Error ? e.message : String(e)),
+          via: '本機生圖',
+        };
+      } finally {
+        handle?.remove();
+      }
     }
     const key = imageKeyOf(ctx);
     const useKey = ctx.settings.imageSource !== 'free' && key;

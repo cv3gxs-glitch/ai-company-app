@@ -58,6 +58,51 @@ public class LocalModelPlugin extends Plugin {
         }
     }
 
+    /** 一個檔案：名稱、下載網址、大小（0＝以下載時伺服器回報為準）。 */
+    private static class FileDef {
+        final String name;
+        final String url;
+        final long bytes;
+
+        FileDef(String name, String url, long bytes) {
+            this.name = name;
+            this.url = url;
+            this.bytes = bytes;
+        }
+    }
+
+    /** 由多個檔案組成的模型（例如本機生圖：DiT＋文字編碼器＋VAE）。 */
+    private static class BundleDef {
+        final String id;
+        final String name;
+        final String kind;
+        final FileDef[] files;
+
+        BundleDef(String id, String name, String kind, FileDef[] files) {
+            this.id = id;
+            this.name = name;
+            this.kind = kind;
+            this.files = files;
+        }
+
+        long totalBytes() {
+            long t = 0;
+            for (FileDef f : files) t += f.bytes;
+            return t;
+        }
+    }
+
+    private static final String BONSAI_BASE = "https://huggingface.co/litert-community/Bonsai-Image-ternary-4B/resolve/main/";
+
+    /** 本機生圖：Bonsai Image 4B（FLUX.2 klein 架構、三張圖、512×512）。 */
+    private static final List<BundleDef> BUNDLES = Arrays.asList(
+            new BundleDef("bonsai", "本機生圖 · Bonsai 4B（FLUX 架構）", "生圖", new FileDef[]{
+                    new FileDef("dit_int4b32.tflite", BONSAI_BASE + "dit_int4b32.tflite", 2267452928L),
+                    new FileDef("textenc_int4.tflite", BONSAI_BASE + "textenc_int4.tflite", 1798619648L),
+                    new FileDef("vae_dec_fp32.tflite", BONSAI_BASE + "vae_dec_fp32.tflite", 198780928L)
+            })
+    );
+
     /** 目前清單上的模型。ready 代表這個版本已經接上推論。 */
     private static final List<ModelDef> MODELS = Arrays.asList(
             new ModelDef("modnet", "人像去背（Selfie Multiclass）", "去背",
@@ -76,7 +121,6 @@ public class LocalModelPlugin extends Plugin {
                     "real_esrgan_x4plus.tflite",
                     "https://cdn.cubelv.com/uploads/6a46f1f3013d79e6f40868/6b1b974e01afa14ca94fc5ef.tflite",
                     67024900L),
-            new ModelDef("flux2-klein", "FLUX.2 klein 4B", "生圖", "", "", 0L),
             new ModelDef("z-image", "Z-Image Turbo", "生圖", "", "", 0L),
             new ModelDef("ltx-video", "LTX-Video 2B", "圖片生影片", "", "", 0L)
     );
@@ -145,7 +189,7 @@ public class LocalModelPlugin extends Plugin {
         call.resolve(ret);
     }
 
-    /** 列出九顆模型在這台手機上的狀態。 */
+    /** 列出所有模型在這台手機上的狀態。 */
     @PluginMethod
     public void listModels(PluginCall call) {
         JSArray arr = new JSArray();
@@ -162,111 +206,170 @@ public class LocalModelPlugin extends Plugin {
             o.put("downloadedBytes", downloaded ? f.length() : 0);
             arr.put(o);
         }
+        for (BundleDef b : BUNDLES) {
+            JSObject o = new JSObject();
+            o.put("id", b.id);
+            o.put("name", b.name);
+            o.put("kind", b.kind);
+            o.put("bytes", b.totalBytes());
+            o.put("hasSource", true);
+            boolean all = true;
+            long got = 0;
+            for (FileDef f : b.files) {
+                File file = new File(modelDir(), f.name);
+                long len = file.exists() ? file.length() : 0;
+                got += len;
+                if (len <= 0) all = false;
+            }
+            o.put("downloaded", all);
+            o.put("downloadedBytes", got);
+            arr.put(o);
+        }
         JSObject ret = new JSObject();
         ret.put("models", arr);
         call.resolve(ret);
     }
 
+    private BundleDef findBundle(String id) {
+        for (BundleDef b : BUNDLES) if (b.id.equals(id)) return b;
+        return null;
+    }
+
     @PluginMethod
     public void downloadModel(final PluginCall call) {
         final String id = call.getString("id", "");
-        final ModelDef def = find(id);
-        if (def == null) {
-            call.reject("找不到這個模型");
-            return;
+        final List<FileDef> files = new ArrayList<>();
+        ModelDef def = find(id);
+        if (def != null) {
+            if (def.url.isEmpty()) {
+                call.reject("這個模型還沒接上下載來源");
+                return;
+            }
+            files.add(new FileDef(def.fileName, def.url, def.bytes));
+        } else {
+            BundleDef b = findBundle(id);
+            if (b == null) {
+                call.reject("找不到這個模型");
+                return;
+            }
+            files.addAll(Arrays.asList(b.files));
         }
-        if (def.url.isEmpty()) {
-            call.reject("這個模型還沒接上下載來源");
-            return;
-        }
+        final long declaredTotal = sumBytes(files);
         new Thread(new Runnable() {
             @Override
             public void run() {
-                HttpURLConnection conn = null;
-                FileOutputStream fos = null;
-                InputStream in = null;
+                long grand = 0;
                 try {
-                    File out = new File(modelDir(), def.fileName);
-                    File tmp = new File(modelDir(), def.fileName + ".part");
-                    // 大檔（離線大腦 2.4 GB）一定要支援接續：斷線、切到別的事再回來都不必重抓
-                    long have = tmp.exists() ? tmp.length() : 0;
-                    conn = (HttpURLConnection) new URL(def.url).openConnection();
-                    conn.setInstanceFollowRedirects(true);
-                    conn.setConnectTimeout(30000);
-                    conn.setReadTimeout(60000);
-                    if (have > 0) conn.setRequestProperty("Range", "bytes=" + have + "-");
-                    conn.connect();
-                    int code = conn.getResponseCode();
-                    long total;
-                    boolean append;
-                    if (code == 206 && have > 0) {
-                        total = have + conn.getContentLengthLong();
-                        append = true;
-                    } else if (code >= 200 && code < 300) {
-                        have = 0;
-                        total = conn.getContentLengthLong();
-                        append = false;
-                    } else {
-                        call.reject("下載失敗：伺服器回應 " + code);
-                        return;
-                    }
-                    in = conn.getInputStream();
-                    fos = new FileOutputStream(tmp, append);
-                    byte[] buf = new byte[128 * 1024];
-                    long done = have;
-                    int n;
-                    int lastPct = -1;
-                    while ((n = in.read(buf)) > 0) {
-                        fos.write(buf, 0, n);
-                        done += n;
-                        int pct = total > 0 ? (int) (done * 100 / total) : -1;
-                        if (pct != lastPct) {
-                            lastPct = pct;
-                            JSObject p = new JSObject();
-                            p.put("id", id);
-                            p.put("percent", pct);
-                            p.put("doneBytes", done);
-                            p.put("totalBytes", total);
-                            notifyListeners("modelProgress", p);
+                    for (FileDef f : files) {
+                        File out = new File(modelDir(), f.name);
+                        if (out.exists() && (f.bytes <= 0 || out.length() == f.bytes)) {
+                            grand += out.length();
+                            continue;
                         }
-                    }
-                    fos.close();
-                    fos = null;
-                    in.close();
-                    in = null;
-                    if (total > 0 && done < total) {
-                        // 沒有抓完整：保留 .part，下次從斷點接著抓
-                        call.reject("下載中斷（已抓 " + (done / (1024 * 1024)) + " MB），再按一次會從斷點接續");
-                        return;
-                    }
-                    if (out.exists()) out.delete();
-                    if (!tmp.renameTo(out)) {
-                        call.reject("下載完成但存不進手機，請確認空間夠不夠");
-                        return;
+                        if (out.exists() && f.bytes > 0 && out.length() != f.bytes) {
+                            out.delete();
+                        }
+                        long got = downloadOne(call, id, f, grand, declaredTotal);
+                        if (got < 0) return; // downloadOne 已經回報錯誤
+                        grand += got;
                     }
                     JSObject ret = new JSObject();
                     ret.put("ok", true);
-                    ret.put("bytes", out.length());
+                    ret.put("bytes", grand);
                     call.resolve(ret);
                 } catch (Exception e) {
                     call.reject("下載失敗：" + (e.getMessage() == null ? "未知錯誤" : e.getMessage()));
-                } finally {
-                    if (fos != null) {
-                        try {
-                            fos.close();
-                        } catch (Exception ignored) {
-                        }
-                    }
-                    if (in != null) {
-                        try {
-                            in.close();
-                        } catch (Exception ignored) {
-                        }
-                    }
-                    if (conn != null) conn.disconnect();
                 }
             }
         }).start();
+    }
+
+    private static long sumBytes(List<FileDef> files) {
+        long t = 0;
+        for (FileDef f : files) if (f.bytes > 0) t += f.bytes;
+        return t;
+    }
+
+    /** 抓一個檔；回傳這次抓到的位元組數，失敗回 -1（錯誤已回給前端）。 */
+    private long downloadOne(PluginCall call, String id, FileDef def, long baseDone, long grandTotal) throws Exception {
+        HttpURLConnection conn = null;
+        FileOutputStream fos = null;
+        InputStream in = null;
+        try {
+            File out = new File(modelDir(), def.name);
+            File tmp = new File(modelDir(), def.name + ".part");
+            long have = tmp.exists() ? tmp.length() : 0;
+            conn = (HttpURLConnection) new URL(def.url).openConnection();
+            conn.setInstanceFollowRedirects(true);
+            conn.setConnectTimeout(30000);
+            conn.setReadTimeout(60000);
+            if (have > 0) conn.setRequestProperty("Range", "bytes=" + have + "-");
+            conn.connect();
+            int code = conn.getResponseCode();
+            long total;
+            boolean append;
+            if (code == 206 && have > 0) {
+                total = have + conn.getContentLengthLong();
+                append = true;
+            } else if (code >= 200 && code < 300) {
+                have = 0;
+                total = conn.getContentLengthLong();
+                append = false;
+            } else {
+                call.reject("下載失敗：伺服器回應 " + code);
+                return -1;
+            }
+            if (total <= 0 && def.bytes > 0) total = def.bytes;
+            in = conn.getInputStream();
+            fos = new FileOutputStream(tmp, append);
+            byte[] buf = new byte[128 * 1024];
+            long done = have;
+            int n;
+            int lastPct = -1;
+            while ((n = in.read(buf)) > 0) {
+                fos.write(buf, 0, n);
+                done += n;
+                int pct = grandTotal > 0 ? (int) ((baseDone + done) * 100 / grandTotal) : -1;
+                if (pct != lastPct) {
+                    lastPct = pct;
+                    JSObject p = new JSObject();
+                    p.put("id", id);
+                    p.put("file", def.name);
+                    p.put("percent", pct);
+                    p.put("doneBytes", baseDone + done);
+                    p.put("totalBytes", grandTotal);
+                    notifyListeners("modelProgress", p);
+                }
+            }
+            fos.close();
+            fos = null;
+            in.close();
+            in = null;
+            if (total > 0 && done < total) {
+                call.reject("下載中斷（" + def.name + " 已抓 " + (done / (1024 * 1024)) + " MB），再按一次會從斷點接續");
+                return -1;
+            }
+            if (out.exists()) out.delete();
+            if (!tmp.renameTo(out)) {
+                call.reject("下載完成但存不進手機，請確認空間夠不夠");
+                return -1;
+            }
+            return out.length();
+        } finally {
+            if (fos != null) {
+                try {
+                    fos.close();
+                } catch (Exception ignored) {
+                }
+            }
+            if (in != null) {
+                try {
+                    in.close();
+                } catch (Exception ignored) {
+                }
+            }
+            if (conn != null) conn.disconnect();
+        }
     }
 
     /** 這台手機的模型佔了多少、還剩多少空間 */
@@ -432,19 +535,31 @@ public class LocalModelPlugin extends Plugin {
 
     @PluginMethod
     public void deleteModel(PluginCall call) {
-        ModelDef def = find(call.getString("id", ""));
-        if (def == null || def.fileName.isEmpty()) {
+        String id = call.getString("id", "");
+        ModelDef def = find(id);
+        BundleDef bundle = findBundle(id);
+        if ((def == null || def.fileName.isEmpty()) && bundle == null) {
             call.reject("找不到這個模型");
             return;
         }
-        if ("gemma4e2b".equals(def.id)) {
+        if ("gemma4e2b".equals(id)) {
             // 先放掉引擎，不然檔案被占用刪不掉
             llm.close();
         }
-        File f = new File(modelDir(), def.fileName);
-        boolean ok = !f.exists() || f.delete();
-        File part = new File(modelDir(), def.fileName + ".part");
-        if (part.exists()) part.delete();
+        boolean ok = true;
+        if (bundle != null) {
+            for (FileDef fd : bundle.files) {
+                File f = new File(modelDir(), fd.name);
+                if (f.exists() && !f.delete()) ok = false;
+                File part = new File(modelDir(), fd.name + ".part");
+                if (part.exists()) part.delete();
+            }
+        } else {
+            File f = new File(modelDir(), def.fileName);
+            ok = !f.exists() || f.delete();
+            File part = new File(modelDir(), def.fileName + ".part");
+            if (part.exists()) part.delete();
+        }
         JSObject ret = new JSObject();
         ret.put("ok", ok);
         call.resolve(ret);
@@ -928,5 +1043,121 @@ public class LocalModelPlugin extends Plugin {
                 }
             }
         }
+    }
+
+    /* ---------------------------------------------------------- 本機生圖 */
+
+    private volatile BonsaiRunner bonsaiRunner;
+
+    private boolean bonsaiReady() {
+        String[] names = {"dit_int4b32.tflite", "textenc_int4.tflite", "vae_dec_fp32.tflite"};
+        for (String n : names) {
+            File f = new File(modelDir(), n);
+            if (!f.exists() || f.length() < 1024 * 1024) return false;
+        }
+        return true;
+    }
+
+    private String readAssetText(String name) throws Exception {
+        InputStream in = getContext().getAssets().open(name);
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        byte[] buf = new byte[8192];
+        int n;
+        while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+        in.close();
+        return new String(bos.toByteArray(), "UTF-8");
+    }
+
+    @PluginMethod
+    public void bonsaiStatus(PluginCall call) {
+        JSObject ret = new JSObject();
+        ret.put("ready", bonsaiReady());
+        ret.put("running", bonsaiRunner != null);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void bonsaiCancel(PluginCall call) {
+        BonsaiRunner r = bonsaiRunner;
+        if (r != null) r.cancel();
+        JSObject ret = new JSObject();
+        ret.put("ok", true);
+        call.resolve(ret);
+    }
+
+    /** 本機生圖：Bonsai 4B（FLUX.2 klein 架構），512×512、4 步。 */
+    @PluginMethod
+    public void bonsaiGenerate(final PluginCall call) {
+        final String prompt = call.getString("prompt", "");
+        final Integer st = call.getInt("steps", 4);
+        final int steps = st == null ? 4 : Math.max(1, Math.min(8, st));
+        final Long sd = call.getLong("seed", -1L);
+        final long seed = sd == null || sd < 0 ? System.nanoTime() : sd;
+        if (prompt == null || prompt.trim().isEmpty()) {
+            call.reject("要先打一句生圖描述");
+            return;
+        }
+        if (!bonsaiReady()) {
+            call.reject("本機生圖模型還沒下載");
+            return;
+        }
+        if (bonsaiRunner != null) {
+            call.reject("已經在生圖了，等這張跑完");
+            return;
+        }
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    BonsaiRunner runner = new BonsaiRunner(
+                            modelDir(),
+                            readAssetText("pipeline_meta.json"),
+                            getContext().getAssets().open("vocab.json"),
+                            getContext().getAssets().open("merges.txt"));
+                    bonsaiRunner = runner;
+                    notifyListeners("imageProgress", progress("loading", "載入生圖模型…", -1));
+                    final long t0 = System.currentTimeMillis();
+                    byte[] rgb = runner.generate(prompt, seed, steps, new BonsaiRunner.Listener() {
+                        @Override
+                        public void onProgress(String stage, double percent) {
+                            notifyListeners("imageProgress", progress("run", stage, percent));
+                        }
+                    });
+                    Bitmap bmp = Bitmap.createBitmap(512, 512, Bitmap.Config.ARGB_8888);
+                    int[] px = new int[512 * 512];
+                    for (int i = 0; i < px.length; i++) {
+                        int r = rgb[i * 3] & 0xFF;
+                        int g = rgb[i * 3 + 1] & 0xFF;
+                        int b = rgb[i * 3 + 2] & 0xFF;
+                        px[i] = 0xFF000000 | (r << 16) | (g << 8) | b;
+                    }
+                    bmp.setPixels(px, 0, 512, 0, 0, 512, 512);
+                    ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                    bmp.compress(Bitmap.CompressFormat.PNG, 100, bos);
+                    JSObject ret = new JSObject();
+                    ret.put("imageBase64", Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP));
+                    ret.put("width", 512);
+                    ret.put("height", 512);
+                    ret.put("ms", System.currentTimeMillis() - t0);
+                    ret.put("seed", seed);
+                    call.resolve(ret);
+                } catch (Throwable e) {
+                    Log.e("LocalModel", "bonsaiGenerate failed", e);
+                    writeLiveError("bonsaiGenerate", e);
+                    String m = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+                    call.reject("生圖失敗：" + m);
+                } finally {
+                    bonsaiRunner = null;
+                }
+            }
+        }).start();
+    }
+
+    private JSObject progress(String stage, String message, double percent) {
+        JSObject o = new JSObject();
+        o.put("stage", stage);
+        o.put("message", message);
+        o.put("percent", percent);
+        return o;
     }
 }

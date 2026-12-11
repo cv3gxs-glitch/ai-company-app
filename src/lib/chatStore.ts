@@ -283,6 +283,7 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
             keys: opts.keys ?? [],
             image: images[0] ?? null,
             online: typeof navigator === 'undefined' || navigator.onLine !== false,
+            stage: (s) => set({ stage: s }),
           });
           pushNote(res.text, res.images ?? [], res.sources ?? [], res.via);
           set({ busy: false, stage: '', streaming: '', tps });
@@ -354,6 +355,7 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
             keys: opts.keys ?? [],
             image: images[0] ?? null,
             online: typeof navigator === 'undefined' || navigator.onLine !== false,
+            stage: (s: string) => set({ stage: s }),
           };
           for (const call of t.toolCalls.slice(0, 1)) {
             set({ stage: '執行 ' + call.name + '…' });
