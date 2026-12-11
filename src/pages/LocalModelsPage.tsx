@@ -9,6 +9,8 @@ import {
   type LiveLine,
   type LiveStateEvent,
   type LiveStatus,
+  type LlmStateEvent,
+  type LlmStatus,
   type ModelInfo,
 } from '../lib/native';
 import { disablePro, enableTrial, loadLicense, type License } from '../lib/pro';
@@ -18,8 +20,8 @@ import { copyText } from '../lib/save';
 const FALLBACK: ModelInfo[] = [
   { id: 'mobilenet', name: '圖片分類（EfficientNet-Lite0）', kind: '認圖片', bytes: 18582189, hasSource: true, downloaded: false, downloadedBytes: 0 },
   { id: 'modnet', name: '人像去背（Selfie Multiclass）', kind: '去背', bytes: 0, hasSource: true, downloaded: false, downloadedBytes: 0 },
-  { id: 'vosr2', name: 'VOSR 2.0', kind: '圖片放大', bytes: 0, hasSource: false, downloaded: false, downloadedBytes: 0 },
-  { id: 'gemma4e4b', name: 'Gemma 4 E4B', kind: '離線大腦', bytes: 0, hasSource: false, downloaded: false, downloadedBytes: 0 },
+  { id: 'swin2sr', name: 'Swin2SR x2', kind: '圖片放大', bytes: 0, hasSource: false, downloaded: false, downloadedBytes: 0 },
+  { id: 'gemma4e2b', name: 'Gemma 4 E2B（離線大腦）', kind: '離線聊天', bytes: 2588147712, hasSource: true, downloaded: false, downloadedBytes: 0 },
   { id: 'whisper', name: 'Whisper 小型', kind: '即時聽打（地端）', bytes: 41116288, hasSource: true, downloaded: false, downloadedBytes: 0 },
   { id: 'clip', name: 'CLIP ViT-B/32', kind: '用文字找圖', bytes: 0, hasSource: false, downloaded: false, downloadedBytes: 0 },
   { id: 'flux2-klein', name: 'FLUX.2 klein 4B', kind: '生圖', bytes: 0, hasSource: false, downloaded: false, downloadedBytes: 0 },
@@ -30,14 +32,17 @@ const FALLBACK: ModelInfo[] = [
 ];
 
 /** 這幾顆目前手機上有原生推論可用；其餘已列進清單，推論要等原生層接上。 */
-const READY_IDS = ['mobilenet', 'modnet', 'whisper'];
+const READY_IDS = ['mobilenet', 'modnet', 'whisper', 'gemma4e2b'];
 
 /** 每顆模型跑得動的記憶體門檻（MB）與說明 */
 const NEEDS: Record<string, { ramMb: number; note: string }> = {
   mobilenet: { ramMb: 512, note: '很輕，幾乎所有手機都能跑' },
   modnet: { ramMb: 1024, note: '需要 1 GB 可用記憶體' },
-  vosr2: { ramMb: 3072, note: '1.4B，建議 6 GB 以上機型，放大要幾十秒' },
-  gemma4e4b: { ramMb: 6144, note: '離線大型語言模型，建議 8 GB 以上、預留 6 GB 空間' },
+  swin2sr: { ramMb: 3072, note: '建議 6 GB 以上機型，放大要幾十秒' },
+  gemma4e2b: {
+    ramMb: 5120,
+    note: '沒網路時的對談大腦。下載 2.4 GB，跑起來占用約 3 GB 記憶體，建議 8 GB 以上機型',
+  },
   whisper: { ramMb: 2048, note: '即時聽打，中階機即可；第一次要下載 41 MB' },
   clip: { ramMb: 2048, note: '用文字找圖，需要先建索引' },
   'flux2-klein': { ramMb: 8192, note: '4B 生圖，旗艦機才跑得動，一張約一到三分鐘' },
@@ -66,13 +71,12 @@ const SETTINGS_DEF: Record<string, FieldDef[]> = {
     { key: 'size', label: '處理尺寸', type: 'select', options: ['512', '768', '1024'], def: '768', hint: '越大邊緣越細，越慢' },
     { key: 'feather', label: '邊緣羽化', type: 'select', options: ['0', '1', '2'], def: '1' },
   ],
-  vosr2: [
+  swin2sr: [
     { key: 'scale', label: '放大倍率', type: 'select', options: ['2', '4'], def: '2' },
     { key: 'steps', label: '生成步數', type: 'select', options: ['1', '2', '4'], def: '1', hint: '這是單步模型，1 步通常就夠' },
     { key: 'tile', label: '分塊大小', type: 'select', options: ['256', '512', '768'], def: '512' },
   ],
-  gemma4e4b: [
-    { key: 'temp', label: '創意度', type: 'select', options: ['0.2', '0.5', '0.7', '1.0'], def: '0.7' },
+  gemma4e2b: [
     { key: 'maxtok', label: '最長回覆', type: 'select', options: ['256', '512', '1024', '2048'], def: '1024' },
     { key: 'ctx', label: '記憶長度', type: 'select', options: ['2K', '4K', '8K'], def: '4K', hint: '越長越吃記憶體' },
   ],
@@ -163,6 +167,12 @@ export default function LocalModelsPage() {
   const [clearAsk, setClearAsk] = useState(false);
   const [fromLang, setFromLang] = useState('auto');
   const [toLang, setToLang] = useState('zh');
+  // 離線大腦（Gemma 4 E2B）
+  const [llmStat, setLlmStat] = useState<LlmStatus>({ ready: false, loaded: false, bytes: 0 });
+  const [llmAsk, setLlmAsk] = useState('用一句話介紹你自己');
+  const [llmOut, setLlmOut] = useState('');
+  const [llmStage, setLlmStage] = useState('');
+  const [llmBusy, setLlmBusy] = useState(false);
   const resultRef = useRef<HTMLDivElement | null>(null);
 
   const refresh = useCallback(async () => {
@@ -223,9 +233,17 @@ export default function LocalModelsPage() {
     });
     void LocalModel.liveStatus().then(setLive).catch(() => {});
     void LocalModel.storageInfo().then(setStorage).catch(() => {});
+    void LocalModel.llmStatus().then(setLlmStat).catch(() => {});
+    let h3: { remove: () => void } | null = null;
+    void LocalModel.addListener('llmState', (d: LlmStateEvent) => {
+      setLlmStage(d.message || '');
+    }).then((h) => {
+      h3 = h;
+    });
     return () => {
       h1?.remove();
       h2?.remove();
+      h3?.remove();
       void LocalModel.liveStop().catch(() => {});
     };
   }, []);
@@ -320,6 +338,54 @@ export default function LocalModelsPage() {
       setErr(e instanceof Error ? e.message : '刪不掉');
     } finally {
       setBusy('');
+    }
+  }
+
+  async function askLlm() {
+    const q = llmAsk.trim();
+    if (!q) {
+      setErr('先打一句要問的話');
+      return;
+    }
+    setErr('');
+    setLlmOut('');
+    setLlmBusy(true);
+    try {
+      const r = await LocalModel.localChat({
+        text: q,
+        system:
+          '你在 AI智能公司的手機 App 裡回答問題。用繁體中文、台灣用語，先給結論再說明，不要客套。' +
+          '不確定的地方直接說不確定，不要編造。',
+      });
+      setLlmOut(r.text + '\n\n（' + (r.ms / 1000).toFixed(1) + ' 秒 · 完全離線）');
+      setLlmStat(await LocalModel.llmStatus());
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : '地端大腦沒有回應');
+    } finally {
+      setLlmBusy(false);
+      setLlmStage('');
+    }
+  }
+
+  async function downloadLlm() {
+    await download('gemma4e2b');
+    if (isNative()) {
+      try {
+        setLlmStat(await LocalModel.llmStatus());
+      } catch {
+        /* 讀不到就照舊 */
+      }
+    }
+    await refreshStorage();
+  }
+
+  async function freeLlm() {
+    try {
+      await LocalModel.llmFree();
+      setLlmStat(await LocalModel.llmStatus());
+      setLlmOut('地端大腦已從記憶體卸下，要用再問一句就會重新載入。');
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : '卸不下來');
     }
   }
 
@@ -427,6 +493,65 @@ export default function LocalModelsPage() {
             </div>
           </div>
         ) : null}
+      </div>
+
+      <div className="card">
+        <h3>離線大腦（Gemma 4 E2B）</h3>
+        <p className="muted">
+          沒網路、或你在對話裡打「/離線」，對談就交給這顆在手機上跑：全程不連網、不扣點數。
+          第一次要先下載 2.4 GB，中斷了再按一次會從斷點接續。
+        </p>
+        <div className="muted" style={{ marginTop: 4 }}>
+          模型：{llmStat.ready ? '已下載 ' + formatSize(llmStat.bytes) : '還沒下載'} · 記憶體：
+          {llmStat.loaded ? '已載入（回話最快）' : '未載入（第一次問要等載入）'}
+        </div>
+        <div className="row wrap" style={{ marginTop: 10 }}>
+          {!llmStat.ready ? (
+            <button
+              className="primary"
+              disabled={!license.pro || busy === 'gemma4e2b'}
+              onClick={() => void downloadLlm()}
+            >
+              {!license.pro ? '🔒 未解鎖' : busy === 'gemma4e2b' ? '下載中…' : '下載 2.4 GB'}
+            </button>
+          ) : (
+            <>
+              <button className="primary" disabled={llmBusy} onClick={() => void askLlm()}>
+                {llmBusy ? '思考中…' : '問一句'}
+              </button>
+              <button className="ghost small" disabled={!llmStat.loaded || llmBusy} onClick={() => void freeLlm()}>
+                釋放記憶體
+              </button>
+            </>
+          )}
+        </div>
+        {progress['gemma4e2b'] ? (
+          <div style={{ marginTop: 8 }}>
+            <div className="muted">
+              下載中 {progress['gemma4e2b'].percent >= 0 ? progress['gemma4e2b'].percent + '%' : formatSize(progress['gemma4e2b'].doneBytes)}
+            </div>
+            <div style={{ height: 6, background: 'var(--border)', borderRadius: 3, marginTop: 4 }}>
+              <div
+                style={{
+                  height: 6,
+                  width: Math.max(2, progress['gemma4e2b'].percent) + '%',
+                  background: 'var(--primary)',
+                  borderRadius: 3,
+                }}
+              />
+            </div>
+          </div>
+        ) : null}
+        {llmStage ? <div className="muted" style={{ marginTop: 6 }}>{llmStage}</div> : null}
+        <textarea
+          value={llmAsk}
+          onChange={(e) => setLlmAsk(e.target.value)}
+          rows={2}
+          placeholder="問它一句話，例如：幫我用三句話說明什麼是通膨"
+          style={{ marginTop: 10 }}
+        />
+        {llmOut ? <div style={{ marginTop: 8, whiteSpace: 'pre-wrap' }}>{llmOut}</div> : null}
+        {!isNative() ? <div className="muted" style={{ marginTop: 6 }}>網頁預覽跑不了，裝到手機才能用。</div> : null}
       </div>
 
       <div className="card">

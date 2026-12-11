@@ -1,4 +1,5 @@
 apply plugin: 'com.android.application'
+apply plugin: 'kotlin-android'
 
 android {
     namespace "com.cubelv.aicompany"
@@ -7,8 +8,8 @@ android {
         applicationId "com.cubelv.aicompany"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 38
-        versionName "0.7.19"
+        versionCode 39
+        versionName "0.8.0"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
@@ -35,6 +36,9 @@ android {
             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
         }
     }
+    kotlinOptions {
+        jvmTarget = '21'
+    }
 }
 
 repositories {
@@ -53,8 +57,9 @@ dependencies {
     androidTestImplementation "androidx.test.ext:junit:$androidxJunitVersion"
     androidTestImplementation "androidx.test.espresso:espresso-core:$androidxEspressoCoreVersion"
     implementation project(':capacitor-cordova-android-plugins')
-    implementation "com.google.ai.edge.litert:litert:1.0.1"
+    implementation "com.google.ai.edge.litert:litert:2.4.1"
     implementation "com.google.mlkit:translate:17.0.3"
+    implementation "com.google.ai.edge.litertlm:litertlm-android:0.20.1"
 }
 
 apply from: 'capacitor.build.gradle'

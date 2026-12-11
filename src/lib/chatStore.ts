@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from 'react';
 import { Preferences } from '@capacitor/preferences';
 import { chat, type ChatMessage } from './llm';
+import { isNative, LocalModel } from './native';
 import { enrichHits, webSearch, type SearchHit } from './web';
 import type { AppSettings, KeyEntry } from './store';
 
@@ -80,6 +81,8 @@ export function setSelectedKey(id: string): void {
 export function clearChat(): void {
   abort?.abort();
   abort = null;
+  // 地端大腦也一起忘掉前文，不然清完畫面它還記得剛剛聊過什麼
+  if (isNative()) void LocalModel.localChatReset().catch(() => undefined);
   set({ messages: [], busy: false, stage: '', error: '' });
   void persist();
 }
@@ -180,20 +183,41 @@ export async function sendMessage(entry: KeyEntry | null, settings: AppSettings,
   const online = typeof navigator === 'undefined' ? true : navigator.onLine !== false;
   const mode = opts.mode && opts.mode !== 'auto' ? opts.mode : online ? 'cloud' : 'local';
   if (mode === 'local') {
-    // 地端大腦在 0.8.0 接上；先明說，不要假裝回答
-    const note: ChatMsg = {
-      id: makeId(),
-      role: 'assistant',
-      text: online
-        ? '這次指定用地端大腦，但地端大腦還沒接上（下一版會內建 Gemma 4 E2B）。要現在回答，請把「/離線」拿掉，或直接說「/雲端」。'
-        : '目前沒有網路，而地端大腦還沒下載（下一版會內建 Gemma 4 E2B）。地端的去背、圖片分類、翻譯現在就能用。',
-      images: [],
-      sources: [],
-      at: Date.now(),
-      via: '地端 · 尚未接上',
-    };
-    set({ messages: [...state.messages, note], busy: false, stage: '' });
-    await persist();
+    if (!isNative()) {
+      const note: ChatMsg = {
+        id: makeId(),
+        role: 'assistant',
+        text: '地端大腦要裝到手機才能跑（網頁預覽沒有原生層）。裝好之後，沒網路也能在這裡直接對話。',
+        images: [],
+        sources: [],
+        at: Date.now(),
+        via: '地端 · Gemma 4 E2B',
+      };
+      set({ messages: [...state.messages, note], busy: false, stage: '' });
+      await persist();
+      return;
+    }
+    try {
+      set({ stage: '地端大腦準備中…' });
+      const r = await LocalModel.localChat({
+        text,
+        system: buildSystem(settings, []),
+        maxNumTokens: 4096,
+      });
+      const aiMsg: ChatMsg = {
+        id: makeId(),
+        role: 'assistant',
+        text: r.text,
+        images: [],
+        sources: [],
+        at: Date.now(),
+        via: (opts.via || '地端 · Gemma 4 E2B') + '（' + (r.ms / 1000).toFixed(1) + ' 秒）',
+      };
+      set({ messages: [...state.messages, aiMsg], busy: false, stage: '' });
+      await persist();
+    } catch (e) {
+      set({ busy: false, stage: '', error: e instanceof Error ? e.message : '地端大腦沒有回應' });
+    }
     return;
   }
 

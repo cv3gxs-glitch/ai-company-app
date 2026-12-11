@@ -4,6 +4,7 @@ import RoundtablePage from './pages/RoundtablePage';
 import LocalModelsPage from './pages/LocalModelsPage';
 import BrowserPage from './pages/BrowserPage';
 import SettingsPage from './pages/SettingsPage';
+import Onboarding, { onboardingDone } from './pages/Onboarding';
 import { hydrateChat } from './lib/chatStore';
 import { loadKeys, loadSettings, saveKeys, saveSettings, type AppSettings, type KeyEntry } from './lib/store';
 
@@ -22,11 +23,13 @@ export default function App() {
   const [keys, setKeys] = useState<KeyEntry[]>([]);
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [ready, setReady] = useState(false);
+  const [onboard, setOnboard] = useState(false);
 
   useEffect(() => {
-    void Promise.all([loadKeys(), loadSettings(), hydrateChat()]).then(([k, s]) => {
+    void Promise.all([loadKeys(), loadSettings(), hydrateChat(), onboardingDone()]).then(([k, s, , done]) => {
       setKeys(k);
       setSettings(s);
+      setOnboard(!done);
       setReady(true);
     });
   }, []);
@@ -56,6 +59,16 @@ export default function App() {
           <SettingsPage keys={keys} onChange={onKeys} settings={settings} onSettings={onSettings} />
         )}
       </div>
+
+      {onboard ? (
+        <Onboarding
+          onGo={(t) => {
+            setTab(t);
+            setOnboard(false);
+          }}
+          onClose={() => setOnboard(false)}
+        />
+      ) : null}
 
       <div className="tabbar">
         {TABS.map((t) => (

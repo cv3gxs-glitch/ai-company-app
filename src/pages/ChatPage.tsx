@@ -14,7 +14,7 @@ import {
   useChatState,
 } from '../lib/chatStore';
 import { route, TOOL_LABEL, type ToolName } from '../lib/router';
-import { isNative, LocalModel } from '../lib/native';
+import { isNative, LocalModel, type LlmStateEvent } from '../lib/native';
 import type { AppSettings, KeyEntry } from '../lib/store';
 
 interface Props {
@@ -45,6 +45,7 @@ export default function ChatPage({ keys, settings }: Props) {
   const [headOpen, setHeadOpen] = useState(false);
   const [toolsOpen, setToolsOpen] = useState(false);
   const [online, setOnline] = useState(typeof navigator === 'undefined' ? true : navigator.onLine !== false);
+  const [llmMsg, setLlmMsg] = useState('');
 
   const fileRef = useRef<HTMLInputElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
@@ -75,6 +76,23 @@ export default function ChatPage({ keys, settings }: Props) {
       window.removeEventListener('offline', off);
     };
   }, []);
+
+  useEffect(() => {
+    if (!isNative()) return;
+    let h: { remove: () => void } | null = null;
+    void LocalModel.addListener('llmState', (d: LlmStateEvent) => {
+      setLlmMsg(d.message || '');
+    }).then((handle) => {
+      h = handle;
+    });
+    return () => {
+      h?.remove();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!state.busy) setLlmMsg('');
+  }, [state.busy]);
 
   async function onPickFile(e: React.ChangeEvent<HTMLInputElement>) {
     const files = Array.from(e.target.files ?? []);
@@ -337,6 +355,7 @@ export default function ChatPage({ keys, settings }: Props) {
           </div>
         ))}
 
+        {llmMsg ? <div className="muted center">{llmMsg}</div> : null}
         {state.busy ? <div className="msg ai muted">{state.stage || '處理中…'}</div> : null}
         {state.error ? <div className="err">{state.error}</div> : null}
         {toolMsg ? <div className="muted center">{toolMsg}</div> : null}

@@ -72,6 +72,10 @@ public class LocalModelPlugin extends Plugin {
                     "whisper_tiny_i8.tflite",
                     "https://huggingface.co/litert-community/whisper-tiny/resolve/main/whisper_tiny_30s_i8.tflite",
                     41116288L),
+            new ModelDef("gemma4e2b", "Gemma 4 E2B（離線大腦）", "離線聊天",
+                    "gemma-4-E2B-it.litertlm",
+                    "https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/main/gemma-4-E2B-it.litertlm",
+                    2588147712L),
             new ModelDef("swin2sr", "Swin2SR x2", "放大", "", "", 0L),
             new ModelDef("clip", "CLIP ViT-B/32", "用文字找圖", "", "", 0L),
             new ModelDef("flux2-klein", "FLUX.2 klein 4B", "生圖", "", "", 0L),
@@ -183,24 +187,37 @@ public class LocalModelPlugin extends Plugin {
             @Override
             public void run() {
                 HttpURLConnection conn = null;
+                FileOutputStream fos = null;
+                InputStream in = null;
                 try {
                     File out = new File(modelDir(), def.fileName);
                     File tmp = new File(modelDir(), def.fileName + ".part");
+                    // 大檔（離線大腦 2.4 GB）一定要支援接續：斷線、切到別的事再回來都不必重抓
+                    long have = tmp.exists() ? tmp.length() : 0;
                     conn = (HttpURLConnection) new URL(def.url).openConnection();
                     conn.setInstanceFollowRedirects(true);
                     conn.setConnectTimeout(30000);
                     conn.setReadTimeout(60000);
+                    if (have > 0) conn.setRequestProperty("Range", "bytes=" + have + "-");
                     conn.connect();
                     int code = conn.getResponseCode();
-                    if (code < 200 || code >= 300) {
+                    long total;
+                    boolean append;
+                    if (code == 206 && have > 0) {
+                        total = have + conn.getContentLengthLong();
+                        append = true;
+                    } else if (code >= 200 && code < 300) {
+                        have = 0;
+                        total = conn.getContentLengthLong();
+                        append = false;
+                    } else {
                         call.reject("下載失敗：伺服器回應 " + code);
                         return;
                     }
-                    long total = conn.getContentLengthLong();
-                    InputStream in = conn.getInputStream();
-                    FileOutputStream fos = new FileOutputStream(tmp);
+                    in = conn.getInputStream();
+                    fos = new FileOutputStream(tmp, append);
                     byte[] buf = new byte[128 * 1024];
-                    long done = 0;
+                    long done = have;
                     int n;
                     int lastPct = -1;
                     while ((n = in.read(buf)) > 0) {
@@ -218,9 +235,19 @@ public class LocalModelPlugin extends Plugin {
                         }
                     }
                     fos.close();
+                    fos = null;
                     in.close();
+                    in = null;
+                    if (total > 0 && done < total) {
+                        // 沒有抓完整：保留 .part，下次從斷點接著抓
+                        call.reject("下載中斷（已抓 " + (done / (1024 * 1024)) + " MB），再按一次會從斷點接續");
+                        return;
+                    }
                     if (out.exists()) out.delete();
-                    tmp.renameTo(out);
+                    if (!tmp.renameTo(out)) {
+                        call.reject("下載完成但存不進手機，請確認空間夠不夠");
+                        return;
+                    }
                     JSObject ret = new JSObject();
                     ret.put("ok", true);
                     ret.put("bytes", out.length());
@@ -228,6 +255,18 @@ public class LocalModelPlugin extends Plugin {
                 } catch (Exception e) {
                     call.reject("下載失敗：" + (e.getMessage() == null ? "未知錯誤" : e.getMessage()));
                 } finally {
+                    if (fos != null) {
+                        try {
+                            fos.close();
+                        } catch (Exception ignored) {
+                        }
+                    }
+                    if (in != null) {
+                        try {
+                            in.close();
+                        } catch (Exception ignored) {
+                        }
+                    }
                     if (conn != null) conn.disconnect();
                 }
             }
@@ -274,8 +313,99 @@ public class LocalModelPlugin extends Plugin {
             whisper.close();
             whisper = null;
         }
+        llm.close();
         JSObject ret = new JSObject();
         ret.put("freed", freed);
+        call.resolve(ret);
+    }
+
+    /* ---------------------------------------------------------- 離線大腦 */
+
+    private final LocalLlm llm = new LocalLlm();
+
+    private File llmModel() {
+        return new File(modelDir(), "gemma-4-E2B-it.litertlm");
+    }
+
+    /** 512 MB 以上才當作抓完整了（真的檔案是 2.4 GB） */
+    private boolean llmReady() {
+        File f = llmModel();
+        return f.exists() && f.length() > 512L * 1024 * 1024;
+    }
+
+    @PluginMethod
+    public void llmStatus(PluginCall call) {
+        JSObject ret = new JSObject();
+        ret.put("ready", llmReady());
+        ret.put("loaded", llm.isLoaded());
+        ret.put("bytes", llmModel().exists() ? llmModel().length() : 0);
+        call.resolve(ret);
+    }
+
+    /** 沒網路時的對談大腦：文字進去、回覆出來，全程不連網 */
+    @PluginMethod
+    public void localChat(final PluginCall call) {
+        final String text = call.getString("text", "");
+        final String system = call.getString("system", "");
+        final Integer mt = call.getInt("maxNumTokens", 4096);
+        final int maxTokens = mt == null ? 4096 : mt;
+        if (text == null || text.trim().isEmpty()) {
+            call.reject("沒有文字可以問");
+            return;
+        }
+        if (!llmReady()) {
+            call.reject("地端大腦還沒下載，先到「地端模型」下載 Gemma 4 E2B。");
+            return;
+        }
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    boolean first = !llm.isLoaded();
+                    if (first) notifyListeners("llmState", state("loading", "載入地端大腦…第一次約 10～30 秒"));
+                    llm.prepare(llmModel().getAbsolutePath(), modelDir().getAbsolutePath(),
+                            system == null ? "" : system, maxTokens);
+                    notifyListeners("llmState", state("thinking", "地端大腦思考中…"));
+                    long t0 = System.currentTimeMillis();
+                    String out = llm.chat(text);
+                    if (out == null || out.trim().isEmpty()) {
+                        call.reject("地端大腦這次沒有回話，再問一次看看");
+                        return;
+                    }
+                    JSObject ret = new JSObject();
+                    ret.put("text", out);
+                    ret.put("ms", System.currentTimeMillis() - t0);
+                    call.resolve(ret);
+                } catch (Throwable e) {
+                    Log.e("LocalModel", "localChat failed", e);
+                    String m = e.getMessage() == null ? "未知錯誤" : e.getMessage();
+                    call.reject("地端大腦跑不動：" + m);
+                }
+            }
+        }).start();
+    }
+
+    private JSObject state(String s, String msg) {
+        JSObject o = new JSObject();
+        o.put("state", s);
+        o.put("message", msg);
+        return o;
+    }
+
+    @PluginMethod
+    public void localChatReset(PluginCall call) {
+        llm.resetChat();
+        JSObject ret = new JSObject();
+        ret.put("ok", true);
+        call.resolve(ret);
+    }
+
+    /** 把手機記憶體還回去（地端大腦不再常駐） */
+    @PluginMethod
+    public void llmFree(PluginCall call) {
+        llm.close();
+        JSObject ret = new JSObject();
+        ret.put("ok", true);
         call.resolve(ret);
     }
 
@@ -286,8 +416,14 @@ public class LocalModelPlugin extends Plugin {
             call.reject("找不到這個模型");
             return;
         }
+        if ("gemma4e2b".equals(def.id)) {
+            // 先放掉引擎，不然檔案被占用刪不掉
+            llm.close();
+        }
         File f = new File(modelDir(), def.fileName);
         boolean ok = !f.exists() || f.delete();
+        File part = new File(modelDir(), def.fileName + ".part");
+        if (part.exists()) part.delete();
         JSObject ret = new JSObject();
         ret.put("ok", ok);
         call.resolve(ret);

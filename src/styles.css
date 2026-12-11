@@ -316,6 +316,12 @@ button.source {
   max-height: 88vh;
   overflow-y: auto;
 }
+.onboard-box {
+  padding: 18px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+}
 .lightbox-box img {
   width: 100%;
   border-radius: 12px;

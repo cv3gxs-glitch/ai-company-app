@@ -50,6 +50,17 @@ export interface LiveStateEvent {
   message: string;
 }
 
+export interface LlmStatus {
+  ready: boolean;
+  loaded: boolean;
+  bytes: number;
+}
+
+export interface LlmStateEvent {
+  state: 'loading' | 'thinking';
+  message: string;
+}
+
 export interface LocalModelPlugin {
   echo(options: { text: string }): Promise<{ text: string; native: boolean }>;
   diagnose(): Promise<DiagnoseResult>;
@@ -64,6 +75,14 @@ export interface LocalModelPlugin {
   liveStart(options: { from: string; to: string }): Promise<{ ok: boolean }>;
   liveStop(): Promise<{ ok: boolean }>;
   translateText(options: { text: string; from: string; to: string }): Promise<{ text: string }>;
+  llmStatus(): Promise<LlmStatus>;
+  localChat(options: { text: string; system?: string; maxNumTokens?: number }): Promise<{ text: string; ms: number }>;
+  localChatReset(): Promise<{ ok: boolean }>;
+  llmFree(): Promise<{ ok: boolean }>;
+  addListener(
+    eventName: 'llmState',
+    listener: (data: LlmStateEvent) => void,
+  ): Promise<PluginListenerHandle>;
   addListener(
     eventName: 'modelProgress',
     listener: (data: DownloadProgress) => void,
