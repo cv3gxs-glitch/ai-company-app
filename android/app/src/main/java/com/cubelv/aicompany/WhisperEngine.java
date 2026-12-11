@@ -258,16 +258,9 @@ final class WhisperEngine {
         IntBuffer tokView = tokens.asIntBuffer();
         FloatBuffer logitView = logits.asFloatBuffer();
 
-        Map<String, Object> decIn = new HashMap<>();
-        Map<String, Object> decOut = new HashMap<>();
-        decIn.put("args_0", hidden);
-        decIn.put("args_1", tokens);
-        decIn.put("args_2", mask);
-        decOut.put("output_0", logits);
-
         String useLang = lang;
         if (useLang == null || useLang.isEmpty() || "auto".equalsIgnoreCase(useLang)) {
-            useLang = detectLang(tokView, logitView, decIn, decOut);
+            useLang = detectLang(hidden, logits);
         }
         lastLang = useLang;
 
@@ -285,7 +278,7 @@ final class WhisperEngine {
             tokView.clear();
             for (int i = 0; i < MAX_TOK; i++) tokView.put(i, i < n ? ids[i] : 0);
             try {
-                tflite.runSignature(decIn, decOut, "decode");
+                runDecode(hidden, tokens, mask, logits);
             } catch (Throwable t) {
                 throw new RuntimeException("Whisper 解碼失敗：" + t.getMessage());
             }
@@ -309,16 +302,44 @@ final class WhisperEngine {
     }
 
     /**
+     * 跑一次解碼。每次進來都把 hidden／tokens／mask／logits 的位置歸零：
+     * 推論引擎跑完會把緩衝區停在尾端，接著再跑一次（自動判斷語言後接正式解碼）
+     * 就會拿到空資料，原生層直接閃退。0.12.0 的閃退就是這樣來的。
+     */
+    private void runDecode(ByteBuffer hidden, ByteBuffer tokens, ByteBuffer mask, ByteBuffer logits) {
+        hidden.rewind();
+        tokens.rewind();
+        mask.rewind();
+        logits.rewind();
+        Map<String, Object> decIn = new HashMap<>();
+        Map<String, Object> decOut = new HashMap<>();
+        decIn.put("args_0", hidden);
+        decIn.put("args_1", tokens);
+        decIn.put("args_2", mask);
+        decOut.put("output_0", logits);
+        tflite.runSignature(decIn, decOut, "decode");
+    }
+
+    /**
      * 自動判斷語言：先只送 SOT，看模型下一個字最想接哪個語言 token。
+     * 用自己的一組緩衝區，跑完就丟掉，絕不動到正式解碼的資料。
      * 只分得出中／英／日／韓；其他語言一律當英文。
      */
-    private String detectLang(IntBuffer tokView, FloatBuffer logitView,
-                              Map<String, Object> decIn, Map<String, Object> decOut) {
+    private String detectLang(ByteBuffer hidden, ByteBuffer logits) {
         final int[] languageTokens = {50259, 50260, 50261, 50262, 50263, 50264, 50265, 50266};
+        ByteBuffer tokens = ByteBuffer.allocateDirect(1 * MAX_TOK * 4).order(ByteOrder.nativeOrder());
+        ByteBuffer mask = ByteBuffer.allocateDirect(1 * 1 * MAX_TOK * MAX_TOK * 4)
+                .order(ByteOrder.nativeOrder());
+        IntBuffer tv = tokens.asIntBuffer();
+        for (int i = 0; i < MAX_TOK; i++) {
+            tv.put(i, i == 0 ? SOT : 0);
+            for (int j = 0; j < MAX_TOK; j++) {
+                mask.putFloat(j <= i ? 0f : -1e30f);
+            }
+        }
         try {
-            tokView.clear();
-            for (int i = 0; i < MAX_TOK; i++) tokView.put(i, i == 0 ? SOT : 0);
-            tflite.runSignature(decIn, decOut, "decode");
+            runDecode(hidden, tokens, mask, logits);
+            FloatBuffer logitView = logits.asFloatBuffer();
             int bestTok = 50259;
             float bestScore = -Float.MAX_VALUE;
             for (int tok : languageTokens) {
@@ -339,6 +360,7 @@ final class WhisperEngine {
                     return "en";
             }
         } catch (Throwable t) {
+            Log.w(TAG, "自動判斷語言失敗，當成英文", t);
             return "en";
         }
     }

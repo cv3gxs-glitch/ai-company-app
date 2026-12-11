@@ -33,8 +33,10 @@ body {
   line-height: 1.6;
   overscroll-behavior-y: none;
 }
-.app { display: flex; flex-direction: column; height: 100%; }
-.app-main { flex: 1; overflow-y: auto; -webkit-overflow-scrolling: touch; padding-bottom: calc(92px + env(safe-area-inset-bottom)); }
+/* 底部那一排分頁的高度：收起時歸零，整頁跟著往下讓 */
+.app { display: flex; flex-direction: column; height: 100%; --tabbar-h: 64px; }
+.app.tb-hidden { --tabbar-h: 0px; }
+.app-main { flex: 1; overflow-y: auto; -webkit-overflow-scrolling: touch; padding-bottom: calc(var(--tabbar-h) + 28px + env(safe-area-inset-bottom)); }
 .page { padding: calc(12px + env(safe-area-inset-top)) 12px 12px; display: flex; flex-direction: column; gap: 10px; }
 .tabbar {
   position: fixed; left: 0; right: 0; bottom: 0;
@@ -42,7 +44,23 @@ body {
   background: var(--bg);
   padding-bottom: max(env(safe-area-inset-bottom), 10px);
   z-index: 20;
+  transition: transform .25s ease;
 }
+.app.tb-hidden .tabbar { transform: translateY(115%); pointer-events: none; }
+/* 分頁列收起後，最底下留一條細線，點一下或往上滑就叫回來 */
+.tabbar-handle {
+  display: none; position: fixed; left: 50%; transform: translateX(-50%);
+  bottom: 0; width: 140px; height: 12px; z-index: 21;
+  background: transparent; border: 0; padding: 0;
+  align-items: center; justify-content: center;
+  touch-action: none; -webkit-user-select: none; user-select: none;
+}
+.app.tb-hidden .tabbar-handle { display: flex; }
+.tabbar-handle::after {
+  content: ''; display: block; width: 44px; height: 4px;
+  border-radius: 999px; background: var(--muted); opacity: .45;
+}
+.tabbar-handle:active::after { opacity: .9; }
 .tabbar button {
   flex: 1; border: 0; background: transparent; color: var(--muted);
   padding: 9px 2px; font-size: 10.5px; display: flex; flex-direction: column;
@@ -134,16 +152,22 @@ label { font-size: 12px; color: var(--muted); display: block; margin-bottom: 4px
   border-radius: 999px; border: 0; background: var(--danger); color: #fff; font-size: 12px; line-height: 1;
 }
 .composer {
-  position: fixed; left: 0; right: 0; bottom: calc(64px + env(safe-area-inset-bottom));
+  position: fixed; left: 0; right: 0; bottom: calc(var(--tabbar-h) + env(safe-area-inset-bottom));
   background: var(--bg); border-top: 1px solid var(--border);
   padding: 6px 12px 8px; display: flex; flex-direction: column; gap: 6px;
   z-index: 15;
+  transition: bottom .25s ease;
 }
 .composer .row { align-items: flex-end; }
 .composer textarea { min-height: 42px; max-height: 120px; padding: 10px 12px; }
 .composer button { height: 42px; }
 /* 工具列放不下就左右滑，不要擠成一團或折行 */
-.tools { display: flex; gap: 6px; flex-wrap: nowrap; overflow-x: auto; overflow-y: hidden; }
+.tools {
+  display: flex; gap: 8px; flex-wrap: nowrap;
+  overflow-x: auto; overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  padding: 2px 0 4px;
+}
 .tools::-webkit-scrollbar { height: 0; }
 
 /* 紀錄：網站自己的對話清單 */
@@ -157,10 +181,13 @@ label { font-size: 12px; color: var(--muted); display: block; margin-bottom: 4px
 .history-item:active { background: var(--border); }
 .history-title { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tool {
-  flex: 0 0 auto; background: var(--card); color: var(--fg);
-  border: 1px solid var(--border); border-radius: 999px;
-  padding: 5px 11px; font-size: 12px; font-family: inherit; white-space: nowrap;
+  flex: 0 0 auto; width: 46px; height: 46px; padding: 0;
+  display: flex; align-items: center; justify-content: center;
+  background: var(--card); color: var(--fg);
+  border: 1px solid var(--border); border-radius: 14px;
+  font-size: 22px; line-height: 1; font-family: inherit; white-space: nowrap;
 }
+.tool:active { background: var(--border); }
 .tool.on { background: var(--primary); color: var(--primary-fg); border-color: var(--primary); }
 
 /* 模型卡：平常只兩行（名字＋狀態／一行說明），點開才展開 */

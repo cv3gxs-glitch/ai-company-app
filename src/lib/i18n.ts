@@ -63,6 +63,7 @@ const D: Record<string, Row> = {
   tab_local: ['地端模型', '本地模型', 'On-device', 'オンデバイス', '온디바이스', 'โมเดลในเครื่อง', 'Mô hình máy', 'Model lokal'],
   tab_browser: ['瀏覽器', '浏览器', 'Browser', 'ブラウザ', '브라우저', 'เบราว์เซอร์', 'Trình duyệt', 'Peramban'],
   tab_settings: ['設定', '设置', 'Settings', '設定', '설정', 'ตั้งค่า', 'Cài đặt', 'Pengaturan'],
+  tab_show: ['顯示分頁列', '显示分页栏', 'Show tabs', 'タブを表示', '탭 표시', 'แสดงแถบแท็บ', 'Hiện thanh tab', 'Tampilkan tab'],
 
   // 共用
   cancel: ['取消', '取消', 'Cancel', 'キャンセル', '취소', 'ยกเลิก', 'Hủy', 'Batal'],
@@ -424,6 +425,16 @@ const D: Record<string, Row> = {
     'Tải ~4 GB. 512×512, 4 bước, khoảng một phút. Đỉnh ~3 GB RAM; nên máy 8 GB',
     'Unduh ~4 GB. 512×512, 4 langkah, sekitar semenit. Puncak ~3 GB RAM; disarankan 8 GB',
   ],
+  note_ppocr: [
+    '下載約 21 MB。印刷的中文、英文、日文最準，比內建辨識慢一些',
+    '下载约 21 MB。印刷的中文、英文、日文最准，比内置识别慢一些',
+    '~21 MB download. Most accurate on printed Chinese, English and Japanese; a bit slower than the built-in one',
+    '約 21 MB ダウンロード。印刷された中国語・英語・日本語に最も正確。内蔵より少し遅い',
+    '약 21 MB 다운로드. 인쇄된 중국어·영어·일본어에 가장 정확. 내장보다 조금 느림',
+    'ดาวน์โหลดราว 21 MB แม่นที่สุดกับตัวพิมพ์จีน อังกฤษ ญี่ปุ่น ช้ากว่าตัวในเครื่องเล็กน้อย',
+    'Tải ~21 MB. Chính xác nhất với chữ in Trung, Anh, Nhật; chậm hơn bản có sẵn một chút',
+    'Unduh ~21 MB. Paling akurat untuk cetakan Mandarin, Inggris, Jepang; sedikit lebih lambat',
+  ],
   note_zimage: ['6B 生圖，下載約 9.5 GB，中文文字較強，8 GB 機型可跑', '6B 生图，下载约 9.5 GB，中文文字较强，8 GB 机型可跑', '6B image model, ~9.5 GB download, stronger Chinese text; needs 8 GB', '6B 画像生成。約 9.5 GB、中国語の文字が得意。8 GB 端末で動作', '6B 이미지 생성. 약 9.5 GB, 중국어 글자 강점. 8 GB 기기 가능', 'โมเดลสร้างรูป 6B ดาวน์โหลดราว 9.5 GB ตัวอักษรจีนดีกว่า ต้องเครื่อง 8 GB', 'Mô hình ảnh 6B, tải ~9.5 GB, chữ Trung tốt hơn; máy 8 GB', 'Model gambar 6B, unduh ~9.5 GB, teks Mandarin lebih baik; butuh 8 GB'],
   note_ltx: ['影片生成，只支援驍龍 8 Gen 2 以上／天璣 9300 以上等機型', '视频生成，仅支持骁龙 8 Gen 2 以上／天玑 9300 以上等机型', 'Video generation; Snapdragon 8 Gen 2+ / Dimensity 9300+ only', '動画生成。Snapdragon 8 Gen 2 以降／Dimensity 9300 以降のみ', '동영상 생성. 스냅드래곤 8 Gen 2 이상/디멘시티 9300 이상만', 'สร้างวิดีโอ รองรับ Snapdragon 8 Gen 2 ขึ้นไป/ Dimensity 9300 ขึ้นไป', 'Tạo video; chỉ Snapdragon 8 Gen 2+ / Dimensity 9300+', 'Pembuatan video; hanya Snapdragon 8 Gen 2+ / Dimensity 9300+'],
 
@@ -692,6 +703,7 @@ const D: Record<string, Row> = {
   kind_dictate: ['即時聽打（地端）', '实时听写（本地）', 'Live dictation', '聞き取り入力', '실시간 받아쓰기', 'ถอดเสียงสด', 'Nghe gõ chữ', 'Dikte langsung'],
   kind_upscale: ['放大', '放大', 'Upscale', '拡大', '확대', 'ขยายภาพ', 'Phóng to', 'Perbesar'],
   kind_image: ['生圖', '生图', 'Image', '画像生成', '이미지 생성', 'สร้างรูป', 'Tạo ảnh', 'Buat gambar'],
+  kind_ocr: ['掃描文字', '扫描文字', 'Text scan', '文字スキャン', '문자 스캔', 'สแกนข้อความ', 'Quét chữ', 'Pindai teks'],
   kind_video: ['圖片生影片', '图片生成视频', 'Image to video', '画像から動画', '이미지→동영상', 'รูปเป็นวิดีโอ', 'Ảnh thành video', 'Gambar ke video'],
   kit_local_image_offline:['本機生圖要手機 App 才能用。', '本地生图要手机 App 才能用。', 'On-device image generation needs the phone app.', 'オンデバイス画像生成はアプリが必要です。', '온디바이스 이미지 생성은 앱이 필요합니다.', 'สร้างรูปในเครื่องต้องใช้แอป', 'Tạo ảnh trên máy cần ứng dụng.', 'Pembuatan gambar lokal butuh aplikasi.'],
   kit_local_image_missing: [

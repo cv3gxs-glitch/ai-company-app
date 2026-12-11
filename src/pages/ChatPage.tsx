@@ -273,7 +273,8 @@ export default function ChatPage({ keys, settings }: Props) {
       if (!text) {
         pushNote(t('ocr_empty'), [], [], t('via_ocr'));
       } else {
-        pushNote(text, [], [], t('via_ocr') + ' · ' + t('ocr_done', { n: String(r.lines || 0) }));
+        const via = r.engine === 'ppocr' ? 'PP-OCRv5' : 'ML Kit';
+        pushNote(text, [], [], via + ' · ' + t('ocr_done', { n: String(r.lines || 0) }));
         setInput((prev) => (prev ? prev + '\n' : '') + text);
       }
     } catch (err) {

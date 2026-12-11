@@ -20,6 +20,7 @@ const SHORT_NAME: Record<string, string> = {
   parakeet: 'Parakeet 0.6B',
   esrgan: 'Real-ESRGAN',
   bonsai: 'Bonsai 4B',
+  ppocr: 'PP-OCRv5',
   'z-image': 'Z-Image Turbo',
   'ltx-video': 'LTX-Video',
 };
@@ -31,6 +32,7 @@ const KIND_KEY: Record<string, string> = {
   放大: 'kind_upscale',
   生圖: 'kind_image',
   圖片生影片: 'kind_video',
+  掃描文字: 'kind_ocr',
 };
 
 /** 網頁預覽時沒有原生層，用這份固定清單讓畫面還是看得懂。 */
@@ -41,12 +43,13 @@ const FALLBACK: ModelInfo[] = [
   { id: 'parakeet', name: 'Parakeet 0.6B', kind: '即時聽打（地端）', bytes: 614588752, hasSource: true, downloaded: false, downloadedBytes: 0 },
   { id: 'esrgan', name: 'Real-ESRGAN', kind: '放大', bytes: 67024900, hasSource: true, downloaded: false, downloadedBytes: 0 },
   { id: 'bonsai', name: 'Bonsai 4B', kind: '生圖', bytes: 4264287292, hasSource: true, downloaded: false, downloadedBytes: 0 },
+  { id: 'ppocr', name: 'PP-OCRv5', kind: '掃描文字', bytes: 21469411, hasSource: true, downloaded: false, downloadedBytes: 0 },
   { id: 'z-image', name: 'Z-Image Turbo', kind: '生圖', bytes: 0, hasSource: false, downloaded: false, downloadedBytes: 0 },
   { id: 'ltx-video', name: 'LTX-Video', kind: '圖片生影片', bytes: 0, hasSource: false, downloaded: false, downloadedBytes: 0 },
 ];
 
 /** 這幾顆目前手機上有原生推論可用；其餘已列進清單，推論要等原生層接上。 */
-const READY_IDS = ['modnet', 'whisper', 'parakeet', 'gemma4e2b', 'esrgan', 'bonsai'];
+const READY_IDS = ['modnet', 'whisper', 'parakeet', 'gemma4e2b', 'esrgan', 'bonsai', 'ppocr'];
 
 /** 每顆模型跑得動的記憶體門檻（MB）與一行說明 */
 const NEEDS: Record<string, { ramMb: number; note: string }> = {
@@ -56,6 +59,7 @@ const NEEDS: Record<string, { ramMb: number; note: string }> = {
   whisper: { ramMb: 2048, note: 'note_whisper' },
   parakeet: { ramMb: 3072, note: 'note_parakeet' },
   bonsai: { ramMb: 4096, note: 'note_bonsai' },
+  ppocr: { ramMb: 2048, note: 'note_ppocr' },
   'z-image': { ramMb: 8192, note: 'note_zimage' },
   'ltx-video': { ramMb: 8192, note: 'note_ltx' },
 };

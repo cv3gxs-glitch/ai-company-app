@@ -111,6 +111,17 @@ public class LocalModelPlugin extends Plugin {
                     new FileDef("dit_int4b32.tflite", BONSAI_BASE + "dit_int4b32.tflite", 2267355872L),
                     new FileDef("textenc_int4.tflite", BONSAI_BASE + "textenc_int4.tflite", 1798100240L),
                     new FileDef("vae_dec_fp32.tflite", BONSAI_BASE + "vae_dec_fp32.tflite", 198831180L)
+            }),
+            new BundleDef("ppocr", "PP-OCRv5（高精度掃描文字）", "掃描文字", new FileDef[]{
+                    new FileDef("ppocrv5_det.onnx",
+                            "https://cdn.cubelv.com/uploads/6a46f1f3013d79e6f40868/6b1bf797cfcb2e534e5b6eeb.onnx",
+                            4748769L),
+                    new FileDef("ppocrv5_rec.onnx",
+                            "https://cdn.cubelv.com/uploads/6a46f1f3013d79e6f40868/6b1bf79a15d4e10862e65bb9.onnx",
+                            16517247L),
+                    new FileDef("ppocrv5_dict.txt",
+                            "https://cdn.cubelv.com/uploads/6a46f1f3013d79e6f40868/6b1bf79c15471df1ae4e3fda.txt",
+                            92395L)
             })
     );
 
@@ -675,6 +686,10 @@ public class LocalModelPlugin extends Plugin {
         }
         rag.close();
         llm.close();
+        if (ppocr != null) {
+            ppocr.close();
+            ppocr = null;
+        }
         JSObject ret = new JSObject();
         ret.put("freed", freed);
         call.resolve(ret);
@@ -793,16 +808,78 @@ public class LocalModelPlugin extends Plugin {
 
     /* -------------------------------------------------------------- 掃描文字 */
 
+    private PpOcrEngine ppocr;
+
+    private File ppocrDet() {
+        return new File(modelDir(), "ppocrv5_det.onnx");
+    }
+
+    private File ppocrRec() {
+        return new File(modelDir(), "ppocrv5_rec.onnx");
+    }
+
+    private File ppocrDict() {
+        return new File(modelDir(), "ppocrv5_dict.txt");
+    }
+
+    private boolean ppocrReady() {
+        return ppocrDet().length() > 1024 * 1024
+                && ppocrRec().length() > 1024 * 1024
+                && ppocrDict().length() > 1024;
+    }
+
+    private synchronized PpOcrEngine ppocr() throws Exception {
+        if (ppocr == null) {
+            if (!ppocrReady()) throw new Exception("PP-OCRv5 模型還沒下載");
+            ppocr = new PpOcrEngine(ppocrDet(), ppocrRec(), ppocrDict());
+        }
+        return ppocr;
+    }
+
+    /** engine：auto（有 PP-OCRv5 就用它）／ppocr／mlkit */
     @PluginMethod
     public void ocrImage(final PluginCall call) {
         final String b64 = call.getString("imageBase64", "");
+        final String wanted = call.getString("engine", "auto");
         new Thread(() -> {
+            Bitmap bmp = null;
             try {
                 byte[] bytes = Base64.decode(b64, Base64.DEFAULT);
-                Bitmap bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
+                bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
                 if (bmp == null) {
                     call.reject("這張圖讀不進來");
                     return;
+                }
+                // 太大的照片先縮到 2400，辨識夠清楚、記憶體也不會爆
+                int longSide = Math.max(bmp.getWidth(), bmp.getHeight());
+                if (longSide > 2400) {
+                    float k = 2400f / longSide;
+                    bmp = Bitmap.createScaledBitmap(bmp,
+                            Math.max(1, Math.round(bmp.getWidth() * k)),
+                            Math.max(1, Math.round(bmp.getHeight() * k)), true);
+                }
+
+                boolean usePp = "ppocr".equalsIgnoreCase(wanted)
+                        || (!"mlkit".equalsIgnoreCase(wanted) && ppocrReady());
+                if (usePp) {
+                    try {
+                        String text = ppocr().recognize(bmp);
+                        int lines = text.isEmpty() ? 0 : text.split("\n").length;
+                        JSObject ret = new JSObject();
+                        ret.put("text", text);
+                        ret.put("lines", lines);
+                        ret.put("engine", "ppocr");
+                        call.resolve(ret);
+                        return;
+                    } catch (Throwable e) {
+                        Log.w("LocalModel", "PP-OCRv5 失敗，改用 ML Kit", e);
+                        writeLiveError("ppocr", e);
+                        if ("ppocr".equalsIgnoreCase(wanted)) {
+                            call.reject("PP-OCRv5 辨識失敗：" + (e.getMessage() == null
+                                    ? e.getClass().getSimpleName() : e.getMessage()));
+                            return;
+                        }
+                    }
                 }
                 OcrEngine.recognize(getContext(), bmp, new OcrEngine.Sink() {
                     @Override
@@ -810,6 +887,7 @@ public class LocalModelPlugin extends Plugin {
                         JSObject ret = new JSObject();
                         ret.put("text", text == null ? "" : text);
                         ret.put("lines", blocks);
+                        ret.put("engine", "mlkit");
                         call.resolve(ret);
                     }
 
@@ -956,6 +1034,11 @@ public class LocalModelPlugin extends Plugin {
         if ("embed".equals(id)) {
             rag.close();
         }
+        if ("ppocr".equals(id) && ppocr != null) {
+            // 先放掉推論引擎，模型檔才刪得掉
+            ppocr.close();
+            ppocr = null;
+        }
         boolean ok = true;
         if (bundle != null) {
             for (FileDef fd : bundle.files) {
@@ -1076,8 +1159,15 @@ public class LocalModelPlugin extends Plugin {
             useParakeet = true;
         } else if ("whisper".equalsIgnoreCase(engineWanted)) {
             useParakeet = false;
+        } else if ("auto".equals(from)) {
+            // 語言自動：兩顆都有就用 Whisper（它會自己判斷中英日韓）；
+            // 只有 Parakeet 的人也要能聽，不然按了只會失敗。
+            useParakeet = parakeetReady() && !whisperReady();
+        } else if (isEuroLang(from)) {
+            useParakeet = parakeetReady();
         } else {
-            useParakeet = parakeetReady() && isEuroLang(from);
+            // 中文、日文、韓文這些 Parakeet 不認的語言交給 Whisper
+            useParakeet = false;
         }
         if (useParakeet && !parakeetReady()) {
             call.reject("先下載 Parakeet 模型");

@@ -121,8 +121,12 @@ export interface LocalModelPlugin {
   }): Promise<LiveSession>;
   liveStop(): Promise<{ ok: boolean; sessionId?: string }>;
   liveSession(): Promise<{ sessionId: string }>;
-  /** 圖片轉文字（ML Kit 中文，繁簡英都吃） */
-  ocrImage(options: { imageBase64: string }): Promise<{ text: string; lines: number }>;
+  /** 圖片轉文字（有下載 PP-OCRv5 就用它，沒有就用 ML Kit） */
+  ocrImage(options: { imageBase64: string; engine?: 'auto' | 'ppocr' | 'mlkit' }): Promise<{
+    text: string;
+    lines: number;
+    engine?: 'ppocr' | 'mlkit';
+  }>;
   /** 紀錄語意搜尋 */
   ragStatus(): Promise<{ ready: boolean; count: number }>;
   ragAdd(options: { text: string; source?: string }): Promise<{ ok: boolean; queued?: boolean; reason?: string }>;

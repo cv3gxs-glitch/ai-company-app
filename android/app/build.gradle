@@ -8,8 +8,8 @@ android {
         applicationId "com.cubelv.aicompany"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 46
-        versionName "0.12.0"
+        versionCode 47
+        versionName "0.13.0"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         // 手機只裝 arm 版；x86 的函式庫是模擬器用，包進去安裝檔會多一倍
         ndk {
@@ -65,6 +65,8 @@ dependencies {
     implementation "com.google.mlkit:translate:17.0.3"
     // 掃描文字：ML Kit 中文辨識（含繁體）
     implementation "com.google.mlkit:text-recognition-chinese:16.0.1"
+    // 掃描文字：PP-OCRv5 高精度模型用的 ONNX Runtime
+    implementation "com.microsoft.onnxruntime:onnxruntime-android:1.20.0"
     // Parakeet 即時聽寫：MediaPipe AudioTranscriber（這個套件本身要求 Android 9 以上）
     implementation "com.google.mediapipe:tasks-audio:1.3.0"
     // 0.20.1 是 Java 25 位元碼，這套編譯工具還吃不動；0.19.1 的 API 一樣

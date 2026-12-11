@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import ChatPage from './pages/ChatPage';
 import RoundtablePage from './pages/RoundtablePage';
 import LocalModelsPage from './pages/LocalModelsPage';
@@ -27,7 +27,44 @@ export default function App() {
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [ready, setReady] = useState(false);
   const [onboard, setOnboard] = useState(false);
+  const [barOpen, setBarOpen] = useState(true);
+  const barTimer = useRef<number | null>(null);
   const locale = useLocale();
+
+  // 底部那一排分頁：對談頁沒在用就自動收起，畫面只剩對話與輸入框。
+  // 其他分頁一定要看得到，不然回不到對談。
+  const canCollapse = ready && !onboard && tab === 'chat';
+
+  const armCollapse = useCallback(
+    (delay = 4000) => {
+      if (barTimer.current) window.clearTimeout(barTimer.current);
+      barTimer.current = window.setTimeout(() => {
+        if (tab === 'chat' && !onboard) setBarOpen(false);
+      }, delay);
+    },
+    [tab, onboard],
+  );
+
+  useEffect(() => {
+    if (barTimer.current) window.clearTimeout(barTimer.current);
+    if (!canCollapse) {
+      setBarOpen(true);
+      return;
+    }
+    setBarOpen(true);
+    armCollapse();
+    // 碰畫面、點輸入框、打字都算「正在用」，重新計時
+    const wake = () => armCollapse();
+    document.addEventListener('touchstart', wake, { passive: true });
+    document.addEventListener('focusin', wake);
+    document.addEventListener('input', wake);
+    return () => {
+      document.removeEventListener('touchstart', wake);
+      document.removeEventListener('focusin', wake);
+      document.removeEventListener('input', wake);
+      if (barTimer.current) window.clearTimeout(barTimer.current);
+    };
+  }, [canCollapse, armCollapse]);
 
   useEffect(() => {
     void Promise.all([loadKeys(), loadSettings(), hydrateChat(), onboardingDone(), initLocale()]).then(
@@ -56,7 +93,7 @@ export default function App() {
   }
 
   return (
-    <div className="app">
+    <div className={'app' + (canCollapse && !barOpen ? ' tb-hidden' : '')}>
       <div className="app-main">
         {!ready || !settings ? null : tab === 'chat' ? (
           <ChatPage keys={keys} settings={settings} />
@@ -83,9 +120,25 @@ export default function App() {
         />
       ) : null}
 
+      {/* 收起後留在最底部的一條細線：點一下或往上滑就把分頁列叫回來 */}
+      <button
+        className="tabbar-handle"
+        aria-label={t('tab_show')}
+        onClick={() => {
+          setBarOpen(true);
+          armCollapse(8000);
+        }}
+      />
       <div className="tabbar">
         {TABS.map((b) => (
-          <button key={b.id} className={tab === b.id ? 'active' : ''} onClick={() => setTab(b.id)}>
+          <button
+            key={b.id}
+            className={tab === b.id ? 'active' : ''}
+            onClick={() => {
+              setTab(b.id);
+              armCollapse();
+            }}
+          >
             <span className="ico">{b.icon}</span>
             <span>{t(b.key)}</span>
           </button>
