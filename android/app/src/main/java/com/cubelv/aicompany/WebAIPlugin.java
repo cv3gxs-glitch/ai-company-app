@@ -31,6 +31,7 @@ import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import androidx.core.content.FileProvider;
 
@@ -89,6 +90,7 @@ public class WebAIPlugin extends Plugin {
     private FrameLayout overlay;
     private final Map<String, TextView> ovRows = new HashMap<>();
     private TextView ovSub;
+    private TextView ovTitle;
 
     private String shown = "chatgpt";
     private AskState askState;
@@ -262,6 +264,7 @@ public class WebAIPlugin extends Plugin {
         title.setTextColor(Color.WHITE);
         title.setTextSize(20f);
         title.setGravity(Gravity.CENTER);
+        ovTitle = title;
         box.addView(title);
 
         ovSub = new TextView(act);
@@ -373,7 +376,9 @@ public class WebAIPlugin extends Plugin {
                         int semi = d.indexOf(';');
                         if (semi > 5 && semi < comma) mime = d.substring(5, semi);
                         byte[] bytes = Base64.decode(d.substring(comma + 1), Base64.DEFAULT);
-                        saveDownload(bytes, safeName(n, mime), mime);
+                        String fn = safeName(n, mime);
+                        saveDownload(bytes, fn, mime);
+                        toast("已存到手機的「下載」資料夾：" + fn);
                     } catch (Exception ignored) {
                         /* 存不下來就算了 */
                     }
@@ -639,17 +644,56 @@ public class WebAIPlugin extends Plugin {
             pollDownload(wv, name, dmime, 0);
             return;
         }
+        // 一般網址：自己抓。系統下載器在拿不到登入狀態時會「說成功、檔案卻是空的」，
+        // 自己抓才看得到到底有沒有拿到東西，也才存得進手機的下載資料夾。
+        downloadHttpAsync(url, name, dmime);
+    }
+
+    /** 自己抓檔案（帶登入狀態），存進手機的下載資料夾，成功失敗都給一句提示 */
+    private void downloadHttpAsync(final String url, final String name, final String mime) {
+        final String cookie = CookieManager.getInstance().getCookie(url);
+        new Thread(() -> {
+            String fail = null;
+            String saved = null;
+            try {
+                java.net.HttpURLConnection c = (java.net.HttpURLConnection)
+                        new java.net.URL(url).openConnection();
+                c.setRequestProperty("User-Agent", UA);
+                if (cookie != null && !cookie.isEmpty()) c.setRequestProperty("Cookie", cookie);
+                c.setInstanceFollowRedirects(true);
+                c.setConnectTimeout(20000);
+                c.setReadTimeout(60000);
+                c.connect();
+                int code = c.getResponseCode();
+                if (code < 200 || code >= 300) throw new Exception("HTTP " + code);
+                java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+                java.io.InputStream is = c.getInputStream();
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = is.read(buf)) > 0) bos.write(buf, 0, n);
+                is.close();
+                byte[] bytes = bos.toByteArray();
+                if (bytes.length == 0) throw new Exception("檔案是空的");
+                String nm = safeName(name, mime);
+                saveDownload(bytes, nm, mime);
+                saved = nm;
+            } catch (Exception e) {
+                fail = e.getMessage() == null ? "抓不到檔案" : e.getMessage();
+            }
+            final String okName = saved;
+            final String why = fail;
+            ui.post(() -> {
+                if (okName != null) toast("已存到手機的「下載」資料夾：" + okName);
+                else toast("下載沒成功：" + why);
+            });
+        }).start();
+    }
+
+    private void toast(String msg) {
         try {
-            DownloadManager dm = (DownloadManager) getActivity().getSystemService(Activity.DOWNLOAD_SERVICE);
-            DownloadManager.Request req = new DownloadManager.Request(Uri.parse(url));
-            String cookie = CookieManager.getInstance().getCookie(url);
-            if (cookie != null && !cookie.isEmpty()) req.addRequestHeader("Cookie", cookie);
-            req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
-            req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, name);
-            req.setMimeType(dmime);
-            dm.enqueue(req);
+            Toast.makeText(getActivity(), msg, Toast.LENGTH_LONG).show();
         } catch (Exception ignored) {
-            /* 交不出下載就安靜失敗，不要害 App 掛掉 */
+            /* 沒有畫面就安靜 */
         }
     }
 
@@ -710,6 +754,12 @@ public class WebAIPlugin extends Plugin {
                 + "HTMLAnchorElement.prototype.click=function(){"
                 + "try{if(this.hasAttribute&&this.hasAttribute('download')&&take(this))return;}catch(e){}"
                 + "return oc.apply(this,arguments);};}catch(e){}"
+                // 三、用新視窗開暫存檔
+                + "try{var ow=window.open;window.open=function(u){"
+                + "try{if(u&&(String(u).indexOf('blob:')===0||String(u).indexOf('data:')===0)){"
+                + "var a=document.createElement('a');a.href=String(u);a.download='ai-download';"
+                + "if(take(a))return null;}}catch(e){}"
+                + "return ow.apply(window,arguments);};}catch(e){}"
                 + "return 'ok';}catch(e){return 'err';}})()";
     }
 
@@ -778,6 +828,22 @@ public class WebAIPlugin extends Plugin {
 
     // ---------------------------------------------------------------- 送出
 
+    /** 這句話是不是在叫 AI 生圖（直接打在輸入框的那種也要認得出來） */
+    private static boolean looksLikeImage(String t) {
+        if (t == null) return false;
+        String s = t.toLowerCase();
+        String[] keys = {
+                "生成一張圖", "生成圖片", "生成一張圖片", "產生圖片", "產生一張圖",
+                "畫一張", "畫個", "畫一幅", "幫我畫", "幫我生成", "繪製", "插畫", "生圖",
+                "generate an image", "create an image", "draw an image", "draw me",
+                "image of", "imagine"
+        };
+        for (String k : keys) {
+            if (s.contains(k)) return true;
+        }
+        return false;
+    }
+
     /**
      * 送出：only 有值就只送那一家，空白就三家一起送。
      */
@@ -787,7 +853,10 @@ public class WebAIPlugin extends Plugin {
         final String rid = call.getString("requestId", String.valueOf(System.currentTimeMillis()));
         final String only = call.getString("only", "");
         final boolean forceSingle = Boolean.TRUE.equals(call.getBoolean("forceSingle", false));
-        final boolean image = Boolean.TRUE.equals(call.getBoolean("image", false));
+        // 使用者常常是直接在輸入框打「請幫我生成一張圖片：…」就按發送，
+        // 這種不會帶 image 旗標，所以從句子自己判斷，不然永遠不會去把圖抓回來
+        final boolean image = Boolean.TRUE.equals(call.getBoolean("image", false))
+                || looksLikeImage(text);
         if (text == null || text.trim().isEmpty()) {
             call.reject("沒有內容");
             return;
@@ -866,6 +935,64 @@ public class WebAIPlugin extends Plugin {
         });
     }
 
+    /** 卡片上的「帶回畫面」：把網頁當下看得到的畫面截成一張圖交回去 */
+    @PluginMethod
+    public void snapshot(PluginCall call) {
+        final String want = call.getString("site", shown);
+        final String s = Arrays.asList(SITES).contains(want) ? want : shown;
+        getActivity().runOnUiThread(() -> {
+            ensureContainer();
+            final WebView wv = ensureView(s);
+            shown = s;
+            if (titleView != null) titleView.setText(labelOf(s));
+            if (ovTitle != null) ovTitle.setText("把畫面收成圖");
+            if (ovSub != null) ovSub.setText("一下就好");
+            for (String x : SITES) {
+                TextView row = ovRows.get(x);
+                if (row != null) row.setVisibility(View.GONE);
+            }
+            layoutViews(false);
+            // 截圖要畫得出東西，視窗必須真的在畫面上排好
+            container.setVisibility(View.VISIBLE);
+            if (overlay != null) overlay.setVisibility(View.VISIBLE);
+            wv.requestFocus();
+            ui.postDelayed(() -> {
+                try {
+                    int vw = wv.getWidth();
+                    int vh = wv.getHeight();
+                    if (vw <= 0 || vh <= 0) throw new Exception("畫面還沒排好");
+                    Bitmap full = Bitmap.createBitmap(vw, vh, Bitmap.Config.ARGB_8888);
+                    wv.draw(new Canvas(full));
+                    Bitmap out = full;
+                    int max = Math.max(vw, vh);
+                    if (max > 1200) {
+                        float sc = 1200f / max;
+                        out = Bitmap.createScaledBitmap(full,
+                                Math.max(1, Math.round(vw * sc)),
+                                Math.max(1, Math.round(vh * sc)), true);
+                    }
+                    ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                    out.compress(Bitmap.CompressFormat.JPEG, 88, bos);
+                    String b64 = Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP);
+                    JSObject o = new JSObject();
+                    o.put("dataUrl", "data:image/jpeg;base64," + b64);
+                    call.resolve(o);
+                } catch (Throwable t) {
+                    call.reject("畫面抓不到：" + t.getMessage());
+                } finally {
+                    if (overlay != null) overlay.setVisibility(View.GONE);
+                    if (container != null) container.setVisibility(View.GONE);
+                    if (ovTitle != null) ovTitle.setText("正在發送");
+                    if (ovSub != null) ovSub.setText("好了會自動收起");
+                    for (String x : SITES) {
+                        TextView row = ovRows.get(x);
+                        if (row != null) row.setVisibility(View.VISIBLE);
+                    }
+                }
+            }, 450L);
+        });
+    }
+
     // ---------------------------------------------------------------- 送出流程
 
     /** ChatGPT 專用：用它自己的 ?q= 網址，等於開一個新對話並自動送出，不需要模擬輸入 */
@@ -893,7 +1020,9 @@ public class WebAIPlugin extends Plugin {
                         notifyState(rid, site, "sent", "");
                     }
                     if (tries++ >= 6) {
-                        startPoll(site, wv, rid, "", 0, 0, false);
+                        // 新版 ChatGPT 用網址帶問題只會把字放進輸入框、不會自己送出，
+                        // 所以在這裡確認字還在不在，還有一律按一次送出
+                        ensureSentByUrl(site, wv, rid, 0);
                         return;
                     }
                 } else if (tries++ > 60) {
@@ -904,6 +1033,40 @@ public class WebAIPlugin extends Plugin {
                 ui.postDelayed(this, 500);
             }
         }, 900);
+    }
+
+    /**
+     * 用網址把問題帶過去之後，確認真的送出了。
+     * 輸入框裡還有字＝只放進去、沒有送出，就按一次送出鍵；最多試三次。
+     */
+    private void ensureSentByUrl(final String site, final WebView wv, final String rid,
+                                 final int attempt) {
+        wv.evaluateJavascript(composerLenJs(site), raw -> {
+            int len = -1;
+            try {
+                len = Integer.parseInt(unquote(raw).trim());
+            } catch (Exception ignored) {
+                /* 讀不到就當作已經送出 */
+            }
+            if (len > 0 && attempt < 3) {
+                wv.evaluateJavascript(sendJs(site), r -> {
+                    notifyState(rid, site, "sent", "");
+                    ui.postDelayed(() -> ensureSentByUrl(site, wv, rid, attempt + 1), 2200L);
+                });
+                return;
+            }
+            startPoll(site, wv, rid, "", 0, 0, false);
+        });
+    }
+
+    /** 輸入框裡現在有幾個字（-1 是找不到輸入框） */
+    private String composerLenJs(String site) {
+        return "(function(){try{var s=" + inputSelectors(site) + ";var el=null;"
+                + "for(var i=0;i<s.length;i++){var c=document.querySelector(s[i]);if(c){el=c;break;}}"
+                + "if(!el)return '-1';"
+                + "var v=(el.tagName==='TEXTAREA'||el.tagName==='INPUT')?(el.value||'').length"
+                + ":((el.innerText||el.textContent||'').trim()).length;"
+                + "return String(v);}catch(e){return '-1';}})()";
     }
 
     private void startAsk(final String site, final String text, final String rid, final boolean image) {
@@ -1229,9 +1392,10 @@ public class WebAIPlugin extends Plugin {
     private void finish(final PollState st, final String text, final String imagesJson) {
         final String shown = cleanAnswer(text);
         if (imagesJson == null || imagesJson.isEmpty() || "[]".equals(imagesJson)) {
-            // 生圖卻一張都沒找到：退到「把畫面截下來」，這條幾乎一定拿得到
-            if (st.isImage) {
-                shotImage(st, shown, 0);
+            // 一張圖都沒找到：生圖，或回答短得不像答案（多半只抓到網站介面字）→ 直接截畫面。
+            // 不再因為「沒被判定成生圖」就跳過，這是最不會失手的一條。
+            if (st.isImage || shown == null || shown.length() < 80) {
+                shotImage(st, shown == null ? "" : shown, 0);
                 return;
             }
             notifyResult(st.rid, st.site, shown, "");
@@ -1266,8 +1430,9 @@ public class WebAIPlugin extends Plugin {
             }
             if (w < 16 || h < 16) {
                 if (tries >= 6) {
-                    // 連一張圖都定位不到：不猜了，直接把整個畫面截下來
-                    wholeShot(st, text);
+                    // 連一張圖都定位不到（圖可能藏在網頁元件裡）：捲到最下面，把整個畫面截下來
+                    st.wv.evaluateJavascript(scrollBottomJs(), null);
+                    ui.postDelayed(() -> wholeShot(st, text), 900L);
                     return;
                 }
                 ui.postDelayed(() -> shotImage(st, text, tries + 1), 900L);
@@ -1350,6 +1515,14 @@ public class WebAIPlugin extends Plugin {
         } catch (Throwable t) {
             diagImages(st, text);
         }
+    }
+
+    /** 捲到對話最下面（生圖的圖一定在最後面） */
+    private String scrollBottomJs() {
+        return "(function(){try{var m=document.querySelector('main');"
+                + "if(m)m.scrollTop=m.scrollHeight;"
+                + "var t=document.scrollingElement||document.documentElement;"
+                + "window.scrollTo(0,t.scrollHeight);return 'ok';}catch(e){return 'err';}})()";
     }
 
     /** 找出畫面上最大的那張圖，捲到中間，回報它的位置 */
@@ -1759,28 +1932,42 @@ public class WebAIPlugin extends Plugin {
                 + "for(var q3=j3.length-1;q3>=0;q3--){if(j3[q3].parentNode)j3[q3].parentNode.removeChild(j3[q3]);}"
                 + "var ft=(c3.innerText||'').replace(/\\s+/g,' ').trim();"
                 + "if(ft.length>0)t=ft.slice(-1500);}}catch(e8){}}"
-                // 圖片
+                // 這些是網站的介面字（建議提示），不是回答；留著會變成假答案
+                + "if(t){var NO=['你也可以','You can also','顯示更多','Show more',"
+                + "'這則回覆有幫助嗎','Was this helpful','Gemini 可以為你'];"
+                + "for(var nz=0;nz<NO.length;nz++){if(t===NO[nz]||(t.indexOf(NO[nz])===0&&t.length<40)){t='';break;}}}"
+                // 圖片：整頁找，連網頁元件內部（shadow DOM）、畫布、背景圖都翻一遍。
+                // Gemini 這類網站把圖放在自訂元件裡，一般找 img 會整張看不到。
                 + "var imgs=[];var seen={};"
-                + "var put=function(u,w,h){if(!u)return;"
-                + "if(u.indexOf('blob:')!==0&&u.indexOf('data:image')!==0&&u.indexOf('https://')!==0)return;"
-                + "if(w>0&&h>0&&Math.max(w,h)<200)return;"
-                + "if(u.indexOf('googleusercontent.com/a/')>=0)return;"
-                + "if(seen[u])return;seen[u]=1;imgs.push(u);};"
-                + "var scan=function(root){if(!root||!root.querySelectorAll)return;"
+                + "var okU=function(u){if(!u)return '';"
+                + "if(u.indexOf('blob:')!==0&&u.indexOf('data:image')!==0&&u.indexOf('https://')!==0)return '';"
+                + "if(u.indexOf('googleusercontent.com/a/')>=0)return '';return u;};"
+                + "var put=function(u,w,h){u=okU(u);if(!u||seen[u])return;"
+                + "if(w>0&&h>0&&Math.max(w,h)<200)return;seen[u]=1;imgs.push(u);};"
+                + "var collect=function(root,depth){if(!root||depth>4||!root.querySelectorAll)return;"
                 + "var im=root.querySelectorAll('img');"
                 + "for(var z=0;z<im.length;z++){var e=im[z];"
                 + "var cls=String(e.className||'')+' '+String(e.getAttribute('alt')||'');"
                 + "if(/avatar|icon|logo|favicon|emoji/i.test(cls))continue;"
-                + "put(e.currentSrc||e.src||'',e.naturalWidth||0,e.naturalHeight||0);}};"
-                + "if(box)scan(box);"
-                + "if(turns)scan(tn[turns-1]);"
-                // 這一則裡找不到圖，就翻整頁：生圖的圖可能放在回覆區塊外面，
-                // 也不能只認 blob（Google 圖庫是 https 網址）。太小的頭像圖示在上面濾掉了。
-                + "if(!imgs.length){var all=document.querySelectorAll('img');"
-                + "for(var y=0;y<all.length;y++){var ee=all[y];"
-                + "var cls2=String(ee.className||'')+' '+String(ee.getAttribute('alt')||'');"
-                + "if(/avatar|icon|logo|favicon|emoji/i.test(cls2))continue;"
-                + "put(ee.currentSrc||ee.src||'',ee.naturalWidth||0,ee.naturalHeight||0);}}"
+                + "var r=e.getBoundingClientRect?e.getBoundingClientRect():{width:0,height:0};"
+                + "var w=Math.max(e.naturalWidth||0,Math.round(r.width||0));"
+                + "var h=Math.max(e.naturalHeight||0,Math.round(r.height||0));"
+                + "put(e.currentSrc||e.src||'',w,h);}"
+                + "var cv=root.querySelectorAll('canvas');"
+                + "for(var z2=0;z2<cv.length;z2++){var cc=cv[z2];"
+                + "var rr=cc.getBoundingClientRect?cc.getBoundingClientRect():{width:0,height:0};"
+                + "if(Math.max(rr.width||0,rr.height||0)<200)continue;"
+                + "try{put(cc.toDataURL('image/png'),Math.round(rr.width),Math.round(rr.height));}catch(e0){}}"
+                + "var nodes=root.querySelectorAll('*');var lim=Math.min(nodes.length,4000);"
+                + "for(var z3=0;z3<lim;z3++){var sr=nodes[z3].shadowRoot;if(sr)collect(sr,depth+1);}};"
+                + "collect(document,0);"
+                // 還是沒有，才看用背景圖畫上去的那種（成本比較高，只在找不到時跑）
+                + "if(!imgs.length){var bgs=document.querySelectorAll('[style*=\"background-image\"]');"
+                + "for(var y=0;y<bgs.length;y++){var be=bgs[y];"
+                + "var bg=String(be.style.backgroundImage||'');"
+                + "var mm=/url\\([\"']?(.*?)[\"']?\\)/.exec(bg);if(!mm||!mm[1])continue;"
+                + "var br=be.getBoundingClientRect?be.getBoundingClientRect():{width:0,height:0};"
+                + "put(mm[1],Math.round(br.width||0),Math.round(br.height||0));}}"
                 + "return JSON.stringify({count:n,turns:turns,text:t,len:t.length,"
                 + "imgN:imgs.length,images:imgs.slice(-3)});"
                 + "}catch(e){return JSON.stringify({count:0,turns:0,text:'',len:0,imgN:0,images:[]});}})()";

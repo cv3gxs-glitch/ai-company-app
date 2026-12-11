@@ -51,6 +51,8 @@ export interface WebAIPlugin {
   }): Promise<{ ok: boolean; name?: string }>;
   clearAttachment(): Promise<void>;
   diagnose(options: { site: WebSite }): Promise<{ site: string; raw: string }>;
+  /** 把網頁當下的畫面截成一張圖（卡片上的「帶回畫面」用） */
+  snapshot(options: { site: WebSite }): Promise<{ dataUrl: string }>;
   ask(options: {
     text: string;
     requestId: string;

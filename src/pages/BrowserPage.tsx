@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import { isNative } from '../lib/native';
-import { copyText } from '../lib/save';
+import { copyText, saveImage } from '../lib/save';
 import { isImageFile, readFileDataUrl, readImageDataUrl } from '../lib/image';
 import {
   SITES,
@@ -323,6 +323,50 @@ export default function BrowserPage() {
     setRounds((prev) => prev.filter((r) => r.id !== id));
   }
 
+  /** 把網頁當下的畫面截成一張圖放進卡片（不管網站怎麼畫圖，這條一定拿得到） */
+  async function bringBack(siteId: WebSite, roundId: string) {
+    if (!isNative()) return;
+    setErr('');
+    setNotice('正在把畫面收成圖…');
+    try {
+      const r = await WebAI.snapshot({ site: siteId });
+      if (!r.dataUrl) throw new Error('沒有拿到畫面');
+      setRounds((prev) =>
+        prev.map((r0) => {
+          if (r0.id !== roundId) return r0;
+          const cur = r0.answers[siteId];
+          return {
+            ...r0,
+            answers: {
+              ...r0.answers,
+              [siteId]: {
+                ...cur,
+                images: [r.dataUrl, ...(cur.images ?? [])].slice(0, 4),
+                note: '這張是當下網頁的畫面，按圖片下面的「下載」可以存到相簿。',
+              },
+            },
+          };
+        }),
+      );
+      setNotice('畫面已經放進卡片了。');
+      setTimeout(() => setNotice(''), 2500);
+    } catch (e) {
+      setNotice('');
+      setErr(e instanceof Error ? e.message : '抓不到畫面');
+    }
+  }
+
+  async function onSaveImage(url: string) {
+    setErr('');
+    try {
+      const r = await saveImage(url);
+      setNotice(r.where);
+      setTimeout(() => setNotice(''), 2500);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : '存不下來');
+    }
+  }
+
   async function onCopy(text: string) {
     try {
       await copyText(text);
@@ -385,7 +429,12 @@ export default function BrowserPage() {
                   {a.images && a.images.length ? (
                     <div className="msg-images">
                       {a.images.map((src, i) => (
-                        <img key={i} className="msg-img" src={src} alt="" />
+                        <div className="msg-image" key={i}>
+                          <img className="msg-img" src={src} alt="" />
+                          <button className="imgbtn" onClick={() => void onSaveImage(src)}>
+                            ⬇ 下載
+                          </button>
+                        </div>
                       ))}
                     </div>
                   ) : null}
@@ -397,6 +446,7 @@ export default function BrowserPage() {
                   ) : null}
                   <div className="msg-actions">
                     <button onClick={() => void onCopy(a.text)}>⧉ 複製</button>
+                    <button onClick={() => void bringBack(site, r.id)}>▤ 帶回畫面</button>
                     <button onClick={() => void openSite(site)}>▣ 開啟對話</button>
                     <button onClick={() => deleteRound(r.id)}>✕ 刪除</button>
                   </div>
