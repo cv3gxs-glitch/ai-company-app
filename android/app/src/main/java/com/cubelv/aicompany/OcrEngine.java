@@ -23,7 +23,7 @@ final class OcrEngine {
     static void recognize(Context ctx, Bitmap bmp, Sink sink) {
         final InputImage image = InputImage.fromBitmap(bmp, 0);
         final TextRecognizer client =
-                TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build());
+                TextRecognition.getClient(new ChineseTextRecognizerOptions.Builder().build());
         client.process(image)
                 .addOnSuccessListener(result -> {
                     try {
