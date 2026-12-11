@@ -359,12 +359,20 @@ export default function BrowserPage() {
     }
   }
 
-  /** 用網頁裡的原始網址，把原尺寸的檔存到手機下載資料夾 */
-  async function saveOriginal(url: string) {
+  /**
+   * 存原尺寸的圖。
+   * 一般網址就自己抓；blob 那種網址抓不到，改成直接從網頁把畫面上那張畫下來存。
+   */
+  async function saveOriginal(siteId: WebSite, url: string, roundId: string) {
     setErr('');
     try {
-      await WebAI.saveRemote({ url, name: 'ai-image-' + Date.now() });
-      setNotice('開始抓原圖了，好了會跳提示。');
+      const name = 'ai-image-' + new Date(roundId.slice(1) || Date.now()).getTime();
+      if (url.startsWith('https://')) {
+        await WebAI.saveRemote({ url, name });
+      } else {
+        await WebAI.savePage({ site: siteId, name });
+      }
+      setNotice('開始存原尺寸了，好了會跳提示。');
       setTimeout(() => setNotice(''), 3000);
     } catch (e) {
       setErr(e instanceof Error ? e.message : '抓不到原圖');
@@ -461,8 +469,10 @@ export default function BrowserPage() {
                   ) : null}
                   <div className="msg-actions">
                     <button onClick={() => void onCopy(a.text)}>⧉ 複製</button>
-                    {a.imageUrls && a.imageUrls.length > 0 ? (
-                      <button onClick={() => void saveOriginal(a.imageUrls?.[0] ?? '')}>⬇ 存原圖</button>
+                    {a.images && a.images.length > 0 ? (
+                      <button onClick={() => void saveOriginal(site, a.imageUrls?.[0] ?? '', r.id)}>
+                        ⬇ 存原尺寸
+                      </button>
                     ) : null}
                     <button onClick={() => void bringBack(site, r.id)}>▤ 帶回畫面</button>
                     <button onClick={() => void openSite(site)}>▣ 開啟對話</button>

@@ -57,6 +57,8 @@ export interface WebAIPlugin {
   snapshot(options: { site: WebSite }): Promise<{ dataUrl: string }>;
   /** 用原始網址把圖抓回手機（卡片上的「存原圖」用，原始尺寸） */
   saveRemote(options: { url: string; name?: string }): Promise<{ started: boolean }>;
+  /** 直接從網頁把畫面上最大的那張圖用原尺寸存下來（網址抓不到時用） */
+  savePage(options: { site: WebSite; name?: string }): Promise<{ started: boolean }>;
   ask(options: {
     text: string;
     requestId: string;

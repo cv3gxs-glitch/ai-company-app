@@ -409,7 +409,7 @@ public class WebAIPlugin extends Plugin {
         }, "WebAINative");
         // 網頁裡按下載時由我們接手：暫存檔（blob）要就地讀出來才存得到
         wv.setDownloadListener((url, userAgent, contentDisposition, mimeType, contentLength) ->
-                handleDownload(wv, url, mimeType, contentDisposition));
+                handleDownload(wv, site, url, mimeType, contentDisposition));
         wv.setWebChromeClient(new WebChromeClient() {
             @Override
             public boolean onShowFileChooser(WebView webView, ValueCallback<Uri[]> callback,
@@ -645,8 +645,8 @@ public class WebAIPlugin extends Plugin {
      * WebView 自己不會存檔，所以一定要接住；而且 Gemini 的下載多半是瀏覽器內的暫存檔
      * （blob:），那種連系統下載器也抓不到，得先在網頁裡讀成資料再寫進手機。
      */
-    private void handleDownload(final WebView wv, final String url, final String mime,
-                                final String disposition) {
+    private void handleDownload(final WebView wv, final String site, final String url,
+                                final String mime, final String disposition) {
         if (url == null) return;
         final String dmime = (mime == null || mime.isEmpty()) ? "image/jpeg" : mime;
         final String name = fileNameFrom(disposition, dmime);
@@ -666,6 +666,13 @@ public class WebAIPlugin extends Plugin {
             return;
         }
         if (url.startsWith("blob:")) {
+            // blob:null 是「沒有來源」的暫存檔，頁面和 App 都讀不到內容（Gemini 的下載就是這種）。
+            // 這種情況改存畫面上那張原圖，結果一樣是原尺寸的檔。
+            if (url.startsWith("blob:null")) {
+                dlog("無來源暫存檔：改存畫面上最大的圖");
+                savePageImage(wv, name);
+                return;
+            }
             wv.evaluateJavascript("window.__webaiDl='';'1'", null);
             wv.evaluateJavascript(blobFetchJs(url), null);
             pollDownload(wv, name, dmime, 0);
@@ -716,6 +723,23 @@ public class WebAIPlugin extends Plugin {
                 else toast("下載沒成功：" + why);
             });
         }).start();
+    }
+
+    /** 把畫面上最大的那張圖用原尺寸存進下載資料夾 */
+    private void savePageImage(final WebView wv, String name) {
+        final String fn = name.endsWith(".jpg") ? name : name + ".jpg";
+        wv.evaluateJavascript(pageImageSaveJs(fn), raw -> {
+            String res = unquote(raw);
+            if ("noimg".equals(res)) {
+                dlog("畫面上找不到大圖");
+                ui.post(() -> toast("下載沒接到：這張圖網頁鎖住了，畫面也找不到"));
+            } else if ("err".equals(res)) {
+                dlog("畫面取圖失敗");
+                ui.post(() -> toast("下載沒接到：取圖失敗"));
+            } else {
+                dlog("改存畫面原圖：" + fn + " " + res);
+            }
+        });
     }
 
     private void toast(String msg) {
@@ -1003,9 +1027,9 @@ public class WebAIPlugin extends Plugin {
         if (wv == null) return;
         wv.evaluateJavascript(probeJs(site), raw -> {
             StringBuilder sb = new StringBuilder(formatProbe(unquote(raw)));
-            sb.append("\n── 下載動作 ──\n");
+            sb.append("\n── 動作紀錄 ──\n");
             if (dlLog.isEmpty()) {
-                sb.append("（還沒有偵測到任何下載動作）");
+                sb.append("（還沒有任何送出或下載動作）");
             } else {
                 for (String l : dlLog) sb.append(l).append('\n');
             }
@@ -1049,6 +1073,17 @@ public class WebAIPlugin extends Plugin {
                 + "o.sendBtn=sb?(String(sb.getAttribute('data-testid')"
                 + "||sb.getAttribute('aria-label')||'?')).slice(0,30)"
                 + "+(sb.disabled?'（不可按）':'（可按）'):'沒有';"
+                // 輸入框附近有哪些按鈕、叫什麼名字：送出鈕叫什麼一眼就看到
+                + "var nb=[];if(el){var rr=el.getBoundingClientRect();"
+                + "for(var q=0;q<all.length&&nb.length<6;q++){var bq=all[q];"
+                + "var rq=bq.getBoundingClientRect();"
+                + "if(rq.width<10||rq.height<10)continue;"
+                + "if(rq.top>rr.bottom+140||rq.bottom<rr.top-140)continue;"
+                + "var nq=String(bq.getAttribute('aria-label')||bq.getAttribute('data-testid')"
+                + "||bq.getAttribute('title')||'').slice(0,18);"
+                + "nb.push((nq||'(無名)')+' @'+Math.round(rq.left)+','+Math.round(rq.top)"
+                + "+' '+Math.round(rq.width)+'x'+Math.round(rq.height));}}"
+                + "o.btns=nb;"
                 + "var ts=" + turnSelectors(site) + ";o.turns=0;"
                 + "for(var k=0;k<ts.length;k++){var f=document.querySelectorAll(ts[k]);"
                 + "if(f&&f.length){o.turns=f.length;o.turnSel=ts[k];break;}}"
@@ -1079,6 +1114,13 @@ public class WebAIPlugin extends Plugin {
             sb.append("輸入框：").append(input < 0 ? "沒找到" : "找到（第 " + (input + 1) + " 條規則）")
                     .append(input < 0 ? "" : "，裡面 " + ilen + " 字").append('\n');
             sb.append("送出鈕：").append(o.optString("sendBtn", "沒有")).append('\n');
+            JSONArray btns = o.optJSONArray("btns");
+            if (btns != null && btns.length() > 0) {
+                sb.append("輸入框附近的按鈕：\n");
+                for (int i = 0; i < btns.length(); i++) {
+                    sb.append("　").append(btns.optString(i, "")).append('\n');
+                }
+            }
             sb.append("回覆區塊：").append(o.optInt("turns", 0)).append(" 則")
                     .append(o.optString("turnSel", "").isEmpty() ? "（沒有規則命中）"
                             : "（用 " + o.optString("turnSel") + "）").append('\n');
@@ -1121,6 +1163,24 @@ public class WebAIPlugin extends Plugin {
         }
         dlog("存原圖：" + url.substring(0, Math.min(url.length(), 24)) + "…");
         downloadHttpAsync(url, name, "image/jpeg");
+        JSObject o = new JSObject();
+        o.put("started", true);
+        call.resolve(o);
+    }
+
+    /** 卡片上的「存原圖」：直接從那個網頁把畫面上最大的那張圖用原尺寸存下來 */
+    @PluginMethod
+    public void savePage(PluginCall call) {
+        final String want = call.getString("site", shown);
+        final String name = call.getString("name", "ai-image-" + System.currentTimeMillis());
+        final String s = Arrays.asList(SITES).contains(want) ? want : shown;
+        final WebView wv = views.get(s);
+        if (wv == null) {
+            call.reject("這個網頁還沒開");
+            return;
+        }
+        dlog("存原圖（畫面）：" + s);
+        savePageImage(wv, name);
         JSObject o = new JSObject();
         o.put("started", true);
         call.resolve(o);
@@ -1239,8 +1299,10 @@ public class WebAIPlugin extends Plugin {
             } catch (Exception ignored) {
                 /* 讀不到就當作已經送出 */
             }
-            if (len > 0 && attempt < 3) {
-                wv.evaluateJavascript(sendJs(site), r -> {
+            if (len > 0 && attempt < 4) {
+                // 換一招再試：按鈕 → Enter → 右下角那顆 → 表單送出
+                wv.evaluateJavascript(sendJs(site, attempt), r -> {
+                    dlog("送出第 " + (attempt + 1) + " 招 → " + unquote(r));
                     notifyState(rid, site, "sent", "");
                     ui.postDelayed(() -> ensureSentByUrl(site, wv, rid, attempt + 1), 2200L);
                 });
@@ -2026,11 +2088,52 @@ public class WebAIPlugin extends Plugin {
      * 只看位置的話，Gemini 會被點到旁邊的按鈕而送不出去。
      */
     private String sendJs(String site) {
-        String findBox = "var s=" + inputSelectors(site) + ";var el=null;"
+        return sendJs(site, 0);
+    }
+
+    /**
+     * 送出，四種招數輪流試（由 ensureSentByUrl 按結果換下一招）：
+     * 0 認名字的那顆（中英文都認）→ 1 在輸入框按 Enter → 2 找最靠右下角的那顆 → 3 請表單送出。
+     */
+    private String sendJs(final String site, final int strategy) {
+        String box = "var s=" + inputSelectors(site) + ";var el=null;"
                 + "for(var i=0;i<s.length;i++){var c=document.querySelector(s[i]);if(c){el=c;break;}}"
                 + "if(!el)return 'nofield';"
                 + "var r=el.getBoundingClientRect();"
-                + "var all=document.querySelectorAll('button,[role=\"button\"],div[role=\"button\"]');"
+                + "var all=document.querySelectorAll('button,[role=\"button\"],div[role=\"button\"]');";
+        if (strategy == 1) {
+            return "(function(){" + box
+                    + "el.focus();"
+                    + "['keydown','keypress','keyup'].forEach(function(k){"
+                    + "el.dispatchEvent(new KeyboardEvent(k,{key:'Enter',code:'Enter',"
+                    + "keyCode:13,which:13,bubbles:true,cancelable:true}));});"
+                    + "return 'enter';})()";
+        }
+        if (strategy == 2) {
+            return "(function(){" + box
+                    + "var best=null,bestD=1e9;"
+                    + "for(var j=0;j<all.length;j++){var b=all[j];var br=b.getBoundingClientRect();"
+                    + "if(br.width<12||br.height<12)continue;"
+                    + "var cx=br.left+br.width/2,cy=br.top+br.height/2;"
+                    + "if(cy<r.top-60||cy>r.bottom+60)continue;"
+                    + "var d=Math.abs(cx-(r.right-16))+Math.abs(cy-(r.bottom-16));"
+                    + "if(d<bestD){bestD=d;best=b;}}"
+                    + "if(best&&bestD<400){best.click();return 'near2';}"
+                    + "return 'nobutton';})()";
+        }
+        if (strategy == 3) {
+            return "(function(){" + box
+                    + "var f=el.closest?el.closest('form'):null;"
+                    + "if(f){try{if(f.requestSubmit){f.requestSubmit();}"
+                    + "else{f.dispatchEvent(new Event('submit',{bubbles:true,cancelable:true}));}"
+                    + "return 'submit';}catch(e){}}"
+                    + "return 'noform';})()";
+        }
+        // Gemini 的送出流程已經穩定，不動它認按鈕的規則；中文名字只在 ChatGPT 這一邊加
+        final String nameRe = "chatgpt".equals(site)
+                ? "/send|submit|傳送|送出|發送/"
+                : "/send|submit/";
+        return "(function(){" + box
                 + "var named=null,near=null,nearD=1e9;"
                 + "for(var j=0;j<all.length;j++){var b=all[j];var br=b.getBoundingClientRect();"
                 + "if(br.width<12||br.height<12)continue;"
@@ -2038,17 +2141,13 @@ public class WebAIPlugin extends Plugin {
                 + "if(cy<r.top-40||cy>r.bottom+40)continue;"
                 + "var nm=((b.getAttribute('aria-label')||'')+' '+(b.getAttribute('data-testid')||'')"
                 + "+' '+(b.getAttribute('title')||'')).toLowerCase();"
-                + "if(!named&&!b.disabled&&/send|submit|傳送|送出|發送/.test(nm)){named=b;}"
+                + "if(!named&&!b.disabled&&" + nameRe + ".test(nm)){named=b;}"
                 + "if(cx<r.right-r.width*0.55)continue;"
                 + "var d=Math.abs(cx-(r.right-16))+Math.abs(cy-(r.bottom-16));"
                 + "if(d<nearD){nearD=d;near=b;}}"
                 + "if(named){named.click();return 'named';}"
-                + "if(near&&nearD<180){near.click();return 'near';}";
-        String enter = "el.focus();"
-                + "['keydown','keypress','keyup'].forEach(function(k){"
-                + "el.dispatchEvent(new KeyboardEvent(k,{key:'Enter',code:'Enter',keyCode:13,which:13,bubbles:true,cancelable:true}));});"
-                + "return 'enter';";
-        return "(function(){" + findBox + enter + "})()";
+                + "if(near&&nearD<180){near.click();return 'near';}"
+                + "return 'nobutton';})()";
     }
 
     /** 第一步：點輸入框左邊那顆＋／迴紋針，把上傳選單叫出來 */
@@ -2183,12 +2282,13 @@ public class WebAIPlugin extends Plugin {
                 + "for(var nz=0;nz<NO.length;nz++){if(t===NO[nz]||(t.indexOf(NO[nz])===0&&t.length<40)){t='';break;}}}"
                 // 圖片：整頁找，連網頁元件內部（shadow DOM）、畫布、背景圖都翻一遍。
                 // Gemini 這類網站把圖放在自訂元件裡，一般找 img 會整張看不到。
-                + "var imgs=[];var seen={};"
+                + "var items=[];var seen={};"
                 + "var okU=function(u){if(!u)return '';"
                 + "if(u.indexOf('blob:')!==0&&u.indexOf('data:image')!==0&&u.indexOf('https://')!==0)return '';"
                 + "if(u.indexOf('googleusercontent.com/a/')>=0)return '';return u;};"
                 + "var put=function(u,w,h){u=okU(u);if(!u||seen[u])return;"
-                + "if(w>0&&h>0&&Math.max(w,h)<200)return;seen[u]=1;imgs.push(u);};"
+                + "if(w>0&&h>0&&Math.max(w,h)<200)return;seen[u]=1;"
+                + "items.push({u:u,a:(w||0)*(h||0)});};"
                 + "var collect=function(root,depth){if(!root||depth>4||!root.querySelectorAll)return;"
                 + "var im=root.querySelectorAll('img');"
                 + "for(var z=0;z<im.length;z++){var e=im[z];"
@@ -2207,14 +2307,17 @@ public class WebAIPlugin extends Plugin {
                 + "for(var z3=0;z3<lim;z3++){var sr=nodes[z3].shadowRoot;if(sr)collect(sr,depth+1);}};"
                 + "collect(document,0);"
                 // 還是沒有，才看用背景圖畫上去的那種（成本比較高，只在找不到時跑）
-                + "if(!imgs.length){var bgs=document.querySelectorAll('[style*=\"background-image\"]');"
+                + "if(!items.length){var bgs=document.querySelectorAll('[style*=\"background-image\"]');"
                 + "for(var y=0;y<bgs.length;y++){var be=bgs[y];"
                 + "var bg=String(be.style.backgroundImage||'');"
                 + "var mm=/url\\([\"']?(.*?)[\"']?\\)/.exec(bg);if(!mm||!mm[1])continue;"
                 + "var br=be.getBoundingClientRect?be.getBoundingClientRect():{width:0,height:0};"
                 + "put(mm[1],Math.round(br.width||0),Math.round(br.height||0));}}"
+                // 只拿最大的三張：最後三張常常是小圖示，真正的圖在上面
+                + "items.sort(function(a,b){return b.a-a.a;});"
+                + "var imgs=items.slice(0,3).map(function(x){return x.u;});"
                 + "return JSON.stringify({count:n,turns:turns,text:t,len:t.length,"
-                + "imgN:imgs.length,images:imgs.slice(-3)});"
+                + "imgN:items.length,images:imgs});"
                 + "}catch(e){return JSON.stringify({count:0,turns:0,text:'',len:0,imgN:0,images:[]});}})()";
     }
 
@@ -2230,47 +2333,64 @@ public class WebAIPlugin extends Plugin {
                 + "window.__webaiImgDone=(u.length===0);"
                 + "window.__webaiTick=function(){window.__webaiLeft--;"
                 + "if(window.__webaiLeft<=0)window.__webaiImgDone=true;};"
-                + "var shrink=function(el,idx){"
+                + "var toData=function(el,idx){"
                 + "try{var w=el.naturalWidth||el.width,h=el.naturalHeight||el.height;"
-                + "var sc=Math.min(1,1000/Math.max(w,h));"
+                + "var sc=Math.min(1,1400/Math.max(w,h));"
                 + "var cw=Math.max(1,Math.round(w*sc)),ch=Math.max(1,Math.round(h*sc));"
                 + "var cv=document.createElement('canvas');cv.width=cw;cv.height=ch;"
                 + "cv.getContext('2d').drawImage(el,0,0,cw,ch);"
-                + "window.__webaiImgs[idx]=cv.toDataURL('image/jpeg',0.85);"
+                + "window.__webaiImgs[idx]=cv.toDataURL('image/jpeg',0.92);"
                 + "}catch(e){window.__webaiImgs[idx]='';}};"
-                // 第二條路：像平常顯示那樣載進來，畫布被跨網域擋住就退回原網址
+                // 找頁面上「這張圖的原件」。Gemini 的圖是 blob:，網址一被作廢就重抓不到，
+                // 但頁面上那張早就解碼好了，直接畫下來最保險。
+                + "var live=function(src){try{"
+                + "var im=document.querySelectorAll('img');"
+                + "for(var i=0;i<im.length;i++){var s=im[i].currentSrc||im[i].src||'';if(s===src)return im[i];}"
+                + "var all=document.querySelectorAll('*');var lim=Math.min(all.length,4000);"
+                + "for(var k=0;k<lim;k++){var sr=all[k].shadowRoot;if(!sr)continue;"
+                + "var j=sr.querySelectorAll('img');"
+                + "for(var m=0;m<j.length;m++){var s2=j[m].currentSrc||j[m].src||'';if(s2===src)return j[m];}}"
+                + "}catch(e){}return null;};"
+                // 真的找不到原件，才退回用網址載一次（https 的圖可以）
                 + "var byTag=function(src,idx){"
                 + "var img=new Image();"
-                + "img.onload=function(){shrink(img,idx);"
+                + "img.onload=function(){toData(img,idx);"
                 + "if(!window.__webaiImgs[idx]&&src.indexOf('https://')===0)window.__webaiImgs[idx]=src;"
                 + "window.__webaiTick();};"
                 + "img.onerror=function(){window.__webaiImgs[idx]=(src.indexOf('https://')===0?src:'');"
                 + "window.__webaiTick();};"
                 + "img.src=src;};"
-                // 第一條路：用已登入的身分把圖抓下來（不受顯示上的跨網域限制）
-                + "var byFetch=function(src,idx){"
-                + "try{fetch(src,{credentials:'include'}).then(function(r){"
-                + "if(!r.ok)throw new Error('bad');return r.blob();"
-                + "}).then(function(b){"
-                + "var url=URL.createObjectURL(b);var im=new Image();"
-                + "im.onload=function(){shrink(im,idx);URL.revokeObjectURL(url);"
-                + "if(!window.__webaiImgs[idx]){"
-                + "var fr=new FileReader();"
-                + "fr.onload=function(){window.__webaiImgs[idx]=fr.result;window.__webaiTick();};"
-                + "fr.onerror=function(){window.__webaiImgs[idx]=(src.indexOf('https://')===0?src:'');"
-                + "window.__webaiTick();};"
-                + "fr.readAsDataURL(b);return;}"
-                + "window.__webaiTick();};"
-                + "im.onerror=function(){URL.revokeObjectURL(url);byTag(src,idx);};"
-                + "im.src=url;"
-                + "}).catch(function(){byTag(src,idx);});"
-                + "}catch(e){byTag(src,idx);}};"
                 + "for(var i=0;i<u.length;i++){(function(src,idx){"
                 + "try{"
                 + "if(src.indexOf('data:image')===0){window.__webaiImgs[idx]=src;window.__webaiTick();return;}"
-                + "byFetch(src,idx);"
+                + "var el=live(src);"
+                + "if(el&&el.complete&&el.naturalWidth>0){toData(el,idx);window.__webaiTick();return;}"
+                + "if(el){var n=0;var t=setInterval(function(){n++;"
+                + "if(el.naturalWidth>0){clearInterval(t);toData(el,idx);window.__webaiTick();return;}"
+                + "if(n>40){clearInterval(t);window.__webaiImgs[idx]='';window.__webaiTick();}},250);return;}"
+                + "byTag(src,idx);"
                 + "}catch(e){window.__webaiTick();}"
                 + "})(u[i],i);}"
                 + "return 'started';}catch(e){return 'err';}})()";
+    }
+
+    /** 把畫面上最大的那張圖用原尺寸存進手機（下載按到讀不到的暫存檔時用這條） */
+    private String pageImageSaveJs(String name) {
+        return "(function(){try{"
+                + "var best=null,ba=0;var im=document.querySelectorAll('img');"
+                + "for(var i=0;i<im.length;i++){var e=im[i];var r=e.getBoundingClientRect();"
+                + "var w=Math.max(e.naturalWidth||0,Math.round(r.width||0));"
+                + "var h=Math.max(e.naturalHeight||0,Math.round(r.height||0));"
+                + "if(w<200||h<200)continue;var a=w*h;if(a>ba){ba=a;best=e;}}"
+                + "if(!best)return 'noimg';"
+                + "var w2=best.naturalWidth||best.width,h2=best.naturalHeight||best.height;"
+                + "var cap=3000;var sc=Math.min(1,cap/Math.max(w2,h2));"
+                + "var cw=Math.max(1,Math.round(w2*sc)),ch=Math.max(1,Math.round(h2*sc));"
+                + "var cv=document.createElement('canvas');cv.width=cw;cv.height=ch;"
+                + "cv.getContext('2d').drawImage(best,0,0,cw,ch);"
+                + "var d=cv.toDataURL('image/jpeg',0.95);"
+                + "if(window.WebAINative)window.WebAINative.save(d," + JSONObject.quote(name) + ");"
+                + "return w2+'x'+h2;"
+                + "}catch(e){return 'err';}})()";
     }
 }
