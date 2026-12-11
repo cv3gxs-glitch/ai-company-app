@@ -6,16 +6,17 @@ import BrowserPage from './pages/BrowserPage';
 import SettingsPage from './pages/SettingsPage';
 import Onboarding, { onboardingDone } from './pages/Onboarding';
 import { hydrateChat } from './lib/chatStore';
+import { initLocale, t, useLocale } from './lib/i18n';
 import { loadKeys, loadSettings, saveKeys, saveSettings, type AppSettings, type KeyEntry } from './lib/store';
 
 type Tab = 'chat' | 'roundtable' | 'local' | 'browser' | 'settings';
 
-const TABS: Array<{ id: Tab; label: string; icon: string }> = [
-  { id: 'chat', label: '對談', icon: '💬' },
-  { id: 'roundtable', label: '圓桌', icon: '🗣' },
-  { id: 'local', label: '地端模型', icon: '📱' },
-  { id: 'browser', label: '瀏覽器', icon: '🌐' },
-  { id: 'settings', label: '設定', icon: '⚙️' },
+const TABS: Array<{ id: Tab; key: string; icon: string }> = [
+  { id: 'chat', key: 'tab_chat', icon: '💬' },
+  { id: 'roundtable', key: 'tab_roundtable', icon: '🗣' },
+  { id: 'local', key: 'tab_local', icon: '📱' },
+  { id: 'browser', key: 'tab_browser', icon: '🌐' },
+  { id: 'settings', key: 'tab_settings', icon: '⚙️' },
 ];
 
 export default function App() {
@@ -24,15 +25,23 @@ export default function App() {
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [ready, setReady] = useState(false);
   const [onboard, setOnboard] = useState(false);
+  const locale = useLocale();
 
   useEffect(() => {
-    void Promise.all([loadKeys(), loadSettings(), hydrateChat(), onboardingDone()]).then(([k, s, , done]) => {
-      setKeys(k);
-      setSettings(s);
-      setOnboard(!done);
-      setReady(true);
-    });
+    void Promise.all([loadKeys(), loadSettings(), hydrateChat(), onboardingDone(), initLocale()]).then(
+      ([k, s, , done]) => {
+        setKeys(k);
+        setSettings(s);
+        setOnboard(!done);
+        setReady(true);
+      },
+    );
   }, []);
+
+  // 換語言時把 <html lang> 一起換掉，系統選字與斷行才會跟著
+  useEffect(() => {
+    document.documentElement.lang = locale;
+  }, [locale]);
 
   async function onKeys(next: KeyEntry[]) {
     setKeys(next);
@@ -71,10 +80,10 @@ export default function App() {
       ) : null}
 
       <div className="tabbar">
-        {TABS.map((t) => (
-          <button key={t.id} className={tab === t.id ? 'active' : ''} onClick={() => setTab(t.id)}>
-            <span className="ico">{t.icon}</span>
-            <span>{t.label}</span>
+        {TABS.map((b) => (
+          <button key={b.id} className={tab === b.id ? 'active' : ''} onClick={() => setTab(b.id)}>
+            <span className="ico">{b.icon}</span>
+            <span>{t(b.key)}</span>
           </button>
         ))}
       </div>

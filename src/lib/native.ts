@@ -68,6 +68,8 @@ export interface LocalModelPlugin {
   listModels(): Promise<{ models: ModelInfo[] }>;
   downloadModel(options: { id: string }): Promise<{ ok: boolean; bytes: number; version?: number }>;
   cancelDownload(): Promise<{ ok: boolean }>;
+  /** Android 13 以後顯示下載通知要使用者同意（不給也能下載） */
+  requestNotificationPermission(): Promise<{ ok: boolean }>;
   checkModelUpdates(): Promise<{
     checked: boolean;
     updates: { id: string; name: string; from: number; to: number }[];

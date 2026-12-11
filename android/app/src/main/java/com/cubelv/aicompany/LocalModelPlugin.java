@@ -257,6 +257,21 @@ public class LocalModelPlugin extends Plugin {
         call.resolve(ret);
     }
 
+    /** Android 13 以後顯示下載進度通知要先問使用者；不給也不影響下載。 */
+    @PluginMethod
+    public void requestNotificationPermission(PluginCall call) {
+        try {
+            if (Build.VERSION.SDK_INT >= 33 && getActivity() != null
+                    && getContext().checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                ActivityCompat.requestPermissions(getActivity(), new String[]{Manifest.permission.POST_NOTIFICATIONS}, 9001);
+            }
+        } catch (Exception ignored) {
+        }
+        JSObject ret = new JSObject();
+        ret.put("ok", true);
+        call.resolve(ret);
+    }
+
     /** 比對已下載的模型在雲端有沒有新版。 */
     @PluginMethod
     public void checkModelUpdates(final PluginCall call) {
@@ -414,6 +429,8 @@ public class LocalModelPlugin extends Plugin {
     public void downloadModel(final PluginCall call) {
         final String id = call.getString("id", "");
         cancelDownload = false;
+        final String label = id;
+        DownloadService.start(getContext(), label);
         new Thread(new Runnable() {
             @Override
             public void run() {
@@ -426,6 +443,7 @@ public class LocalModelPlugin extends Plugin {
                         call.reject("找不到這個模型");
                         return;
                     }
+                    DownloadService.start(getContext(), bundle.name);
                     List<FileDef> files = Arrays.asList(bundle.files);
                     for (FileDef f : files) {
                         if (f.url == null || f.url.isEmpty()) {
@@ -460,6 +478,8 @@ public class LocalModelPlugin extends Plugin {
                     call.resolve(ret);
                 } catch (Exception e) {
                     call.reject("下載失敗：" + (e.getMessage() == null ? "未知錯誤" : e.getMessage()));
+                } finally {
+                    DownloadService.stop(getContext());
                 }
             }
         }).start();
@@ -496,6 +516,7 @@ public class LocalModelPlugin extends Plugin {
             p.put("retry", attempt);
             p.put("message", "連線中斷，第 " + attempt + " 次重試（" + (backoff / 1000) + " 秒後）");
             notifyListeners("modelProgress", p);
+            DownloadService.update(getContext(), "連線中斷，第 " + attempt + " 次重試", grandTotal > 0 ? (int) (baseDone * 100 / grandTotal) : -1);
             try {
                 Thread.sleep(backoff);
             } catch (InterruptedException e) {
@@ -570,6 +591,7 @@ public class LocalModelPlugin extends Plugin {
                     p.put("totalBytes", grandTotal);
                     p.put("retry", 0);
                     notifyListeners("modelProgress", p);
+                    DownloadService.update(getContext(), def.name, pct);
                 }
             }
             fos.close();

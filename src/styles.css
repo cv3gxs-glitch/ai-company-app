@@ -163,6 +163,20 @@ label { font-size: 12px; color: var(--muted); display: block; margin-bottom: 4px
 }
 .tool.on { background: var(--primary); color: var(--primary-fg); border-color: var(--primary); }
 
+/* 模型卡：平常只兩行（名字＋狀態／一行說明），點開才展開 */
+.model-card { padding: 0; overflow: hidden; }
+.model-head {
+  display: block; width: 100%; text-align: left; background: transparent; color: var(--fg);
+  border: 0; border-radius: 12px; padding: 10px 12px; font-family: inherit;
+}
+.model-line1 { display: flex; align-items: center; gap: 6px; }
+.model-name { font-weight: 600; font-size: 14px; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.model-line2 {
+  margin-top: 3px; color: var(--muted); font-size: 12px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.model-card > div { padding: 0 12px 12px; }
+
 /* 模型列展開、模型細項設定、工具列收起 */
 .head-open { margin: 8px 12px 0; }
 .model-settings {

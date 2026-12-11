@@ -6,6 +6,7 @@ import { isNative, LocalModel } from './native';
 import { enrichHits, webSearch, type SearchHit } from './web';
 import { looksLikeAction, parseToolJson, runTool, toolPrompt, toolSpecs } from './tools';
 import type { AppSettings, KeyEntry } from './store';
+import { replyLanguagePrompt, t } from './i18n';
 
 export interface ChatMsg {
   id: string;
@@ -105,7 +106,7 @@ export function setLiveActive(on: boolean): void {
 /** 即時聽譯的每一句：直接把原文＋翻譯放進對話。 */
 export function pushLiveLine(text: string, translation: string): void {
   if (!text.trim()) return;
-  pushNote(text, [], [], translation ? '地端 · 即時聽譯' : '地端 · 聽寫');
+  pushNote(text, [], [], translation ? t('via_listen') : t('via_dictate'));
   if (translation) {
     // 翻譯接在同一則下面比較好讀
     const last = state.messages[state.messages.length - 1];
@@ -194,10 +195,12 @@ function stripDataUrl(s: string): string {
 
 function buildSystem(settings: AppSettings, sources: SearchHit[]): string {
   const parts: string[] = [];
+  parts.push(replyLanguagePrompt());
   if (settings.systemPrompt.trim()) parts.push(settings.systemPrompt.trim());
   parts.push(
-    '你在 AI智能公司的手機 App 裡回答問題。用繁體中文、台灣用語，先給結論再說明，不要客套。' +
-      '不確定的地方直接說不確定，不要編造數字或來源。',
+    '你在 AI智能公司的手機 App 裡回答問題。先給結論再說明，不要客套。' +
+      '不確定的地方直接說不確定，不要編造數字或來源。' +
+      '使用者如果明確要求換一種語言，照他的要求，之後再回到介面語言。',
   );
   if (sources.length > 0) {
     parts.push(
@@ -229,7 +232,7 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
     messages: [...state.messages, userMsg],
     busy: true,
     error: '',
-    stage: '準備中…',
+    stage: t('stage_ready'),
     streaming: '',
     tps: 0,
     streamingVia: '',
@@ -237,7 +240,7 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
   await persist();
 
   if (!brain) {
-    set({ busy: false, stage: '', error: '找不到可以用的大腦，先到「設定」加一組金鑰，或下載離線大腦。' });
+    set({ busy: false, stage: '', error: t('no_brain') });
     return;
   }
 
@@ -246,27 +249,27 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
       const note: ChatMsg = {
         id: makeId(),
         role: 'assistant',
-        text: '地端大腦要裝到手機才能跑（網頁預覽沒有原生層）。裝好之後，沒網路也能在這裡直接對話。',
+        text: t('local_web_note'),
         images: [],
         sources: [],
         at: Date.now(),
-        via: '地端 · Gemma 4 E2B',
+        via: t('local_gemma'),
       };
       set({ messages: [...state.messages, note], busy: false, stage: '' });
       await persist();
       return;
     }
-    const via = '地端 · Gemma 4 E2B' + (images.length > 0 ? '（看圖）' : '');
-    set({ stage: '地端大腦準備中…', streamingVia: via });
+    const via = t('local_gemma') + (images.length > 0 ? ' 👁' : '');
+    set({ stage: t('stage_local_prep'), streamingVia: via });
 
     // 地端大腦也能查網路：先抓資料，塞進系統提示，回覆下面照樣列來源。
     let sources: SearchHit[] = [];
     if (opts.useWeb && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
       try {
-        set({ stage: '查網路…' });
+        set({ stage: t('stage_web') });
         const hits = await webSearch(text, settings, 5);
         if (hits.length > 0) {
-          set({ stage: '讀取網頁內容…' });
+          set({ stage: t('stage_read') });
           const rich = await enrichHits(hits, 900, 2);
           // 地端只有 4K 記憶長度，太長的來源會把上下文塞爆
           sources = rich.map((h) => ({ ...h, snippet: (h.snippet || '').slice(0, 600) }));
@@ -300,7 +303,7 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
       if (opts.allowTools) {
         const call = parseToolJson(r.text);
         if (call) {
-          set({ stage: '執行能力…' });
+          set({ stage: t('stage_run') });
           const res = await runTool(call.name, call.args, {
             settings,
             keys: opts.keys ?? [],
@@ -324,8 +327,8 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
         at: Date.now(),
         via:
           via +
-          (sources.length > 0 ? '（已查網路）' : '') +
-          '（' + (r.ms / 1000).toFixed(1) + ' 秒' + (tps > 0 ? ' · ' + tps + ' tok/s' : '') + '）',
+          (sources.length > 0 ? ' · web' : '') +
+          ' · ' + (r.ms / 1000).toFixed(1) + 's' + (tps > 0 ? ' · ' + tps + ' tok/s' : ''),
       };
       set({ messages: [...state.messages, aiMsg], busy: false, stage: '', streaming: '', tps });
       await persist();
@@ -334,7 +337,7 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
         busy: false,
         stage: '',
         streaming: '',
-        error: e instanceof Error ? e.message : '地端大腦沒有回應',
+        error: e instanceof Error ? e.message : t('local_no_reply'),
       });
     } finally {
       handle?.remove();
@@ -349,10 +352,10 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
   try {
     let sources: SearchHit[] = [];
     if (opts.useWeb) {
-      set({ stage: '查網路…' });
+      set({ stage: t('stage_web') });
       const hits = await webSearch(text, settings, 5);
       if (hits.length > 0) {
-        set({ stage: '讀取網頁內容…' });
+        set({ stage: t('stage_read') });
         sources = await enrichHits(hits, 900, 3);
       }
     }
@@ -364,7 +367,7 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
 
     // 先讓模型挑工具（只在這句話像要動手時才花這一次呼叫）
     if (opts.allowTools && looksLikeAction(text, images.length > 0)) {
-      set({ stage: '判斷要用哪個能力…', streamingVia: '雲端 · ' + (entry.label || entry.model) });
+      set({ stage: t('stage_pick_tool'), streamingVia: (entry.label || entry.model) });
       try {
         const t = await chat(entry, history, {
           systemPrompt: buildSystem(settings, sources),
@@ -399,7 +402,7 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
             images: [],
             sources,
             at: Date.now(),
-            via: opts.via || '雲端 · ' + (entry.label || entry.model),
+            via: opts.via || entry.label || entry.model,
           };
           set({ messages: [...state.messages, aiMsg], busy: false, stage: '', streaming: '', tps: t.tps ?? 0 });
           await persist();
@@ -410,13 +413,13 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
       }
     }
 
-    set({ stage: '思考中…', streamingVia: opts.via || '雲端 · ' + (entry.label || entry.model) });
+    set({ stage: t('stage_think'), streamingVia: opts.via || entry.label || entry.model });
 
     const res = await chat(entry, history, {
       systemPrompt: buildSystem(settings, sources),
       images,
       signal,
-      onDelta: (acc, tps) => set({ streaming: acc, tps, stage: '回覆中…' }),
+      onDelta: (acc, tps) => set({ streaming: acc, tps, stage: t('stage_reply') }),
     });
 
     const aiMsg: ChatMsg = {
@@ -426,11 +429,7 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
       images: [],
       sources,
       at: Date.now(),
-      via:
-        opts.via ||
-        '雲端 · ' +
-          (entry.label || entry.model) +
-          (res.tps ? '（' + res.tps + ' tok/s）' : ''),
+      via: (opts.via || entry.label || entry.model) + (res.tps ? ' (' + res.tps + ' tok/s)' : ''),
     };
     set({
       messages: [...state.messages, aiMsg],
@@ -445,7 +444,7 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
       set({ busy: false, stage: '', streaming: '' });
       return;
     }
-    set({ busy: false, stage: '', streaming: '', error: e instanceof Error ? e.message : '呼叫失敗' });
+    set({ busy: false, stage: '', streaming: '', error: e instanceof Error ? e.message : t('call_failed') });
   } finally {
     abort = null;
   }

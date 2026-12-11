@@ -15,10 +15,11 @@ import {
   useChatState,
 } from '../lib/chatStore';
 import { pickBrain } from '../lib/brains';
-import { route, TOOL_LABEL, type ToolName } from '../lib/router';
+import { route, type ToolName } from '../lib/router';
 import { isNative, LocalModel, type LlmStateEvent, type LlmStatus } from '../lib/native';
 import type { AppSettings, KeyEntry } from '../lib/store';
 import { checkAppUpdate, type AppRelease } from '../lib/updates';
+import { t, translateTarget, useLocale } from '../lib/i18n';
 
 interface Props {
   keys: KeyEntry[];
@@ -34,8 +35,17 @@ function providerOf(entry: KeyEntry | null): GenProvider {
   return 'other';
 }
 
+const TOOL_VIA: Record<ToolName, string> = {
+  bg: 'via_bg',
+  upscale: 'via_up',
+  translate: 'via_translate',
+  listen: 'via_listen',
+  genimage: 'via_genimage',
+};
+
 export default function ChatPage({ keys, settings }: Props) {
   const state = useChatState();
+  const locale = useLocale();
   const [input, setInput] = useState('');
   const [pendingImages, setPendingImages] = useState<string[]>([]);
   const [useWeb, setUseWeb] = useState(settings.autoWeb);
@@ -92,7 +102,7 @@ export default function ChatPage({ keys, settings }: Props) {
     };
   }, []);
 
-  // 即時聽譯：在對談裡開著的時候，把每一句原文＋翻譯放進對話
+  // 即時聽譯：開著的時候，把每一句原文＋翻譯放進對話
   useEffect(() => {
     if (!isNative() || !state.liveActive) return;
     let a: { remove: () => void } | null = null;
@@ -103,7 +113,7 @@ export default function ChatPage({ keys, settings }: Props) {
     void LocalModel.addListener('liveState', (d) => {
       if (d.state === 'idle' || d.state === 'error') {
         setLiveActive(false);
-        if (d.message) pushNote(d.message, [], [], '地端 · 即時聽譯');
+        if (d.message) pushNote(d.message, [], [], t('via_listen'));
       }
     }).then((h) => {
       b = h;
@@ -157,7 +167,7 @@ export default function ChatPage({ keys, settings }: Props) {
       for (const f of files.slice(0, 4)) urls.push(await readImageDataUrl(f));
       setPendingImages((prev) => [...prev, ...urls].slice(0, 4));
     } catch (err) {
-      setToolErr(err instanceof Error ? err.message : '讀不到這張圖');
+      setToolErr(err instanceof Error ? err.message : t('save_failed'));
     }
   }
 
@@ -185,15 +195,41 @@ export default function ChatPage({ keys, settings }: Props) {
     setToolsOpen((v) => !v);
   }
 
+  /** 開始即時聽譯：直接開，不再叫使用者跑去別的分頁 */
+  async function startListening(): Promise<void> {
+    setToolErr('');
+    if (!isNative()) {
+      setToolErr(t('tool_web_only'));
+      return;
+    }
+    try {
+      const st = await LocalModel.liveStatus();
+      if (!st.modelReady) {
+        pushNote(t('live_need_model'), [], [], t('via_listen'));
+        return;
+      }
+      await LocalModel.liveStart({ from: 'auto', to: translateTarget(locale) });
+      setLiveActive(true);
+      pushNote(t('listening_started'), [], [], t('via_listen'));
+    } catch (e) {
+      setToolErr(t('listening_start_fail') + (e instanceof Error ? e.message : String(e)));
+    }
+  }
+
+  function stopListening(): void {
+    setLiveActive(false);
+    void LocalModel.liveStop().catch(() => undefined);
+  }
+
   async function runTool(tool: ToolName, body: string, images: string[]): Promise<void> {
     setToolErr('');
     setToolMsg('');
-    if (!isNative() && (tool === 'bg' || tool === 'translate')) {
-      setToolErr('地端能力要裝到手機才能用（網頁預覽沒有原生層）。');
+    if (tool === 'listen') {
+      await startListening();
       return;
     }
-    if (tool === 'listen') {
-      pushNote('到「地端模型」分頁最上面按「開始聽」，就會邊聽邊出中文字幕。', [], [], TOOL_LABEL.listen);
+    if (!isNative() && (tool === 'bg' || tool === 'translate' || tool === 'upscale')) {
+      setToolErr(t('tool_web_only'));
       return;
     }
     if (tool === 'genimage') {
@@ -202,30 +238,36 @@ export default function ChatPage({ keys, settings }: Props) {
       return;
     }
     if ((tool === 'bg' || tool === 'upscale') && images.length === 0) {
-      setToolErr(tool === 'bg' ? '要去背要先附一張圖。' : '要放大要先附一張圖。');
+      setToolErr(t(tool === 'bg' ? 'need_image_bg' : 'need_image_up'));
       return;
     }
-    const b64 = images.length > 0 ? (images[0].includes(',') ? images[0].slice(images[0].indexOf(',') + 1) : images[0]) : '';
+    const b64 =
+      images.length > 0 ? (images[0].includes(',') ? images[0].slice(images[0].indexOf(',') + 1) : images[0]) : '';
     setToolBusy(tool);
     try {
       if (tool === 'bg') {
         const r = await LocalModel.removeBackground({ imageBase64: b64 });
-        pushNote('去背完成，背景已變成透明。長按上面那張圖可以存下來。', ['data:image/png;base64,' + r.imageBase64], [], TOOL_LABEL.bg);
+        pushNote(t('bg_done'), ['data:image/png;base64,' + r.imageBase64], [], t(TOOL_VIA[tool]));
       } else if (tool === 'upscale') {
-        setToolMsg('放大中，大圖要分塊跑，可能要一分鐘…');
+        setToolMsg(t('up_progress'));
         const r = await LocalModel.upscale({ imageBase64: b64 });
-        pushNote('放大了（' + r.width + '×' + r.height + '）。長按上面那張圖可以存下來。', ['data:image/png;base64,' + r.imageBase64], [], TOOL_LABEL.upscale);
+        pushNote(
+          t('up_done', { w: r.width, h: r.height }),
+          ['data:image/png;base64,' + r.imageBase64],
+          [],
+          t(TOOL_VIA[tool]),
+        );
         setToolMsg('');
       } else if (tool === 'translate') {
         if (!body.trim()) {
-          setToolErr('要翻譯要先打一段文字，例如「/翻譯 Good morning」。');
+          setToolErr(t('translate_need'));
           return;
         }
-        const r = await LocalModel.translateText({ text: body, from: 'auto', to: 'zh' });
-        pushNote(r.text, [], [], TOOL_LABEL.translate);
+        const r = await LocalModel.translateText({ text: body, from: 'auto', to: translateTarget(locale) });
+        pushNote(r.text, [], [], t(TOOL_VIA[tool]));
       }
     } catch (e) {
-      setToolErr(e instanceof Error ? e.message : '執行失敗');
+      setToolErr(e instanceof Error ? e.message : t('processing'));
     } finally {
       setToolBusy('');
     }
@@ -235,7 +277,7 @@ export default function ChatPage({ keys, settings }: Props) {
     const text = input.trim();
     if (!text && pendingImages.length === 0) return;
     if (!text) {
-      setToolErr('先打一句話，或把圖附上再問。');
+      setToolErr(t('type_first'));
       return;
     }
     setToolErr('');
@@ -255,12 +297,12 @@ export default function ChatPage({ keys, settings }: Props) {
     let manualBrain = choice === '' ? 'auto' : choice === 'local' ? 'local' : 'key:' + choice;
     if (r.prefer === 'local') manualBrain = 'local';
     if (r.prefer === 'cloud' && !online) {
-      pushNote('現在沒有網路，雲端模型連不上；先連上網路，或改用 /離線 交給地端大腦。', [], [], '自動挑模型');
+      pushNote(t('web_offline_cloud'), [], [], t('auto_pick_model'));
       return;
     }
     if (!online && choice !== '' && choice !== 'local') {
       const k = keys.find((x) => x.id === choice);
-      pushNote('現在沒有網路，' + (k?.label ?? '這個雲端模型') + ' 連不上；先連上網路，或改用 /離線 交給地端大腦。', [], [], '自動挑模型');
+      pushNote((k?.label ?? '') + ' · ' + t('web_offline_cloud'), [], [], t('auto_pick_model'));
       return;
     }
     const pick = pickBrain({
@@ -271,16 +313,11 @@ export default function ChatPage({ keys, settings }: Props) {
       manual: manualBrain,
     });
     if (!pick.brain) {
-      pushNote(pick.reason, [], [], '自動挑模型');
+      pushNote(pick.reason, [], [], t('auto_pick_model'));
       return;
     }
     if (pick.brain.kind === 'local' && isNative() && !localStat.ready) {
-      pushNote(
-        '這次要用地端大腦，但它還沒下載。到「地端模型」下載 Gemma 4 E2B（2.4 GB），或到「設定」填一組雲端金鑰。',
-        [],
-        [],
-        '地端 · 未下載',
-      );
+      pushNote(t('local_not_ready'), [], [], t('local_gemma'));
       return;
     }
     await sendMessage(pick.brain, settings, {
@@ -297,23 +334,23 @@ export default function ChatPage({ keys, settings }: Props) {
   async function runGenerate(raw: string) {
     const p = raw.trim();
     if (!p) {
-      setToolErr('先在下面打一句話，再按生圖。');
+      setToolErr(t('gen_need_text'));
       return;
     }
     setToolErr('');
     setToolBusy('generate');
     const useKey = settings.imageSource !== 'free' && imageKey;
-    setToolMsg(useKey ? '用 ' + imageKey.label + ' 生圖中…' : '免費服務生圖中，大約 10～30 秒…');
+    setToolMsg(useKey ? t('gen_with', { n: imageKey.label }) : t('gen_free_wait'));
     try {
       const r = await generateImage(p, {
         provider: useKey ? providerOf(imageKey) : 'none',
         key: useKey ? imageKey.apiKey : '',
       });
-      pushNote('這是我照「' + p + '」生的圖（' + r.via + '）。', [r.url]);
+      pushNote(t('via_genimage') + '：' + p, [r.url]);
       setInput('');
       setToolMsg('');
     } catch (e) {
-      setToolErr(e instanceof Error ? e.message : '生圖失敗');
+      setToolErr(e instanceof Error ? e.message : t('processing'));
     } finally {
       setToolBusy('');
     }
@@ -322,7 +359,7 @@ export default function ChatPage({ keys, settings }: Props) {
   async function runImageSearch(raw: string) {
     const q = raw.trim();
     if (!q) {
-      setToolErr('先在下面打一句話，再按搜圖。');
+      setToolErr(t('search_need_text'));
       return;
     }
     setToolErr('');
@@ -332,9 +369,9 @@ export default function ChatPage({ keys, settings }: Props) {
       const r = await imageSearch(q, settings);
       setHits(r.slice(0, 9));
       setInput('');
-      if (r.length === 0) setToolErr('找不到圖，換個關鍵字試試（中文找不到就換英文）。');
+      if (r.length === 0) setToolErr(t('no_image_found'));
     } catch (e) {
-      setToolErr(e instanceof Error ? e.message : '搜圖失敗');
+      setToolErr(e instanceof Error ? e.message : t('processing'));
     } finally {
       setToolBusy('');
     }
@@ -343,10 +380,10 @@ export default function ChatPage({ keys, settings }: Props) {
   async function onCopy(text: string) {
     try {
       await copyText(text);
-      setToolMsg('已複製');
+      setToolMsg(t('copied'));
       setTimeout(() => setToolMsg(''), 1500);
     } catch {
-      setToolErr('複製失敗，長按文字自己選取');
+      setToolErr(t('copy_failed'));
     }
   }
 
@@ -356,7 +393,7 @@ export default function ChatPage({ keys, settings }: Props) {
       const r = await saveImage(url);
       setToolMsg(r.where);
     } catch (e) {
-      setToolErr(e instanceof Error ? e.message : '存不下來');
+      setToolErr(e instanceof Error ? e.message : t('save_failed'));
     }
   }
 
@@ -366,27 +403,28 @@ export default function ChatPage({ keys, settings }: Props) {
         {headOpen ? (
           <div className="chat-head grow">
             <select value={choice} onChange={(e) => setChoice(e.target.value)}>
-              <option value="">自動（照設定挑）</option>
+              <option value="">{t('auto_pick')}</option>
               <option value="local">
-                地端 · Gemma 4 E2B{localStat.ready ? '' : '（未下載）'}
+                {t('local_gemma')}
+                {localStat.ready ? '' : t('not_downloaded')}
               </option>
               {keys.map((k) => (
                 <option key={k.id} value={k.id}>
-                  雲端 · {k.label} · {k.model || '未填模型'}
+                  {k.label} · {k.model || t('no_model')}
                 </option>
               ))}
             </select>
             <button className="ghost small" onClick={() => setHeadOpen(false)}>
-              收起
+              {t('collapse')}
             </button>
           </div>
         ) : (
           <button className="bar-collapsed grow" onClick={() => setHeadOpen(true)}>
             {choice === ''
-              ? '自動'
+              ? t('auto')
               : choice === 'local'
-                ? '地端 · Gemma 4 E2B'
-                : '雲端 · ' + (keys.find((k) => k.id === choice)?.label ?? '')}{' '}
+                ? t('local_gemma')
+                : keys.find((k) => k.id === choice)?.label ?? ''}{' '}
             ⌄
           </button>
         )}
@@ -394,11 +432,7 @@ export default function ChatPage({ keys, settings }: Props) {
       </div>
 
       <div className="thread">
-        {state.messages.length === 0 ? (
-          <div className="empty">
-            直接問，或用下面的工具：附一張圖、生一張圖、搜圖、查網路。
-          </div>
-        ) : null}
+        {state.messages.length === 0 ? <div className="empty">{t('chat_empty')}</div> : null}
 
         {state.messages.map((m) => (
           <div key={m.id} className={'msg ' + (m.role === 'user' ? 'user' : 'ai')}>
@@ -406,9 +440,9 @@ export default function ChatPage({ keys, settings }: Props) {
               <div className="msg-images">
                 {m.images.map((src, i) => (
                   <div className="msg-image" key={i}>
-                    <img src={src} alt="圖片" />
+                    <img src={src} alt="image" />
                     <button className="imgbtn" onClick={() => void onDownload(src)}>
-                      ⬇ 下載
+                      {t('download_img')}
                     </button>
                   </div>
                 ))}
@@ -420,7 +454,7 @@ export default function ChatPage({ keys, settings }: Props) {
 
             {m.sources.length > 0 ? (
               <details className="sources">
-                <summary>網路資料來源（{m.sources.length} 筆）</summary>
+                <summary>{t('network_sources', { n: m.sources.length })}</summary>
                 {m.sources.map((s, i) => (
                   <button
                     key={i}
@@ -436,8 +470,8 @@ export default function ChatPage({ keys, settings }: Props) {
 
             {m.role === 'assistant' ? (
               <div className="msg-actions">
-                <button onClick={() => void onCopy(m.text)}>⧉ 複製</button>
-                <button onClick={() => deleteMessage(m.id)}>✕ 刪除</button>
+                <button onClick={() => void onCopy(m.text)}>{t('copy_msg')}</button>
+                <button onClick={() => deleteMessage(m.id)}>{t('delete_msg')}</button>
               </div>
             ) : null}
           </div>
@@ -450,7 +484,7 @@ export default function ChatPage({ keys, settings }: Props) {
             <div className="msg-text">{state.streaming}</div>
           </div>
         ) : state.busy ? (
-          <div className="msg ai muted">{state.stage || '處理中…'}</div>
+          <div className="msg ai muted">{state.stage || t('processing')}</div>
         ) : null}
         {state.error ? <div className="err">{state.error}</div> : null}
         {toolMsg ? <div className="muted center">{toolMsg}</div> : null}
@@ -462,7 +496,7 @@ export default function ChatPage({ keys, settings }: Props) {
         <div className="pending">
           {pendingImages.map((src, i) => (
             <div key={i} className="pending-item">
-              <img src={src} alt="待送出" />
+              <img src={src} alt="pending" />
               <button onClick={() => setPendingImages((prev) => prev.filter((_, j) => j !== i))}>✕</button>
             </div>
           ))}
@@ -474,35 +508,29 @@ export default function ChatPage({ keys, settings }: Props) {
           <div className="card" style={{ marginBottom: 8 }}>
             <div className="row">
               <div className="grow">
-                <div style={{ fontWeight: 600 }}>有新版本 {appUpdate.versionName}</div>
+                <div style={{ fontWeight: 600 }}>{t('update_available', { v: appUpdate.versionName })}</div>
                 {appUpdate.notes ? <div className="muted">{appUpdate.notes}</div> : null}
               </div>
               <button className="ghost small" onClick={() => setAppUpdate(null)}>
-                之後再說
+                {t('later')}
               </button>
               <button className="primary" onClick={() => void Browser.open({ url: appUpdate.apkUrl })}>
-                下載新版
+                {t('download_new')}
               </button>
             </div>
           </div>
         ) : null}
         {state.liveActive ? (
           <div className="row" style={{ marginBottom: 8 }}>
-            <span className="badge ok">🎙 正在聽翻譯</span>
-            <button
-              className="danger small"
-              onClick={() => {
-                setLiveActive(false);
-                void LocalModel.liveStop().catch(() => undefined);
-              }}
-            >
-              停止聽譯
+            <span className="badge ok">{t('live_listening')}</span>
+            <button className="danger small" onClick={stopListening}>
+              {t('live_stop')}
             </button>
           </div>
         ) : null}
         {confirmClear ? (
           <div className="card confirm">
-            <div>要清掉整段對話嗎？清除後救不回來。</div>
+            <div>{t('clear_confirm')}</div>
             <div className="row" style={{ marginTop: 8 }}>
               <button
                 className="danger"
@@ -511,10 +539,10 @@ export default function ChatPage({ keys, settings }: Props) {
                   setConfirmClear(false);
                 }}
               >
-                全部清除
+                {t('clear_all')}
               </button>
               <button className="ghost" onClick={() => setConfirmClear(false)}>
-                取消
+                {t('cancel')}
               </button>
             </div>
           </div>
@@ -524,10 +552,10 @@ export default function ChatPage({ keys, settings }: Props) {
           <div className="card panel">
             <div className="row">
               <div className="grow" style={{ fontWeight: 600 }}>
-                選一張圖
+                {t('pick_image')}
               </div>
               <button className="ghost small" onClick={() => setHits([])}>
-                收起
+                {t('collapse')}
               </button>
             </div>
             <div className="grid">
@@ -542,13 +570,21 @@ export default function ChatPage({ keys, settings }: Props) {
 
         {toolsOpen ? (
           <div className="tools" onTouchStart={onBarTouchStart} onTouchEnd={onBarTouchEnd}>
-            <button className="tool" aria-label="附加圖片" title="附加圖片" onClick={() => fileRef.current?.click()}>
+            <button className="tool" aria-label={t('attach_image')} title={t('attach_image')} onClick={() => fileRef.current?.click()}>
               📎
             </button>
             <button
+              className={'tool' + (state.liveActive ? ' on' : '')}
+              aria-label={state.liveActive ? t('live_stop') : t('via_listen')}
+              title={state.liveActive ? t('live_stop') : t('via_listen')}
+              onClick={() => (state.liveActive ? stopListening() : void startListening())}
+            >
+              🎙
+            </button>
+            <button
               className={'tool' + (toolBusy === 'generate' ? ' on' : '')}
-              aria-label="用下面打的字生成圖片"
-              title="用下面打的字生成圖片"
+              aria-label={t('gen_from_text')}
+              title={t('gen_from_text')}
               disabled={toolBusy !== ''}
               onClick={() => void runGenerate(input)}
             >
@@ -556,8 +592,8 @@ export default function ChatPage({ keys, settings }: Props) {
             </button>
             <button
               className={'tool' + (toolBusy === 'search' ? ' on' : '')}
-              aria-label="用下面打的字搜尋圖片"
-              title="用下面打的字搜尋圖片"
+              aria-label={t('search_from_text')}
+              title={t('search_from_text')}
               disabled={toolBusy !== ''}
               onClick={() => void runImageSearch(input)}
             >
@@ -565,16 +601,16 @@ export default function ChatPage({ keys, settings }: Props) {
             </button>
             <button
               className={'tool' + (useWeb ? ' on' : '')}
-              aria-label={useWeb ? '查網路：開' : '查網路：關'}
-              title={useWeb ? '查網路：開' : '查網路：關'}
+              aria-label={useWeb ? t('web_on') : t('web_off')}
+              title={useWeb ? t('web_on') : t('web_off')}
               onClick={() => setUseWeb(!useWeb)}
             >
               🌐
             </button>
             <button
               className="tool"
-              aria-label="清除對話"
-              title="清除對話"
+              aria-label={t('clear_chat')}
+              title={t('clear_chat')}
               disabled={state.busy || state.messages.length === 0}
               onClick={() => setConfirmClear(true)}
             >
@@ -582,31 +618,21 @@ export default function ChatPage({ keys, settings }: Props) {
             </button>
           </div>
         ) : null}
-        <div
-          className="tools-handle"
-          onTouchStart={onBarTouchStart}
-          onTouchEnd={onBarTouchEnd}
-          onClick={onHandleClick}
-        />
+        <div className="tools-handle" onTouchStart={onBarTouchStart} onTouchEnd={onBarTouchEnd} onClick={onHandleClick} />
         {!online ? (
           <div className="muted center" style={{ marginBottom: 4 }}>
-            目前沒有網路：一律使用地端能力
+            {t('offline_local')}
           </div>
         ) : null}
         <div className="row">
-          <textarea
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-            placeholder="問 AI智能公司…"
-            rows={1}
-          />
+          <textarea value={input} onChange={(e) => setInput(e.target.value)} placeholder={t('ask_placeholder')} rows={1} />
           {state.busy ? (
             <button className="danger" onClick={stopChat}>
-              停止
+              {t('stop')}
             </button>
           ) : (
             <button className="primary" onClick={() => void send()}>
-              送出
+              {t('send')}
             </button>
           )}
         </div>
@@ -620,10 +646,10 @@ export default function ChatPage({ keys, settings }: Props) {
             <img src={viewing.full} alt={viewing.title} />
             <div className="row" style={{ marginTop: 10 }}>
               <button className="primary grow" onClick={() => void onDownload(viewing.full)}>
-                下載這張
+                {t('download_this')}
               </button>
               <button className="ghost" onClick={() => setViewing(null)}>
-                關閉
+                {t('close')}
               </button>
             </div>
           </div>

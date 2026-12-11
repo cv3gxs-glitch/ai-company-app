@@ -24,6 +24,12 @@
 
         </activity>
 
+        <!-- 模型下載要在背景繼續跑（切 App、關螢幕都不中斷） -->
+        <service
+            android:name=".DownloadService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"
@@ -38,6 +44,10 @@
     <!-- Permissions -->
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- 下載模型時顯示進度通知；Android 13 以後要使用者同意 -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <!-- 即時聽翻譯要收音 -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <!-- 舊版 Android 存到「下載」資料夾要這個；Android 10 以後不用 -->

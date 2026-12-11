@@ -4,6 +4,7 @@
 import type { AppSettings, KeyEntry } from './store';
 import { isNative, LocalModel } from './native';
 import { enrichHits, generateImage, webSearch, type SearchHit } from './web';
+import { t, translateTarget } from './i18n';
 
 export interface ToolSpec {
   type: 'function';
@@ -153,47 +154,51 @@ export function toolPrompt(opts: { localImage: boolean; video: boolean }): strin
 export async function runTool(name: string, rawArgs: Record<string, unknown>, ctx: ToolCtx): Promise<ToolResult> {
   const args = rawArgs ?? {};
   if (name === 'remove_background') {
-    if (!ctx.image) return { text: '要去背需要先附一張圖。', via: '地端 · 人像去背' };
+    if (!ctx.image) return { text: t('need_image_bg'), via: t('via_bg') };
     const r = await LocalModel.removeBackground({ imageBase64: stripDataUrl(ctx.image) });
     return {
-      text: '去背完成，背景已變成透明。長按這張圖可以存下來。',
+      text: t('bg_done'),
       images: ['data:image/png;base64,' + r.imageBase64],
-      via: '地端 · 人像去背',
+      via: t('via_bg'),
     };
   }
   if (name === 'upscale_image') {
-    if (!ctx.image) return { text: '要放大需要先附一張圖。', via: '地端 · 圖片放大' };
+    if (!ctx.image) return { text: t('need_image_up'), via: t('via_up') };
     const r = await LocalModel.upscale({ imageBase64: stripDataUrl(ctx.image) });
     return {
-      text: '放大了（' + r.width + '×' + r.height + '）。長按這張圖可以存下來。',
+      text: t('up_done', { w: r.width, h: r.height }),
       images: ['data:image/png;base64,' + r.imageBase64],
-      via: '地端 · Real-ESRGAN',
+      via: t('via_up'),
     };
   }
   if (name === 'translate_text') {
     const text = String(args.text ?? '').trim();
-    if (!text) return { text: '沒有文字可以翻譯。', via: '地端 · 離線翻譯' };
-    const r = await LocalModel.translateText({ text, from: 'auto', to: String(args.to ?? 'zh') });
-    return { text: r.text, via: '地端 · 離線翻譯' };
+    if (!text) return { text: t('translate_need'), via: t('via_translate') };
+    const r = await LocalModel.translateText({
+      text,
+      from: 'auto',
+      to: String(args.to ?? translateTarget()),
+    });
+    return { text: r.text, via: t('via_translate') };
   }
   if (name === 'web_search') {
-    if (!ctx.online) return { text: '現在沒有網路，查不到即時資料。', via: '網路搜尋' };
+    if (!ctx.online) return { text: t('kit_web_off'), via: t('via_web') };
     const q = String(args.query ?? '').trim();
-    if (!q) return { text: '沒有搜尋關鍵字。', via: '網路搜尋' };
+    if (!q) return { text: t('kit_no_query'), via: t('via_web') };
     const hits = await webSearch(q, ctx.settings, 5);
     const rich = await enrichHits(hits, 900, 2);
     const sources = rich.map((h) => ({ ...h, snippet: (h.snippet || '').slice(0, 600) }));
-    if (!sources.length) return { text: '「' + q + '」查不到結果，換個關鍵字試試。', via: '網路搜尋' };
+    if (!sources.length) return { text: t('kit_no_result', { q }), via: t('via_web') };
     const digest = sources
       .map((s, i) => '[' + (i + 1) + '] ' + s.title + '：' + (s.snippet || '').slice(0, 160))
       .join('\n');
-    return { text: '查到這些資料：\n' + digest, sources, via: '網路搜尋' };
+    return { text: t('via_web') + '：\n' + digest, sources, via: t('via_web') };
   }
   if (name === 'generate_image' || name === 'generate_image_local') {
     const prompt = String(args.prompt ?? '').trim();
-    if (!prompt) return { text: '沒有生圖的描述。', via: '生圖' };
+    if (!prompt) return { text: t('kit_no_prompt'), via: t('via_genimage') };
     if (name === 'generate_image_local') {
-      if (!isNative()) return { text: '本機生圖要手機 App 才能用。', via: '本機生圖' };
+      if (!isNative()) return { text: t('kit_local_image_offline'), via: t('via_localimage') };
       let ready = false;
       try {
         ready = (await LocalModel.bonsaiStatus()).ready;
@@ -201,12 +206,9 @@ export async function runTool(name: string, rawArgs: Record<string, unknown>, ct
         ready = false;
       }
       if (!ready) {
-        return {
-          text: '本機生圖模型還沒下載。到「設定 → 地端模型」找到「本機生圖 · Bonsai 4B」按安裝，下載完就能離線生圖。',
-          via: '本機生圖',
-        };
+        return { text: t('kit_local_image_missing'), via: t('via_localimage') };
       }
-      ctx.stage?.('本機生圖中…（第一張要載入模型，約 1 分鐘）');
+      ctx.stage?.(t('kit_local_image_working'));
       let handle: { remove: () => void } | null = null;
       try {
         handle = await LocalModel.addListener('imageProgress', (d) => {
@@ -218,21 +220,14 @@ export async function runTool(name: string, rawArgs: Record<string, unknown>, ct
       try {
         const r = await LocalModel.bonsaiGenerate({ prompt, steps: 4 });
         return {
-          text:
-            '這是我在地端算的圖（' +
-            prompt +
-            '，' +
-            Math.round(r.ms / 1000) +
-            ' 秒，種子 ' +
-            r.seed +
-            '）。長按這張圖可以存下來。',
+          text: t('kit_local_image_done', { p: prompt, s: Math.round(r.ms / 1000), seed: r.seed }),
           images: ['data:image/png;base64,' + r.imageBase64],
-          via: '本機生圖 · Bonsai 4B',
+          via: t('via_localimage'),
         };
       } catch (e) {
         return {
-          text: '本機生圖失敗：' + (e instanceof Error ? e.message : String(e)),
-          via: '本機生圖',
+          text: t('kit_local_image_fail') + (e instanceof Error ? e.message : String(e)),
+          via: t('via_localimage'),
         };
       } finally {
         handle?.remove();
@@ -245,10 +240,10 @@ export async function runTool(name: string, rawArgs: Record<string, unknown>, ct
       key: useKey ? key!.apiKey : '',
       ratio: '1:1',
     });
-    return { text: '這是我照「' + prompt + '」生的圖（' + r.via + '）。', images: [r.url], via: '生圖 · ' + r.via };
+    return { text: t('kit_image_done', { p: prompt, via: r.via }), images: [r.url], via: t('via_genimage') + ' · ' + r.via };
   }
   if (name === 'start_live_translate' || name === 'stop_live_translate') {
-    if (!isNative()) return { text: '即時聽翻譯要手機 App 才能用。', via: '地端 · 即時聽譯' };
+    if (!isNative()) return { text: t('kit_live_phone_only'), via: t('via_listen') };
     if (name === 'stop_live_translate') {
       try {
         await LocalModel.liveStop();
@@ -256,32 +251,24 @@ export async function runTool(name: string, rawArgs: Record<string, unknown>, ct
         /* 停不下來就算了 */
       }
       ctx.setLive?.(false);
-      return { text: '已停止聽翻譯。', via: '地端 · 即時聽譯' };
+      return { text: t('listening_stopped'), via: t('via_listen') };
     }
     try {
       const st = await LocalModel.liveStatus();
-      if (!st.modelReady) {
-        return {
-          text: '即時聽翻譯的 Whisper 模型還沒下載。到「設定 → 地端模型」找到「Whisper 小型」按安裝，裝好再跟我說一次。',
-          via: '地端 · 即時聽譯',
-        };
-      }
+      if (!st.modelReady) return { text: t('live_need_model'), via: t('via_listen') };
       const from = String(args.from ?? 'auto');
-      const to = String(args.to ?? 'zh');
+      const to = String(args.to ?? translateTarget());
       await LocalModel.liveStart({ from, to });
       ctx.setLive?.(true);
-      return { text: '開始聽了，把手機放在旁邊。聽到的句子會一句一句放進對話；要停就說「停止聽翻譯」。', via: '地端 · 即時聽譯' };
+      return { text: t('listening_started'), via: t('via_listen') };
     } catch (e) {
-      return { text: '開不起來：' + (e instanceof Error ? e.message : String(e)), via: '地端 · 即時聽譯' };
+      return { text: t('listening_start_fail') + (e instanceof Error ? e.message : String(e)), via: t('via_listen') };
     }
   }
   if (name === 'make_video') {
-    return {
-      text: '影片生成模型還沒下載（0.10.0 才有），先到「地端模型」看進度。',
-      via: '地端 · LTX-Video',
-    };
+    return { text: t('kit_video_soon'), via: 'LTX-Video' };
   }
-  return { text: '不認得這個工具：' + name, via: '工具' };
+  return { text: t('kit_unknown') + name, via: 'tool' };
 }
 
 /** 這句話看起來像要我們「動手」嗎？用來決定要不要花一次工具判斷。 */
