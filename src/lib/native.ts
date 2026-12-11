@@ -36,10 +36,8 @@ export interface DownloadProgress {
 
 export interface LiveStatus {
   modelReady: boolean;
-  whisperReady?: boolean;
-  parakeetReady?: boolean;
-  /** Whisper 檔案不完整：載入一定出錯，要到地端模型頁重新下載 */
-  whisperBroken?: boolean;
+  /** SenseVoice 模型檔在不在 */
+  sensevoiceReady?: boolean;
   micReady: boolean;
   running: boolean;
 }
@@ -118,13 +116,13 @@ export interface LocalModelPlugin {
   liveStart(options: {
     from: string;
     to: string;
-    engine?: 'auto' | 'whisper' | 'parakeet';
+    engine?: 'sensevoice';
     speak?: boolean;
     /** 講完停多久算一句（毫秒，預設 700） */
     silenceMs?: number;
   }): Promise<LiveSession>;
-  /** 只載入模型、不開麥克風，先確認這顆引擎在這台手機載得起來 */
-  liveSelfTest(options?: { engine?: 'whisper' | 'parakeet' }): Promise<{ ok: boolean; ms: number }>;
+  /** 只載入模型、不開麥克風，先確認 SenseVoice 在這台手機載得起來 */
+  liveSelfTest(): Promise<{ ok: boolean; ms: number }>;
   liveStop(): Promise<{ ok: boolean; sessionId?: string }>;
   liveSession(): Promise<{ sessionId: string }>;
   /** 圖片轉文字（有下載 PP-OCRv5 就用它，沒有就用 ML Kit） */

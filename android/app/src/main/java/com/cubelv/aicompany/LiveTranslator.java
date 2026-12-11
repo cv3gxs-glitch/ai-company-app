@@ -19,8 +19,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * 即時聽翻譯：麥克風收音 → 斷句 → Whisper 轉文字（地端）→ 離線翻譯 → 交給畫面。
- * 一句講完（安靜約 0.6 秒）就送一次，字幕因此會慢一句，但完全在手機上跑。
+ * 即時聽翻譯：麥克風收音 → 斷句 → SenseVoice 轉文字（地端）→ 離線翻譯 → 交給畫面。
+ * 一句講完（安靜約 0.7 秒）就送一次，字幕因此會慢一句，但完全在手機上跑。
  */
 final class LiveTranslator {
 
@@ -33,8 +33,8 @@ final class LiveTranslator {
     private static final String TAG = "LiveTranslate";
     private static final int SR = 16000;
 
-    private final WhisperEngine engine;
-    private final String whisperLang;   // en / zh / ja / ko
+    private final SenseVoiceEngine engine;
+    private final String whisperLang;   // auto / zh / en / ja / ko
     private final String targetLang;    // zh / en / ja / ko
     private final Sink sink;
     /** 一句話講完停多久算講完（預設 0.7 秒，可在設定裡調） */
@@ -54,7 +54,7 @@ final class LiveTranslator {
     private String lastLine = "";
     private long lastLineAt = 0;
 
-    LiveTranslator(WhisperEngine engine, String whisperLang, String targetLang, Sink sink) {
+    LiveTranslator(SenseVoiceEngine engine, String whisperLang, String targetLang, Sink sink) {
         this.engine = engine;
         this.whisperLang = whisperLang;
         this.targetLang = targetLang;
@@ -168,7 +168,7 @@ final class LiveTranslator {
                     long t0 = System.currentTimeMillis();
                     String text;
                     try {
-                        text = engine.transcribe(seg, len, whisperLang);
+                        text = engine.transcribe(seg, len);
                     } catch (Throwable e) {
                         Log.w(TAG, "transcribe failed", e);
                         sink.onState("error", "轉文字失敗：" + e.getMessage());
@@ -202,8 +202,8 @@ final class LiveTranslator {
     }
 
     private void translate(final String src) {
-        // auto 時用 Whisper 剛剛判斷到的語言當來源，不要一律當英文
-        final String from = "auto".equals(whisperLang) ? engine.lastLang() : whisperLang;
+        // auto 時用 SenseVoice 剛剛判斷到的語言當來源，不要一律當英文
+        final String from = "auto".equals(whisperLang) ? codeOf(engine.lastLang(), "en") : whisperLang;
         if (from.equals(targetLang)) {
             deliver(src, src);
             sink.onState("listening", "正在聽…");
@@ -249,6 +249,7 @@ final class LiveTranslator {
     private static String codeOf(String lang, String fallback) {
         switch (lang) {
             case "zh":
+            case "yue":
                 return TranslateLanguage.CHINESE;
             case "en":
                 return TranslateLanguage.ENGLISH;

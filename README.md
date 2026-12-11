@@ -2,13 +2,13 @@
 
 把「AI智能公司」的架構做成一支手機 App（Android、iPhone 共用同一份網頁程式，再用 Capacitor 包成原生殼）。
 
-目前的版本：**0.13.1**
+目前的版本：**0.14.0**
 
 ## 現在有什麼
 
 | 分頁 | 內容 |
 | --- | --- |
-| 對談 | 選一組金鑰直接跟 AI 對話；地端聽譯、掃描文字、問我的紀錄都在這裡 |
+| 對談 | 選一組金鑰直接跟 AI 對話；地端聽譯、放大照片、掃描文字、問我的紀錄都在這裡 |
 | 圓桌 | 依「依據／風險／落地」三個角度討論，最後由主席收斂 |
 | 地端模型 | 模型跑在手機上，不連網、不扣點 |
 | 紀錄 | 聽譯逐字稿，可匯出 txt／srt |
@@ -18,8 +18,7 @@
 
 | 模型 | 用途 | 狀態 |
 | --- | --- | --- |
-| Whisper tiny（41 MB） | 即時聽譯（多語） | 可用 |
-| Parakeet TDT 0.6B v3（615 MB） | 即時聽寫（英歐語） | 可用 |
+| SenseVoice Small（239 MB） | 即時聽譯（中英日韓粵） | 0.14.0 |
 | Gemma 4 E2B（2.6 GB） | 離線聊天、看圖 | 可用 |
 | EmbeddingGemma 2 text 270m（164 MB） | 紀錄語意搜尋（RAG） | 0.12.0 |
 | Selfie Multiclass（16 MB） | 人像去背 | 可用 |
@@ -47,7 +46,7 @@ android/        Android 原生殼（含自己寫的 LocalModel 原生模組）
 - `listModels` / `downloadModel` / `deleteModel`：模型的新增與刪除（存在 App 的私有目錄）
 - `removeBackground`：人像去背，回透明背景的 PNG
 - `upscale`：4x-UltraSharp 圖片放大（ONNX Runtime，固定 4 倍，大圖分塊處理）
-- `liveStart` / `liveStop`：即時聽譯（Whisper 多語或 Parakeet 英歐語）；開聽譯前先放掉其他大模型，載入分「放模型 → 載引擎 → 開麥克風」三段記錄，Whisper 載不起來會自動改用 Parakeet
+- `liveStart` / `liveStop`：即時聽譯（SenseVoice，中英日韓粵，走 sherpa-onnx）；開聽譯前先放掉其他大模型，載入分「放模型 → 載引擎 → 開麥克風」三段記錄，卡在哪一段會寫進錯誤紀錄
 - `liveSelfTest`：只載入聽打模型、不開麥克風，先確認這台手機載得起來
 - `ocrImage`：掃描文字。有下載 PP-OCRv5 就用它（ONNX Runtime，偵測＋辨識），沒有或失敗就回頭用 ML Kit
 - `ragAdd` / `ragSearch`：紀錄語意搜尋（EmbeddingGemma 2 + 本機向量比對）

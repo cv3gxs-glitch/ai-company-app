@@ -27,6 +27,9 @@ android/app/src/main/assets/public/
 *.keystore
 keystore.properties
 
+# 本機解開套件用的暫存
+.build/
+
 # 編輯器與系統檔
 .DS_Store
 *.iml

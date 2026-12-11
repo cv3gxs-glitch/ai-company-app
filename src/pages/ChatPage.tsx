@@ -72,6 +72,7 @@ export default function ChatPage({ keys, settings }: Props) {
 
   const fileRef = useRef<HTMLInputElement>(null);
   const ocrRef = useRef<HTMLInputElement>(null);
+  const upRef = useRef<HTMLInputElement>(null);
   const [ocrBusy, setOcrBusy] = useState(false);
   const bottomRef = useRef<HTMLDivElement>(null);
   const touchY = useRef(0);
@@ -242,13 +243,11 @@ export default function ChatPage({ keys, settings }: Props) {
         pushNote(t('live_need_model'), [], [], t('via_listen'));
         return;
       }
-      const enginePref = await getModelSetting('whisper', 'engine', '自動');
-      const silenceMs = await getModelNumber('whisper', 'silence', 700);
-      const engine = enginePref === 'Whisper' ? 'whisper' : enginePref === 'Parakeet' ? 'parakeet' : 'auto';
+      const silenceMs = await getModelNumber('sensevoice', 'silence', 700);
       await LocalModel.liveStart({
         from: settings.liveFrom || 'auto',
         to: translateTarget(locale),
-        engine,
+        engine: 'sensevoice',
         speak: liveSpeak,
         silenceMs,
       });
@@ -279,6 +278,45 @@ export default function ChatPage({ keys, settings }: Props) {
       else setToolErr(t('live_save_fail'));
     } catch {
       setToolErr(t('live_save_fail'));
+    }
+  }
+
+  /** 放大照片：選一張 → 4x-UltraSharp 放大 4 倍 → 結果貼回對話 */
+  async function runUpscale(e: React.ChangeEvent<HTMLInputElement>): Promise<void> {
+    const f = e.target.files?.[0];
+    if (!f) return;
+    setToolErr('');
+    setToolMsg('');
+    if (!isNative()) {
+      setToolErr(t('tool_web_only'));
+      e.target.value = '';
+      return;
+    }
+    setToolBusy('upscale');
+    setToolMsg(t('up_progress'));
+    try {
+      const models = await LocalModel.listModels();
+      const m = models.models.find((x) => x.id === 'ultrasharp');
+      if (!m || !m.downloaded) {
+        setToolErr(t('up_need_model'));
+        return;
+      }
+      const url = await readImageDataUrl(f);
+      const b64 = url.includes(',') ? url.slice(url.indexOf(',') + 1) : url;
+      const tile = await getModelNumber('ultrasharp', 'tile', 128);
+      const r = await LocalModel.upscale({ imageBase64: b64, tile });
+      pushNote(
+        t('up_done', { w: r.width, h: r.height }),
+        ['data:image/png;base64,' + r.imageBase64],
+        [],
+        t('via_up'),
+      );
+    } catch (err) {
+      setToolErr(t('up_fail') + (err instanceof Error ? err.message : String(err)));
+    } finally {
+      setToolBusy('');
+      setToolMsg('');
+      e.target.value = '';
     }
   }
 
@@ -783,6 +821,15 @@ export default function ChatPage({ keys, settings }: Props) {
               disabled={toolBusy !== ''}
               onClick={() => void runGenerate(input)}
             >
+              🎨
+            </button>
+            <button
+              className={'tool' + (toolBusy === 'upscale' ? ' on' : '')}
+              aria-label={t('up_tool')}
+              title={t('up_tool')}
+              disabled={toolBusy !== ''}
+              onClick={() => upRef.current?.click()}
+            >
               🖼
             </button>
             <button
@@ -835,6 +882,7 @@ export default function ChatPage({ keys, settings }: Props) {
 
       <input ref={fileRef} type="file" accept="image/*" multiple style={{ display: 'none' }} onChange={(e) => void onPickFile(e)} />
       <input ref={ocrRef} type="file" accept="image/*" style={{ display: 'none' }} onChange={(e) => void runOcr(e)} />
+      <input ref={upRef} type="file" accept="image/*" style={{ display: 'none' }} onChange={(e) => void runUpscale(e)} />
 
       {viewing ? (
         <div className="lightbox" onClick={() => setViewing(null)}>

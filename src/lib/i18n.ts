@@ -29,7 +29,7 @@ const LANG_NAME: Record<Locale, string> = {
   id: 'Indonesian',
 };
 
-/** 即時聽譯要翻成哪個語言（Whisper 翻譯目標） */
+/** 即時聽譯要翻成哪個語言 */
 export function translateTarget(l: Locale = current): string {
   if (l.startsWith('zh')) return 'zh';
   return l;
@@ -252,14 +252,14 @@ const D: Record<string, Row> = {
   listening_stopped: ['已停止聽翻譯。', '已停止听译。', 'Stopped listening.', '聞き取りを停止しました。', '듣기를 중지했습니다.', 'หยุดฟังแล้ว', 'Đã dừng nghe.', 'Berhenti mendengar.'],
   listening_start_fail: ['開不起來：', '无法启动：', 'Could not start: ', '開始できません：', '시작할 수 없습니다: ', 'เริ่มไม่ได้: ', 'Không khởi động được: ', 'Tidak bisa memulai: '],
   live_need_model: [
-    '即時聽翻譯的 Whisper 模型還沒下載。到「地端模型」找到「Whisper 小型」按安裝，裝好再跟我說一次。',
-    '即时听译的 Whisper 模型还没下载。到「本地模型」找到「Whisper 小型」点安装，装好再说一次。',
-    'The Whisper model for live translation is not downloaded. Install “Whisper Small” in On-device, then ask again.',
-    '聞き取り翻訳用の Whisper モデルが未ダウンロードです。オンデバイスで「Whisper 小型」をインストールしてからもう一度お願いします。',
-    '실시간 번역용 Whisper 모델이 없습니다. 온디바이스에서 “Whisper 小型”을 설치한 뒤 다시 말해 주세요.',
-    'โมเดล Whisper สำหรับแปลสดยังไม่ได้ดาวน์โหลด ติดตั้ง “Whisper Small” ในหน้าต่างในเครื่องก่อน',
-    'Mô hình Whisper để dịch trực tiếp chưa tải. Cài “Whisper Small” trong Mô hình máy rồi thử lại.',
-    'Model Whisper untuk terjemahan langsung belum diunduh. Pasang “Whisper Small” di Model lokal lalu coba lagi.',
+    '即時聽譯的 SenseVoice 模型還沒下載。到「地端模型」找到「SenseVoice（中英日韓粵）」按安裝，裝好再回來按 🎙。',
+    '即时听译的 SenseVoice 模型还没下载。到「本地模型」找到「SenseVoice（中英日韩粤）」点安装，装好再回来按 🎙。',
+    'The SenseVoice model is not downloaded yet. Install “SenseVoice” on the On-device page, then tap 🎙 again.',
+    '聞き取り翻訳用の SenseVoice モデルが未ダウンロードです。「オンデバイス」で「SenseVoice」をインストールしてから 🎙 を押してください。',
+    '실시간 번역용 SenseVoice 모델이 없습니다. 「온디바이스」에서 SenseVoice를 설치한 뒤 🎙를 다시 눌러 주세요.',
+    'ยังไม่มีโมเดล SenseVoice สำหรับแปลสด ติดตั้ง SenseVoice ที่หน้าโมเดลในเครื่องแล้วกด 🎙 ใหม่',
+    'Chưa có mô hình SenseVoice. Cài SenseVoice ở trang Mô hình trên máy rồi bấm 🎙 lại.',
+    'Model SenseVoice belum diunduh. Pasang SenseVoice di halaman Model Lokal lalu tekan 🎙 lagi.',
   ],
 
   // 0.11：按住說話、朗讀、聽譯紀錄
@@ -331,14 +331,14 @@ const D: Record<string, Row> = {
   clear_models: ['清除全部模型', '清空全部模型', 'Delete all models', '全モデルを削除', '모든 모델 삭제', 'ลบโมเดลทั้งหมด', 'Xóa tất cả mô hình', 'Hapus semua model'],
   clearing: ['清除中…', '清除中…', 'Deleting…', '削除中…', '삭제 중…', 'กำลังลบ…', 'Đang xóa…', 'Menghapus…'],
   clear_models_confirm: [
-    '全部地端模型都會刪掉（含 Whisper、翻譯語言包、離線大腦），之後要重新下載。確定嗎？',
-    '全部本地模型都会删除（含 Whisper、翻译语言包、离线大脑），之后要重新下载。确定吗？',
-    'Every on-device model will be deleted (Whisper, translation packs, offline brain). You will need to download them again. Continue?',
-    'すべてのオンデバイスモデルを削除します（Whisper、翻訳パック、オフライン頭脳を含む）。再ダウンロードが必要です。よろしいですか？',
-    '모든 온디바이스 모델이 삭제됩니다(Whisper, 번역 팩, 오프라인 두뇌 포함). 다시 받아야 합니다. 계속할까요?',
-    'โมเดลในเครื่องทั้งหมดจะถูกลบ (รวม Whisper ชุดแปล และสมองออฟไลน์) ต้องดาวน์โหลดใหม่ ดำเนินการหรือไม่?',
-    'Mọi mô hình trên máy sẽ bị xóa (Whisper, gói dịch, bộ não offline). Sẽ phải tải lại. Tiếp tục?',
-    'Semua model lokal akan dihapus (Whisper, paket terjemahan, otak offline). Harus unduh ulang. Lanjut?',
+    '全部地端模型都會刪掉（含 SenseVoice、翻譯語言包、離線大腦），之後要重新下載。確定嗎？',
+    '全部本地模型都会删除（含 SenseVoice、翻译语言包、离线大脑），之后要重新下载。确定吗？',
+    'Every on-device model will be deleted (SenseVoice, translation packs, offline brain). You will need to download them again. Continue?',
+    'すべてのオンデバイスモデルを削除します（SenseVoice、翻訳パック、オフライン頭脳を含む）。再ダウンロードが必要です。よろしいですか？',
+    '모든 온디바이스 모델이 삭제됩니다(SenseVoice, 번역 팩, 오프라인 두뇌 포함). 다시 받아야 합니다. 계속할까요?',
+    'โมเดลในเครื่องทั้งหมดจะถูกลบ (รวม SenseVoice ชุดแปล และสมองออฟไลน์) ต้องดาวน์โหลดใหม่ ดำเนินการหรือไม่?',
+    'Mọi mô hình trên máy sẽ bị xóa (SenseVoice, gói dịch, bộ não offline). Sẽ phải tải lại. Tiếp tục?',
+    'Semua model lokal akan dihapus (SenseVoice, paket terjemahan, otak offline). Harus unduh ulang. Lanjut?',
   ],
   clear_confirm_yes: ['確定清除', '确认清空', 'Delete all', '削除する', '삭제', 'ยืนยันลบ', 'Xóa', 'Hapus'],
   how_to: ['怎麼用', '怎么用', 'How to use', '使い方', '사용법', 'วิธีใช้', 'Cách dùng', 'Cara pakai'],
@@ -415,8 +415,10 @@ const D: Record<string, Row> = {
     'Bộ não trò chuyện offline. Tải 2.4 GB, dùng ~3 GB RAM; nên có máy 8 GB',
     'Otak obrolan offline. Unduh 2.4 GB, pakai ~3 GB RAM; disarankan ponsel 8 GB',
   ],
-  note_whisper: ['即時聽打，中階機即可；第一次要下載 41 MB', '实时听写，中阶机即可；首次需下载 41 MB', 'Live dictation; mid-range phones fine. 41 MB first download', '聞き取り入力。ミドルレンジで可。初回 41 MB', '실시간 받아쓰기. 중급기 가능. 첫 다운로드 41 MB', 'ถอดเสียงสด เครื่องกลาง ๆ ได้ ดาวน์โหลดครั้งแรก 41 MB', 'Nghe gõ chữ trực tiếp; máy tầm trung đủ. Tải lần đầu 41 MB', 'Dikte langsung; ponsel kelas menengah cukup. Unduh awal 41 MB'],
-  note_parakeet: ['英歐語系更準的即時聽寫；第一次要下載 586 MB', '英欧语系更准的实时听写；首次需下载 586 MB', 'Sharper live dictation for English and European languages. 586 MB first download', '英欧語向けの高精度な聞き取り入力。初回 586 MB', '영어·유럽어에 더 정확한 실시간 받아쓰기. 첫 다운로드 586 MB', 'ถอดเสียงสดแม่นขึ้นสำหรับอังกฤษและยุโรป ดาวน์โหลดครั้งแรก 586 MB', 'Nghe gõ chữ chính xác hơn cho tiếng Anh và châu Âu. Tải lần đầu 586 MB', 'Dikte langsung lebih akurat untuk Inggris & Eropa. Unduh awal 586 MB'],
+  note_sensevoice: ['中英日韓粵都聽得懂；第一次要下載約 239 MB，8 GB 以上的機型跑得更順', '中英日韩粤都听得懂；首次需下载约 239 MB，8 GB 以上机型更顺畅', 'Understands Chinese, English, Japanese, Korean and Cantonese. ~239 MB first download; 8 GB phones run smoother', '中英日韓広東語に対応。初回約 239 MB ダウンロード。8 GB 以上の端末推奨', '중·영·일·한·광둥어 인식. 첫 다운로드 약 239 MB. 8 GB 이상 권장', 'เข้าใจจีน อังกฤษ ญี่ปุ่น เกาหลี และกวางตุ้ง ดาวน์โหลดครั้งแรกประมาณ 239 MB', 'Hiểu tiếng Trung, Anh, Nhật, Hàn và Quảng Đông. Tải lần đầu ~239 MB', 'Paham Mandarin, Inggris, Jepang, Korea, dan Kanton. Unduh awal ~239 MB'],
+  up_tool: ['放大照片', '放大照片', 'Upscale photo', '写真を拡大', '사진 확대', 'ขยายรูป', 'Phóng to ảnh', 'Perbesar foto'],
+  up_need_model: ['放大模型還沒下載。到「地端模型」下載 4x-UltraSharp（約 67 MB）再回來按一次。', '放大模型还没下载。到「地端模型」下载 4x-UltraSharp（约 67 MB）再回来按一次。', 'The upscale model is not downloaded yet. Get 4x-UltraSharp (~67 MB) on the Local Models page, then tap again.', '拡大モデルが未ダウンロードです。「ローカルモデル」で 4x-UltraSharp（約 67 MB）を取得してから再度お試しください。', '확대 모델이 아직 없습니다. 「로컬 모델」에서 4x-UltraSharp(약 67 MB)를 받은 뒤 다시 눌러 주세요.', 'ยังไม่มีโมเดลขยายภาพ ไปโหลด 4x-UltraSharp (ราว 67 MB) ที่หน้าโมเดลในเครื่องแล้วกดใหม่', 'Chưa có mô hình phóng to. Tải 4x-UltraSharp (~67 MB) ở trang Mô hình trên máy rồi bấm lại.', 'Model pembesar belum diunduh. Unduh 4x-UltraSharp (~67 MB) di halaman Model Lokal lalu coba lagi.'],
+  up_fail: ['放大失敗：', '放大失败：', 'Upscale failed: ', '拡大に失敗：', '확대 실패: ', 'ขยายไม่สำเร็จ: ', 'Phóng to thất bại: ', 'Gagal memperbesar: '],
   note_bonsai: [
     '下載約 4 GB，512×512 生圖，一張 4 步約一分鐘；尖峰約 3 GB 記憶體，建議 8 GB 以上機型',
     '下载约 4 GB，512×512 生图，一张 4 步约一分钟；峰值约 3 GB 内存，建议 8 GB 以上机型',

@@ -5,6 +5,8 @@
 *.aar
 *.ap_
 *.aab
+# 例外：即時聽譯用的 sherpa-onnx 官方套件要跟著版本走，CI 才編得過
+!app/libs/sherpa-onnx-2.0.4.aar
 
 # Files for the ART/Dalvik VM
 *.dex

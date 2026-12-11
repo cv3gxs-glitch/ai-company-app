@@ -122,6 +122,14 @@ public class LocalModelPlugin extends Plugin {
                     new FileDef("ppocrv5_dict.txt",
                             "https://cdn.cubelv.com/uploads/6a46f1f3013d79e6f40868/6b1bf79c15471df1ae4e3fda.txt",
                             92395L)
+            }),
+            new BundleDef("sensevoice", "SenseVoice（中英日韓粵）", "即時聽打（地端）", new FileDef[]{
+                    new FileDef("sensevoice_model.int8.onnx",
+                            "https://cdn.cubelv.com/uploads/6a46f1f3013d79e6f40868/6b1c0cfe1232246b50648501.onnx",
+                            239233841L),
+                    new FileDef("sensevoice_tokens.txt",
+                            "https://cdn.cubelv.com/uploads/6a46f1f3013d79e6f40868/6b1c0cf9784626fd5dbe5e54.txt",
+                            315894L)
             })
     );
 
@@ -131,14 +139,6 @@ public class LocalModelPlugin extends Plugin {
                     "selfie_multiclass.tflite",
                     "https://huggingface.co/litert-community/MediaPipe-Selfie-Segmentation/resolve/main/selfie_multiclass.tflite",
                     0L),
-            new ModelDef("whisper", "Whisper 小型", "即時聽打（地端）",
-                    "whisper_tiny_i8.tflite",
-                    "https://huggingface.co/litert-community/whisper-tiny/resolve/main/whisper_tiny_30s_i8.tflite",
-                    41116288L),
-            new ModelDef("parakeet", "Parakeet TDT 0.6B v3（英歐語）", "即時聽打（地端）",
-                    "parakeet_tdt_0.6b_v3_5s_i8_stateful.litertlm",
-                    "https://huggingface.co/litert-community/parakeet-tdt-0.6b-v3/resolve/main/parakeet_tdt_0.6b_v3_5s_i8_stateful.litertlm",
-                    614588752L),
             new ModelDef("gemma4e2b", "Gemma 4 E2B（離線大腦）", "離線聊天",
                     "gemma-4-E2B-it.litertlm",
                     "https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/main/gemma-4-E2B-it.litertlm",
@@ -163,8 +163,15 @@ public class LocalModelPlugin extends Plugin {
 
     /** 已經換掉的舊模型（清單上沒有了）順手刪掉，不占使用者的空間 */
     private void cleanupRetiredModels() {
-        File old = new File(modelDir(), "real_esrgan_x4plus.tflite");
-        if (old.exists()) old.delete();
+        String[] retired = {
+                "real_esrgan_x4plus.tflite",
+                "whisper_tiny_i8.tflite",
+                "parakeet_tdt_0.6b_v3_5s_i8_stateful.litertlm",
+        };
+        for (String name : retired) {
+            File f = new File(modelDir(), name);
+            if (f.exists()) f.delete();
+        }
     }
 
     private ModelDef find(String id) {
@@ -687,9 +694,9 @@ public class LocalModelPlugin extends Plugin {
                 }
             }
         }
-        if (whisper != null) {
-            whisper.close();
-            whisper = null;
+        if (sensevoice != null) {
+            sensevoice.close();
+            sensevoice = null;
         }
         rag.close();
         llm.close();
@@ -1070,9 +1077,8 @@ public class LocalModelPlugin extends Plugin {
     /* ---------------------------------------------------------- 即時聽翻譯 */
 
     private static final int REQ_MIC = 9101;
-    private WhisperEngine whisper;
+    private SenseVoiceEngine sensevoice;
     private LiveTranslator live;
-    private ParakeetLive parakeetLive;
     private PluginCall pendingLive;
     private String pendingFrom = "en";
     private String pendingTo = "zh";
@@ -1085,33 +1091,21 @@ public class LocalModelPlugin extends Plugin {
     private volatile String liveSessionId = "";
     private volatile String liveTarget = "zh";
 
-    private File whisperModel() {
-        return new File(modelDir(), "whisper_tiny_i8.tflite");
+    private File senseVoiceModel() {
+        return new File(modelDir(), "sensevoice_model.int8.onnx");
     }
 
-    private File parakeetModel() {
-        return new File(modelDir(), "parakeet_tdt_0.6b_v3_5s_i8_stateful.litertlm");
+    private File senseVoiceTokens() {
+        return new File(modelDir(), "sensevoice_tokens.txt");
     }
 
-    /** 完整的 Whisper 模型就是這個大小；差太多代表下載沒完成或檔案壞掉 */
-    private static final long WHISPER_EXPECT_BYTES = 41116288L;
-    /** 檔案大小對不上，載入一定出事，記下來讓自動選引擎避開它 */
-    private volatile boolean whisperBroken = false;
+    /** 完整的 SenseVoice 模型就是這個大小；差太多代表下載沒完成或檔案壞掉 */
+    private static final long SENSEVOICE_EXPECT_BYTES = 239233841L;
 
-    private boolean whisperReady() {
-        long n = whisperModel().length();
-        if (n <= 0) return false;
-        if (Math.abs(n - WHISPER_EXPECT_BYTES) > 65536L) {
-            whisperBroken = true;
-            return false;
-        }
-        // 重新下載成完整檔之後就恢復可用
-        whisperBroken = false;
-        return true;
-    }
-
-    private boolean parakeetReady() {
-        return ParakeetLive.ready(parakeetModel());
+    private boolean senseVoiceReady() {
+        long n = senseVoiceModel().length();
+        if (n <= 0 || Math.abs(n - SENSEVOICE_EXPECT_BYTES) > 262144L) return false;
+        return senseVoiceTokens().length() > 1024;
     }
 
     /**
@@ -1136,32 +1130,26 @@ public class LocalModelPlugin extends Plugin {
         }
     }
 
-    /** 模型自檢：只把 Whisper 載進來、不開麥克風；有問題就回報，不讓它偷偷把 App 弄掛 */
+    /** 模型自檢：只把 SenseVoice 載進來、不開麥克風；有問題就回報，不讓它偷偷把 App 弄掛 */
     @PluginMethod
     public void liveSelfTest(final PluginCall call) {
-        final String wanted = call.getString("engine", "whisper");
         new Thread(() -> {
             long t0 = System.currentTimeMillis();
             try {
-                if ("parakeet".equalsIgnoreCase(wanted)) {
-                    if (!parakeetReady()) throw new Exception("Parakeet 模型還沒下載完整");
-                    ParakeetLive.selfTest(getContext(), parakeetModel());
-                } else {
-                    if (!whisperReady()) {
-                        throw new Exception(whisperBroken
-                                ? "Whisper 檔案不完整（" + whisperModel().length() + " 位元組），請重新下載"
-                                : "Whisper 模型還沒下載");
-                    }
-                    releaseHeavyForListen();
-                    engine();
+                if (!senseVoiceReady()) {
+                    throw new Exception(senseVoiceModel().length() > 0
+                            ? "SenseVoice 檔案不完整（" + senseVoiceModel().length() + " 位元組），請重新下載"
+                            : "SenseVoice 模型還沒下載");
                 }
+                releaseHeavyForListen();
+                senseVoiceEngine();
                 JSObject ret = new JSObject();
                 ret.put("ok", true);
                 ret.put("ms", System.currentTimeMillis() - t0);
                 call.resolve(ret);
             } catch (Throwable e) {
                 Log.e("LocalModel", "liveSelfTest failed", e);
-                writeLiveError("liveSelfTest:" + wanted, e);
+                writeLiveError("liveSelfTest", e);
                 call.reject("模型自檢沒過：" + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()));
             }
         }).start();
@@ -1186,49 +1174,26 @@ public class LocalModelPlugin extends Plugin {
         return ttsEngine;
     }
 
-    /** Parakeet 只認英歐語；中日韓泰越印尼交給 Whisper */
-    private static boolean isEuroLang(String code) {
-        if (code == null) return false;
-        String s = code.trim().toLowerCase();
-        switch (s) {
-            case "zh":
-            case "yue":
-            case "ja":
-            case "ko":
-            case "th":
-            case "vi":
-            case "id":
-            case "ms":
-            case "fil":
-            case "auto":
-            case "":
-                return false;
-            default:
-                return true;
+    private synchronized SenseVoiceEngine senseVoiceEngine() throws Exception {
+        if (sensevoice == null) {
+            if (!senseVoiceReady()) throw new Exception("SenseVoice 模型還沒下載");
+            sensevoice = new SenseVoiceEngine(senseVoiceModel(), senseVoiceTokens());
         }
-    }
-
-    private synchronized WhisperEngine engine() throws Exception {
-        if (whisper == null) {
-            if (!whisperReady()) throw new Exception("Whisper 模型還沒下載");
-            whisper = new WhisperEngine(whisperModel(),
-                    getContext().getAssets().open("whisper_vocab.bin"));
-        }
-        return whisper;
+        return sensevoice;
     }
 
     /** 現在能不能即時聽：模型在不在、麥克風給了沒 */
     @PluginMethod
     public void liveStatus(PluginCall call) {
-        boolean w = whisperReady();
-        boolean p = parakeetReady();
+        boolean ready = senseVoiceReady();
         JSObject ret = new JSObject();
-        ret.put("modelReady", w || p);
-        ret.put("whisperReady", w);
-        ret.put("parakeetReady", p);
-        ret.put("whisperBroken", whisperBroken);
+        ret.put("modelReady", ready);
+        ret.put("sensevoiceReady", ready);
+        // 舊欄位留著，舊版前端才不會讀不到
+        ret.put("whisperReady", false);
+        ret.put("parakeetReady", false);
         ret.put("micReady", LiveTranslator.hasMic(getContext()));
-        ret.put("running", live != null || parakeetLive != null);
+        ret.put("running", live != null);
         call.resolve(ret);
     }
 
@@ -1236,59 +1201,36 @@ public class LocalModelPlugin extends Plugin {
     public void liveStart(PluginCall call) {
         final String from = mapLang(call.getString("from", "auto"));
         final String to = mapLang(call.getString("to", "zh"));
-        final String engineWanted = call.getString("engine", "auto");
         final boolean speak = Boolean.TRUE.equals(call.getBoolean("speak", false));
         final Integer sm = call.getInt("silenceMs", 700);
         final int silenceMs = sm == null ? 700 : Math.max(200, Math.min(3000, sm));
-        if (live != null || parakeetLive != null) {
+        if (live != null) {
             call.reject("已經在聽了，先按停止");
             return;
         }
-        boolean useParakeet;
-        if ("parakeet".equalsIgnoreCase(engineWanted)) {
-            useParakeet = true;
-        } else if ("whisper".equalsIgnoreCase(engineWanted)) {
-            useParakeet = false;
-        } else if (whisperBroken && parakeetReady()) {
-            // Whisper 檔案不完整，先讓能用的那顆上場
-            useParakeet = true;
-        } else if ("auto".equals(from)) {
-            // 語言自動：兩顆都有就用 Whisper（它會自己判斷中英日韓）；
-            // 只有 Parakeet 的人也要能聽，不然按了只會失敗。
-            useParakeet = parakeetReady() && !whisperReady();
-        } else if (isEuroLang(from)) {
-            useParakeet = parakeetReady();
-        } else {
-            // 中文、日文、韓文這些 Parakeet 不認的語言交給 Whisper
-            useParakeet = false;
-        }
-        if (useParakeet && !parakeetReady()) {
-            call.reject("先下載 Parakeet 模型");
-            return;
-        }
-        if (!useParakeet && !whisperReady()) {
-            call.reject(whisperBroken
-                    ? "Whisper 檔案不完整，請到「地端模型」重新下載"
-                    : "先下載 Whisper 小型模型");
+        if (!senseVoiceReady()) {
+            call.reject(senseVoiceModel().length() > 0
+                    ? "SenseVoice 檔案不完整，請到「地端模型」重新下載"
+                    : "先下載 SenseVoice 模型（地端模型頁）");
             return;
         }
         if (!LiveTranslator.hasMic(getContext())) {
             pendingLive = call;
             pendingFrom = from;
             pendingTo = to;
-            pendingEngine = useParakeet ? "parakeet" : "whisper";
+            pendingEngine = "sensevoice";
             pendingSpeak = speak;
             pendingSilenceMs = silenceMs;
             ActivityCompat.requestPermissions(getActivity(),
                     new String[]{Manifest.permission.RECORD_AUDIO}, REQ_MIC);
             return;
         }
-        startLiveNow(call, from, to, useParakeet ? "parakeet" : "whisper", speak, silenceMs);
+        startLiveNow(call, from, to, speak, silenceMs);
     }
 
     /** 一律在背景執行緒載入模型與開麥克風；出錯就寫進錯誤紀錄，不讓 App 直接掛掉 */
     private void startLiveNow(final PluginCall call, final String from, final String to,
-                              final String engineName, final boolean speak, final int silenceMs) {
+                              final boolean speak, final int silenceMs) {
         new Thread(new Runnable() {
             @Override
             public void run() {
@@ -1301,93 +1243,45 @@ public class LocalModelPlugin extends Plugin {
                     final String sid = TranscriptStore.newId();
                     liveSessionId = sid;
                     liveTarget = to;
-                    transcripts().begin(sid, engineName, from, to);
+                    transcripts().begin(sid, "sensevoice", from, to);
 
-                    String used;
-                    if ("parakeet".equals(engineName)) {
-                        stage = "load-parakeet";
-                        used = startParakeet(from, to, speak, silenceMs);
-                    } else {
-                        stage = "load-whisper";
-                        try {
-                            used = startWhisper(from, to, speak, silenceMs);
-                        } catch (Throwable first) {
-                            Log.e("LocalModel", "whisper start failed", first);
-                            writeLiveError("load-whisper", first);
-                            if (!parakeetReady()) throw first;
-                            // Whisper 這顆在這台手機載不起來：改用 Parakeet 先聽得動
-                            emitState("info", "Whisper 載不起來，這次改用 Parakeet 聽");
-                            stage = "load-parakeet";
-                            used = startParakeet(from, to, speak, silenceMs);
+                    stage = "load-sensevoice";
+                    liveNote("load-sensevoice", "載入 SenseVoice");
+                    SenseVoiceEngine eng = senseVoiceEngine();
+
+                    stage = "start-mic";
+                    liveNote("start-mic", "開麥克風");
+                    LiveTranslator lv = new LiveTranslator(eng, from, to, new LiveTranslator.Sink() {
+                        @Override
+                        public void onState(String state, String message) {
+                            emitState(state, message);
+                            if ("idle".equals(state)) live = null;
                         }
-                    }
+
+                        @Override
+                        public void onLine(String text, String translation) {
+                            afterLine(text, translation, speak, to);
+                        }
+                    });
+                    lv.setSilenceMs(silenceMs);
+                    lv.start();
+                    live = lv;
+
                     JSObject ret = new JSObject();
                     ret.put("ok", true);
-                    ret.put("engine", used);
+                    ret.put("engine", "sensevoice");
                     ret.put("sessionId", sid);
                     call.resolve(ret);
                 } catch (Throwable e) {
                     Log.e("LocalModel", "liveStart failed at " + stage, e);
                     writeLiveError("liveStart:" + stage, e);
                     live = null;
-                    parakeetLive = null;
                     emitState("error", "聽寫引擎開不起來（" + stage + "）："
                             + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()));
                     call.reject(e.getMessage() == null ? "聽寫引擎開不起來，錯誤已記錄" : e.getMessage());
                 }
             }
         }).start();
-    }
-
-    private String startWhisper(final String from, final String to, final boolean speak, final int silenceMs)
-            throws Exception {
-        final WhisperEngine eng = engine();
-        LiveTranslator lv = new LiveTranslator(eng, from, to, new LiveTranslator.Sink() {
-            @Override
-            public void onState(String state, String message) {
-                emitState(state, message);
-                if ("idle".equals(state)) live = null;
-            }
-
-            @Override
-            public void onLine(String text, String translation) {
-                afterLine(text, translation, speak, to);
-            }
-        });
-        lv.setSilenceMs(silenceMs);
-        lv.start();
-        live = lv;
-        return "whisper";
-    }
-
-    private String startParakeet(final String from, final String to, final boolean speak, final int silenceMs) {
-        final java.util.function.BiConsumer<String, java.util.function.BiConsumer<String, String>> tr =
-                (s, cb) -> LiveTranslator.translateOnce(s, from, to,
-                        (out, err) -> cb.accept(out == null ? "" : out, err));
-        ParakeetLive pl = new ParakeetLive(getContext(), parakeetModel(), from,
-                new ParakeetLive.Sink() {
-                    @Override
-                    public void onState(String state, String message) {
-                        emitState(state, message);
-                        if ("idle".equals(state)) parakeetLive = null;
-                    }
-
-                    @Override
-                    public void onLine(String text, String translation) {
-                        afterLine(text, translation, speak, to);
-                    }
-
-                    @Override
-                    public void onInterim(String text) {
-                        JSObject p = new JSObject();
-                        p.put("text", text);
-                        notifyListeners("liveInterim", p);
-                    }
-                }, tr);
-        pl.setSilenceMs(silenceMs);
-        pl.start();
-        parakeetLive = pl;
-        return "parakeet";
     }
 
     private void emitState(String state, String message) {
@@ -1547,10 +1441,6 @@ public class LocalModelPlugin extends Plugin {
         if (live != null) {
             live.stop();
             live = null;
-        }
-        if (parakeetLive != null) {
-            parakeetLive.stop();
-            parakeetLive = null;
         }
         tts().stop();
         if (sid != null && !sid.isEmpty()) transcripts().end(sid);
@@ -1738,7 +1628,7 @@ public class LocalModelPlugin extends Plugin {
             return;
         }
         if (call == null) return;
-        startLiveNow(call, pendingFrom, pendingTo, pendingEngine, pendingSpeak, pendingSilenceMs);
+        startLiveNow(call, pendingFrom, pendingTo, pendingSpeak, pendingSilenceMs);
     }
 
     /** 去背：把人物留下來，背景變透明。同樣丟到背景執行緒。 */
