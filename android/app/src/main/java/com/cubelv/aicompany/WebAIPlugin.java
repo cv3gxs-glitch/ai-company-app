@@ -1935,18 +1935,20 @@ public class WebAIPlugin extends Plugin {
                     return;
                 }
                 float dens = wv.getResources().getDisplayMetrics().density;
+                final float tapX = px * dens;
+                final float tapY = py * dens;
                 long t0 = System.currentTimeMillis();
                 try {
                     wv.requestFocus();
                     MotionEvent down = MotionEvent.obtain(t0, t0, MotionEvent.ACTION_DOWN,
-                            px * dens, py * dens, 0);
+                            tapX, tapY, 0);
                     wv.dispatchTouchEvent(down);
                     down.recycle();
                     ui.postDelayed(() -> {
                         long t1 = System.currentTimeMillis();
                         try {
                             MotionEvent up = MotionEvent.obtain(t0, t1 + 40,
-                                    MotionEvent.ACTION_UP, px * dens, py * dens, 0);
+                                    MotionEvent.ACTION_UP, tapX, tapY, 0);
                             wv.dispatchTouchEvent(up);
                             up.recycle();
                         } catch (Throwable ignored) {
