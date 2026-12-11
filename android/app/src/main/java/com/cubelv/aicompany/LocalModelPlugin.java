@@ -79,12 +79,19 @@ public class LocalModelPlugin extends Plugin {
         final String name;
         final String kind;
         final FileDef[] files;
+        /** 下載的是一包 zip：存下來之後解到 models/<id>/，原檔不留 */
+        final boolean unzip;
 
         BundleDef(String id, String name, String kind, FileDef[] files) {
+            this(id, name, kind, files, false);
+        }
+
+        BundleDef(String id, String name, String kind, FileDef[] files, boolean unzip) {
             this.id = id;
             this.name = name;
             this.kind = kind;
             this.files = files;
+            this.unzip = unzip;
         }
 
         long totalBytes() {
@@ -130,7 +137,13 @@ public class LocalModelPlugin extends Plugin {
                     new FileDef("sensevoice_tokens.txt",
                             "https://cdn.cubelv.com/uploads/6a46f1f3013d79e6f40868/6b1c0cf9784626fd5dbe5e54.txt",
                             315894L)
-            })
+            }),
+            // 聲音克隆：整包 zip（encoder／decoder／聲碼器／詞表），下載完解到 models/zipvoice/
+            new BundleDef("zipvoice", "ZipVoice 聲音克隆（中英）", "模仿聲音（地端）", new FileDef[]{
+                    new FileDef("zipvoice.zip",
+                            "https://cdn.cubelv.com/uploads/6a46f1f3013d79e6f40868/6b1c0fa8e7f1b68cf3b50479.zip",
+                            204152464L)
+            }, true)
     );
 
     /** 目前清單上的模型。ready 代表這個版本已經接上推論。 */
@@ -436,11 +449,19 @@ public class LocalModelPlugin extends Plugin {
             o.put("hasSource", true);
             boolean all = true;
             long got = 0;
-            for (FileDef f : b.files) {
-                File file = new File(modelDir(), f.name);
-                long len = file.exists() ? file.length() : 0;
-                got += len;
-                if (len <= 0) all = false;
+            if (b.unzip) {
+                // 解壓型的模型：看解開後的關鍵檔案在不在，zip 本身下載完就刪掉
+                File dec = new File(new File(modelDir(), b.id), "decoder.int8.onnx");
+                boolean done = dec.exists() && dec.length() > 100L * 1024 * 1024;
+                all = done;
+                got = done ? b.totalBytes() : 0;
+            } else {
+                for (FileDef f : b.files) {
+                    File file = new File(modelDir(), f.name);
+                    long len = file.exists() ? file.length() : 0;
+                    got += len;
+                    if (len <= 0) all = false;
+                }
             }
             o.put("downloaded", all);
             o.put("downloadedBytes", got);
@@ -503,6 +524,16 @@ public class LocalModelPlugin extends Plugin {
                         if (got < 0) return; // 錯誤或取消，訊息已回給前端
                         grand += got;
                     }
+                    if (bundle.unzip) {
+                        JSObject p = new JSObject();
+                        p.put("id", id);
+                        p.put("file", bundle.files[0].name);
+                        p.put("percent", 99);
+                        p.put("doneBytes", declaredTotal);
+                        p.put("totalBytes", declaredTotal);
+                        notifyListeners("modelProgress", p);
+                        unzipBundle(bundle);
+                    }
                     setInstalledVersion(id, version);
                     JSObject ret = new JSObject();
                     ret.put("ok", true);
@@ -516,6 +547,56 @@ public class LocalModelPlugin extends Plugin {
                 }
             }
         }).start();
+    }
+
+    private long dirSize(File f) {
+        if (f == null || !f.exists()) return 0;
+        if (f.isFile()) return f.length();
+        long t = 0;
+        File[] kids = f.listFiles();
+        if (kids != null) for (File k : kids) t += dirSize(k);
+        return t;
+    }
+
+    private boolean deleteDir(File dir) {
+        if (dir == null || !dir.exists()) return true;
+        File[] kids = dir.listFiles();
+        if (kids != null) {
+            for (File k : kids) {
+                if (k.isDirectory()) deleteDir(k);
+                else k.delete();
+            }
+        }
+        return dir.delete();
+    }
+
+    /** 把下載好的 zip 解到 models/<id>/，解完把 zip 刪掉，之後不再占兩份空間 */
+    private void unzipBundle(BundleDef b) throws Exception {
+        File zip = new File(modelDir(), b.files[0].name);
+        File outDir = new File(modelDir(), b.id);
+        if (!outDir.exists() && !outDir.mkdirs()) throw new Exception("建立模型資料夾失敗");
+        try (java.util.zip.ZipInputStream in = new java.util.zip.ZipInputStream(
+                new java.io.BufferedInputStream(new java.io.FileInputStream(zip)))) {
+            java.util.zip.ZipEntry e;
+            byte[] buf = new byte[65536];
+            while ((e = in.getNextEntry()) != null) {
+                if (cancelDownload) throw new Exception("已停止下載");
+                String name = e.getName();
+                if (name.contains("..")) continue;
+                File out = new File(outDir, name);
+                if (e.isDirectory()) {
+                    out.mkdirs();
+                    continue;
+                }
+                File parent = out.getParentFile();
+                if (parent != null && !parent.exists()) parent.mkdirs();
+                try (java.io.FileOutputStream fos = new java.io.FileOutputStream(out)) {
+                    int n;
+                    while ((n = in.read(buf)) > 0) fos.write(buf, 0, n);
+                }
+            }
+        }
+        zip.delete();
     }
 
     /** 同一個檔一直重試到下載完成或使用者按停止；每次重試都從斷點接續。 */
@@ -688,15 +769,18 @@ public class LocalModelPlugin extends Plugin {
         File[] files = modelDir().listFiles();
         if (files != null) {
             for (File f : files) {
-                if (f.isFile()) {
-                    freed += f.length();
-                    f.delete();
-                }
+                freed += dirSize(f);
+                if (f.isDirectory()) deleteDir(f);
+                else f.delete();
             }
         }
         if (sensevoice != null) {
             sensevoice.close();
             sensevoice = null;
+        }
+        if (voiceClone != null) {
+            voiceClone.close();
+            voiceClone = null;
         }
         rag.close();
         llm.close();
@@ -1055,6 +1139,11 @@ public class LocalModelPlugin extends Plugin {
             ppocr.close();
             ppocr = null;
         }
+        if ("zipvoice".equals(id) && voiceClone != null) {
+            // 先放掉引擎，資料夾才刪得掉
+            voiceClone.close();
+            voiceClone = null;
+        }
         boolean ok = true;
         if (bundle != null) {
             for (FileDef fd : bundle.files) {
@@ -1063,6 +1152,7 @@ public class LocalModelPlugin extends Plugin {
                 File part = new File(modelDir(), fd.name + ".part");
                 if (part.exists()) part.delete();
             }
+            if (bundle.unzip && !deleteDir(new File(modelDir(), bundle.id))) ok = false;
         } else {
             File f = new File(modelDir(), def.fileName);
             ok = !f.exists() || f.delete();
@@ -1523,6 +1613,105 @@ public class LocalModelPlugin extends Plugin {
                 ret.put("name", name);
                 call.resolve(ret);
             });
+        }).start();
+    }
+
+    /* ------------------------------------------------------------- 聲音克隆 */
+
+    private VoiceCloneEngine voiceClone;
+
+    private File voiceCloneDir() {
+        return new File(modelDir(), "zipvoice");
+    }
+
+    /** 解壓後的檔案都在才算裝好 */
+    private boolean voiceCloneReady() {
+        File d = voiceCloneDir();
+        return new File(d, "decoder.int8.onnx").length() > 100L * 1024 * 1024
+                && new File(d, "encoder.int8.onnx").length() > 1024 * 1024
+                && new File(d, "vocos_24khz.onnx").length() > 10L * 1024 * 1024
+                && new File(d, "tokens.txt").length() > 100
+                && new File(d, "lexicon.txt").length() > 1000
+                && new File(d, "espeak-ng-data").isDirectory();
+    }
+
+    private VoiceCloneEngine voiceCloneEngine() throws Exception {
+        if (voiceClone != null) return voiceClone;
+        if (!voiceCloneReady()) throw new Exception("聲音克隆模型還沒下載完整，請到「地端模型」重新下載");
+        // 放大腦很吃記憶體，克隆之前先放掉，跑完再讓它自己按需要載回來
+        try { llm.close(); } catch (Throwable ignored) {}
+        try { rag.close(); } catch (Throwable ignored) {}
+        voiceClone = new VoiceCloneEngine(voiceCloneDir());
+        return voiceClone;
+    }
+
+    @PluginMethod
+    public void voiceCloneStatus(PluginCall call) {
+        JSObject ret = new JSObject();
+        ret.put("ready", voiceCloneReady());
+        ret.put("loaded", voiceClone != null);
+        call.resolve(ret);
+    }
+
+    /**
+     * 用參考音的聲音念一段文字。
+     *
+     * @param text     要念的文字
+     * @param refText  參考音實際講的文字（逐字一致）
+     * @param refPcm   參考音：16-bit 單聲道 PCM 的 base64
+     * @param refRate  參考音的取樣率（前端一律重取樣成 16000）
+     */
+    @PluginMethod
+    public void voiceClone(final PluginCall call) {
+        final String text = call.getString("text", "");
+        final String refText = call.getString("refText", "");
+        final String pcmB64 = call.getString("refPcm", "");
+        final Integer srObj = call.getInt("refRate", 16000);
+        final int refRate = srObj == null ? 16000 : srObj;
+        if (text == null || text.trim().isEmpty()) {
+            call.reject("沒有要念的文字");
+            return;
+        }
+        if (pcmB64 == null || pcmB64.length() < 1000) {
+            call.reject("參考錄音太短，至少講 3 秒");
+            return;
+        }
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    byte[] raw = android.util.Base64.decode(pcmB64, android.util.Base64.DEFAULT);
+                    float[] ref = new float[raw.length / 2];
+                    for (int i = 0; i < ref.length; i++) {
+                        int lo = raw[i * 2] & 0xFF;
+                        int hi = raw[i * 2 + 1];
+                        short s = (short) ((hi << 8) | lo);
+                        ref[i] = s / 32768.0f;
+                    }
+                    long t0 = System.currentTimeMillis();
+                    VoiceCloneEngine eng = voiceCloneEngine();
+                    int outSr = eng.sampleRate();
+                    if (outSr <= 0) outSr = 24000;
+                    File tmp = new File(getContext().getCacheDir(), "clone.wav");
+                    int n = eng.generate(text.trim(), ref, refRate,
+                            refText == null ? "" : refText.trim(), tmp);
+                    if (n <= 0 || !tmp.exists()) {
+                        call.reject("沒有產出語音，換一段參考錄音再試");
+                        return;
+                    }
+                    byte[] wav = java.nio.file.Files.readAllBytes(tmp.toPath());
+                    tmp.delete();
+                    JSObject ret = new JSObject();
+                    ret.put("audioBase64", android.util.Base64.encodeToString(wav, android.util.Base64.NO_WRAP));
+                    ret.put("sampleRate", outSr);
+                    ret.put("ms", System.currentTimeMillis() - t0);
+                    call.resolve(ret);
+                } catch (Throwable e) {
+                    Log.e("LocalModel", "voiceClone failed", e);
+                    call.reject("聲音克隆失敗：" + (e.getMessage() == null
+                            ? e.getClass().getSimpleName() : e.getMessage()));
+                }
+            }
         }).start();
     }
 

@@ -123,6 +123,16 @@ export interface LocalModelPlugin {
   }): Promise<LiveSession>;
   /** 只載入模型、不開麥克風，先確認 SenseVoice 在這台手機載得起來 */
   liveSelfTest(): Promise<{ ok: boolean; ms: number }>;
+  /** 聲音克隆：模型在不在、有沒有已經載入 */
+  voiceCloneStatus(): Promise<{ ready: boolean; loaded: boolean }>;
+  /** 用參考音的聲音念一段文字，回傳 wav（base64） */
+  voiceClone(options: {
+    text: string;
+    refText: string;
+    /** 16-bit 單聲道 PCM 的 base64 */
+    refPcm: string;
+    refRate?: number;
+  }): Promise<{ audioBase64: string; sampleRate: number; ms: number }>;
   liveStop(): Promise<{ ok: boolean; sessionId?: string }>;
   liveSession(): Promise<{ sessionId: string }>;
   /** 圖片轉文字（有下載 PP-OCRv5 就用它，沒有就用 ML Kit） */

@@ -22,6 +22,7 @@ import { isNative, LocalModel, type LlmStateEvent, type LlmStatus } from '../lib
 import type { AppSettings, KeyEntry } from '../lib/store';
 import { checkAppUpdate, type AppRelease } from '../lib/updates';
 import { getModelNumber, getModelSetting } from '../lib/modelPrefs';
+import VoiceClonePanel from '../components/VoiceClonePanel';
 import { t, translateTarget, useLocale } from '../lib/i18n';
 
 interface Props {
@@ -60,6 +61,7 @@ export default function ChatPage({ keys, settings }: Props) {
   const [confirmClear, setConfirmClear] = useState(false);
   const [headOpen, setHeadOpen] = useState(false);
   const [toolsOpen, setToolsOpen] = useState(false);
+  const [cloneOpen, setCloneOpen] = useState(false);
   const [online, setOnline] = useState(typeof navigator === 'undefined' ? true : navigator.onLine !== false);
   const [llmMsg, setLlmMsg] = useState('');
   const [choice, setChoice] = useState('');
@@ -783,6 +785,14 @@ export default function ChatPage({ keys, settings }: Props) {
           </div>
         ) : null}
 
+        {cloneOpen ? (
+          <VoiceClonePanel
+            onClose={() => setCloneOpen(false)}
+            onError={(m) => setToolErr(m)}
+            onDone={(_url, note) => pushNote(note, [], [], t('clone_via'))}
+          />
+        ) : null}
+
         {toolsOpen ? (
           <div className="tools" onTouchStart={onBarTouchStart} onTouchEnd={onBarTouchEnd}>
             <button className="tool" aria-label={t('attach_image')} title={t('attach_image')} onClick={() => fileRef.current?.click()}>
@@ -831,6 +841,14 @@ export default function ChatPage({ keys, settings }: Props) {
               onClick={() => upRef.current?.click()}
             >
               🖼
+            </button>
+            <button
+              className={'tool' + (cloneOpen ? ' on' : '')}
+              aria-label={t('clone_tool')}
+              title={t('clone_tool')}
+              onClick={() => setCloneOpen((v) => !v)}
+            >
+              🎭
             </button>
             <button
               className={'tool' + (toolBusy === 'search' ? ' on' : '')}

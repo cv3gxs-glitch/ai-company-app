@@ -17,6 +17,7 @@ const SHORT_NAME: Record<string, string> = {
   modnet: 'Selfie Multiclass',
   gemma4e2b: 'Gemma 4 E2B',
   sensevoice: 'SenseVoice',
+  zipvoice: 'ZipVoice',
   embed: 'EmbeddingGemma',
   ultrasharp: '4x-UltraSharp',
   bonsai: 'Bonsai 4B',
@@ -29,6 +30,7 @@ const KIND_KEY: Record<string, string> = {
   去背: 'kind_bg',
   離線聊天: 'kind_chat',
   '即時聽打（地端）': 'kind_dictate',
+  '模仿聲音（地端）': 'kind_clone',
   放大: 'kind_upscale',
   生圖: 'kind_image',
   圖片生影片: 'kind_video',
@@ -40,6 +42,7 @@ const FALLBACK: ModelInfo[] = [
   { id: 'modnet', name: 'Selfie Multiclass', kind: '去背', bytes: 0, hasSource: true, downloaded: false, downloadedBytes: 0 },
   { id: 'gemma4e2b', name: 'Gemma 4 E2B', kind: '離線聊天', bytes: 2588147712, hasSource: true, downloaded: false, downloadedBytes: 0 },
   { id: 'sensevoice', name: 'SenseVoice（中英日韓粵）', kind: '即時聽打（地端）', bytes: 239549735, hasSource: true, downloaded: false, downloadedBytes: 0 },
+  { id: 'zipvoice', name: 'ZipVoice 聲音克隆（中英）', kind: '模仿聲音（地端）', bytes: 204152464, hasSource: true, downloaded: false, downloadedBytes: 0 },
   { id: 'ultrasharp', name: '4x-UltraSharp', kind: '放大', bytes: 67002795, hasSource: true, downloaded: false, downloadedBytes: 0 },
   { id: 'bonsai', name: 'Bonsai 4B', kind: '生圖', bytes: 4264287292, hasSource: true, downloaded: false, downloadedBytes: 0 },
   { id: 'ppocr', name: 'PP-OCRv5', kind: '掃描文字', bytes: 21469411, hasSource: true, downloaded: false, downloadedBytes: 0 },
@@ -48,7 +51,7 @@ const FALLBACK: ModelInfo[] = [
 ];
 
 /** 這幾顆目前手機上有原生推論可用；其餘已列進清單，推論要等原生層接上。 */
-const READY_IDS = ['modnet', 'sensevoice', 'gemma4e2b', 'ultrasharp', 'bonsai', 'ppocr', 'embed'];
+const READY_IDS = ['modnet', 'sensevoice', 'zipvoice', 'gemma4e2b', 'ultrasharp', 'bonsai', 'ppocr', 'embed'];
 
 /** 每顆模型跑得動的記憶體門檻（MB）與一行說明 */
 const NEEDS: Record<string, { ramMb: number; note: string }> = {
@@ -57,6 +60,7 @@ const NEEDS: Record<string, { ramMb: number; note: string }> = {
   embed: { ramMb: 2048, note: 'note_embed' },
   gemma4e2b: { ramMb: 5120, note: 'note_gemma' },
   sensevoice: { ramMb: 2048, note: 'note_sensevoice' },
+  zipvoice: { ramMb: 4096, note: 'note_zipvoice' },
   bonsai: { ramMb: 4096, note: 'note_bonsai' },
   ppocr: { ramMb: 2048, note: 'note_ppocr' },
   'z-image': { ramMb: 8192, note: 'note_zimage' },
