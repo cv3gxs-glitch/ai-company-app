@@ -234,6 +234,18 @@ export default function SettingsPage({ keys, onChange, settings, onSettings }: P
           />
         </div>
         <div className="row" style={{ marginTop: 8 }}>
+          <div className="grow">對談裡自動判斷要用哪個能力</div>
+          <input
+            type="checkbox"
+            style={{ width: 22, height: 22 }}
+            checked={settings.autoRoute}
+            onChange={(e) => void patchSettings({ autoRoute: e.target.checked })}
+          />
+        </div>
+        <p className="muted" style={{ marginTop: 4 }}>
+          關掉之後，只有打 /去背、/翻譯 這種指令才會叫地端工具，其他一律交給大腦。
+        </p>
+        <div className="row" style={{ marginTop: 8 }}>
           <div className="grow">看圖、去背這類工作先試地端模型</div>
           <input
             type="checkbox"

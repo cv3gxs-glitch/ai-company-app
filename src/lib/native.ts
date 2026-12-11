@@ -56,6 +56,8 @@ export interface LocalModelPlugin {
   listModels(): Promise<{ models: ModelInfo[] }>;
   downloadModel(options: { id: string }): Promise<{ ok: boolean; bytes: number }>;
   deleteModel(options: { id: string }): Promise<{ ok: boolean }>;
+  storageInfo(): Promise<{ usedBytes: number; freeBytes: number }>;
+  clearAllModels(): Promise<{ freed: number }>;
   classifyImage(options: { imageBase64: string }): Promise<ClassifyResult>;
   removeBackground(options: { imageBase64: string }): Promise<{ imageBase64: string }>;
   liveStatus(): Promise<LiveStatus>;

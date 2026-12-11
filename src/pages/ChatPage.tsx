@@ -7,11 +7,14 @@ import {
   clearChat,
   deleteMessage,
   pushNote,
+  pushUser,
   sendMessage,
   setSelectedKey,
   stopChat,
   useChatState,
 } from '../lib/chatStore';
+import { route, TOOL_LABEL, type ToolName } from '../lib/router';
+import { isNative, LocalModel } from '../lib/native';
 import type { AppSettings, KeyEntry } from '../lib/store';
 
 interface Props {
@@ -41,6 +44,7 @@ export default function ChatPage({ keys, settings }: Props) {
   const [confirmClear, setConfirmClear] = useState(false);
   const [headOpen, setHeadOpen] = useState(false);
   const [toolsOpen, setToolsOpen] = useState(false);
+  const [online, setOnline] = useState(typeof navigator === 'undefined' ? true : navigator.onLine !== false);
 
   const fileRef = useRef<HTMLInputElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
@@ -60,6 +64,17 @@ export default function ChatPage({ keys, settings }: Props) {
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
   }, [state.messages.length, state.busy, confirmClear]);
+
+  useEffect(() => {
+    const on = () => setOnline(true);
+    const off = () => setOnline(false);
+    window.addEventListener('online', on);
+    window.addEventListener('offline', off);
+    return () => {
+      window.removeEventListener('online', on);
+      window.removeEventListener('offline', off);
+    };
+  }, []);
 
   async function onPickFile(e: React.ChangeEvent<HTMLInputElement>) {
     const files = Array.from(e.target.files ?? []);
@@ -98,6 +113,60 @@ export default function ChatPage({ keys, settings }: Props) {
     setToolsOpen((v) => !v);
   }
 
+  async function runTool(tool: ToolName, body: string, images: string[]): Promise<void> {
+    setToolErr('');
+    setToolMsg('');
+    if (!isNative() && (tool === 'bg' || tool === 'classify' || tool === 'translate')) {
+      setToolErr('地端能力要裝到手機才能用（網頁預覽沒有原生層）。');
+      return;
+    }
+    if (tool === 'upscale' || tool === 'find') {
+      pushNote(
+        (tool === 'upscale' ? '圖片放大' : '用文字找圖') + '這顆還在施工中，接好會直接變可用。',
+        [],
+        [],
+        TOOL_LABEL[tool],
+      );
+      return;
+    }
+    if (tool === 'listen') {
+      pushNote('到「地端模型」分頁最上面按「開始聽」，就會邊聽邊出中文字幕。', [], [], TOOL_LABEL.listen);
+      return;
+    }
+    if (tool === 'genimage') {
+      setInput(body);
+      await runGenerate(body);
+      return;
+    }
+    if (images.length === 0) {
+      setToolErr(tool === 'bg' ? '要去背要先附一張圖。' : '要辨識要先附一張圖。');
+      return;
+    }
+    const b64 = images[0].includes(',') ? images[0].slice(images[0].indexOf(',') + 1) : images[0];
+    setToolBusy(tool);
+    try {
+      if (tool === 'bg') {
+        const r = await LocalModel.removeBackground({ imageBase64: b64 });
+        pushNote('去背完成，背景已變成透明。長按上面那張圖可以存下來。', ['data:image/png;base64,' + r.imageBase64], [], TOOL_LABEL.bg);
+      } else if (tool === 'classify') {
+        const r = await LocalModel.classifyImage({ imageBase64: b64 });
+        const lines = r.top.map((t, i) => i + 1 + '. ' + t.label + '（' + t.score.toFixed(1) + '%）');
+        pushNote('這張圖最像：\n' + lines.join('\n'), [], [], TOOL_LABEL.classify);
+      } else if (tool === 'translate') {
+        if (!body.trim()) {
+          setToolErr('要翻譯要先打一段文字，例如「/翻譯 Good morning」。');
+          return;
+        }
+        const r = await LocalModel.translateText({ text: body, from: 'auto', to: 'zh' });
+        pushNote(r.text, [], [], TOOL_LABEL.translate);
+      }
+    } catch (e) {
+      setToolErr(e instanceof Error ? e.message : '執行失敗');
+    } finally {
+      setToolBusy('');
+    }
+  }
+
   async function send(): Promise<void> {
     const text = input.trim();
     if (!text && pendingImages.length === 0) return;
@@ -108,9 +177,26 @@ export default function ChatPage({ keys, settings }: Props) {
     setToolErr('');
     setToolMsg('');
     const images = pendingImages;
+    const r = route(text, images.length > 0);
+    const manual = text.startsWith('/');
     setInput('');
     setPendingImages([]);
-    await sendMessage(active, settings, { text, images, useWeb });
+    if (r.tool && (manual || settings.autoRoute)) {
+      pushUser(text, images);
+      await runTool(r.tool, r.text, images);
+      return;
+    }
+    if (!online) {
+      await sendMessage(active, settings, { text, images, useWeb: false, mode: 'local' });
+      return;
+    }
+    await sendMessage(active, settings, {
+      text: r.text,
+      images,
+      useWeb,
+      mode: r.prefer,
+      via: r.prefer === 'local' ? '地端 · 大腦' : undefined,
+    });
   }
 
   async function runGenerate(raw: string) {
@@ -223,6 +309,7 @@ export default function ChatPage({ keys, settings }: Props) {
               </div>
             ) : null}
 
+            {m.via ? <div className="via">{m.via}</div> : null}
             {m.text ? <div className="msg-text">{m.text}</div> : null}
 
             {m.sources.length > 0 ? (
@@ -357,6 +444,11 @@ export default function ChatPage({ keys, settings }: Props) {
           onTouchEnd={onBarTouchEnd}
           onClick={onHandleClick}
         />
+        {!online ? (
+          <div className="muted center" style={{ marginBottom: 4 }}>
+            目前沒有網路：一律使用地端能力
+          </div>
+        ) : null}
         <div className="row">
           <textarea
             value={input}

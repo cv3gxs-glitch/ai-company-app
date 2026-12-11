@@ -13,6 +13,8 @@ export interface ChatMsg {
   sources: SearchHit[];
   at: number;
   failed?: boolean;
+  /** 這則是用哪個能力跑的（例如「雲端 · Agnes」「地端 · 圖片分類」） */
+  via?: string;
 }
 
 export interface ChatState {
@@ -93,8 +95,27 @@ export function stopChat(): void {
   set({ busy: false, stage: '' });
 }
 
+/** 把使用者的話寫進對話串（工具類的請求用這支，結果再由 pushNote 放進來）。 */
+export function pushUser(text: string, images: string[] = []): void {
+  const msg: ChatMsg = {
+    id: makeId(),
+    role: 'user',
+    text,
+    images,
+    sources: [],
+    at: Date.now(),
+  };
+  set({ messages: [...state.messages, msg] });
+  void persist();
+}
+
 /** 工具（生圖、搜圖）的結果也寫進對話串，讓它跟一般對話一起留下來。 */
-export function pushNote(text: string, images: string[] = [], sources: SearchHit[] = []): void {
+export function pushNote(
+  text: string,
+  images: string[] = [],
+  sources: SearchHit[] = [],
+  via = '',
+): void {
   const msg: ChatMsg = {
     id: makeId(),
     role: 'assistant',
@@ -102,6 +123,7 @@ export function pushNote(text: string, images: string[] = [], sources: SearchHit
     images,
     sources,
     at: Date.now(),
+    via: via || undefined,
   };
   set({ messages: [...state.messages, msg] });
   void persist();
@@ -111,6 +133,9 @@ export interface SendOptions {
   text: string;
   images?: string[];
   useWeb?: boolean;
+  /** auto＝照網路與設定決定；local／cloud 是這次明確指定 */
+  mode?: 'auto' | 'local' | 'cloud';
+  via?: string;
 }
 
 function buildSystem(settings: AppSettings, sources: SearchHit[]): string {
@@ -152,6 +177,26 @@ export async function sendMessage(entry: KeyEntry | null, settings: AppSettings,
   set({ messages: [...state.messages, userMsg], busy: true, error: '', stage: '準備中…' });
   await persist();
 
+  const online = typeof navigator === 'undefined' ? true : navigator.onLine !== false;
+  const mode = opts.mode && opts.mode !== 'auto' ? opts.mode : online ? 'cloud' : 'local';
+  if (mode === 'local') {
+    // 地端大腦在 0.8.0 接上；先明說，不要假裝回答
+    const note: ChatMsg = {
+      id: makeId(),
+      role: 'assistant',
+      text: online
+        ? '這次指定用地端大腦，但地端大腦還沒接上（下一版會內建 Gemma 4 E2B）。要現在回答，請把「/離線」拿掉，或直接說「/雲端」。'
+        : '目前沒有網路，而地端大腦還沒下載（下一版會內建 Gemma 4 E2B）。地端的去背、圖片分類、翻譯現在就能用。',
+      images: [],
+      sources: [],
+      at: Date.now(),
+      via: '地端 · 尚未接上',
+    };
+    set({ messages: [...state.messages, note], busy: false, stage: '' });
+    await persist();
+    return;
+  }
+
   abort = new AbortController();
   const signal = abort.signal;
 
@@ -186,6 +231,7 @@ export async function sendMessage(entry: KeyEntry | null, settings: AppSettings,
       images: [],
       sources,
       at: Date.now(),
+      via: opts.via || '雲端 · ' + (entry.label || '模型'),
     };
     set({ messages: [...state.messages, aiMsg], busy: false, stage: '' });
     await persist();

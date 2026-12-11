@@ -355,3 +355,14 @@ button.source {
   font-size: 16px;
   line-height: 1.45;
 }
+
+/* 這則回覆用哪個能力 */
+.via {
+  display: inline-block;
+  font-size: 11px;
+  padding: 1px 7px;
+  border-radius: 9px;
+  margin-bottom: 4px;
+  color: var(--primary);
+  background: color-mix(in srgb, var(--primary) 14%, transparent);
+}

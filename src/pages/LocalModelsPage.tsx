@@ -159,6 +159,8 @@ export default function LocalModelsPage() {
   const [liveMsg, setLiveMsg] = useState('');
   const [liveBusy, setLiveBusy] = useState(false);
   const [lines, setLines] = useState<LiveLine[]>([]);
+  const [storage, setStorage] = useState<{ usedBytes: number; freeBytes: number } | null>(null);
+  const [clearAsk, setClearAsk] = useState(false);
   const [fromLang, setFromLang] = useState('auto');
   const [toLang, setToLang] = useState('zh');
   const resultRef = useRef<HTMLDivElement | null>(null);
@@ -220,12 +222,39 @@ export default function LocalModelsPage() {
       h2 = h;
     });
     void LocalModel.liveStatus().then(setLive).catch(() => {});
+    void LocalModel.storageInfo().then(setStorage).catch(() => {});
     return () => {
       h1?.remove();
       h2?.remove();
       void LocalModel.liveStop().catch(() => {});
     };
   }, []);
+
+  async function refreshStorage() {
+    if (!isNative()) return;
+    try {
+      setStorage(await LocalModel.storageInfo());
+    } catch {
+      /* 讀不到就不顯示 */
+    }
+  }
+
+  async function clearAll() {
+    setClearAsk(false);
+    setBusy('clear');
+    try {
+      const r = await LocalModel.clearAllModels();
+      await refresh();
+      await refreshStorage();
+      setErr('');
+      setResult('已清掉 ' + formatSize(r.freed) + ' 的模型。');
+      setLines([]);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : '清不掉');
+    } finally {
+      setBusy('');
+    }
+  }
 
   async function startLive() {
     setErr('');
@@ -368,6 +397,36 @@ export default function LocalModelsPage() {
             </div>
           </>
         )}
+      </div>
+
+      <div className="card">
+        <h3>模型佔用空間</h3>
+        <p className="muted">
+          {storage
+            ? '已用 ' + formatSize(storage.usedBytes) + (storage.freeBytes >= 0 ? ' · 手機還剩 ' + formatSize(storage.freeBytes) : '')
+            : isNative() ? '讀取中…' : '網頁預覽看不到手機空間。'}
+        </p>
+        <div className="row wrap" style={{ marginTop: 8 }}>
+          <button className="ghost small" disabled={!isNative()} onClick={() => void refreshStorage()}>
+            重新整理
+          </button>
+          <button className="danger small" disabled={busy === 'clear' || !isNative()} onClick={() => setClearAsk(true)}>
+            {busy === 'clear' ? '清除中…' : '清除全部模型'}
+          </button>
+        </div>
+        {clearAsk ? (
+          <div className="card confirm" style={{ marginTop: 8 }}>
+            <div>全部地端模型都會刪掉（含 Whisper、翻譯語言包、離線大腦），之後要重新下載。確定嗎？</div>
+            <div className="row" style={{ marginTop: 8 }}>
+              <button className="danger" onClick={() => void clearAll()}>
+                確定清除
+              </button>
+              <button className="ghost" onClick={() => setClearAsk(false)}>
+                取消
+              </button>
+            </div>
+          </div>
+        ) : null}
       </div>
 
       <div className="card">

@@ -85,6 +85,8 @@ export interface AppSettings extends WebToolSettings {
   systemPrompt: string;
   /** 需要看圖、去背這類工作時，先試地端模型 */
   preferLocal: boolean;
+  /** 對談裡自動判斷這句話要用哪個能力（關掉就只有 /指令 才會叫工具） */
+  autoRoute: boolean;
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -92,6 +94,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   autoWeb: false,
   systemPrompt: '',
   preferLocal: true,
+  autoRoute: true,
 };
 
 export async function loadSettings(): Promise<AppSettings> {

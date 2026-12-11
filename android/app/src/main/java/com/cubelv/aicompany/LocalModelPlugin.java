@@ -234,6 +234,51 @@ public class LocalModelPlugin extends Plugin {
         }).start();
     }
 
+    /** 這台手機的模型佔了多少、還剩多少空間 */
+    @PluginMethod
+    public void storageInfo(PluginCall call) {
+        long used = 0;
+        File[] files = modelDir().listFiles();
+        if (files != null) {
+            for (File f : files) {
+                if (f.isFile()) used += f.length();
+            }
+        }
+        long free;
+        try {
+            android.os.StatFs stat = new android.os.StatFs(getContext().getFilesDir().getAbsolutePath());
+            free = stat.getAvailableBytes();
+        } catch (Throwable t) {
+            free = -1;
+        }
+        JSObject ret = new JSObject();
+        ret.put("usedBytes", used);
+        ret.put("freeBytes", free);
+        call.resolve(ret);
+    }
+
+    /** 一次清掉所有地端模型（交付乾淨安裝檔前用） */
+    @PluginMethod
+    public void clearAllModels(PluginCall call) {
+        long freed = 0;
+        File[] files = modelDir().listFiles();
+        if (files != null) {
+            for (File f : files) {
+                if (f.isFile()) {
+                    freed += f.length();
+                    f.delete();
+                }
+            }
+        }
+        if (whisper != null) {
+            whisper.close();
+            whisper = null;
+        }
+        JSObject ret = new JSObject();
+        ret.put("freed", freed);
+        call.resolve(ret);
+    }
+
     @PluginMethod
     public void deleteModel(PluginCall call) {
         ModelDef def = find(call.getString("id", ""));
