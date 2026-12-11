@@ -103,6 +103,12 @@ public class WebAIPlugin extends Plugin {
     /** 每一家上一次交回 App 的內容摘要：文字幾個字、圖片幾張多大 */
     private final Map<String, String> lastResult = new HashMap<>();
 
+    /**
+     * 使用者從「紀錄」挑了一段舊對話：這家之後送出的話要接著留在那段對話裡，
+     * 不能再用「開新對話」的方式送出。值是那段對話的網址。
+     */
+    private final Map<String, String> pinnedConv = new HashMap<>();
+
     private Uri attachUri;
     private String attachName = "";
     private String attachMime = "image/jpeg";
@@ -335,7 +341,7 @@ public class WebAIPlugin extends Plugin {
         layoutViews(false);
         // ChatGPT 平常是用網址帶問題送出的，回來時先回首頁，
         // 左邊的對話紀錄才載得進來
-        if ("chatgpt".equals(site)) {
+        if ("chatgpt".equals(site) && !pinnedConv.containsKey(site)) {
             WebView wv = views.get(site);
             String cur = wv == null ? "" : String.valueOf(wv.getUrl());
             if (cur.contains("?q=")) {
@@ -969,9 +975,12 @@ public class WebAIPlugin extends Plugin {
             container.setVisibility(View.VISIBLE);
             for (String site : targets) {
                 // ChatGPT 的編輯器不接受程式塞字，改用它支援的網址直接帶問題過去；
-                // 有附件時才退回填字流程（網址帶不了檔案）
-                if ("chatgpt".equals(site) && attachUri == null) {
+                // 有附件時才退回填字流程（網址帶不了檔案）。
+                // 從「紀錄」挑了舊對話之後，要留在那段對話裡接著問，不能再開新對話。
+                if ("chatgpt".equals(site) && attachUri == null && !pinnedConv.containsKey(site)) {
                     startAskByUrl(site, text, rid);
+                } else if ("chatgpt".equals(site) && pinnedConv.containsKey(site)) {
+                    startAskPinned(site, text, rid, image);
                 } else {
                     startAsk(site, text, rid, image);
                 }
@@ -981,6 +990,105 @@ public class WebAIPlugin extends Plugin {
         o.put("started", true);
         o.put("count", targets.size());
         call.resolve(o);
+    }
+
+    // ---------------------------------------------------------------- 紀錄（網站自己的對話）
+
+    /** 收起「處理中」那一層；有送出流程正在跑時不要動它 */
+    private void hideStage() {
+        if (askState != null) return;
+        if (overlay != null) overlay.setVisibility(View.GONE);
+        if (container != null) container.setVisibility(View.GONE);
+        if (titleView != null) titleView.setText("");
+        if (ovTitle != null) ovTitle.setText("正在發送");
+        if (ovSub != null) ovSub.setText("好了會自動收起");
+        for (String x : SITES) {
+            TextView row = ovRows.get(x);
+            if (row != null) row.setVisibility(View.VISIBLE);
+        }
+    }
+
+    /** 短暫把網頁顯示出來（被藏起來的網頁 JS 會被節流，點選單、讀清單都會失敗） */
+    private void showStage(String title, String sub) {
+        ensureContainer();
+        layoutViews(false);
+        if (titleView != null) titleView.setText(title);
+        if (ovTitle != null) ovTitle.setText(title);
+        if (ovSub != null) ovSub.setText(sub);
+        for (String x : SITES) {
+            TextView row = ovRows.get(x);
+            if (row != null) row.setVisibility(View.GONE);
+        }
+        if (overlay != null) overlay.setVisibility(View.VISIBLE);
+        if (container != null) container.setVisibility(View.VISIBLE);
+    }
+
+    /**
+     * 按「紀錄」：讀這家網站自己的對話清單。
+     * 先把它的側邊清單打開、等它載入，再讀連結；讀完按 Esc 收起來。
+     */
+    @PluginMethod
+    public void history(PluginCall call) {
+        final String site = call.getString("site", "chatgpt");
+        getActivity().runOnUiThread(() -> {
+            final WebView wv = ensureView(site);
+            shown = site;
+            showStage(labelOf(site), "讀取對話清單…");
+            wv.evaluateJavascript(openDrawerJs(site), r0 -> {
+                dlog("開啟對話清單 → " + unquote(r0));
+                ui.postDelayed(() -> wv.evaluateJavascript(readHistoryJs(site), raw -> {
+                    JSObject o = new JSObject();
+                    o.put("site", site);
+                    int count = 0;
+                    try {
+                        JSONObject jo = new JSONObject(unquote(raw));
+                        JSONArray items = jo.optJSONArray("items");
+                        o.put("items", items == null ? new JSONArray() : items);
+                        count = items == null ? 0 : items.length();
+                    } catch (Exception e) {
+                        o.put("items", new JSONArray());
+                    }
+                    dlog("讀到 " + count + " 段對話");
+                    call.resolve(o);
+                    wv.evaluateJavascript(closeDrawerJs(), null);
+                    ui.postDelayed(WebAIPlugin.this::hideStage, 400L);
+                }), 1600L);
+            });
+        });
+    }
+
+    /** 使用者在「紀錄」挑了一段對話：切過去，之後的發送接著留在那段對話裡 */
+    @PluginMethod
+    public void openConversation(PluginCall call) {
+        final String site = call.getString("site", "chatgpt");
+        final String url = call.getString("url", "");
+        if (url == null || url.trim().isEmpty()) {
+            call.reject("沒有網址");
+            return;
+        }
+        getActivity().runOnUiThread(() -> {
+            final WebView wv = ensureView(site);
+            shown = site;
+            showStage(labelOf(site), "切換對話…");
+            pinnedConv.put(site, url);
+            pageReady.put(site, false);
+            wv.loadUrl(url);
+            JSObject o = new JSObject();
+            o.put("ok", true);
+            call.resolve(o);
+            ui.postDelayed(new Runnable() {
+                int tries = 0;
+
+                @Override
+                public void run() {
+                    if (Boolean.TRUE.equals(pageReady.get(site)) || tries++ > 20) {
+                        ui.postDelayed(WebAIPlugin.this::hideStage, 700L);
+                        return;
+                    }
+                    ui.postDelayed(this, 500);
+                }
+            }, 1000L);
+        });
     }
 
     /** 回報這家現在停在哪、輸入框與送出鍵找不找得到，用來看它卡在哪一步 */
@@ -1319,6 +1427,100 @@ public class WebAIPlugin extends Plugin {
         });
     }
 
+    /**
+     * 舊對話的送法：不換頁，直接在這段對話的輸入框裡填字送出，
+     * 之後的回答就接在同一段對話下面。
+     */
+    private void startAskPinned(final String site, final String text, final String rid,
+                                final boolean image) {
+        final WebView wv = ensureView(site);
+        ui.postDelayed(new Runnable() {
+            int tries = 0;
+
+            @Override
+            public void run() {
+                if (Boolean.TRUE.equals(pageReady.get(site))) {
+                    fillAndSendPinned(site, wv, text, rid, image, 0);
+                } else if (tries++ > 60) {
+                    notifyState(rid, site, "error", "頁面載入逾時，請按「開啟」看看");
+                    markFinished(site);
+                } else {
+                    ui.postDelayed(this, 500);
+                }
+            }
+        }, 600);
+    }
+
+    private void fillAndSendPinned(final String site, final WebView wv, final String text,
+                                   final String rid, final boolean image, final int attempt) {
+        notifyState(rid, site, "running", "");
+        wv.requestFocus();
+        wv.evaluateJavascript(readJs(site), raw -> {
+            int bt = 0;
+            int bi = 0;
+            try {
+                JSONObject b = new JSONObject(unquote(raw));
+                bt = b.optInt("turns", 0);
+                bi = b.optInt("imgN", 0);
+            } catch (Exception ignored) {
+                /* 讀不到就當 0 */
+            }
+            final int baseTurns = bt;
+            final int baseImgs = bi;
+            wv.evaluateJavascript(fillJs(site, text, "gemini".equals(site)), raw2 -> {
+                final String rawRes = unquote(raw2);
+                String code = "err";
+                int filled = 0;
+                try {
+                    JSONObject jo = new JSONObject(rawRes);
+                    code = jo.optString("r", "err");
+                    filled = jo.optInt("len", 0);
+                } catch (Exception e) {
+                    code = rawRes;
+                }
+                if (!"ok".equals(code)) {
+                    // 編輯器可能還沒準備好：再試兩次，真的不行才說清楚
+                    if (attempt < 2) {
+                        ui.postDelayed(
+                                () -> fillAndSendPinned(site, wv, text, rid, image, attempt + 1),
+                                900L);
+                        return;
+                    }
+                    notifyState(rid, site, "error",
+                            "這段對話的輸入框塞不進字（填入 " + filled + " 字），"
+                                    + "請按「開啟 " + labelOf(site) + "」自己打");
+                    markFinished(site);
+                    return;
+                }
+                sendInPinned(site, wv, rid, text, baseTurns, baseImgs, image, 0);
+            });
+        });
+    }
+
+    /** 確認字真的送出去：輸入框還有字就換下一招按送出，四招都用過就照樣開始等回答 */
+    private void sendInPinned(final String site, final WebView wv, final String rid,
+                              final String text, final int baseTurns, final int baseImgs,
+                              final boolean image, final int attempt) {
+        wv.evaluateJavascript(composerLenJs(site), raw -> {
+            int len = -1;
+            try {
+                len = Integer.parseInt(unquote(raw).trim());
+            } catch (Exception ignored) {
+                /* 讀不到就當作已經送出 */
+            }
+            if (len > 0 && attempt < 4) {
+                wv.evaluateJavascript(sendJs(site, attempt), r -> {
+                    dlog("舊對話送出第 " + (attempt + 1) + " 招 → " + unquote(r));
+                    ui.postDelayed(() -> sendInPinned(site, wv, rid, text, baseTurns, baseImgs,
+                            image, attempt + 1), 1800L);
+                });
+                return;
+            }
+            notifyState(rid, site, "sent", "");
+            startPoll(site, wv, rid, text, baseTurns, baseImgs, image);
+        });
+    }
+
     /** 輸入框裡現在有幾個字（-1 是找不到輸入框） */
     private String composerLenJs(String site) {
         return "(function(){try{var s=" + inputSelectors(site) + ";var el=null;"
@@ -1593,18 +1795,19 @@ public class WebAIPlugin extends Plugin {
             // 圖片張數連續兩輪不再變，就當它畫完了
             final int nextStableImg = (newImg && imgN == st.lastImgN) ? st.stableImg + 1 : 0;
 
-            // 生圖只認圖：文字停下來不代表畫完，要等 40 秒（約 27 輪）還沒圖才收手
-            final boolean textDone = textReady && nextStable >= 2
-                    && (!st.isImage || st.polls >= 27);
+            // 生圖只認圖：文字停下來不代表畫完，要真的看到圖才算完。
+            // 所以生圖不管文字穩不穩，一律等圖出現且連續兩輪不變；
+            // 最多等 90 秒（60 輪），那時候才收手並把頁面狀況寫出來。
+            final boolean textDone = textReady && nextStable >= 2 && !st.isImage;
             final boolean imgDone = newImg && nextStableImg >= 2;
 
             // 整個頁面結構都認不出來（ChatGPT 常見）：只要整頁文字穩定不再變，就當它講完了
             final int stableAll = (len > 0 && len == st.lastLen) ? st.stableAll + 1 : 0;
-            final boolean blindDone = st.baseTurns == 0 && len > 40 && stableAll >= 3 && !thinking
-                    && (!st.isImage || st.polls >= 27);
+            final boolean blindDone = !st.isImage && st.baseTurns == 0 && len > 40
+                    && stableAll >= 3 && !thinking;
 
-            // 生圖等 60 秒還沒圖就不再空等，直接收手並寫出頁面狀況
-            final boolean imageGiveUp = st.isImage && st.polls >= 40 && !newImg;
+            // 生圖等滿 90 秒（60 輪）還沒圖，才不再空等
+            final boolean imageGiveUp = st.isImage && st.polls >= 60 && !newImg;
 
             if (textDone || imgDone || blindDone || imageGiveUp) {
                 finish(st, t, imgsJson);
@@ -1937,8 +2140,19 @@ public class WebAIPlugin extends Plugin {
                     }
                     // 大張的圖轉檔比較慢，最多等 40 秒
                     if (done || tries >= 133) {
-                        if ("[]".equals(imgs) && st.isImage) {
-                            shotImage(st, text, 0);
+                        if ("[]".equals(imgs)) {
+                            if (st.isImage) {
+                                // 生圖：至少把畫面上那張圖截回來，不交空白
+                                shotImage(st, text, 0);
+                                return;
+                            }
+                            // 非生圖卻一張都轉不出來：絕不交空白，說清楚是文字還是圖沒帶回
+                            final String note = (text == null || text.trim().isEmpty())
+                                    ? "這次沒讀到內容。按右上「檢查」看它卡在哪一步。"
+                                    : "回答裡的圖轉不回 App，文字已帶回。";
+                            notifyResult(st.rid, st.site, text, "", note, urlsJson);
+                            notifyState(st.rid, st.site, "done", "");
+                            markFinished(st.site);
                             return;
                         }
                         notifyResult(st.rid, st.site, text, imgs, "", urlsJson);
@@ -2020,6 +2234,83 @@ public class WebAIPlugin extends Plugin {
     }
 
     // ---------------------------------------------------------------- 注入的腳本
+
+    /** 點開網站左邊的對話清單。先認名字，再退到「畫面上最左上角那顆小按鈕」 */
+    private String openDrawerJs(String site) {
+        String hint = "chatgpt".equals(site)
+                ? "['[data-testid=\"history-button\"]','#history-button',"
+                        + "'[data-testid=\"sidebar-button\"]']"
+                : "[]";
+        return "(function(){try{"
+                + "var re=/歷史|紀錄|記錄|對話|側邊|選單|history|menu|sidebar|chats/i;"
+                + "var noNew=/新|new|create|新增|建立/i;"
+                + "var all=document.querySelectorAll('button,[role=\"button\"],a');"
+                + "var best=null,bd=1e9;"
+                + "for(var i=0;i<all.length;i++){var b=all[i];var br=b.getBoundingClientRect();"
+                + "if(br.width<16||br.height<16||br.width>90||br.height>90)continue;"
+                + "if(br.left>120)continue;"
+                + "var nm=((b.getAttribute('aria-label')||'')+' '+(b.getAttribute('title')||'')"
+                + "+' '+(b.getAttribute('data-testid')||'')).toLowerCase();"
+                + "if(noNew.test(nm))continue;"
+                + "if(!re.test(nm))continue;"
+                + "var d=br.left+br.top;if(d<bd){bd=d;best=b;}}"
+                + "var hint=" + hint + ";"
+                + "for(var k=0;k<hint.length&&!best;k++){var q=document.querySelector(hint[k]);"
+                + "if(q){var qr=q.getBoundingClientRect();if(qr.width>8)best=q;}}"
+                + "if(!best){"
+                // 最後一招：畫面上最左上角那顆小按鈕，多半就是選單
+                + "for(var j=0;j<all.length;j++){var c=all[j];var cr=c.getBoundingClientRect();"
+                + "if(cr.width<18||cr.height<18||cr.width>70||cr.height>70)continue;"
+                + "if(cr.left>90||cr.top>150)continue;"
+                + "var cn=((c.getAttribute('aria-label')||'')+' '+(c.getAttribute('title')||'')).toLowerCase();"
+                + "if(noNew.test(cn))continue;"
+                + "var dd=cr.left+cr.top;if(dd<bd){bd=dd;best=c;}}"
+                + "}"
+                + "if(best){try{best.click();return 'clicked';}catch(e){}}"
+                + "return 'none';}catch(e){return 'err';}})()";
+    }
+
+    /** 讀出清單裡每一段對話的標題與網址（各家對話網址長得不一樣） */
+    private String readHistoryJs(String site) {
+        String pat = "chatgpt".equals(site) ? "(\\/c\\/[0-9a-zA-Z])"
+                : "gemini".equals(site) ? "(\\/app\\/[0-9a-zA-Z])"
+                : "(\\/a\\/chat\\/s\\/|\\/chat\\/s\\/)";
+        return "(function(){try{"
+                + "var re=new RegExp(" + JSONObject.quote(pat) + ");"
+                + "var seen={},out=[];"
+                + "var as=document.querySelectorAll('a[href]');"
+                + "for(var i=0;i<as.length;i++){var a=as[i];var h=a.getAttribute('href')||'';"
+                + "if(!re.test(h))continue;"
+                + "var u;try{u=new URL(a.href,location.href).href;}catch(e){continue;}"
+                + "if(seen[u])continue;"
+                + "var t=((a.innerText||a.textContent||'')+' '+(a.getAttribute('aria-label')||'')"
+                + "+' '+(a.getAttribute('title')||'')).replace(/\\s+/g,' ').trim();"
+                + "if(!t)continue;"
+                + "if(t.length>80)t=t.slice(0,80);"
+                + "seen[u]=1;out.push({t:t,h:u});}"
+                // 萬一網站改用按鈕而不是連結：退一步讀側欄裡看起來像對話的項目
+                + "if(out.length===0){"
+                + "var nav=document.querySelectorAll('nav a[href],[role=\"navigation\"] a[href]');"
+                + "for(var j=0;j<nav.length&&out.length<30;j++){var b=nav[j];"
+                + "var t2=(b.innerText||b.textContent||'').replace(/\\s+/g,' ').trim();"
+                + "if(t2.length<4||t2.length>80)continue;"
+                + "var u2;try{u2=new URL(b.getAttribute('href')||'',location.href).href;}"
+                + "catch(e){continue;}"
+                + "if(u2===location.href||seen[u2])continue;seen[u2]=1;out.push({t:t2,h:u2});}"
+                + "}"
+                + "return JSON.stringify({count:out.length,items:out.slice(0,30)});"
+                + "}catch(e){return JSON.stringify({count:0,items:[],err:String(e)});}})()";
+    }
+
+    /** 讀完把清單收起來，畫面回到使用者原本在的地方 */
+    private String closeDrawerJs() {
+        return "(function(){try{"
+                + "var ev=new KeyboardEvent('keydown',{key:'Escape',code:'Escape',"
+                + "keyCode:27,which:27,bubbles:true,cancelable:true});"
+                + "document.dispatchEvent(ev);"
+                + "(document.activeElement||document.body).dispatchEvent(ev);"
+                + "return 'ok';}catch(e){return 'err';}})()";
+    }
 
     private static String unquote(String raw) {
         if (raw == null) return "";

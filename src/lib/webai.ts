@@ -39,6 +39,12 @@ export interface SiteState {
   loggedIn: boolean;
 }
 
+/** 網站自己對話清單裡的一段（標題、網址） */
+export interface HistoryItem {
+  t: string;
+  h: string;
+}
+
 export interface WebAIPlugin {
   prepare(options: { site: WebSite }): Promise<void>;
   show(options: { site: WebSite }): Promise<void>;
@@ -59,6 +65,10 @@ export interface WebAIPlugin {
   saveRemote(options: { url: string; name?: string }): Promise<{ started: boolean }>;
   /** 直接從網頁把畫面上最大的那張圖用原尺寸存下來（網址抓不到時用） */
   savePage(options: { site: WebSite; name?: string }): Promise<{ started: boolean }>;
+  /** 讀這家網站自己的對話清單 */
+  history(options: { site: WebSite }): Promise<{ site: string; items: HistoryItem[] }>;
+  /** 切到某一段舊對話；之後送出的話會接著留在那段對話裡 */
+  openConversation(options: { site: WebSite; url: string }): Promise<{ ok: boolean }>;
   ask(options: {
     text: string;
     requestId: string;

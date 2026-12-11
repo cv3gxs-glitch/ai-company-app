@@ -5,6 +5,7 @@ import { isImageFile, readFileDataUrl, readImageDataUrl } from '../lib/image';
 import {
   SITES,
   WebAI,
+  type HistoryItem,
   type ProgressEvent,
   type ResultEvent,
   type SiteState,
@@ -67,6 +68,10 @@ export default function BrowserPage() {
   const [attach, setAttach] = useState<{ name: string; preview: string; isImage: boolean } | null>(
     null,
   );
+  // 紀錄：這家網站自己的對話清單
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyItems, setHistoryItems] = useState<HistoryItem[]>([]);
 
   const bottomRef = useRef<HTMLDivElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
@@ -297,6 +302,37 @@ export default function BrowserPage() {
       await WebAI.show({ site: target });
     } catch (e) {
       setErr(e instanceof Error ? e.message : '打不開這個網站');
+    }
+  }
+
+  /** 按「紀錄」：讀這家網站自己的對話清單 */
+  async function openHistory() {
+    if (!isNative()) {
+      setErr('要裝到手機上才讀得到網站裡的對話。');
+      return;
+    }
+    setHistoryOpen(true);
+    setHistoryLoading(true);
+    setHistoryItems([]);
+    try {
+      const r = await WebAI.history({ site });
+      setHistoryItems(r.items ?? []);
+    } catch {
+      setHistoryItems([]);
+    } finally {
+      setHistoryLoading(false);
+    }
+  }
+
+  /** 點清單裡的某一段：切過去，接著問的話會留在那段對話裡 */
+  async function pickConversation(it: HistoryItem) {
+    setHistoryOpen(false);
+    try {
+      await WebAI.openConversation({ site, url: it.h });
+      setNotice('已切到「' + it.t + '」，可以直接在下面接著問。');
+      setTimeout(() => setNotice(''), 4000);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : '切不過去這段對話');
     }
   }
 
@@ -562,6 +598,9 @@ export default function BrowserPage() {
 
         {toolsOpen ? (
           <div className="tools" onTouchStart={onBarTouchStart} onTouchEnd={onBarTouchEnd}>
+            <button className="tool" onClick={() => void openHistory()}>
+              🕘 紀錄
+            </button>
             <button className="tool" onClick={() => void openSite(site)}>
               ▣ 開啟 {activeSite.name}
             </button>
@@ -597,6 +636,41 @@ export default function BrowserPage() {
           </button>
         </div>
       </div>
+
+      {historyOpen ? (
+        <div className="lightbox" onClick={() => setHistoryOpen(false)}>
+          <div className="lightbox-box history-box" onClick={(e) => e.stopPropagation()}>
+            <div className="row">
+              <div className="grow" style={{ fontWeight: 600 }}>
+                {activeSite.name} 的對話紀錄
+              </div>
+              <button className="ghost small" onClick={() => setHistoryOpen(false)}>
+                關閉
+              </button>
+            </div>
+            <div className="muted" style={{ marginTop: 4 }}>
+              點一段就切過去，接著送的話會留在那段對話裡。
+            </div>
+            <div className="history-list">
+              {historyLoading ? <div className="muted">讀取中…</div> : null}
+              {!historyLoading && historyItems.length === 0 ? (
+                <div className="muted">
+                  讀不到清單。按「開啟 {activeSite.name}」自己點也可以。
+                </div>
+              ) : null}
+              {historyItems.map((it, i) => (
+                <button
+                  key={i}
+                  className="history-item"
+                  onClick={() => void pickConversation(it)}
+                >
+                  <span className="history-title">{it.t}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      ) : null}
 
       {/* 這個錨點放在整頁最末端：面板（＋、設定、清除）出現時才不會被底部輸入框蓋住 */}
       <div ref={bottomRef} />
