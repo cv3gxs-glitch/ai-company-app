@@ -18,6 +18,8 @@ import android.os.Looper;
 import android.provider.MediaStore;
 import android.util.Base64;
 import android.view.Gravity;
+import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.webkit.CookieManager;
@@ -1882,11 +1884,104 @@ public class WebAIPlugin extends Plugin {
 
     /**
      * 送出之後一定要回頭確認輸入框真的清空，才算送出去。
-     * 還有字就換下一招；五招都試過還送不出去就明說，不再假裝已送出。
+     * 還有字就換下一招；六招都試過還送不出去就明說，不再假裝已送出。
      */
     private void sendVerify(final String site, final WebView wv, final String rid,
                             final String text, final int baseTurns, final int baseImgs,
                             final boolean image, final int strategy) {
+        if (strategy == 7) {
+            // 最後一招：網頁連「原生 Enter」都不理，就照真正的手指去點那顆按鈕——
+            // 由手機直接把觸控事件送進瀏覽器，網站分得出這不是程式造的
+            String rect = "(function(){try{var s=" + inputSelectors(site) + ";var el=null;"
+                    + "for(var i=0;i<s.length;i++){var c=document.querySelector(s[i]);if(c){el=c;break;}}"
+                    + "if(!el)return 'nofield';"
+                    + "var r=el.getBoundingClientRect();"
+                    + "var all=document.querySelectorAll('button,[role=\"button\"],div[role=\"button\"]');"
+                    + "var best=null;"
+                    + "for(var j=0;j<all.length;j++){var b=all[j];var br=b.getBoundingClientRect();"
+                    + "if(br.width<12||br.height<12)continue;"
+                    + "var cy=br.top+br.height/2;"
+                    + "if(cy<r.top-40||cy>r.bottom+40)continue;"
+                    + "var nm=((b.getAttribute('aria-label')||'')+' '+(b.getAttribute('data-testid')||'')"
+                    + "+' '+(b.getAttribute('title')||'')).toLowerCase();"
+                    + "if(/send|submit|傳送|送出|發送/.test(nm)){best=b;break;}}"
+                    + "if(!best){var bx=-1e9;"
+                    + "for(var k=0;k<all.length;k++){var b2=all[k];var br2=b2.getBoundingClientRect();"
+                    + "if(br2.width<12||br2.height<12)continue;"
+                    + "var cy2=br2.top+br2.height/2;"
+                    + "if(cy2<r.top-40||cy2>r.bottom+40)continue;"
+                    + "if(br2.left>bx){bx=br2.left;best=b2;}}}"
+                    + "if(!best)return 'nobutton';"
+                    + "var bb=best.getBoundingClientRect();"
+                    + "return JSON.stringify({x:(bb.left+bb.width/2),y:(bb.top+bb.height/2),"
+                    + "w:bb.width,h:bb.height,vw:window.innerWidth,vh:window.innerHeight});"
+                    + "}catch(e){return 'err';}})()";
+            wv.evaluateJavascript(rect, raw -> {
+                String s = unquote(raw);
+                float px = 0, py = 0;
+                try {
+                    JSONObject o = new JSONObject(s);
+                    px = (float) o.optDouble("x", -1);
+                    py = (float) o.optDouble("y", -1);
+                } catch (Exception e) {
+                    px = -1;
+                }
+                dlog("送出第 8 招 → native-tap（" + (px < 0 ? "找不到按鈕" : (int) px + "," + (int) py) + "）");
+                if (px < 0) {
+                    notifyState(rid, site, "error",
+                            "試了 8 種送出方式，訊息送不出去，請按「開啟 "
+                                    + labelOf(site) + "」自己按送出");
+                    markFinished(site);
+                    return;
+                }
+                float dens = wv.getResources().getDisplayMetrics().density;
+                long t0 = System.currentTimeMillis();
+                try {
+                    wv.requestFocus();
+                    MotionEvent down = MotionEvent.obtain(t0, t0, MotionEvent.ACTION_DOWN,
+                            px * dens, py * dens, 0);
+                    wv.dispatchTouchEvent(down);
+                    down.recycle();
+                    ui.postDelayed(() -> {
+                        long t1 = System.currentTimeMillis();
+                        try {
+                            MotionEvent up = MotionEvent.obtain(t0, t1 + 40,
+                                    MotionEvent.ACTION_UP, px * dens, py * dens, 0);
+                            wv.dispatchTouchEvent(up);
+                            up.recycle();
+                        } catch (Throwable ignored) {
+                        }
+                    }, 90L);
+                } catch (Throwable ignored) {
+                }
+                ui.postDelayed(() -> checkAfterSend(site, wv, rid, text, baseTurns, baseImgs,
+                        image, strategy, "native-tap"), 1900L);
+            });
+            return;
+        }
+        if (strategy == 6) {
+            // 最後一招：由手機原生送一個「真的」Enter 給網頁。網頁裡自己造的按鍵事件
+            // 可能被網站擋掉，原生這一顆不會。先把輸入框重新對焦，再送按下與放開。
+            String focus = "(function(){try{var s=" + inputSelectors(site) + ";var el=null;"
+                    + "for(var i=0;i<s.length;i++){var c=document.querySelector(s[i]);if(c){el=c;break;}}"
+                    + "if(el){el.focus();return 'ok';}return 'nofield';}catch(e){return 'err';}})()";
+            wv.evaluateJavascript(focus, r -> {
+                dlog("送出第 7 招 → native-enter（" + unquote(r) + "）");
+                wv.requestFocus();
+                long now = System.currentTimeMillis();
+                try {
+                    wv.dispatchKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_DOWN,
+                            KeyEvent.KEYCODE_ENTER, 0));
+                    wv.dispatchKeyEvent(new KeyEvent(now, now + 20, KeyEvent.ACTION_UP,
+                            KeyEvent.KEYCODE_ENTER, 0));
+                } catch (Throwable ignored) {
+                    /* 送不出去就照下面的確認流程處理 */
+                }
+                ui.postDelayed(() -> checkAfterSend(site, wv, rid, text, baseTurns, baseImgs,
+                        image, strategy, "native-enter"), 1800L);
+            });
+            return;
+        }
         wv.evaluateJavascript(sendJs(site, strategy), r -> {
             final String res = unquote(r);
             if ("nofield".equals(res)) {
@@ -1895,29 +1990,37 @@ public class WebAIPlugin extends Plugin {
                 return;
             }
             dlog("送出第 " + (strategy + 1) + " 招 → " + res);
-            ui.postDelayed(() -> wv.evaluateJavascript(composerLenJs(site), raw -> {
-                int left = -1;
-                try {
-                    left = Integer.parseInt(unquote(raw).trim());
-                } catch (Exception ignored) {
-                    /* 讀不到就當作已送出 */
-                }
-                lastSend.put(site, "第 " + (strategy + 1) + " 招（" + res + "）、輸入框剩 "
-                        + (left < 0 ? "?" : left + " 字"));
-                if (left <= 0) {
-                    notifyState(rid, site, "sent", "");
-                    startPoll(site, wv, rid, text, baseTurns, baseImgs, image);
-                    return;
-                }
-                if (strategy < 4) {
-                    sendVerify(site, wv, rid, text, baseTurns, baseImgs, image, strategy + 1);
-                    return;
-                }
-                notifyState(rid, site, "error",
-                        "試了 5 種送出方式，輸入框還有字——訊息送不出去，請按「開啟 "
-                                + labelOf(site) + "」自己按送出");
-                markFinished(site);
-            }), 1800L);
+            ui.postDelayed(() -> checkAfterSend(site, wv, rid, text, baseTurns, baseImgs, image,
+                    strategy, res), 1800L);
+        });
+    }
+
+    /** 送出之後回頭看輸入框有沒有清空；還有字就換下一招 */
+    private void checkAfterSend(final String site, final WebView wv, final String rid,
+                                final String text, final int baseTurns, final int baseImgs,
+                                final boolean image, final int strategy, final String res) {
+        wv.evaluateJavascript(composerLenJs(site), raw -> {
+            int left = -1;
+            try {
+                left = Integer.parseInt(unquote(raw).trim());
+            } catch (Exception ignored) {
+                /* 讀不到就當作已送出 */
+            }
+            lastSend.put(site, "第 " + (strategy + 1) + " 招（" + res + "）、輸入框剩 "
+                    + (left < 0 ? "?" : left + " 字"));
+            if (left <= 0) {
+                notifyState(rid, site, "sent", "");
+                startPoll(site, wv, rid, text, baseTurns, baseImgs, image);
+                return;
+            }
+            if (strategy < 7) {
+                sendVerify(site, wv, rid, text, baseTurns, baseImgs, image, strategy + 1);
+                return;
+            }
+            notifyState(rid, site, "error",
+                    "試了 8 種送出方式，輸入框還有字——訊息送不出去，請按「開啟 "
+                            + labelOf(site) + "」自己按送出");
+            markFinished(site);
         });
     }
 
@@ -2634,6 +2737,20 @@ public class WebAIPlugin extends Plugin {
                       + "try{document.execCommand('insertText',false,t);}catch(e3){}"
                       + "if(typed()<1){try{el.textContent=t;}catch(e4){}}"
                       + "try{el.dispatchEvent(new InputEvent('input',{bubbles:true,data:t,inputType:'insertText'}));}catch(e5){}"
+                    // Meta AI 的編輯器是它自己的元件，選取要透過編輯指令才會同步，
+                    // 不然重送會變成疊字（檢查裡看到 15 字其實是同一句三次）
+                    : "meta".equals(site)
+                      ? "el.focus();"
+                        + "try{document.execCommand('selectAll',false,null);"
+                        + "document.execCommand('delete',false,null);}catch(c0){}"
+                        + "try{document.execCommand('insertText',false,t);}catch(e1){}"
+                        + "if(typed()<1){try{var dt0=new DataTransfer();dt0.setData('text/plain',t);"
+                        + "el.dispatchEvent(new ClipboardEvent('paste',{clipboardData:dt0,bubbles:true,cancelable:true}));}catch(e2){}}"
+                        + "if(typed()<1){try{el.textContent=t;"
+                        + "el.dispatchEvent(new InputEvent('input',{bubbles:true,data:t,inputType:'insertText'}));}catch(e3){}}"
+                        + "if(typed()>t.length+2){try{document.execCommand('selectAll',false,null);"
+                        + "document.execCommand('delete',false,null);"
+                        + "document.execCommand('insertText',false,t);}catch(e4){}}"
                     // 其他站：全選後覆蓋
                     : "var sel=window.getSelection();var r=document.createRange();"
                       + "r.selectNodeContents(el);sel.removeAllRanges();sel.addRange(r);"
@@ -2706,6 +2823,35 @@ public class WebAIPlugin extends Plugin {
                     + "if(br.left>bx){bx=br.left;best=b;}}"
                     + "if(best){best.click();return 'rightmost';}"
                     + "return 'nosend';})()";
+        }
+        if (strategy == 5) {
+            // 有些網站只認真正的指標事件：click() 沒有反應，就照手指按下去的順序整串送一遍
+            return "(function(){" + box
+                    + "var best=null;"
+                    + "for(var j=0;j<all.length;j++){var b=all[j];var br=b.getBoundingClientRect();"
+                    + "if(br.width<12||br.height<12)continue;"
+                    + "var cy=br.top+br.height/2;"
+                    + "if(cy<r.top-40||cy>r.bottom+40)continue;"
+                    + "var nm=((b.getAttribute('aria-label')||'')+' '+(b.getAttribute('data-testid')||'')"
+                    + "+' '+(b.getAttribute('title')||'')).toLowerCase();"
+                    + "if(/send|submit|傳送|送出|發送/.test(nm)){best=b;break;}}"
+                    + "if(!best){for(var k=0;k<all.length;k++){var b2=all[k];var br2=b2.getBoundingClientRect();"
+                    + "if(br2.width<12||br2.height<12)continue;"
+                    + "var cy2=br2.top+br2.height/2;"
+                    + "if(cy2<r.top-40||cy2>r.bottom+40)continue;"
+                    + "if(br2.left>r.right-48){best=b2;break;}}}"
+                    + "if(!best)return 'nobutton';"
+                    + "el.focus();"
+                    + "var bb=best.getBoundingClientRect();"
+                    + "var cx=bb.left+bb.width/2,cy3=bb.top+bb.height/2;"
+                    + "function ev(T,btns){try{return new T('mouse',{bubbles:true,cancelable:true,composed:true,"
+                    + "clientX:cx,clientY:cy3,button:0,buttons:btns});}catch(e){return null;}}"
+                    + "try{best.dispatchEvent(ev(PointerEvent,1));}catch(e0){}"
+                    + "try{best.dispatchEvent(ev(MouseEvent,1));}catch(e1){}"
+                    + "try{best.dispatchEvent(ev(PointerEvent,0));}catch(e2){}"
+                    + "try{best.dispatchEvent(ev(MouseEvent,0));}catch(e3){}"
+                    + "try{best.dispatchEvent(ev(MouseEvent,0));}catch(e4){}"
+                    + "return 'pointer';})()";
         }
         // Gemini 的送出流程已經穩定，不動它認按鈕的規則；中文名字只在 ChatGPT、Meta AI 這一邊加
         final String nameRe = ("chatgpt".equals(site) || "meta".equals(site))
