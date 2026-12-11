@@ -210,8 +210,15 @@ final class WhisperEngine {
 
     /* ------------------------------------------------------------ 解碼 */
 
-    /** 一句話轉成文字。lang 用 en／zh／ja／ko，空字串＝自動（用英文開頭） */
-    String transcribe(short[] pcm, int nSamples, String lang) {
+    /** 上一次自動判斷到的語言（給翻譯決定來源） */
+    private volatile String lastLang = "en";
+
+    String lastLang() {
+        return lastLang;
+    }
+
+    /** 一句話轉成文字。lang 用 en／zh／ja／ko／auto（自動判斷） */
+    synchronized String transcribe(short[] pcm, int nSamples, String lang) {
         float[][] mel = logMel(pcm, nSamples);
         ByteBuffer feat = ByteBuffer.allocateDirect(1 * N_MELS * MAX_FRAMES * 4)
                 .order(ByteOrder.nativeOrder());
@@ -251,21 +258,28 @@ final class WhisperEngine {
         IntBuffer tokView = tokens.asIntBuffer();
         FloatBuffer logitView = logits.asFloatBuffer();
 
-        int[] ids = new int[MAX_TOK];
-        int n = 0;
-        ids[n++] = SOT;
-        Integer lt = LANG_TOKENS.get(lang);
-        ids[n++] = lt != null ? lt : LANG_TOKENS.get("en");
-        ids[n++] = TRANSCRIBE;
-        ids[n++] = NO_TIMESTAMPS;
-
-        StringBuilder sb = new StringBuilder();
         Map<String, Object> decIn = new HashMap<>();
         Map<String, Object> decOut = new HashMap<>();
         decIn.put("args_0", hidden);
         decIn.put("args_1", tokens);
         decIn.put("args_2", mask);
         decOut.put("output_0", logits);
+
+        String useLang = lang;
+        if (useLang == null || useLang.isEmpty() || "auto".equalsIgnoreCase(useLang)) {
+            useLang = detectLang(tokView, logitView, decIn, decOut);
+        }
+        lastLang = useLang;
+
+        int[] ids = new int[MAX_TOK];
+        int n = 0;
+        ids[n++] = SOT;
+        Integer lt = LANG_TOKENS.get(useLang);
+        ids[n++] = lt != null ? lt : LANG_TOKENS.get("en");
+        ids[n++] = TRANSCRIBE;
+        ids[n++] = NO_TIMESTAMPS;
+
+        StringBuilder sb = new StringBuilder();
 
         for (int step = 0; step < MAX_TOK - 5; step++) {
             tokView.clear();
@@ -292,6 +306,41 @@ final class WhisperEngine {
             if (n >= MAX_TOK - 1) break;
         }
         return sb.toString().trim();
+    }
+
+    /**
+     * 自動判斷語言：先只送 SOT，看模型下一個字最想接哪個語言 token。
+     * 只分得出中／英／日／韓；其他語言一律當英文。
+     */
+    private String detectLang(IntBuffer tokView, FloatBuffer logitView,
+                              Map<String, Object> decIn, Map<String, Object> decOut) {
+        final int[] languageTokens = {50259, 50260, 50261, 50262, 50263, 50264, 50265, 50266};
+        try {
+            tokView.clear();
+            for (int i = 0; i < MAX_TOK; i++) tokView.put(i, i == 0 ? SOT : 0);
+            tflite.runSignature(decIn, decOut, "decode");
+            int bestTok = 50259;
+            float bestScore = -Float.MAX_VALUE;
+            for (int tok : languageTokens) {
+                float s = logitView.get(tok);
+                if (s > bestScore) {
+                    bestScore = s;
+                    bestTok = tok;
+                }
+            }
+            switch (bestTok) {
+                case 50260:
+                    return "zh";
+                case 50264:
+                    return "ko";
+                case 50266:
+                    return "ja";
+                default:
+                    return "en";
+            }
+        } catch (Throwable t) {
+            return "en";
+        }
     }
 
     /* ------------------------------------------------------------ 文字還原 */

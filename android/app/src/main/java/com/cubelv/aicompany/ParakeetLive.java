@@ -14,7 +14,11 @@ import java.io.File;
 /**
  * Parakeet TDT 0.6B v3 即時聽寫（英歐語 25 種）。
  * 走 MediaPipe AudioTranscriber：內建 16k 重取樣與 log-mel，餵 16k 單聲道 float PCM 就好。
- * 一句話的切法：文字持續長大，遇到 0.7 秒安靜就把上次之後新增的那段當一句送出。
+ *
+ * 注意兩件事：
+ * 1. 這個轉譯器是「有狀態的串流」，音訊要照順序餵；停止時要呼叫 finishStream()
+ *    把剩下的音訊收尾，不能邊轉譯邊 close，否則原生層會直接閃退。
+ * 2. 安靜的時候模型會把上一句再唸一次，這裡用「跟上一句幾乎一樣就丟掉」擋掉。
  */
 final class ParakeetLive {
 
@@ -40,6 +44,15 @@ final class ParakeetLive {
     private AudioRecord record;
     private Thread reader;
     private volatile boolean running = false;
+    /** 停止時執行緒還沒結束：交給執行緒自己收尾時關閉，避免在轉譯中關掉模型 */
+    private volatile boolean pendingClose = false;
+
+    private String lastEmitted = "";
+    private long lastEmitAt = 0;
+
+    static boolean ready(File model) {
+        return model != null && model.length() > 100L * 1024 * 1024;
+    }
 
     ParakeetLive(Context ctx, File model, String from, Sink sink,
                  java.util.function.BiConsumer<String, java.util.function.BiConsumer<String, String>> translator) {
@@ -48,24 +61,6 @@ final class ParakeetLive {
         this.from = from;
         this.sink = sink;
         this.translator = translator;
-    }
-
-    static boolean ready(File model) {
-        return model != null && model.length() > 100L * 1024 * 1024;
-    }
-
-    /** 一段錄音一次轉完（按住說話、附加音檔都用這個） */
-    static String transcribeClip(Context ctx, File model, float[] pcm) throws Exception {
-        AudioTranscriber t = AudioTranscriber.createFromOptions(ctx, options(ctx, model, false));
-        try {
-            t.prewarm();
-            return t.transcribe(pcm, true).getText();
-        } finally {
-            try {
-                t.close();
-            } catch (Throwable ignored) {
-            }
-        }
     }
 
     private static AudioTranscriber.AudioTranscriberOptions options(Context ctx, File model, boolean interim) {
@@ -86,7 +81,7 @@ final class ParakeetLive {
 
             int min = AudioRecord.getMinBufferSize(SR, AudioFormat.CHANNEL_IN_MONO,
                     AudioFormat.ENCODING_PCM_FLOAT);
-            int bufSize = Math.max(min, SR * 4); // 至少一秒，float 一個點 4 bytes
+            int bufSize = Math.max(min, SR * 4);
             record = new AudioRecord(MediaRecorder.AudioSource.MIC, SR,
                     AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_FLOAT, bufSize);
             if (record.getState() != AudioRecord.STATE_INITIALIZED) {
@@ -101,7 +96,7 @@ final class ParakeetLive {
         } catch (Throwable e) {
             Log.e(TAG, "start failed", e);
             running = false;
-            safeRelease();
+            closeAll();
             sink.onState("error", "Parakeet 開不起來：" + msg(e));
         }
     }
@@ -109,70 +104,101 @@ final class ParakeetLive {
     private void loop() {
         float[] buf = new float[3200]; // 200 ms
         String lastText = "";
-        int emitted = 0;               // 已經當成一句送出去的長度（用 lastText 的字元數算）
+        int emitted = 0;               // 已經當成一句送出去的長度（用字元數算）
         int silence = 0;               // 安靜的取樣點數
 
-        while (running) {
-            AudioRecord r = record;
-            if (r == null) break;
-            int n;
-            try {
-                n = r.read(buf, 0, buf.length, AudioRecord.READ_BLOCKING);
-            } catch (Throwable e) {
-                if (running) Log.w(TAG, "read failed", e);
-                break;
-            }
-            if (n <= 0) continue;
+        try {
+            while (running) {
+                AudioRecord r = record;
+                if (r == null) break;
+                int n;
+                try {
+                    n = r.read(buf, 0, buf.length, AudioRecord.READ_BLOCKING);
+                } catch (Throwable e) {
+                    if (running) Log.w(TAG, "read failed", e);
+                    break;
+                }
+                if (n <= 0) continue;
 
-            double sum = 0;
-            for (int i = 0; i < n; i++) sum += (double) buf[i] * buf[i];
-            double rms = Math.sqrt(sum / n);
-            if (rms < 0.01) silence += n;
-            else silence = 0;
+                double sum = 0;
+                for (int i = 0; i < n; i++) sum += (double) buf[i] * buf[i];
+                double rms = Math.sqrt(sum / n);
+                if (rms < 0.01) silence += n;
+                else silence = 0;
 
-            String text = "";
-            try {
-                AudioTranscriber t = transcriber;
-                if (t != null) text = t.transcribe(java.util.Arrays.copyOf(buf, n)).getText();
-            } catch (Throwable e) {
-                Log.w(TAG, "transcribe failed", e);
-            }
-            if (text == null) text = "";
-            text = text.trim();
-            if (text.length() < lastText.length() || !text.startsWith(lastText.substring(0, Math.min(8, lastText.length())))) {
-                // 模型自己重新開始一段：把游標歸零，避免整段重送
-                if (text.length() < lastText.length()) emitted = Math.min(emitted, text.length());
-            }
-            lastText = text;
+                String text = "";
+                try {
+                    AudioTranscriber t = transcriber;
+                    if (t != null) text = t.transcribe(java.util.Arrays.copyOf(buf, n)).getText();
+                } catch (Throwable e) {
+                    Log.w(TAG, "transcribe failed", e);
+                }
+                if (text == null) text = "";
+                text = text.trim();
+                if (text.length() < lastText.length()) {
+                    // 模型自己重新開始一段：游標不要超過新的長度
+                    emitted = Math.min(emitted, text.length());
+                }
+                lastText = text;
 
-            if (text.length() > emitted) {
-                String tail = text.substring(emitted).trim();
-                if (!tail.isEmpty()) sink.onInterim(text);
+                if (text.length() > emitted) {
+                    String tail = text.substring(emitted).trim();
+                    if (!tail.isEmpty()) sink.onInterim(text);
+                }
+
+                if (silence >= SR * 7 / 10 && text.length() > emitted) {
+                    final String line = text.substring(emitted).trim();
+                    emitted = text.length();
+                    silence = 0;
+                    if (!line.isEmpty()) emit(line);
+                }
             }
 
-            if (silence >= SR * 7 / 10 && text.length() > emitted) {
-                final String line = text.substring(emitted).trim();
-                emitted = text.length();
-                silence = 0;
-                if (!line.isEmpty()) emit(line);
+            // 正常停下來：把緩衝的音訊收尾，結果通常是最後半句
+            AudioTranscriber t = transcriber;
+            if (t != null) {
+                try {
+                    String tail = t.finishStream().getText();
+                    if (tail == null) tail = "";
+                    tail = tail.trim();
+                    if (tail.length() > lastText.length()) {
+                        String line = tail.substring(lastText.length()).trim();
+                        if (!line.isEmpty()) emit(line);
+                    }
+                } catch (Throwable e) {
+                    Log.w(TAG, "finishStream failed", e);
+                }
             }
-        }
-        // 收尾：把最後還沒送出的那句送出去
-        if (lastText.length() > emitted) {
-            String line = lastText.substring(emitted).trim();
-            if (!line.isEmpty()) emit(line);
+        } finally {
+            // 只讓收尾的這條執行緒關模型，停止當下不會在轉譯中把模型關掉
+            closeAll();
         }
     }
 
+    /** 同一句在 8 秒內重複出現就丟掉（安靜時模型會重唸上一句） */
+    private boolean duplicate(String key) {
+        long now = System.currentTimeMillis();
+        if (now - lastEmitAt < 8000 && !lastEmitted.isEmpty()
+                && (key.equals(lastEmitted) || lastEmitted.endsWith(key) || key.endsWith(lastEmitted))) {
+            return true;
+        }
+        lastEmitted = key;
+        lastEmitAt = now;
+        return false;
+    }
+
     private void emit(final String text) {
+        final String key = text.trim();
+        if (key.isEmpty()) return;
+        if (duplicate(key)) return;
         if (translator == null) {
-            sink.onLine(text, "");
+            sink.onLine(key, "");
             return;
         }
-        translator.accept(text, new java.util.function.BiConsumer<String, String>() {
+        translator.accept(key, new java.util.function.BiConsumer<String, String>() {
             @Override
             public void accept(String out, String err) {
-                sink.onLine(text, out == null ? "" : out);
+                sink.onLine(key, out == null ? "" : out);
             }
         });
     }
@@ -189,16 +215,21 @@ final class ParakeetLive {
         Thread th = reader;
         if (th != null) {
             try {
-                th.join(1500);
+                // 等最後一段轉完；等不到就讓執行緒自己收尾時關模型
+                th.join(6000);
             } catch (InterruptedException ignored) {
                 Thread.currentThread().interrupt();
             }
         }
-        safeRelease();
+        if (th == null || !th.isAlive()) {
+            closeAll();
+        } else {
+            pendingClose = true;
+        }
         sink.onState("idle", "");
     }
 
-    private void safeRelease() {
+    private void closeAll() {
         AudioRecord r = record;
         record = null;
         if (r != null) {

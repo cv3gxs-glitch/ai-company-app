@@ -2,30 +2,29 @@
 
 把「AI智能公司」的架構做成一支手機 App（Android、iPhone 共用同一份網頁程式，再用 Capacitor 包成原生殼）。
 
-目前的版本：**0.3.0**
+目前的版本：**0.12.0**
 
 ## 現在有什麼
 
 | 分頁 | 內容 |
 | --- | --- |
-| 對談 | 選一組金鑰直接跟 AI 對話 |
+| 對談 | 選一組金鑰直接跟 AI 對話；地端聽譯、掃描文字、問我的紀錄都在這裡 |
 | 圓桌 | 依「依據／風險／落地」三個角度討論，最後由主席收斂 |
 | 地端模型 | 模型跑在手機上，不連網、不扣點 |
-| 設定 | 自己決定要加幾組模型與金鑰（Agnes／Gemini／Groq／NVIDIA／自訂端點） |
+| 紀錄 | 聽譯逐字稿，可匯出 txt／srt |
+| 設定 | 自己決定要加幾組模型與金鑰（Agnes／Gemini／Groq／NVIDIA／自訂端點）、即時聽譯語言 |
 
 ### 地端模型現況
 
 | 模型 | 用途 | 狀態 |
 | --- | --- | --- |
-| EfficientNet-Lite0（18 MB） | 認圖片 | 可用 |
+| Whisper tiny（41 MB） | 即時聽譯（多語） | 可用 |
+| Parakeet TDT 0.6B v3（615 MB） | 即時聽寫（英歐語） | 可用 |
+| Gemma 4 E2B（2.6 GB） | 離線聊天、看圖 | 可用 |
+| EmbeddingGemma 2 text 270m（164 MB） | 紀錄語意搜尋（RAG） | 0.12.0 |
 | Selfie Multiclass（16 MB） | 人像去背 | 可用 |
-| Swin2SR x2 | 放大 | 待接線 |
-| CLIP ViT-B/32 | 用文字找圖 | 待接線 |
-| FLUX.2 klein 4B | 生圖 | 待接線 |
-| Qwen-Image 2.1 | 生圖 | 待接線 |
-| MiniMax-H3 | 圖片生影片 | 待接線 |
-| FastH3 | 文字生影片 | 待接線 |
-| YuE2 | 生音樂 | 待接線 |
+| Real-ESRGAN x4plus（67 MB） | 圖片放大 | 可用 |
+| ML Kit 中文辨識 | 掃描文字（不用下載模型） | 0.12.0 |
 
 ## 目錄
 
@@ -41,12 +40,16 @@ android/        Android 原生殼（含自己寫的 LocalModel 原生模組）
 
 `android/app/src/main/java/com/cubelv/aicompany/LocalModelPlugin.java`
 
-用 Google 的 LiteRT（TensorFlow Lite）在手機上直接跑 `.tflite` 模型。目前有四個動作：
+用 Google 的 LiteRT（TensorFlow Lite）在手機上直接跑 `.tflite` / `.litertlm` 模型：
 
 - `diagnose`：看這台手機的記憶體、核心數、能不能跑原生推論
 - `listModels` / `downloadModel` / `deleteModel`：模型的新增與刪除（存在 App 的私有目錄）
-- `classifyImage`：認圖片，回前五名
 - `removeBackground`：人像去背，回透明背景的 PNG
+- `upscale`：Real-ESRGAN 圖片放大
+- `liveStart` / `liveStop`：即時聽譯（Whisper 多語或 Parakeet 英歐語）
+- `ocrImage`：ML Kit 中文文字辨識（繁簡英）
+- `ragAdd` / `ragSearch`：紀錄語意搜尋（EmbeddingGemma 2 + 本機向量比對）
+- `localChat`：Gemma 4 E2B 離線對談（可附一張圖）
 
 推論一律丟到背景執行緒，避免畫面凍住。
 

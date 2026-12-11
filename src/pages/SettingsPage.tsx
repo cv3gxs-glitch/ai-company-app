@@ -323,6 +323,17 @@ export default function SettingsPage({ keys, onChange, settings, onSettings }: P
 
       <div className="card">
         <h3>{t('chat_settings')}</h3>
+        <label>{t('live_lang_label')}</label>
+        <select
+          value={settings.liveFrom}
+          onChange={(e) => void patchSettings({ liveFrom: e.target.value as AppSettings['liveFrom'] })}
+        >
+          <option value="auto">{t('live_lang_auto')}</option>
+          <option value="en">{t('live_lang_en')}</option>
+          <option value="zh">{t('live_lang_zh')}</option>
+          <option value="ja">{t('live_lang_ja')}</option>
+          <option value="ko">{t('live_lang_ko')}</option>
+        </select>
         <div className="row">
           <div className="grow">{t('autoweb')}</div>
           <input

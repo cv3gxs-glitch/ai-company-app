@@ -103,10 +103,19 @@ export function setLiveActive(on: boolean): void {
   set({ liveActive: on });
 }
 
+/** 同一句在幾秒內重複送達就當成同一次（模型安靜時會重唸上一句） */
+let lastLiveText = '';
+let lastLiveAt = 0;
+
 /** 即時聽譯的每一句：直接把原文＋翻譯放進對話。 */
 export function pushLiveLine(text: string, translation: string): void {
-  if (!text.trim()) return;
-  pushNote(text, [], [], translation ? t('via_listen') : t('via_dictate'));
+  const key = text.trim();
+  if (!key) return;
+  const now = Date.now();
+  if (key === lastLiveText && now - lastLiveAt < 3000) return;
+  lastLiveText = key;
+  lastLiveAt = now;
+  pushNote(key, [], [], translation ? t('via_listen') : t('via_dictate'));
   if (translation) {
     // 翻譯接在同一則下面比較好讀
     const last = state.messages[state.messages.length - 1];
@@ -139,6 +148,22 @@ export function stopChat(): void {
   set({ busy: false, stage: '' });
 }
 
+/** 把一段文字送進手機的紀錄索引（沒下載模型時什麼都不做） */
+function indexLine(text: string, source: string): void {
+  if (!isNative() || !text.trim()) return;
+  void LocalModel.ragAdd({ text: text.slice(0, 4000), source }).catch(() => undefined);
+}
+
+/** 問手機裡的紀錄：找最相關的幾段（向量比對） */
+export async function searchRecords(
+  query: string,
+  k = 5,
+): Promise<{ text: string; source: string; ts: number; score: number }[]> {
+  if (!isNative()) return [];
+  const r = await LocalModel.ragSearch({ text: query, k });
+  return r.hits ?? [];
+}
+
 /** 把使用者的話寫進對話串（工具類的請求用這支，結果再由 pushNote 放進來）。 */
 export function pushUser(text: string, images: string[] = []): void {
   const msg: ChatMsg = {
@@ -151,6 +176,7 @@ export function pushUser(text: string, images: string[] = []): void {
   };
   set({ messages: [...state.messages, msg] });
   void persist();
+  indexLine(text, 'chat');
 }
 
 /** 工具（生圖、搜圖）的結果也寫進對話串，讓它跟一般對話一起留下來。 */
@@ -171,6 +197,7 @@ export function pushNote(
   };
   set({ messages: [...state.messages, msg] });
   void persist();
+  indexLine(text, 'chat');
 }
 
 export interface SendOptions {
@@ -238,6 +265,7 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
     streamingVia: '',
   });
   await persist();
+  indexLine(text, 'chat');
 
   if (!brain) {
     set({ busy: false, stage: '', error: t('no_brain') });
@@ -332,6 +360,7 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
       };
       set({ messages: [...state.messages, aiMsg], busy: false, stage: '', streaming: '', tps });
       await persist();
+      indexLine(r.text, 'chat');
     } catch (e) {
       set({
         busy: false,
@@ -439,6 +468,7 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
       tps: res.tps ?? 0,
     });
     await persist();
+    indexLine(res.text, 'chat');
   } catch (e) {
     if (signal.aborted) {
       set({ busy: false, stage: '', streaming: '' });

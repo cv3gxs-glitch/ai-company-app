@@ -42,8 +42,15 @@ final class LiveTranslator {
     private Thread reader;
     private volatile boolean running;
     private final ExecutorService work = Executors.newSingleThreadExecutor();
+    /** 上一句還在轉就不要再排隊，避免同一段被重複轉、重複送 */
+    private final java.util.concurrent.atomic.AtomicBoolean busy = new java.util.concurrent.atomic.AtomicBoolean(false);
 
     private Translator translator;
+    private String translatorFrom = "";
+
+    /** 同一句在幾秒內重複送達就丟掉 */
+    private String lastLine = "";
+    private long lastLineAt = 0;
 
     LiveTranslator(WhisperEngine engine, String whisperLang, String targetLang, Sink sink) {
         this.engine = engine;
@@ -87,7 +94,6 @@ final class LiveTranslator {
         int utterLen = 0;
         int silence = 0;
         boolean speaking = false;
-        long lastEmit = 0;
 
         while (running) {
             AudioRecord r = record;
@@ -105,7 +111,7 @@ final class LiveTranslator {
             for (int i = 0; i < n; i++) sum += (double) buf[i] * buf[i];
             double rms = Math.sqrt(sum / n);
 
-            boolean voiced = rms > 400;
+            boolean voiced = rms > 700;
             if (!speaking) {
                 if (voiced) {
                     speaking = true;
@@ -125,18 +131,16 @@ final class LiveTranslator {
                 silence += n;
             }
 
-            boolean done = silence >= SR * 6 / 10;             // 安靜 0.6 秒
-            boolean tooLong = utterLen >= SR * 15;
+            boolean done = silence >= SR * 7 / 10;             // 安靜 0.7 秒
+            boolean tooLong = utterLen >= SR * 12;
             if (done || tooLong) {
                 speaking = false;
                 if (utterLen >= SR / 2) {
                     final short[] seg = new short[utterLen];
                     System.arraycopy(utter, 0, seg, 0, utterLen);
                     final int segLen = utterLen;
-                    long now = System.currentTimeMillis();
-                    boolean busy = now - lastEmit < 300;
-                    lastEmit = now;
-                    if (!busy) submit(seg, segLen);
+                    // 上一句還在轉就丟掉這一段，不要排隊重轉
+                    if (busy.compareAndSet(false, true)) submit(seg, segLen);
                 }
                 utterLen = 0;
                 silence = 0;
@@ -154,59 +158,84 @@ final class LiveTranslator {
         sink.onState("thinking", "正在轉成文字…");
         try {
             work.execute(() -> {
-            long t0 = System.currentTimeMillis();
-            String text;
-            try {
-                text = engine.transcribe(seg, len, whisperLang);
-            } catch (Throwable e) {
-                Log.w(TAG, "transcribe failed", e);
-                sink.onState("error", "轉文字失敗：" + e.getMessage());
-                return;
-            }
-            final String src = text == null ? "" : text.trim();
-            if (src.isEmpty() || src.length() < 2) {
-                sink.onState("listening", "正在聽…");
-                return;
-            }
-            Log.d(TAG, "whisper " + (System.currentTimeMillis() - t0) + "ms: " + src);
-            translate(src);
+                try {
+                    long t0 = System.currentTimeMillis();
+                    String text;
+                    try {
+                        text = engine.transcribe(seg, len, whisperLang);
+                    } catch (Throwable e) {
+                        Log.w(TAG, "transcribe failed", e);
+                        sink.onState("error", "轉文字失敗：" + e.getMessage());
+                        return;
+                    }
+                    final String src = text == null ? "" : text.trim();
+                    if (src.isEmpty() || src.length() < 2) {
+                        sink.onState("listening", "正在聽…");
+                        return;
+                    }
+                    Log.d(TAG, "whisper " + (System.currentTimeMillis() - t0) + "ms: " + src);
+                    translate(src);
+                } finally {
+                    busy.set(false);
+                }
             });
         } catch (Throwable e) {
+            busy.set(false);
             Log.w(TAG, "submit failed", e);
             sink.onState("error", "聽寫工作排不進去：" + e.getMessage());
         }
     }
 
+    /** 同一句在 4 秒內重複出現就當成同一次，不重複寫進對話 */
+    private void deliver(String text, String translation) {
+        long now = System.currentTimeMillis();
+        if (text.equals(lastLine) && now - lastLineAt < 4000) return;
+        lastLine = text;
+        lastLineAt = now;
+        sink.onLine(text, translation);
+    }
+
     private void translate(final String src) {
-        if (whisperLang.equals(targetLang)) {
-            sink.onLine(src, src);
+        // auto 時用 Whisper 剛剛判斷到的語言當來源，不要一律當英文
+        final String from = "auto".equals(whisperLang) ? engine.lastLang() : whisperLang;
+        if (from.equals(targetLang)) {
+            deliver(src, src);
             sink.onState("listening", "正在聽…");
             return;
         }
         try {
+            // 自動偵測下，上一句英文、這一句中文：翻譯器要跟著換來源語言
+            if (translator != null && !from.equals(translatorFrom)) {
+                try {
+                    translator.close();
+                } catch (Throwable ignored) {
+                }
+                translator = null;
+            }
             if (translator == null) {
                 TranslatorOptions opts = new TranslatorOptions.Builder()
-                        .setSourceLanguage(codeOf(whisperLang, TranslateLanguage.ENGLISH))
+                        .setSourceLanguage(codeOf(from, TranslateLanguage.ENGLISH))
                         .setTargetLanguage(codeOf(targetLang, TranslateLanguage.CHINESE))
                         .build();
                 translator = Translation.getClient(opts);
+                translatorFrom = from;
             }
             translator.downloadModelIfNeeded(new DownloadConditions.Builder().build())
                     .addOnSuccessListener(v -> translator.translate(src)
                             .addOnSuccessListener(out -> {
-                                sink.onLine(src, out);
+                                deliver(src, out);
                                 sink.onState("listening", "正在聽…");
                             })
                             .addOnFailureListener(e -> {
-                                sink.onLine(src, "");
+                                deliver(src, "");
                                 sink.onState("listening", "翻譯失敗，先顯示原文：" + e.getMessage());
                             }))
                     .addOnFailureListener(e -> {
-                        sink.onLine(src, "");
+                        deliver(src, "");
                         sink.onState("error", "離線翻譯的語言包下載失敗，第一次要連網路：" + e.getMessage());
                     });
         } catch (Throwable e) {
-            sink.onLine(src, "");
+            deliver(src, "");
             sink.onState("error", "翻譯引擎開不起來：" + e.getMessage());
         }
     }

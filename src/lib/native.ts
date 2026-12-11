@@ -121,13 +121,15 @@ export interface LocalModelPlugin {
   }): Promise<LiveSession>;
   liveStop(): Promise<{ ok: boolean; sessionId?: string }>;
   liveSession(): Promise<{ sessionId: string }>;
-  /** 按住說話：開始錄一段 */
-  dictateStart(): Promise<{ ok: boolean }>;
-  /** 放開後轉文字（錄太短會直接回錯誤） */
-  dictateStop(options?: {
-    engine?: 'auto' | 'whisper' | 'parakeet';
-    lang?: string;
-  }): Promise<{ text: string; engine: string }>;
+  /** 圖片轉文字（ML Kit 中文，繁簡英都吃） */
+  ocrImage(options: { imageBase64: string }): Promise<{ text: string; lines: number }>;
+  /** 紀錄語意搜尋 */
+  ragStatus(): Promise<{ ready: boolean; count: number }>;
+  ragAdd(options: { text: string; source?: string }): Promise<{ ok: boolean; queued?: boolean; reason?: string }>;
+  ragSearch(options: { text: string; k?: number }): Promise<{
+    hits: { text: string; source: string; ts: number; score: number }[];
+  }>;
+  ragClear(): Promise<{ ok: boolean }>;
   ttsStatus(): Promise<{ ready: boolean; error: string }>;
   ttsSpeak(options: { text: string; lang?: string; rate?: number }): Promise<{ ok: boolean; lang: boolean }>;
   ttsStop(): Promise<{ ok: boolean }>;

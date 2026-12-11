@@ -6,9 +6,11 @@ import { generateImage, imageSearch, type ImageHit } from '../lib/web';
 import {
   clearChat,
   deleteMessage,
+  getChatState,
   pushLiveLine,
   pushNote,
   pushUser,
+  searchRecords,
   sendMessage,
   setLiveActive,
   stopChat,
@@ -63,10 +65,11 @@ export default function ChatPage({ keys, settings }: Props) {
   const [localStat, setLocalStat] = useState<LlmStatus>({ ready: false, loaded: false, bytes: 0 });
   const [localReady, setLocalReady] = useState({ image: false, video: false });
   const [appUpdate, setAppUpdate] = useState<AppRelease | null>(null);
-  const [dictating, setDictating] = useState(false);
   const [liveSpeak, setLiveSpeak] = useState(false);
 
   const fileRef = useRef<HTMLInputElement>(null);
+  const ocrRef = useRef<HTMLInputElement>(null);
+  const [ocrBusy, setOcrBusy] = useState(false);
   const bottomRef = useRef<HTMLDivElement>(null);
   const touchY = useRef(0);
   const swiped = useRef(false);
@@ -104,27 +107,36 @@ export default function ChatPage({ keys, settings }: Props) {
     };
   }, []);
 
-  // 即時聽譯：開著的時候，把每一句原文＋翻譯放進對話
+  // 即時聽譯：整頁只掛一次監聽。之前跟著 liveActive 重掛，
+  // 開關幾次就會殘留好幾個監聽，同一句被推好幾次。
   useEffect(() => {
-    if (!isNative() || !state.liveActive) return;
+    if (!isNative()) return;
+    let alive = true;
     let a: { remove: () => void } | null = null;
     let b: { remove: () => void } | null = null;
-    void LocalModel.addListener('liveText', (d) => pushLiveLine(d.text, d.translation)).then((h) => {
-      a = h;
+    void LocalModel.addListener('liveText', (d) => {
+      // 已經按停止之後遲到的句子不要再寫進對話
+      if (alive && getChatState().liveActive) pushLiveLine(d.text, d.translation);
+    }).then((h) => {
+      if (alive) a = h;
+      else h.remove();
     });
     void LocalModel.addListener('liveState', (d) => {
+      if (!alive) return;
       if (d.state === 'idle' || d.state === 'error') {
         setLiveActive(false);
         if (d.message) pushNote(d.message, [], [], t('via_listen'));
       }
     }).then((h) => {
-      b = h;
+      if (alive) b = h;
+      else h.remove();
     });
     return () => {
+      alive = false;
       a?.remove();
       b?.remove();
     };
-  }, [state.liveActive]);
+  }, []);
 
   // App 版本檢查：有新版本就顯示一條提示
   useEffect(() => {
@@ -210,7 +222,12 @@ export default function ChatPage({ keys, settings }: Props) {
         pushNote(t('live_need_model'), [], [], t('via_listen'));
         return;
       }
-      await LocalModel.liveStart({ from: 'auto', to: translateTarget(locale), engine: 'auto', speak: liveSpeak });
+      await LocalModel.liveStart({
+        from: settings.liveFrom || 'auto',
+        to: translateTarget(locale),
+        engine: 'auto',
+        speak: liveSpeak,
+      });
       setLiveActive(true);
       pushNote(t('listening_started'), [], [], t('via_listen'));
     } catch (e) {
@@ -241,31 +258,70 @@ export default function ChatPage({ keys, settings }: Props) {
     }
   }
 
-  /** 說一句話變文字：按一下開始、說完再按一下放進輸入框 */
-  async function toggleDictate(): Promise<void> {
+  /** 掃描圖片裡的文字 */
+  async function runOcr(e: React.ChangeEvent<HTMLInputElement>): Promise<void> {
+    const f = e.target.files?.[0];
+    if (!f) return;
+    setOcrBusy(true);
     setToolErr('');
-    if (!isNative()) {
-      setToolErr(t('tool_web_only'));
-      return;
-    }
-    if (!dictating) {
-      try {
-        await LocalModel.dictateStart();
-        setDictating(true);
-      } catch (e) {
-        setToolErr(t('dictate_fail') + (e instanceof Error ? e.message : String(e)));
-      }
-      return;
-    }
-    setDictating(false);
-    setToolMsg(t('dictate_working'));
+    setToolMsg(t('ocr_working'));
     try {
-      const r = await LocalModel.dictateStop({ engine: 'auto', lang: 'zh' });
+      const url = await readImageDataUrl(f);
+      const b64 = url.includes(',') ? url.slice(url.indexOf(',') + 1) : url;
+      const r = await LocalModel.ocrImage({ imageBase64: b64 });
       const text = (r.text || '').trim();
-      if (text) setInput((prev) => (prev ? prev + ' ' : '') + text);
-    } catch (e) {
-      setToolErr(t('dictate_fail') + (e instanceof Error ? e.message : String(e)));
+      if (!text) {
+        pushNote(t('ocr_empty'), [], [], t('via_ocr'));
+      } else {
+        pushNote(text, [], [], t('via_ocr') + ' · ' + t('ocr_done', { n: String(r.lines || 0) }));
+        setInput((prev) => (prev ? prev + '\n' : '') + text);
+      }
+    } catch (err) {
+      setToolErr(t('ocr_fail') + (err instanceof Error ? err.message : String(err)));
     } finally {
+      setOcrBusy(false);
+      setToolMsg('');
+      e.target.value = '';
+    }
+  }
+
+  /** 問手機裡的紀錄：先用向量找相關段落，再交給地端大腦回答 */
+  async function askRecords(): Promise<void> {
+    const q = input.trim();
+    if (!q) {
+      setToolErr(t('rag_need_q'));
+      return;
+    }
+    setToolErr('');
+    setToolMsg('');
+    setInput('');
+    pushUser(q);
+    setToolBusy('rag');
+    try {
+      const hits = await searchRecords(q, 5);
+      if (hits.length === 0) {
+        pushNote(t('rag_empty'), [], [], t('via_rag'));
+        return;
+      }
+      setToolMsg(t('rag_hits', { n: String(hits.length) }));
+      const ctx = hits.map((h, i) => `[${i + 1}] ${h.text}`).join('\n\n');
+      let answer = '';
+      try {
+        const r = await LocalModel.localChat({
+          text: q,
+          system: '以下是我手機裡的紀錄。只根據這些內容回答，找不到就說找不到，不要編造。\n\n' + ctx,
+          maxNumTokens: 2048,
+        });
+        answer = (r.text || '').trim();
+      } catch {
+        answer = '';
+      }
+      if (answer) pushNote(answer, [], [], t('via_rag'));
+      else pushNote(t('rag_no_local') + '\n\n' + ctx, [], [], t('via_rag'));
+    } catch (err) {
+      setToolErr(err instanceof Error ? err.message : t('processing'));
+    } finally {
+      setToolBusy('');
       setToolMsg('');
     }
   }
@@ -604,7 +660,6 @@ export default function ChatPage({ keys, settings }: Props) {
             </button>
           </div>
         ) : null}
-        {dictating ? <div className="muted center" style={{ marginBottom: 8 }}>{t('dictate_listening')}</div> : null}
         {confirmClear ? (
           <div className="card confirm">
             <div>{t('clear_confirm')}</div>
@@ -659,13 +714,22 @@ export default function ChatPage({ keys, settings }: Props) {
               🎙
             </button>
             <button
-              className={'tool' + (dictating ? ' on' : '')}
-              aria-label={dictating ? t('dictate_listening') : t('dictate_start')}
-              title={dictating ? t('dictate_listening') : t('dictate_start')}
-              disabled={state.liveActive}
-              onClick={() => void toggleDictate()}
+              className={'tool' + (ocrBusy ? ' on' : '')}
+              aria-label={t('ocr_tool')}
+              title={t('ocr_tool')}
+              disabled={ocrBusy}
+              onClick={() => ocrRef.current?.click()}
             >
-              🎤
+              🔤
+            </button>
+            <button
+              className={'tool' + (toolBusy === 'rag' ? ' on' : '')}
+              aria-label={t('rag_tool')}
+              title={t('rag_tool')}
+              disabled={toolBusy !== ''}
+              onClick={() => void askRecords()}
+            >
+              🧠
             </button>
             <button
               className={'tool' + (toolBusy === 'generate' ? ' on' : '')}
@@ -725,6 +789,7 @@ export default function ChatPage({ keys, settings }: Props) {
       </div>
 
       <input ref={fileRef} type="file" accept="image/*" multiple style={{ display: 'none' }} onChange={(e) => void onPickFile(e)} />
+      <input ref={ocrRef} type="file" accept="image/*" style={{ display: 'none' }} onChange={(e) => void runOcr(e)} />
 
       {viewing ? (
         <div className="lightbox" onClick={() => setViewing(null)}>

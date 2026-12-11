@@ -132,6 +132,10 @@ public class LocalModelPlugin extends Plugin {
                     "gemma-4-E2B-it.litertlm",
                     "https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/main/gemma-4-E2B-it.litertlm",
                     2588147712L),
+            new ModelDef("embed", "EmbeddingGemma 2（紀錄語意搜尋）", "語意搜尋",
+                    "embeddinggemma-2-text-270m.litertlm",
+                    "https://huggingface.co/litert-community/embeddinggemma-2-text-270m-litert-lm/resolve/main/embeddinggemma-2-text-270m.litertlm",
+                    164626432L),
             new ModelDef("esrgan", "Real-ESRGAN x4plus（圖片放大）", "放大",
                     "real_esrgan_x4plus.tflite",
                     "https://cdn.cubelv.com/uploads/6a46f1f3013d79e6f40868/6b1b974e01afa14ca94fc5ef.tflite",
@@ -669,10 +673,156 @@ public class LocalModelPlugin extends Plugin {
             whisper.close();
             whisper = null;
         }
+        rag.close();
         llm.close();
         JSObject ret = new JSObject();
         ret.put("freed", freed);
         call.resolve(ret);
+    }
+
+    /* ---------------------------------------------------- 紀錄語意搜尋（RAG） */
+
+    private final RagEngine rag = new RagEngine();
+    private RagStore ragStore;
+    private final java.util.concurrent.ExecutorService ragQueue =
+            java.util.concurrent.Executors.newSingleThreadExecutor();
+
+    private File embedModel() {
+        return new File(modelDir(), "embeddinggemma-2-text-270m.litertlm");
+    }
+
+    private boolean embedReady() {
+        return embedModel().length() > 50L * 1024 * 1024;
+    }
+
+    private synchronized RagStore ragStore() {
+        if (ragStore == null) ragStore = new RagStore(getContext());
+        return ragStore;
+    }
+
+    /** 把一段文字放進索引（背景做，畫面不用等） */
+    private void ragIndex(String source, String text) {
+        if (!embedReady() || text == null || text.trim().isEmpty()) return;
+        final String s = source;
+        final String t = text.trim();
+        ragQueue.execute(() -> {
+            try {
+                rag.prepare(embedModel().getAbsolutePath());
+                float[] v = rag.embed(t);
+                ragStore().add(s, t, v);
+            } catch (Throwable e) {
+                Log.w("LocalModel", "rag index failed", e);
+            }
+        });
+    }
+
+    @PluginMethod
+    public void ragStatus(PluginCall call) {
+        JSObject ret = new JSObject();
+        ret.put("ready", embedReady());
+        ret.put("count", ragStore().count());
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void ragAdd(final PluginCall call) {
+        final String text = call.getString("text", "");
+        final String source = call.getString("source", "chat");
+        if (text == null || text.trim().isEmpty()) {
+            call.reject("沒有文字可以索引");
+            return;
+        }
+        if (!embedReady()) {
+            JSObject ret = new JSObject();
+            ret.put("ok", false);
+            ret.put("reason", "no_model");
+            call.resolve(ret);
+            return;
+        }
+        ragIndex(source, text);
+        JSObject ret = new JSObject();
+        ret.put("ok", true);
+        ret.put("queued", true);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void ragSearch(final PluginCall call) {
+        final String text = call.getString("text", "");
+        final Integer kk = call.getInt("k", 5);
+        final int k = kk == null ? 5 : Math.max(1, Math.min(20, kk));
+        if (text == null || text.trim().isEmpty()) {
+            call.reject("沒有查詢文字");
+            return;
+        }
+        if (!embedReady()) {
+            call.reject("先到「地端模型」下載紀錄搜尋模型");
+            return;
+        }
+        new Thread(() -> {
+            try {
+                rag.prepare(embedModel().getAbsolutePath());
+                float[] q = rag.embed(text.trim());
+                java.util.List<RagStore.Hit> hits = ragStore().search(q, k);
+                JSArray arr = new JSArray();
+                for (RagStore.Hit h : hits) {
+                    JSObject o = new JSObject();
+                    o.put("text", h.text);
+                    o.put("source", h.source);
+                    o.put("ts", h.ts);
+                    o.put("score", h.score);
+                    arr.put(o);
+                }
+                JSObject ret = new JSObject();
+                ret.put("hits", arr);
+                call.resolve(ret);
+            } catch (Throwable e) {
+                Log.w("LocalModel", "ragSearch failed", e);
+                call.reject("搜尋紀錄失敗：" + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()));
+            }
+        }).start();
+    }
+
+    @PluginMethod
+    public void ragClear(PluginCall call) {
+        ragStore().clear();
+        JSObject ret = new JSObject();
+        ret.put("ok", true);
+        call.resolve(ret);
+    }
+
+    /* -------------------------------------------------------------- 掃描文字 */
+
+    @PluginMethod
+    public void ocrImage(final PluginCall call) {
+        final String b64 = call.getString("imageBase64", "");
+        new Thread(() -> {
+            try {
+                byte[] bytes = Base64.decode(b64, Base64.DEFAULT);
+                Bitmap bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
+                if (bmp == null) {
+                    call.reject("這張圖讀不進來");
+                    return;
+                }
+                OcrEngine.recognize(getContext(), bmp, new OcrEngine.Sink() {
+                    @Override
+                    public void onResult(String text, int blocks) {
+                        JSObject ret = new JSObject();
+                        ret.put("text", text == null ? "" : text);
+                        ret.put("lines", blocks);
+                        call.resolve(ret);
+                    }
+
+                    @Override
+                    public void onError(String message) {
+                        call.reject("辨識文字失敗：" + message);
+                    }
+                });
+            } catch (Throwable e) {
+                writeLiveError("ocrImage", e);
+                call.reject("辨識文字失敗：" + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()));
+            }
+        }).start();
     }
 
     /* ---------------------------------------------------------- 離線大腦 */
@@ -803,6 +953,9 @@ public class LocalModelPlugin extends Plugin {
             // 先放掉引擎，不然檔案被占用刪不掉
             llm.close();
         }
+        if ("embed".equals(id)) {
+            rag.close();
+        }
         boolean ok = true;
         if (bundle != null) {
             for (FileDef fd : bundle.files) {
@@ -834,8 +987,6 @@ public class LocalModelPlugin extends Plugin {
     private String pendingEngine = "auto";
     private boolean pendingSpeak = false;
     private PluginCall pendingMicTest;
-    private PluginCall pendingDictate;
-    private DictateRecorder dictate;
     private TranscriptStore transcripts;
     private TtsEngine ttsEngine;
     private volatile String liveSessionId = "";
@@ -1033,6 +1184,8 @@ public class LocalModelPlugin extends Plugin {
         String tr = translation == null ? "" : translation;
         String sid = liveSessionId;
         if (sid != null && !sid.isEmpty()) transcripts().append(sid, text, tr);
+        // 聽譯的每一句也進紀錄索引，之後可以「問我的紀錄」
+        ragIndex("listen", tr.isEmpty() ? text : text + "\n" + tr);
         JSObject p = new JSObject();
         p.put("text", text);
         p.put("translation", tr);
@@ -1173,137 +1326,6 @@ public class LocalModelPlugin extends Plugin {
         ret.put("ok", true);
         ret.put("sessionId", sid == null ? "" : sid);
         call.resolve(ret);
-    }
-
-    /* ------------------------------------------------------------- 按住說話 */
-
-    /** 麥克風一段錄音（16k、單聲道），停止後再一次轉文字 */
-    static final class DictateRecorder {
-        private final android.media.AudioRecord rec;
-        private final ByteArrayOutputStream out = new ByteArrayOutputStream();
-        private final Thread th;
-        private volatile boolean running = true;
-
-        DictateRecorder(Context ctx) throws Exception {
-            int min = android.media.AudioRecord.getMinBufferSize(16000,
-                    android.media.AudioFormat.CHANNEL_IN_MONO,
-                    android.media.AudioFormat.ENCODING_PCM_16BIT);
-            rec = new android.media.AudioRecord(android.media.MediaRecorder.AudioSource.MIC, 16000,
-                    android.media.AudioFormat.CHANNEL_IN_MONO,
-                    android.media.AudioFormat.ENCODING_PCM_16BIT, Math.max(min, 32000));
-            if (rec.getState() != android.media.AudioRecord.STATE_INITIALIZED) {
-                throw new Exception("麥克風開不起來，可能有其他程式正在用");
-            }
-            rec.startRecording();
-            th = new Thread(() -> {
-                short[] buf = new short[1600];
-                while (running) {
-                    int n;
-                    try {
-                        n = rec.read(buf, 0, buf.length);
-                    } catch (Throwable e) {
-                        break;
-                    }
-                    if (n <= 0) continue;
-                    for (int i = 0; i < n; i++) {
-                        out.write(buf[i] & 0xff);
-                        out.write((buf[i] >> 8) & 0xff);
-                    }
-                }
-            }, "dictate-mic");
-            th.start();
-        }
-
-        short[] stop() {
-            running = false;
-            try {
-                rec.stop();
-            } catch (Throwable ignored) {
-            }
-            try {
-                th.join(1500);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
-            try {
-                rec.release();
-            } catch (Throwable ignored) {
-            }
-            byte[] b = out.toByteArray();
-            short[] pcm = new short[b.length / 2];
-            for (int i = 0; i < pcm.length; i++) {
-                pcm[i] = (short) ((b[i * 2] & 0xff) | (b[i * 2 + 1] << 8));
-            }
-            return pcm;
-        }
-    }
-
-    @PluginMethod
-    public void dictateStart(PluginCall call) {
-        if (dictate != null) {
-            call.reject("已經在錄了，先按停止");
-            return;
-        }
-        if (LiveTranslator.hasMic(getContext())) {
-            startDictateNow(call);
-            return;
-        }
-        pendingDictate = call;
-        ActivityCompat.requestPermissions(getActivity(),
-                new String[]{Manifest.permission.RECORD_AUDIO}, REQ_MIC);
-    }
-
-    private void startDictateNow(PluginCall call) {
-        try {
-            dictate = new DictateRecorder(getContext());
-            JSObject ret = new JSObject();
-            ret.put("ok", true);
-            call.resolve(ret);
-        } catch (Throwable e) {
-            writeLiveError("dictateStart", e);
-            call.reject(e.getMessage() == null ? "麥克風開不起來" : e.getMessage());
-        }
-    }
-
-    @PluginMethod
-    public void dictateStop(final PluginCall call) {
-        final DictateRecorder d = dictate;
-        dictate = null;
-        if (d == null) {
-            call.reject("現在沒有在錄音");
-            return;
-        }
-        final String wanted = call.getString("engine", "auto");
-        new Thread(() -> {
-            try {
-                short[] pcm = d.stop();
-                if (pcm.length < 8000) { // 不到 0.5 秒
-                    call.reject("錄得太短了，按住說話、說完再放開");
-                    return;
-                }
-                String text;
-                String used;
-                boolean useParakeet = "parakeet".equalsIgnoreCase(wanted)
-                        || (!"whisper".equalsIgnoreCase(wanted) && !whisperReady() && parakeetReady());
-                if (useParakeet && parakeetReady()) {
-                    float[] f = new float[pcm.length];
-                    for (int i = 0; i < pcm.length; i++) f[i] = pcm[i] / 32768f;
-                    text = ParakeetLive.transcribeClip(getContext(), parakeetModel(), f);
-                    used = "parakeet";
-                } else {
-                    String lang = call.getString("lang", "zh");
-                    text = engine().transcribe(pcm, pcm.length, lang == null || lang.isEmpty() ? "zh" : lang);
-                    used = "whisper";
-                }
-                JSObject ret = new JSObject();
-                ret.put("text", text == null ? "" : text.trim());
-                ret.put("engine", used);
-                call.resolve(ret);
-            } catch (Throwable e) {
-                writeLiveError("dictateStop", e);
-                call.reject(e.getMessage() == null ? "轉文字失敗" : e.getMessage());
-            }
-        }).start();
     }
 
     /* --------------------------------------------------------- 語音朗讀／存檔 */
@@ -1452,9 +1474,10 @@ public class LocalModelPlugin extends Plugin {
     }
 
     private static String mapLang(String v) {
-        if (v == null) return "en";
+        if (v == null) return "auto";
         String s = v.trim().toLowerCase();
-        if (s.isEmpty() || "auto".equals(s)) return "en";
+        // auto 留給聽寫與翻譯自己判斷，不要再一律當英文
+        if (s.isEmpty() || "auto".equals(s)) return "auto";
         if ("zh-tw".equals(s) || "zh-hant".equals(s) || "chinese".equals(s)) return "zh";
         if ("english".equals(s)) return "en";
         if ("japanese".equals(s)) return "ja";
@@ -1471,22 +1494,15 @@ public class LocalModelPlugin extends Plugin {
         pendingMicTest = null;
         PluginCall call = pendingLive;
         pendingLive = null;
-        PluginCall dictateCall = pendingDictate;
-        pendingDictate = null;
         boolean ok = grantResults.length > 0
                 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
         if (!ok) {
             if (micCall != null) micCall.reject("沒有麥克風權限，聽不到聲音");
             if (call != null) call.reject("沒有麥克風權限，聽不到聲音");
-            if (dictateCall != null) dictateCall.reject("沒有麥克風權限，聽不到聲音");
             return;
         }
         if (micCall != null) {
             runMicTest(micCall);
-            return;
-        }
-        if (dictateCall != null) {
-            startDictateNow(dictateCall);
             return;
         }
         if (call == null) return;

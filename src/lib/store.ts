@@ -116,6 +116,8 @@ export interface AppSettings extends WebToolSettings {
   brainOrder: string[];
   /** 選到的雲端模型不能看圖時，交給地端大腦看 */
   imageLocalFallback: boolean;
+  /** 即時聽譯的來源語言：auto 自動偵測，其餘指定語言 */
+  liveFrom: 'auto' | 'en' | 'zh' | 'ja' | 'ko';
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -126,6 +128,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   autoRoute: true,
   brainOrder: [],
   imageLocalFallback: true,
+  liveFrom: 'auto',
 };
 
 export async function loadSettings(): Promise<AppSettings> {
