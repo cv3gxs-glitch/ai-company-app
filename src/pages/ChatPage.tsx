@@ -63,6 +63,8 @@ export default function ChatPage({ keys, settings }: Props) {
   const [localStat, setLocalStat] = useState<LlmStatus>({ ready: false, loaded: false, bytes: 0 });
   const [localReady, setLocalReady] = useState({ image: false, video: false });
   const [appUpdate, setAppUpdate] = useState<AppRelease | null>(null);
+  const [dictating, setDictating] = useState(false);
+  const [liveSpeak, setLiveSpeak] = useState(false);
 
   const fileRef = useRef<HTMLInputElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
@@ -208,7 +210,7 @@ export default function ChatPage({ keys, settings }: Props) {
         pushNote(t('live_need_model'), [], [], t('via_listen'));
         return;
       }
-      await LocalModel.liveStart({ from: 'auto', to: translateTarget(locale) });
+      await LocalModel.liveStart({ from: 'auto', to: translateTarget(locale), engine: 'auto', speak: liveSpeak });
       setLiveActive(true);
       pushNote(t('listening_started'), [], [], t('via_listen'));
     } catch (e) {
@@ -219,6 +221,69 @@ export default function ChatPage({ keys, settings }: Props) {
   function stopListening(): void {
     setLiveActive(false);
     void LocalModel.liveStop().catch(() => undefined);
+  }
+
+  /** 把這場聽譯存成字幕檔（txt） */
+  async function saveTranscript(): Promise<void> {
+    setToolErr('');
+    setToolMsg('');
+    try {
+      const s = await LocalModel.liveSession();
+      if (!s.sessionId) {
+        setToolErr(t('live_save_fail'));
+        return;
+      }
+      const r = await LocalModel.recordsExport({ id: s.sessionId, format: 'txt' });
+      if (r.ok) pushNote(t('live_saved', { p: r.path }), [], [], t('via_listen'));
+      else setToolErr(t('live_save_fail'));
+    } catch {
+      setToolErr(t('live_save_fail'));
+    }
+  }
+
+  /** 說一句話變文字：按一下開始、說完再按一下放進輸入框 */
+  async function toggleDictate(): Promise<void> {
+    setToolErr('');
+    if (!isNative()) {
+      setToolErr(t('tool_web_only'));
+      return;
+    }
+    if (!dictating) {
+      try {
+        await LocalModel.dictateStart();
+        setDictating(true);
+      } catch (e) {
+        setToolErr(t('dictate_fail') + (e instanceof Error ? e.message : String(e)));
+      }
+      return;
+    }
+    setDictating(false);
+    setToolMsg(t('dictate_working'));
+    try {
+      const r = await LocalModel.dictateStop({ engine: 'auto', lang: 'zh' });
+      const text = (r.text || '').trim();
+      if (text) setInput((prev) => (prev ? prev + ' ' : '') + text);
+    } catch (e) {
+      setToolErr(t('dictate_fail') + (e instanceof Error ? e.message : String(e)));
+    } finally {
+      setToolMsg('');
+    }
+  }
+
+  /** 用系統語音把這則回覆唸出來 */
+  async function speak(text: string): Promise<void> {
+    if (!isNative()) {
+      setToolErr(t('tool_web_only'));
+      return;
+    }
+    setToolErr('');
+    try {
+      const r = await LocalModel.ttsSpeak({ text, lang: translateTarget(locale) });
+      if (!r.lang) setToolErr(t('tts_missing_lang'));
+      else setToolMsg(t('speak_done'));
+    } catch (e) {
+      setToolErr(e instanceof Error ? e.message : t('processing'));
+    }
   }
 
   async function runTool(tool: ToolName, body: string, images: string[]): Promise<void> {
@@ -471,6 +536,7 @@ export default function ChatPage({ keys, settings }: Props) {
             {m.role === 'assistant' ? (
               <div className="msg-actions">
                 <button onClick={() => void onCopy(m.text)}>{t('copy_msg')}</button>
+                {isNative() && m.text ? <button onClick={() => void speak(m.text)}>{t('speak_msg')}</button> : null}
                 <button onClick={() => deleteMessage(m.id)}>{t('delete_msg')}</button>
               </div>
             ) : null}
@@ -521,13 +587,24 @@ export default function ChatPage({ keys, settings }: Props) {
           </div>
         ) : null}
         {state.liveActive ? (
-          <div className="row" style={{ marginBottom: 8 }}>
+          <div className="row" style={{ marginBottom: 8, flexWrap: 'wrap' }}>
             <span className="badge ok">{t('live_listening')}</span>
+            <button
+              className={'ghost small' + (liveSpeak ? ' on' : '')}
+              onClick={() => setLiveSpeak((v) => !v)}
+            >
+              {liveSpeak ? '🔊 ' : '🔈 '}
+              {t('live_autospeak')}
+            </button>
+            <button className="ghost small" onClick={() => void saveTranscript()}>
+              {t('live_save')}
+            </button>
             <button className="danger small" onClick={stopListening}>
               {t('live_stop')}
             </button>
           </div>
         ) : null}
+        {dictating ? <div className="muted center" style={{ marginBottom: 8 }}>{t('dictate_listening')}</div> : null}
         {confirmClear ? (
           <div className="card confirm">
             <div>{t('clear_confirm')}</div>
@@ -580,6 +657,15 @@ export default function ChatPage({ keys, settings }: Props) {
               onClick={() => (state.liveActive ? stopListening() : void startListening())}
             >
               🎙
+            </button>
+            <button
+              className={'tool' + (dictating ? ' on' : '')}
+              aria-label={dictating ? t('dictate_listening') : t('dictate_start')}
+              title={dictating ? t('dictate_listening') : t('dictate_start')}
+              disabled={state.liveActive}
+              onClick={() => void toggleDictate()}
+            >
+              🎤
             </button>
             <button
               className={'tool' + (toolBusy === 'generate' ? ' on' : '')}

@@ -124,6 +124,10 @@ public class LocalModelPlugin extends Plugin {
                     "whisper_tiny_i8.tflite",
                     "https://huggingface.co/litert-community/whisper-tiny/resolve/main/whisper_tiny_30s_i8.tflite",
                     41116288L),
+            new ModelDef("parakeet", "Parakeet TDT 0.6B v3（英歐語）", "即時聽打（地端）",
+                    "parakeet_tdt_0.6b_v3_5s_i8_stateful.litertlm",
+                    "https://huggingface.co/litert-community/parakeet-tdt-0.6b-v3/resolve/main/parakeet_tdt_0.6b_v3_5s_i8_stateful.litertlm",
+                    614588752L),
             new ModelDef("gemma4e2b", "Gemma 4 E2B（離線大腦）", "離線聊天",
                     "gemma-4-E2B-it.litertlm",
                     "https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/main/gemma-4-E2B-it.litertlm",
@@ -823,17 +827,66 @@ public class LocalModelPlugin extends Plugin {
     private static final int REQ_MIC = 9101;
     private WhisperEngine whisper;
     private LiveTranslator live;
+    private ParakeetLive parakeetLive;
     private PluginCall pendingLive;
     private String pendingFrom = "en";
     private String pendingTo = "zh";
+    private String pendingEngine = "auto";
+    private boolean pendingSpeak = false;
     private PluginCall pendingMicTest;
+    private PluginCall pendingDictate;
+    private DictateRecorder dictate;
+    private TranscriptStore transcripts;
+    private TtsEngine ttsEngine;
+    private volatile String liveSessionId = "";
+    private volatile String liveTarget = "zh";
 
     private File whisperModel() {
         return new File(modelDir(), "whisper_tiny_i8.tflite");
     }
 
+    private File parakeetModel() {
+        return new File(modelDir(), "parakeet_tdt_0.6b_v3_5s_i8_stateful.litertlm");
+    }
+
     private boolean whisperReady() {
         return whisperModel().length() > 1024 * 1024;
+    }
+
+    private boolean parakeetReady() {
+        return ParakeetLive.ready(parakeetModel());
+    }
+
+    private synchronized TranscriptStore transcripts() {
+        if (transcripts == null) transcripts = new TranscriptStore(getContext());
+        return transcripts;
+    }
+
+    private synchronized TtsEngine tts() {
+        if (ttsEngine == null) ttsEngine = new TtsEngine(getContext());
+        return ttsEngine;
+    }
+
+    /** Parakeet 只認英歐語；中日韓泰越印尼交給 Whisper */
+    private static boolean isEuroLang(String code) {
+        if (code == null) return false;
+        String s = code.trim().toLowerCase();
+        switch (s) {
+            case "zh":
+            case "yue":
+            case "ja":
+            case "ko":
+            case "th":
+            case "vi":
+            case "id":
+            case "ms":
+            case "fil":
+            case "auto":
+            case "":
+                return false;
+            default:
+                return true;
+        }
     }
 
     private synchronized WhisperEngine engine() throws Exception {
@@ -849,9 +902,11 @@ public class LocalModelPlugin extends Plugin {
     @PluginMethod
     public void liveStatus(PluginCall call) {
         JSObject ret = new JSObject();
-        ret.put("modelReady", whisperReady());
+        ret.put("modelReady", whisperReady() || parakeetReady());
+        ret.put("whisperReady", whisperReady());
+        ret.put("parakeetReady", parakeetReady());
         ret.put("micReady", LiveTranslator.hasMic(getContext()));
-        ret.put("running", live != null);
+        ret.put("running", live != null || parakeetLive != null);
         call.resolve(ret);
     }
 
@@ -859,68 +914,136 @@ public class LocalModelPlugin extends Plugin {
     public void liveStart(PluginCall call) {
         final String from = mapLang(call.getString("from", "auto"));
         final String to = mapLang(call.getString("to", "zh"));
-        if (!whisperReady()) {
-            call.reject("先下載 Whisper 小型模型");
+        final String engineWanted = call.getString("engine", "auto");
+        final boolean speak = Boolean.TRUE.equals(call.getBoolean("speak", false));
+        if (live != null || parakeetLive != null) {
+            call.reject("已經在聽了，先按停止");
             return;
         }
-        if (live != null) {
-            call.reject("已經在聽了，先按停止");
+        boolean useParakeet;
+        if ("parakeet".equalsIgnoreCase(engineWanted)) {
+            useParakeet = true;
+        } else if ("whisper".equalsIgnoreCase(engineWanted)) {
+            useParakeet = false;
+        } else {
+            useParakeet = parakeetReady() && isEuroLang(from);
+        }
+        if (useParakeet && !parakeetReady()) {
+            call.reject("先下載 Parakeet 模型");
+            return;
+        }
+        if (!useParakeet && !whisperReady()) {
+            call.reject("先下載 Whisper 小型模型");
             return;
         }
         if (!LiveTranslator.hasMic(getContext())) {
             pendingLive = call;
             pendingFrom = from;
             pendingTo = to;
+            pendingEngine = useParakeet ? "parakeet" : "whisper";
+            pendingSpeak = speak;
             ActivityCompat.requestPermissions(getActivity(),
                     new String[]{Manifest.permission.RECORD_AUDIO}, REQ_MIC);
             return;
         }
-        startLiveNow(call, from, to);
+        startLiveNow(call, from, to, useParakeet ? "parakeet" : "whisper", speak);
     }
 
     /** 一律在背景執行緒載入模型與開麥克風；出錯就寫進錯誤紀錄，不讓 App 直接掛掉 */
-    private void startLiveNow(final PluginCall call, final String from, final String to) {
+    private void startLiveNow(final PluginCall call, final String from, final String to,
+                              final String engineName, final boolean speak) {
         new Thread(new Runnable() {
             @Override
             public void run() {
                 try {
-                    final WhisperEngine eng = engine();
-                    final LiveTranslator lv = new LiveTranslator(eng, from, to, new LiveTranslator.Sink() {
-                        @Override
-                        public void onState(String state, String message) {
-                            JSObject p = new JSObject();
-                            p.put("state", state);
-                            p.put("message", message);
-                            notifyListeners("liveState", p);
-                            if ("idle".equals(state)) live = null;
-                        }
+                    final String sid = TranscriptStore.newId();
+                    liveSessionId = sid;
+                    liveTarget = to;
+                    transcripts().begin(sid, engineName, from, to);
 
-                        @Override
-                        public void onLine(String text, String translation) {
-                            JSObject p = new JSObject();
-                            p.put("text", text);
-                            p.put("translation", translation);
-                            p.put("at", System.currentTimeMillis());
-                            notifyListeners("liveText", p);
-                        }
-                    });
-                    lv.start();
-                    live = lv;
+                    if ("parakeet".equals(engineName)) {
+                        final java.util.function.BiConsumer<String, java.util.function.BiConsumer<String, String>> tr =
+                                (s, cb) -> LiveTranslator.translateOnce(s, from, to,
+                                        (out, err) -> cb.accept(out == null ? "" : out, err));
+                        ParakeetLive pl = new ParakeetLive(getContext(), parakeetModel(), from,
+                                new ParakeetLive.Sink() {
+                                    @Override
+                                    public void onState(String state, String message) {
+                                        emitState(state, message);
+                                        if ("idle".equals(state)) parakeetLive = null;
+                                    }
+
+                                    @Override
+                                    public void onLine(String text, String translation) {
+                                        afterLine(text, translation, speak, to);
+                                    }
+
+                                    @Override
+                                    public void onInterim(String text) {
+                                        JSObject p = new JSObject();
+                                        p.put("text", text);
+                                        notifyListeners("liveInterim", p);
+                                    }
+                                }, tr);
+                        pl.start();
+                        parakeetLive = pl;
+                    } else {
+                        final WhisperEngine eng = engine();
+                        LiveTranslator lv = new LiveTranslator(eng, from, to, new LiveTranslator.Sink() {
+                            @Override
+                            public void onState(String state, String message) {
+                                emitState(state, message);
+                                if ("idle".equals(state)) live = null;
+                            }
+
+                            @Override
+                            public void onLine(String text, String translation) {
+                                afterLine(text, translation, speak, to);
+                            }
+                        });
+                        lv.start();
+                        live = lv;
+                    }
                     JSObject ret = new JSObject();
                     ret.put("ok", true);
+                    ret.put("engine", engineName);
+                    ret.put("sessionId", sid);
                     call.resolve(ret);
                 } catch (Throwable e) {
                     Log.e("LocalModel", "liveStart failed", e);
                     writeLiveError("liveStart", e);
                     live = null;
-                    JSObject p = new JSObject();
-                    p.put("state", "error");
-                    p.put("message", "聽寫引擎開不起來：" + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()));
-                    notifyListeners("liveState", p);
+                    parakeetLive = null;
+                    emitState("error", "聽寫引擎開不起來：" + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()));
                     call.reject(e.getMessage() == null ? "聽寫引擎開不起來，錯誤已記錄" : e.getMessage());
                 }
             }
         }).start();
+    }
+
+    private void emitState(String state, String message) {
+        JSObject p = new JSObject();
+        p.put("state", state);
+        p.put("message", message);
+        notifyListeners("liveState", p);
+    }
+
+    /** 一句話出來：存進紀錄、推到畫面、需要朗讀就唸出來 */
+    private void afterLine(String text, String translation, boolean speak, String to) {
+        String tr = translation == null ? "" : translation;
+        String sid = liveSessionId;
+        if (sid != null && !sid.isEmpty()) transcripts().append(sid, text, tr);
+        JSObject p = new JSObject();
+        p.put("text", text);
+        p.put("translation", tr);
+        p.put("at", System.currentTimeMillis());
+        notifyListeners("liveText", p);
+        if (speak) {
+            String say = tr.isEmpty() ? text : tr;
+            tts().ensure((ok, err) -> {
+                if (ok) tts().speak(say, to, 1f, "live");
+            });
+        }
     }
 
     /* ---------------------------------------------------------- 錯誤紀錄 */
@@ -1035,12 +1158,275 @@ public class LocalModelPlugin extends Plugin {
 
     @PluginMethod
     public void liveStop(PluginCall call) {
+        String sid = liveSessionId;
         if (live != null) {
             live.stop();
             live = null;
         }
+        if (parakeetLive != null) {
+            parakeetLive.stop();
+            parakeetLive = null;
+        }
+        tts().stop();
+        if (sid != null && !sid.isEmpty()) transcripts().end(sid);
         JSObject ret = new JSObject();
         ret.put("ok", true);
+        ret.put("sessionId", sid == null ? "" : sid);
+        call.resolve(ret);
+    }
+
+    /* ------------------------------------------------------------- 按住說話 */
+
+    /** 麥克風一段錄音（16k、單聲道），停止後再一次轉文字 */
+    static final class DictateRecorder {
+        private final android.media.AudioRecord rec;
+        private final ByteArrayOutputStream out = new ByteArrayOutputStream();
+        private final Thread th;
+        private volatile boolean running = true;
+
+        DictateRecorder(Context ctx) throws Exception {
+            int min = android.media.AudioRecord.getMinBufferSize(16000,
+                    android.media.AudioFormat.CHANNEL_IN_MONO,
+                    android.media.AudioFormat.ENCODING_PCM_16BIT);
+            rec = new android.media.AudioRecord(android.media.MediaRecorder.AudioSource.MIC, 16000,
+                    android.media.AudioFormat.CHANNEL_IN_MONO,
+                    android.media.AudioFormat.ENCODING_PCM_16BIT, Math.max(min, 32000));
+            if (rec.getState() != android.media.AudioRecord.STATE_INITIALIZED) {
+                throw new Exception("麥克風開不起來，可能有其他程式正在用");
+            }
+            rec.startRecording();
+            th = new Thread(() -> {
+                short[] buf = new short[1600];
+                while (running) {
+                    int n;
+                    try {
+                        n = rec.read(buf, 0, buf.length);
+                    } catch (Throwable e) {
+                        break;
+                    }
+                    if (n <= 0) continue;
+                    for (int i = 0; i < n; i++) {
+                        out.write(buf[i] & 0xff);
+                        out.write((buf[i] >> 8) & 0xff);
+                    }
+                }
+            }, "dictate-mic");
+            th.start();
+        }
+
+        short[] stop() {
+            running = false;
+            try {
+                rec.stop();
+            } catch (Throwable ignored) {
+            }
+            try {
+                th.join(1500);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            try {
+                rec.release();
+            } catch (Throwable ignored) {
+            }
+            byte[] b = out.toByteArray();
+            short[] pcm = new short[b.length / 2];
+            for (int i = 0; i < pcm.length; i++) {
+                pcm[i] = (short) ((b[i * 2] & 0xff) | (b[i * 2 + 1] << 8));
+            }
+            return pcm;
+        }
+    }
+
+    @PluginMethod
+    public void dictateStart(PluginCall call) {
+        if (dictate != null) {
+            call.reject("已經在錄了，先按停止");
+            return;
+        }
+        if (LiveTranslator.hasMic(getContext())) {
+            startDictateNow(call);
+            return;
+        }
+        pendingDictate = call;
+        ActivityCompat.requestPermissions(getActivity(),
+                new String[]{Manifest.permission.RECORD_AUDIO}, REQ_MIC);
+    }
+
+    private void startDictateNow(PluginCall call) {
+        try {
+            dictate = new DictateRecorder(getContext());
+            JSObject ret = new JSObject();
+            ret.put("ok", true);
+            call.resolve(ret);
+        } catch (Throwable e) {
+            writeLiveError("dictateStart", e);
+            call.reject(e.getMessage() == null ? "麥克風開不起來" : e.getMessage());
+        }
+    }
+
+    @PluginMethod
+    public void dictateStop(final PluginCall call) {
+        final DictateRecorder d = dictate;
+        dictate = null;
+        if (d == null) {
+            call.reject("現在沒有在錄音");
+            return;
+        }
+        final String wanted = call.getString("engine", "auto");
+        new Thread(() -> {
+            try {
+                short[] pcm = d.stop();
+                if (pcm.length < 8000) { // 不到 0.5 秒
+                    call.reject("錄得太短了，按住說話、說完再放開");
+                    return;
+                }
+                String text;
+                String used;
+                boolean useParakeet = "parakeet".equalsIgnoreCase(wanted)
+                        || (!"whisper".equalsIgnoreCase(wanted) && !whisperReady() && parakeetReady());
+                if (useParakeet && parakeetReady()) {
+                    float[] f = new float[pcm.length];
+                    for (int i = 0; i < pcm.length; i++) f[i] = pcm[i] / 32768f;
+                    text = ParakeetLive.transcribeClip(getContext(), parakeetModel(), f);
+                    used = "parakeet";
+                } else {
+                    String lang = call.getString("lang", "zh");
+                    text = engine().transcribe(pcm, pcm.length, lang == null || lang.isEmpty() ? "zh" : lang);
+                    used = "whisper";
+                }
+                JSObject ret = new JSObject();
+                ret.put("text", text == null ? "" : text.trim());
+                ret.put("engine", used);
+                call.resolve(ret);
+            } catch (Throwable e) {
+                writeLiveError("dictateStop", e);
+                call.reject(e.getMessage() == null ? "轉文字失敗" : e.getMessage());
+            }
+        }).start();
+    }
+
+    /* --------------------------------------------------------- 語音朗讀／存檔 */
+
+    @PluginMethod
+    public void ttsStatus(PluginCall call) {
+        tts().ensure((ok, err) -> {
+            JSObject ret = new JSObject();
+            ret.put("ready", ok);
+            ret.put("error", err == null ? "" : err);
+            call.resolve(ret);
+        });
+    }
+
+    @PluginMethod
+    public void ttsSpeak(PluginCall call) {
+        final String text = call.getString("text", "");
+        final String lang = mapLang(call.getString("lang", "zh"));
+        final float rate = call.getFloat("rate", 1f);
+        if (text == null || text.trim().isEmpty()) {
+            call.reject("沒有文字可以唸");
+            return;
+        }
+        tts().ensure((ok, err) -> {
+            if (!ok) {
+                call.reject(err == null || err.isEmpty() ? "系統語音開不起來" : err);
+                return;
+            }
+            tts().speak(text, lang, rate, "manual");
+            JSObject ret = new JSObject();
+            ret.put("ok", true);
+            ret.put("lang", tts().hasLanguage(lang));
+            call.resolve(ret);
+        });
+    }
+
+    @PluginMethod
+    public void ttsStop(PluginCall call) {
+        tts().stop();
+        JSObject ret = new JSObject();
+        ret.put("ok", true);
+        call.resolve(ret);
+    }
+
+    /** 把一句話存成 wav（放進「下載」資料夾），回傳檔名 */
+    @PluginMethod
+    public void ttsSave(final PluginCall call) {
+        final String text = call.getString("text", "");
+        final String lang = mapLang(call.getString("lang", "zh"));
+        final float rate = call.getFloat("rate", 1f);
+        if (text == null || text.trim().isEmpty()) {
+            call.reject("沒有文字可以存");
+            return;
+        }
+        new Thread(() -> {
+            tts().ensure((ok, err) -> {
+                if (!ok) {
+                    call.reject(err == null || err.isEmpty() ? "系統語音開不起來" : err);
+                    return;
+                }
+                String name = "語音_" + new java.text.SimpleDateFormat("yyyyMMdd_HHmmss",
+                        java.util.Locale.US).format(new java.util.Date()) + ".wav";
+                File dir = new File(getContext().getFilesDir(), "tts");
+                if (!dir.exists()) dir.mkdirs();
+                String path = tts().synthesize(text, lang, rate, new File(dir, name));
+                if (path == null) {
+                    call.reject("這段語音存不起來（可能是這個語言的語音沒裝）");
+                    return;
+                }
+                JSObject ret = new JSObject();
+                ret.put("ok", true);
+                ret.put("path", path);
+                ret.put("name", name);
+                call.resolve(ret);
+            });
+        }).start();
+    }
+
+    /* --------------------------------------------------------------- 聽譯紀錄 */
+
+    @PluginMethod
+    public void recordsList(PluginCall call) {
+        try {
+            JSObject ret = new JSObject();
+            ret.put("records", new JSArray(transcripts().list()));
+            call.resolve(ret);
+        } catch (Exception e) {
+            call.reject("讀不到紀錄：" + e.getMessage());
+        }
+    }
+
+    @PluginMethod
+    public void recordsGet(PluginCall call) {
+        String id = call.getString("id", "");
+        JSObject ret = new JSObject();
+        ret.put("json", transcripts().get(id));
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void recordsDelete(PluginCall call) {
+        String id = call.getString("id", "");
+        JSObject ret = new JSObject();
+        ret.put("ok", transcripts().delete(id));
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void recordsExport(PluginCall call) {
+        String id = call.getString("id", "");
+        String format = call.getString("format", "txt");
+        String path = transcripts().export(id, format);
+        JSObject ret = new JSObject();
+        ret.put("ok", path != null && !path.isEmpty());
+        ret.put("path", path == null ? "" : path);
+        call.resolve(ret);
+    }
+
+    /** 目前這場聽譯的編號（畫面上要存檔時用） */
+    @PluginMethod
+    public void liveSession(PluginCall call) {
+        JSObject ret = new JSObject();
+        ret.put("sessionId", liveSessionId == null ? "" : liveSessionId);
         call.resolve(ret);
     }
 
@@ -1085,19 +1471,26 @@ public class LocalModelPlugin extends Plugin {
         pendingMicTest = null;
         PluginCall call = pendingLive;
         pendingLive = null;
+        PluginCall dictateCall = pendingDictate;
+        pendingDictate = null;
         boolean ok = grantResults.length > 0
                 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
         if (!ok) {
             if (micCall != null) micCall.reject("沒有麥克風權限，聽不到聲音");
             if (call != null) call.reject("沒有麥克風權限，聽不到聲音");
+            if (dictateCall != null) dictateCall.reject("沒有麥克風權限，聽不到聲音");
             return;
         }
         if (micCall != null) {
             runMicTest(micCall);
             return;
         }
+        if (dictateCall != null) {
+            startDictateNow(dictateCall);
+            return;
+        }
         if (call == null) return;
-        startLiveNow(call, pendingFrom, pendingTo);
+        startLiveNow(call, pendingFrom, pendingTo, pendingEngine, pendingSpeak);
     }
 
     /** 去背：把人物留下來，背景變透明。同樣丟到背景執行緒。 */

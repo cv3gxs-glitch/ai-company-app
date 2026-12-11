@@ -3,18 +3,20 @@ import ChatPage from './pages/ChatPage';
 import RoundtablePage from './pages/RoundtablePage';
 import LocalModelsPage from './pages/LocalModelsPage';
 import BrowserPage from './pages/BrowserPage';
+import RecordsPage from './pages/RecordsPage';
 import SettingsPage from './pages/SettingsPage';
 import Onboarding, { onboardingDone } from './pages/Onboarding';
 import { hydrateChat } from './lib/chatStore';
 import { initLocale, t, useLocale } from './lib/i18n';
 import { loadKeys, loadSettings, saveKeys, saveSettings, type AppSettings, type KeyEntry } from './lib/store';
 
-type Tab = 'chat' | 'roundtable' | 'local' | 'browser' | 'settings';
+type Tab = 'chat' | 'roundtable' | 'local' | 'browser' | 'records' | 'settings';
 
 const TABS: Array<{ id: Tab; key: string; icon: string }> = [
   { id: 'chat', key: 'tab_chat', icon: '💬' },
   { id: 'roundtable', key: 'tab_roundtable', icon: '🗣' },
   { id: 'local', key: 'tab_local', icon: '📱' },
+  { id: 'records', key: 'tab_records', icon: '🎧' },
   { id: 'browser', key: 'tab_browser', icon: '🌐' },
   { id: 'settings', key: 'tab_settings', icon: '⚙️' },
 ];
@@ -64,6 +66,8 @@ export default function App() {
           <LocalModelsPage />
         ) : tab === 'browser' ? (
           <BrowserPage />
+        ) : tab === 'records' ? (
+          <RecordsPage />
         ) : (
           <SettingsPage keys={keys} onChange={onKeys} settings={settings} onSettings={onSettings} />
         )}

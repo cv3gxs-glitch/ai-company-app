@@ -17,6 +17,7 @@ const SHORT_NAME: Record<string, string> = {
   modnet: 'Selfie Multiclass',
   gemma4e2b: 'Gemma 4 E2B',
   whisper: 'Whisper 小型',
+  parakeet: 'Parakeet 0.6B',
   esrgan: 'Real-ESRGAN',
   bonsai: 'Bonsai 4B',
   'z-image': 'Z-Image Turbo',
@@ -37,6 +38,7 @@ const FALLBACK: ModelInfo[] = [
   { id: 'modnet', name: 'Selfie Multiclass', kind: '去背', bytes: 0, hasSource: true, downloaded: false, downloadedBytes: 0 },
   { id: 'gemma4e2b', name: 'Gemma 4 E2B', kind: '離線聊天', bytes: 2588147712, hasSource: true, downloaded: false, downloadedBytes: 0 },
   { id: 'whisper', name: 'Whisper 小型', kind: '即時聽打（地端）', bytes: 41116288, hasSource: true, downloaded: false, downloadedBytes: 0 },
+  { id: 'parakeet', name: 'Parakeet 0.6B', kind: '即時聽打（地端）', bytes: 614588752, hasSource: true, downloaded: false, downloadedBytes: 0 },
   { id: 'esrgan', name: 'Real-ESRGAN', kind: '放大', bytes: 67024900, hasSource: true, downloaded: false, downloadedBytes: 0 },
   { id: 'bonsai', name: 'Bonsai 4B', kind: '生圖', bytes: 4264287292, hasSource: true, downloaded: false, downloadedBytes: 0 },
   { id: 'z-image', name: 'Z-Image Turbo', kind: '生圖', bytes: 0, hasSource: false, downloaded: false, downloadedBytes: 0 },
@@ -44,7 +46,7 @@ const FALLBACK: ModelInfo[] = [
 ];
 
 /** 這幾顆目前手機上有原生推論可用；其餘已列進清單，推論要等原生層接上。 */
-const READY_IDS = ['modnet', 'whisper', 'gemma4e2b', 'esrgan', 'bonsai'];
+const READY_IDS = ['modnet', 'whisper', 'parakeet', 'gemma4e2b', 'esrgan', 'bonsai'];
 
 /** 每顆模型跑得動的記憶體門檻（MB）與一行說明 */
 const NEEDS: Record<string, { ramMb: number; note: string }> = {
@@ -52,6 +54,7 @@ const NEEDS: Record<string, { ramMb: number; note: string }> = {
   esrgan: { ramMb: 2048, note: 'note_esrgan' },
   gemma4e2b: { ramMb: 5120, note: 'note_gemma' },
   whisper: { ramMb: 2048, note: 'note_whisper' },
+  parakeet: { ramMb: 3072, note: 'note_parakeet' },
   bonsai: { ramMb: 4096, note: 'note_bonsai' },
   'z-image': { ramMb: 8192, note: 'note_zimage' },
   'ltx-video': { ramMb: 8192, note: 'note_ltx' },

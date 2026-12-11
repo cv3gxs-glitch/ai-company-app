@@ -36,8 +36,33 @@ export interface DownloadProgress {
 
 export interface LiveStatus {
   modelReady: boolean;
+  whisperReady?: boolean;
+  parakeetReady?: boolean;
   micReady: boolean;
   running: boolean;
+}
+
+export interface LiveSession {
+  ok: boolean;
+  engine?: string;
+  sessionId?: string;
+}
+
+export interface TranscriptLine {
+  t: number;
+  text: string;
+  tr: string;
+}
+
+export interface TranscriptRecord {
+  id: string;
+  startedAt: number;
+  endedAt: number;
+  engine: string;
+  from: string;
+  to: string;
+  count: number;
+  preview: string;
 }
 
 export interface LiveLine {
@@ -88,8 +113,29 @@ export interface LocalModelPlugin {
   }): Promise<{ imageBase64: string; width: number; height: number; ms: number; seed: number }>;
   bonsaiCancel(): Promise<{ ok: boolean }>;
   liveStatus(): Promise<LiveStatus>;
-  liveStart(options: { from: string; to: string }): Promise<{ ok: boolean }>;
-  liveStop(): Promise<{ ok: boolean }>;
+  liveStart(options: {
+    from: string;
+    to: string;
+    engine?: 'auto' | 'whisper' | 'parakeet';
+    speak?: boolean;
+  }): Promise<LiveSession>;
+  liveStop(): Promise<{ ok: boolean; sessionId?: string }>;
+  liveSession(): Promise<{ sessionId: string }>;
+  /** 按住說話：開始錄一段 */
+  dictateStart(): Promise<{ ok: boolean }>;
+  /** 放開後轉文字（錄太短會直接回錯誤） */
+  dictateStop(options?: {
+    engine?: 'auto' | 'whisper' | 'parakeet';
+    lang?: string;
+  }): Promise<{ text: string; engine: string }>;
+  ttsStatus(): Promise<{ ready: boolean; error: string }>;
+  ttsSpeak(options: { text: string; lang?: string; rate?: number }): Promise<{ ok: boolean; lang: boolean }>;
+  ttsStop(): Promise<{ ok: boolean }>;
+  ttsSave(options: { text: string; lang?: string; rate?: number }): Promise<{ ok: boolean; path: string; name: string }>;
+  recordsList(): Promise<{ records: TranscriptRecord[] }>;
+  recordsGet(options: { id: string }): Promise<{ json: string }>;
+  recordsDelete(options: { id: string }): Promise<{ ok: boolean }>;
+  recordsExport(options: { id: string; format: 'txt' | 'srt' }): Promise<{ ok: boolean; path: string }>;
   translateText(options: { text: string; from: string; to: string }): Promise<{ text: string }>;
   llmStatus(): Promise<LlmStatus>;
   localChat(options: {
@@ -121,6 +167,10 @@ export interface LocalModelPlugin {
   addListener(
     eventName: 'liveState',
     listener: (data: LiveStateEvent) => void,
+  ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: 'liveInterim',
+    listener: (data: { text: string }) => void,
   ): Promise<PluginListenerHandle>;
   addListener(
     eventName: 'imageProgress',

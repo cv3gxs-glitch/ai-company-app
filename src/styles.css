@@ -399,3 +399,40 @@ button.source {
   color: var(--primary);
   background: color-mix(in srgb, var(--primary) 14%, transparent);
 }
+
+/* 聽譯紀錄 */
+.rec-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  width: 100%;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  text-align: left;
+  color: inherit;
+}
+.rec-title { font-weight: 600; }
+.rec-sub { font-size: 12px; margin-top: 2px; }
+.rec-preview {
+  margin-top: 6px;
+  font-size: 13px;
+  opacity: 0.8;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.rec-arrow { opacity: 0.6; padding-top: 2px; }
+.rec-body {
+  margin-top: 10px;
+  border-top: 1px solid color-mix(in srgb, currentColor 14%, transparent);
+  padding-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 52vh;
+  overflow-y: auto;
+}
+.rec-line { display: flex; gap: 8px; }
+.rec-time { font-size: 12px; opacity: 0.6; min-width: 40px; padding-top: 2px; }

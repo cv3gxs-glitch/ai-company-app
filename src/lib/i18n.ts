@@ -261,6 +261,30 @@ const D: Record<string, Row> = {
     'Model Whisper untuk terjemahan langsung belum diunduh. Pasang “Whisper Small” di Model lokal lalu coba lagi.',
   ],
 
+  // 0.11：按住說話、朗讀、聽譯紀錄
+  tab_records: ['紀錄', '记录', 'Records', '記録', '기록', 'บันทึก', 'Bản ghi', 'Catatan'],
+  dictate_start: ['說一句話變文字', '说一句话变文字', 'Speak to text', '話して文字に', '말해서 글자로', 'พูดเป็นข้อความ', 'Nói thành chữ', 'Bicara jadi teks'],
+  dictate_listening: ['🎤 正在錄音，說完再按一次', '🎤 正在录音，说完再按一次', '🎤 Recording — tap again when done', '🎤 録音中。話し終えたらもう一度押す', '🎤 녹음 중 — 다 말하면 다시 누르세요', '🎤 กำลังอัดเสียง กดอีกครั้งเมื่อพูดจบ', '🎤 Đang ghi âm — nói xong bấm lần nữa', '🎤 Merekam — tekan lagi setelah selesai'],
+  dictate_working: ['正在把錄音轉成文字…', '正在把录音转成文字…', 'Turning your recording into text…', '録音を文字にしています…', '녹음을 글자로 바꾸는 중…', 'กำลังแปลงเสียงเป็นข้อความ…', 'Đang chuyển bản ghi thành chữ…', 'Mengubah rekaman menjadi teks…'],
+  dictate_fail: ['聽寫失敗：', '听写失败：', 'Dictation failed: ', '音声入力に失敗：', '받아쓰기 실패: ', 'ถอดเสียงไม่สำเร็จ: ', 'Ghi âm thành chữ thất bại: ', 'Dikte gagal: '],
+  speak_msg: ['🔊 唸出來', '🔊 念出来', '🔊 Read aloud', '🔊 読み上げ', '🔊 읽어 주기', '🔊 อ่านออกเสียง', '🔊 Đọc to', '🔊 Bacakan'],
+  speak_done: ['正在唸。', '正在念。', 'Reading aloud.', '読み上げています。', '읽어 주는 중입니다.', 'กำลังอ่านออกเสียง', 'Đang đọc.', 'Sedang membacakan.'],
+  tts_missing_lang: ['這台手機還沒裝這個語言的離線語音（到手機設定 → 文字轉語音下載），先唸原文或換語言。', '这台手机还没装这个语言的离线语音（到手机设置 → 文字转语音下载），先念原文或换语言。', 'This phone has no offline voice for that language. Install it in Settings → Text-to-speech, or read the original instead.', 'この言語のオフライン音声が入っていません（設定 → テキスト読み上げで追加）。原文を読むか言語を変えてください。', '이 언어의 오프라인 음성이 없습니다(설정 → 텍스트 음성 변환에서 설치). 원문을 읽거나 언어를 바꾸세요.', 'เครื่องนี้ยังไม่มีเสียงออฟไลน์ของภาษานี้ (ตั้งค่า → แปลงข้อความเป็นเสียง) ลองอ่านต้นฉบับหรือเปลี่ยนภาษา', 'Máy chưa có giọng đọc ngoại tuyến cho ngôn ngữ này (Cài đặt → Chuyển văn bản thành giọng nói).', 'Ponsel belum punya suara offline untuk bahasa ini (Setelan → Teks ke ucapan).'],
+  live_autospeak: ['自動朗讀譯文', '自动朗读译文', 'Read translations aloud', '訳文を自動で読み上げ', '번역문 자동 읽기', 'อ่านคำแปลอัตโนมัติ', 'Tự đọc bản dịch', 'Bacakan terjemahan otomatis'],
+  live_save: ['存成字幕', '存成字幕', 'Save transcript', '字幕として保存', '자막으로 저장', 'บันทึกคำบรรยาย', 'Lưu phụ đề', 'Simpan transkrip'],
+  live_saved: ['已存到 {p}', '已存到 {p}', 'Saved to {p}', '{p} に保存しました', '{p}에 저장했습니다', 'บันทึกไว้ที่ {p}', 'Đã lưu vào {p}', 'Disimpan ke {p}'],
+  live_save_fail: ['這場還沒有內容可以存。', '这场还没有内容可以存。', 'Nothing to save from this session yet.', 'このセッションには保存できる内容がありません。', '이 세션에는 저장할 내용이 없습니다.', 'เซสชันนี้ยังไม่มีอะไรให้บันทึก', 'Phiên này chưa có gì để lưu.', 'Sesi ini belum ada yang bisa disimpan.'],
+  records_title: ['聽譯紀錄', '听译记录', 'Transcripts', '聞き取り記録', '받아쓰기 기록', 'บันทึกการฟัง', 'Bản ghi nghe', 'Catatan transkrip'],
+  records_empty: ['還沒有紀錄。開一次即時聽譯，講幾句話就會自動存進來。', '还没有记录。开一次即时听译，讲几句话就会自动存进来。', 'No records yet. Start live listening and every sentence is saved here.', 'まだ記録がありません。聞き取り翻訳を一度使うと文ごとに保存されます。', '기록이 없습니다. 실시간 듣기를 한 번 켜면 문장마다 저장됩니다.', 'ยังไม่มีบันทึก เปิดฟังสดสักครั้ง ทุกประโยคจะถูกบันทึกไว้', 'Chưa có bản ghi. Bật nghe trực tiếp một lần, mỗi câu sẽ được lưu.', 'Belum ada catatan. Nyalakan dengar langsung sekali, tiap kalimat tersimpan.'],
+  records_lines: ['{n} 句', '{n} 句', '{n} lines', '{n} 文', '{n}문장', '{n} ประโยค', '{n} câu', '{n} baris'],
+  records_export_txt: ['匯出 txt', '导出 txt', 'Export txt', 'txt に書き出す', 'txt 내보내기', 'ส่งออก txt', 'Xuất txt', 'Ekspor txt'],
+  records_export_srt: ['匯出 srt', '导出 srt', 'Export srt', 'srt に書き出す', 'srt 내보내기', 'ส่งออก srt', 'Xuất srt', 'Ekspor srt'],
+  records_delete: ['刪除', '删除', 'Delete', '削除', '삭제', 'ลบ', 'Xóa', 'Hapus'],
+  records_delete_confirm: ['確定要刪掉這份紀錄嗎？', '确定要删掉这份记录吗？', 'Delete this transcript?', 'この記録を削除しますか？', '이 기록을 삭제할까요?', 'ลบบันทึกนี้หรือไม่', 'Xóa bản ghi này?', 'Hapus transkrip ini?'],
+  records_export_done: ['已匯出到 {p}', '已导出到 {p}', 'Exported to {p}', '{p} に書き出しました', '{p}에 내보냈습니다', 'ส่งออกไปที่ {p}', 'Đã xuất ra {p}', 'Diekspor ke {p}'],
+  records_export_fail: ['匯出失敗，稍後再試。', '导出失败，稍后重试。', 'Export failed. Try again later.', '書き出しに失敗しました。', '내보내기에 실패했습니다.', 'ส่งออกไม่สำเร็จ ลองใหม่ภายหลัง', 'Xuất thất bại, thử lại sau.', 'Ekspor gagal, coba lagi nanti.'],
+  records_engine: ['引擎', '引擎', 'Engine', 'エンジン', '엔진', 'เอนจิน', 'Bộ máy', 'Mesin'],
+
   // 地端模型頁
   unlock_required: ['地端模型要解鎖才能用', '本地模型要解锁才能用', 'Unlock to use on-device models', 'オンデバイスを使うには解除が必要', '온디바이스를 쓰려면 해제 필요', 'ปลดล็อกเพื่อใช้โมเดลในเครื่อง', 'Mở khóa để dùng mô hình trên máy', 'Buka kunci untuk memakai model lokal'],
   unlocked: ['已解鎖', '已解锁', 'Unlocked', '解除済み', '해제됨', 'ปลดล็อกแล้ว', 'Đã mở khóa', 'Terbuka'],
@@ -371,6 +395,7 @@ const D: Record<string, Row> = {
     'Otak obrolan offline. Unduh 2.4 GB, pakai ~3 GB RAM; disarankan ponsel 8 GB',
   ],
   note_whisper: ['即時聽打，中階機即可；第一次要下載 41 MB', '实时听写，中阶机即可；首次需下载 41 MB', 'Live dictation; mid-range phones fine. 41 MB first download', '聞き取り入力。ミドルレンジで可。初回 41 MB', '실시간 받아쓰기. 중급기 가능. 첫 다운로드 41 MB', 'ถอดเสียงสด เครื่องกลาง ๆ ได้ ดาวน์โหลดครั้งแรก 41 MB', 'Nghe gõ chữ trực tiếp; máy tầm trung đủ. Tải lần đầu 41 MB', 'Dikte langsung; ponsel kelas menengah cukup. Unduh awal 41 MB'],
+  note_parakeet: ['英歐語系更準的即時聽寫；第一次要下載 586 MB', '英欧语系更准的实时听写；首次需下载 586 MB', 'Sharper live dictation for English and European languages. 586 MB first download', '英欧語向けの高精度な聞き取り入力。初回 586 MB', '영어·유럽어에 더 정확한 실시간 받아쓰기. 첫 다운로드 586 MB', 'ถอดเสียงสดแม่นขึ้นสำหรับอังกฤษและยุโรป ดาวน์โหลดครั้งแรก 586 MB', 'Nghe gõ chữ chính xác hơn cho tiếng Anh và châu Âu. Tải lần đầu 586 MB', 'Dikte langsung lebih akurat untuk Inggris & Eropa. Unduh awal 586 MB'],
   note_bonsai: [
     '下載約 4 GB，512×512 生圖，一張 4 步約一分鐘；尖峰約 3 GB 記憶體，建議 8 GB 以上機型',
     '下载约 4 GB，512×512 生图，一张 4 步约一分钟；峰值约 3 GB 内存，建议 8 GB 以上机型',
