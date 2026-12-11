@@ -34,6 +34,8 @@ export interface ToolCtx {
   online: boolean;
   /** 回報目前做到哪（顯示在對話的進度那行） */
   stage?: (text: string) => void;
+  /** 即時聽譯開關（讓對話頁知道要不要顯示「停止聽譯」） */
+  setLive?: (on: boolean) => void;
 }
 
 function stripDataUrl(s: string): string {
@@ -78,6 +80,15 @@ export function toolSpecs(opts: { localImage: boolean; video: boolean }): ToolSp
       { prompt: { type: 'string', description: '完整的中文或英文生圖提示詞' } },
       ['prompt'],
     ),
+    t(
+      'start_live_translate',
+      '開始即時聽翻譯：手機放在旁邊，聽到的外語逐句變成原文加翻譯放進對話。使用者說要開始聽、即時翻譯、聽打時用。',
+      {
+        from: { type: 'string', description: '來源語言代號，例如 en、ja、ko、zh；不確定就 auto' },
+        to: { type: 'string', description: '翻成哪個語言，預設 zh' },
+      },
+    ),
+    t('stop_live_translate', '停止即時聽翻譯。使用者說停、不要聽了時用。'),
   ];
   if (opts.localImage) {
     list.push(
@@ -126,6 +137,8 @@ export function toolPrompt(opts: { localImage: boolean; video: boolean }): strin
     '- translate_text：離線翻譯，參數 {"text":"…","to":"zh"}',
     '- web_search：上網查即時資料，參數 {"query":"…"}',
     '- generate_image：用文字生圖，參數 {"prompt":"…"}',
+    '- start_live_translate：開始即時聽翻譯，參數 {"from":"auto","to":"zh"}',
+    '- stop_live_translate：停止即時聽翻譯',
   ];
   if (opts.localImage) lines.push('- generate_image_local：離線本機生圖，參數 {"prompt":"…"}');
   if (opts.video) lines.push('- make_video：把附圖做成短影片，參數 {"prompt":"…"}');
@@ -234,6 +247,34 @@ export async function runTool(name: string, rawArgs: Record<string, unknown>, ct
     });
     return { text: '這是我照「' + prompt + '」生的圖（' + r.via + '）。', images: [r.url], via: '生圖 · ' + r.via };
   }
+  if (name === 'start_live_translate' || name === 'stop_live_translate') {
+    if (!isNative()) return { text: '即時聽翻譯要手機 App 才能用。', via: '地端 · 即時聽譯' };
+    if (name === 'stop_live_translate') {
+      try {
+        await LocalModel.liveStop();
+      } catch {
+        /* 停不下來就算了 */
+      }
+      ctx.setLive?.(false);
+      return { text: '已停止聽翻譯。', via: '地端 · 即時聽譯' };
+    }
+    try {
+      const st = await LocalModel.liveStatus();
+      if (!st.modelReady) {
+        return {
+          text: '即時聽翻譯的 Whisper 模型還沒下載。到「設定 → 地端模型」找到「Whisper 小型」按安裝，裝好再跟我說一次。',
+          via: '地端 · 即時聽譯',
+        };
+      }
+      const from = String(args.from ?? 'auto');
+      const to = String(args.to ?? 'zh');
+      await LocalModel.liveStart({ from, to });
+      ctx.setLive?.(true);
+      return { text: '開始聽了，把手機放在旁邊。聽到的句子會一句一句放進對話；要停就說「停止聽翻譯」。', via: '地端 · 即時聽譯' };
+    } catch (e) {
+      return { text: '開不起來：' + (e instanceof Error ? e.message : String(e)), via: '地端 · 即時聽譯' };
+    }
+  }
   if (name === 'make_video') {
     return {
       text: '影片生成模型還沒下載（0.10.0 才有），先到「地端模型」看進度。',
@@ -246,5 +287,5 @@ export async function runTool(name: string, rawArgs: Record<string, unknown>, ct
 /** 這句話看起來像要我們「動手」嗎？用來決定要不要花一次工具判斷。 */
 export function looksLikeAction(text: string, hasImage: boolean): boolean {
   if (hasImage) return true;
-  return /查|搜|新聞|股價|天氣|畫|生圖|生成圖片|影片|翻譯|翻成|放大|去背|幫我|上網|資料/.test(text);
+  return /查|搜|新聞|股價|天氣|畫|生圖|生成圖片|影片|翻譯|翻成|放大|去背|幫我|上網|資料|聽譯|聽打|即時聽|停止/.test(text);
 }

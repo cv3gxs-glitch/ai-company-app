@@ -32,6 +32,8 @@ export interface ChatState {
   tps: number;
   /** 這則由哪個大腦在回 */
   streamingVia: string;
+  /** 即時聽翻譯正在聽 */
+  liveActive: boolean;
 }
 
 const STORAGE = 'ai_company_chat_v1';
@@ -46,6 +48,7 @@ let state: ChatState = {
   streaming: '',
   tps: 0,
   streamingVia: '',
+  liveActive: false,
 };
 const listeners = new Set<() => void>();
 let abort: AbortController | null = null;
@@ -93,6 +96,26 @@ export async function hydrateChat(): Promise<void> {
 
 export function setSelectedKey(id: string): void {
   set({ selectedKeyId: id });
+}
+
+export function setLiveActive(on: boolean): void {
+  set({ liveActive: on });
+}
+
+/** 即時聽譯的每一句：直接把原文＋翻譯放進對話。 */
+export function pushLiveLine(text: string, translation: string): void {
+  if (!text.trim()) return;
+  pushNote(text, [], [], translation ? '地端 · 即時聽譯' : '地端 · 聽寫');
+  if (translation) {
+    // 翻譯接在同一則下面比較好讀
+    const last = state.messages[state.messages.length - 1];
+    if (last) {
+      set({
+        messages: state.messages.map((m) => (m.id === last.id ? { ...m, text: m.text + '\n' + translation } : m)),
+      });
+    }
+  }
+  void persist();
 }
 
 export function clearChat(): void {
@@ -284,6 +307,7 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
             image: images[0] ?? null,
             online: typeof navigator === 'undefined' || navigator.onLine !== false,
             stage: (s) => set({ stage: s }),
+            setLive: (on) => set({ liveActive: on }),
           });
           pushNote(res.text, res.images ?? [], res.sources ?? [], res.via);
           set({ busy: false, stage: '', streaming: '', tps });
@@ -356,6 +380,7 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
             image: images[0] ?? null,
             online: typeof navigator === 'undefined' || navigator.onLine !== false,
             stage: (s: string) => set({ stage: s }),
+            setLive: (on: boolean) => set({ liveActive: on }),
           };
           for (const call of t.toolCalls.slice(0, 1)) {
             set({ stage: '執行 ' + call.name + '…' });

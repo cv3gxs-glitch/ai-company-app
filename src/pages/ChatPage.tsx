@@ -6,9 +6,11 @@ import { generateImage, imageSearch, type ImageHit } from '../lib/web';
 import {
   clearChat,
   deleteMessage,
+  pushLiveLine,
   pushNote,
   pushUser,
   sendMessage,
+  setLiveActive,
   stopChat,
   useChatState,
 } from '../lib/chatStore';
@@ -16,6 +18,7 @@ import { pickBrain } from '../lib/brains';
 import { route, TOOL_LABEL, type ToolName } from '../lib/router';
 import { isNative, LocalModel, type LlmStateEvent, type LlmStatus } from '../lib/native';
 import type { AppSettings, KeyEntry } from '../lib/store';
+import { checkAppUpdate, type AppRelease } from '../lib/updates';
 
 interface Props {
   keys: KeyEntry[];
@@ -49,6 +52,7 @@ export default function ChatPage({ keys, settings }: Props) {
   const [choice, setChoice] = useState('');
   const [localStat, setLocalStat] = useState<LlmStatus>({ ready: false, loaded: false, bytes: 0 });
   const [localReady, setLocalReady] = useState({ image: false, video: false });
+  const [appUpdate, setAppUpdate] = useState<AppRelease | null>(null);
 
   const fileRef = useRef<HTMLInputElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
@@ -85,6 +89,47 @@ export default function ChatPage({ keys, settings }: Props) {
     });
     return () => {
       h?.remove();
+    };
+  }, []);
+
+  // 即時聽譯：在對談裡開著的時候，把每一句原文＋翻譯放進對話
+  useEffect(() => {
+    if (!isNative() || !state.liveActive) return;
+    let a: { remove: () => void } | null = null;
+    let b: { remove: () => void } | null = null;
+    void LocalModel.addListener('liveText', (d) => pushLiveLine(d.text, d.translation)).then((h) => {
+      a = h;
+    });
+    void LocalModel.addListener('liveState', (d) => {
+      if (d.state === 'idle' || d.state === 'error') {
+        setLiveActive(false);
+        if (d.message) pushNote(d.message, [], [], '地端 · 即時聽譯');
+      }
+    }).then((h) => {
+      b = h;
+    });
+    return () => {
+      a?.remove();
+      b?.remove();
+    };
+  }, [state.liveActive]);
+
+  // App 版本檢查：有新版本就顯示一條提示
+  useEffect(() => {
+    if (!isNative()) return;
+    let alive = true;
+    void (async () => {
+      try {
+        const v = await LocalModel.appVersion();
+        if (!v.versionCode) return;
+        const r = await checkAppUpdate(Number(v.versionCode));
+        if (alive && r.hasUpdate) setAppUpdate(r.latest);
+      } catch {
+        /* 檢查不到就算了 */
+      }
+    })();
+    return () => {
+      alive = false;
     };
   }, []);
 
@@ -425,6 +470,36 @@ export default function ChatPage({ keys, settings }: Props) {
       ) : null}
 
       <div className="composer">
+        {appUpdate ? (
+          <div className="card" style={{ marginBottom: 8 }}>
+            <div className="row">
+              <div className="grow">
+                <div style={{ fontWeight: 600 }}>有新版本 {appUpdate.versionName}</div>
+                {appUpdate.notes ? <div className="muted">{appUpdate.notes}</div> : null}
+              </div>
+              <button className="ghost small" onClick={() => setAppUpdate(null)}>
+                之後再說
+              </button>
+              <button className="primary" onClick={() => void Browser.open({ url: appUpdate.apkUrl })}>
+                下載新版
+              </button>
+            </div>
+          </div>
+        ) : null}
+        {state.liveActive ? (
+          <div className="row" style={{ marginBottom: 8 }}>
+            <span className="badge ok">🎙 正在聽翻譯</span>
+            <button
+              className="danger small"
+              onClick={() => {
+                setLiveActive(false);
+                void LocalModel.liveStop().catch(() => undefined);
+              }}
+            >
+              停止聽譯
+            </button>
+          </div>
+        ) : null}
         {confirmClear ? (
           <div className="card confirm">
             <div>要清掉整段對話嗎？清除後救不回來。</div>

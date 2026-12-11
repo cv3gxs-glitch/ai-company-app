@@ -6,11 +6,6 @@ import {
   nativeDiagnose,
   type DiagnoseResult,
   type DownloadProgress,
-  type LiveLine,
-  type LiveStateEvent,
-  type LiveStatus,
-  type LlmStateEvent,
-  type LlmStatus,
   type ModelInfo,
 } from '../lib/native';
 import { disablePro, enableTrial, loadLicense, type License } from '../lib/pro';
@@ -102,33 +97,11 @@ function formatSize(bytes: number): string {
   return mb >= 1024 ? (mb / 1024).toFixed(1) + ' GB' : Math.round(mb) + ' MB';
 }
 
-function readImageBase64(file: File, maxSide = 768): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const img = new Image();
-      img.onload = () => {
-        const scale = Math.min(1, maxSide / Math.max(img.width, img.height));
-        const w = Math.max(1, Math.round(img.width * scale));
-        const h = Math.max(1, Math.round(img.height * scale));
-        const canvas = document.createElement('canvas');
-        canvas.width = w;
-        canvas.height = h;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) {
-          reject(new Error('這台裝置的瀏覽器不支援處理圖片'));
-          return;
-        }
-        ctx.drawImage(img, 0, 0, w, h);
-        const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
-        resolve(dataUrl.slice(dataUrl.indexOf(',') + 1));
-      };
-      img.onerror = () => reject(new Error('這張圖讀不進來'));
-      img.src = String(reader.result || '');
-    };
-    reader.onerror = () => reject(new Error('讀不到這張圖'));
-    reader.readAsDataURL(file);
-  });
+/** 現在是不是 Wi-Fi／有線；判斷不出來就當作不是，避免偷吃行動網路。 */
+function onWifi(): boolean {
+  const c = (navigator as unknown as { connection?: { type?: string } }).connection;
+  const t = c?.type ?? '';
+  return t === 'wifi' || t === 'ethernet';
 }
 
 export default function LocalModelsPage() {
@@ -140,30 +113,12 @@ export default function LocalModelsPage() {
   const [license, setLicense] = useState<License>({ pro: false, source: '', orderNo: '', paidAt: '' });
   const [openSettings, setOpenSettings] = useState<string>('');
   const [modelSettings, setModelSettings] = useState<Record<string, Record<string, string>>>({});
-  const [preview, setPreview] = useState('');
-  const [result, setResult] = useState('');
-  // 即時聽翻譯
-  const [live, setLive] = useState<LiveStatus>({ modelReady: false, micReady: false, running: false });
-  const [liveOn, setLiveOn] = useState(false);
-  const [liveMsg, setLiveMsg] = useState('');
-  const [liveBusy, setLiveBusy] = useState(false);
-  const [lines, setLines] = useState<LiveLine[]>([]);
   const [storage, setStorage] = useState<{ usedBytes: number; freeBytes: number } | null>(null);
   const [clearAsk, setClearAsk] = useState(false);
-  const [fromLang, setFromLang] = useState('auto');
-  const [toLang, setToLang] = useState('zh');
-  // 離線大腦（Gemma 4 E2B）
-  const [llmStat, setLlmStat] = useState<LlmStatus>({ ready: false, loaded: false, bytes: 0 });
-  const [llmAsk, setLlmAsk] = useState('用一句話介紹你自己');
-  const [llmOut, setLlmOut] = useState('');
-  const [llmStage, setLlmStage] = useState('');
-  const [llmBusy, setLlmBusy] = useState(false);
   const [errLog, setErrLog] = useState('');
-  // 本機生圖（Bonsai 4B）
-  const [genPrompt, setGenPrompt] = useState('');
-  const [genBusy, setGenBusy] = useState(false);
-  const [genStage, setGenStage] = useState('');
-  const resultRef = useRef<HTMLDivElement | null>(null);
+  const [updates, setUpdates] = useState<Record<string, { from: number; to: number }>>({});
+  const [autoMsg, setAutoMsg] = useState('');
+  const autoRef = useRef(false);
 
   const refresh = useCallback(async () => {
     if (!isNative()) {
@@ -197,55 +152,56 @@ export default function LocalModelsPage() {
     }).then((h) => {
       handle = h;
     });
+    void LocalModel.storageInfo().then(setStorage).catch(() => {});
+    void LocalModel.liveErrorLog().then((r) => setErrLog(r.text)).catch(() => {});
     return () => {
       handle?.remove();
     };
   }, [refresh]);
 
-  useEffect(() => {
-    if (preview || err) resultRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-  }, [preview, err]);
+  const autoUpdate = useCallback(
+    async (list: ModelInfo[]) => {
+      if (!isNative() || autoRef.current) return;
+      autoRef.current = true;
+      try {
+        const r = await LocalModel.checkModelUpdates();
+        if (!r.checked || r.updates.length === 0) return;
+        const map: Record<string, { from: number; to: number }> = {};
+        for (const u of r.updates) map[u.id] = { from: u.from, to: u.to };
+        setUpdates(map);
+        await refresh();
+        if (!onWifi()) {
+          setAutoMsg('有 ' + r.updates.length + ' 顆模型有新版本；連上 Wi-Fi 會自動更新。');
+          return;
+        }
+        // 已在使用的模型、而且有網路：背景自動換新版
+        for (const u of r.updates) {
+          const m = list.find((x) => x.id === u.id);
+          if (!m?.downloaded) continue;
+          setAutoMsg('正在自動更新「' + u.name + '」到 v' + u.to + '…');
+          try {
+            await LocalModel.downloadModel({ id: u.id });
+          } catch {
+            /* 單顆失敗不影響其他顆，畫面會顯示可手動重試 */
+          }
+        }
+        setUpdates({});
+        setAutoMsg('模型已更新到最新版。');
+        await refresh();
+      } catch {
+        /* 檢查不到就照舊 */
+      } finally {
+        autoRef.current = false;
+      }
+    },
+    [refresh],
+  );
 
   useEffect(() => {
-    if (!isNative()) return;
-    let h1: { remove: () => void } | null = null;
-    let h2: { remove: () => void } | null = null;
-    void LocalModel.addListener('liveText', (d: LiveLine) => {
-      setLines((prev) => [...prev.slice(-199), d]);
-    }).then((h) => {
-      h1 = h;
-    });
-    void LocalModel.addListener('liveState', (d: LiveStateEvent) => {
-      setLiveMsg(d.message || '');
-      if (d.state === 'idle' || d.state === 'error') setLiveOn(false);
-    }).then((h) => {
-      h2 = h;
-    });
-    void LocalModel.liveStatus().then(setLive).catch(() => {});
-    void LocalModel.storageInfo().then(setStorage).catch(() => {});
-    void LocalModel.llmStatus().then(setLlmStat).catch(() => {});
-    void LocalModel.liveErrorLog().then((r) => setErrLog(r.text)).catch(() => {});
-    let h3: { remove: () => void } | null = null;
-    void LocalModel.addListener('llmState', (d: LlmStateEvent) => {
-      setLlmStage(d.message || '');
-    }).then((h) => {
-      h3 = h;
-    });
-    let h4: { remove: () => void } | null = null;
-    void LocalModel.addListener('imageProgress', (d) => {
-      const pct = d.percent >= 0 && d.percent <= 1 ? ' ' + Math.round(d.percent * 100) + '%' : '';
-      setGenStage((d.message || '生圖中…') + pct);
-    }).then((h) => {
-      h4 = h;
-    });
-    return () => {
-      h1?.remove();
-      h2?.remove();
-      h3?.remove();
-      h4?.remove();
-      void LocalModel.liveStop().catch(() => {});
-    };
-  }, []);
+    if (!isNative() || !models.length) return;
+    void autoUpdate(models);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [models.length]);
 
   async function refreshStorage() {
     if (!isNative()) return;
@@ -264,35 +220,11 @@ export default function LocalModelsPage() {
       await refresh();
       await refreshStorage();
       setErr('');
-      setResult('已清掉 ' + formatSize(r.freed) + ' 的模型。');
-      setLines([]);
+      setAutoMsg('已清掉 ' + formatSize(r.freed) + ' 的模型。');
     } catch (e) {
       setErr(e instanceof Error ? e.message : '清不掉');
     } finally {
       setBusy('');
-    }
-  }
-
-  async function startLive() {
-    setErr('');
-    setLiveBusy(true);
-    try {
-      // 先只測麥克風 3 秒：收音有問題就不會載入模型，也看得出是哪一段出錯
-      setLiveMsg('先測麥克風 3 秒，請隨便說一句話…');
-      const mic = await LocalModel.micTest();
-      if (!mic.ok || !mic.heard) {
-        throw new Error('麥克風沒有收到聲音（音量 ' + mic.peak + '），請確認麥克風沒被其他程式占用');
-      }
-      setLiveMsg('麥克風正常（音量 ' + mic.peak + '），正在載入 Whisper 模型…');
-      await LocalModel.liveStart({ from: fromLang, to: toLang });
-      setLiveOn(true);
-      setLiveMsg('正在聽…');
-      setLive({ modelReady: true, micReady: true, running: true });
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : '開不起來');
-      await refreshErrLog();
-    } finally {
-      setLiveBusy(false);
     }
   }
 
@@ -316,16 +248,6 @@ export default function LocalModelsPage() {
     }
   }
 
-  async function stopLive() {
-    try {
-      await LocalModel.liveStop();
-    } catch {
-      /* 停不下來就算了 */
-    }
-    setLiveOn(false);
-    setLiveMsg('已停止');
-  }
-
   async function saveModelSetting(id: string, key: string, value: string) {
     const next = { ...modelSettings, [id]: { ...(modelSettings[id] ?? {}), [key]: value } };
     setModelSettings(next);
@@ -339,8 +261,14 @@ export default function LocalModelsPage() {
     }
     setBusy(id);
     setErr('');
+    setAutoMsg('');
     try {
       await LocalModel.downloadModel({ id });
+      setUpdates((prev) => {
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
       await refresh();
     } catch (e) {
       setErr(e instanceof Error ? e.message : '下載失敗');
@@ -354,100 +282,30 @@ export default function LocalModelsPage() {
     }
   }
 
+  async function stopDownload(id: string) {
+    try {
+      await LocalModel.cancelDownload();
+      setAutoMsg('已停止下載，之後再按一次會從斷點接續。');
+    } catch {
+      /* 停不下來就算了 */
+    }
+    void id;
+  }
+
   async function remove(id: string) {
     setBusy(id);
     try {
       await LocalModel.deleteModel({ id });
       await refresh();
-      setResult('');
-      setPreview('');
+      setUpdates((prev) => {
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
     } catch (e) {
       setErr(e instanceof Error ? e.message : '刪不掉');
     } finally {
       setBusy('');
-    }
-  }
-
-  async function askLlm() {
-    const q = llmAsk.trim();
-    if (!q) {
-      setErr('先打一句要問的話');
-      return;
-    }
-    setErr('');
-    setLlmOut('');
-    setLlmBusy(true);
-    try {
-      const r = await LocalModel.localChat({
-        text: q,
-        system:
-          '你在 AI智能公司的手機 App 裡回答問題。用繁體中文、台灣用語，先給結論再說明，不要客套。' +
-          '不確定的地方直接說不確定，不要編造。',
-      });
-      setLlmOut(r.text + '\n\n（' + (r.ms / 1000).toFixed(1) + ' 秒 · 完全離線）');
-      setLlmStat(await LocalModel.llmStatus());
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : '地端大腦沒有回應');
-    } finally {
-      setLlmBusy(false);
-      setLlmStage('');
-    }
-  }
-
-  async function downloadLlm() {
-    await download('gemma4e2b');
-    if (isNative()) {
-      try {
-        setLlmStat(await LocalModel.llmStatus());
-      } catch {
-        /* 讀不到就照舊 */
-      }
-    }
-    await refreshStorage();
-  }
-
-  async function genImage() {
-    const prompt = genPrompt.trim();
-    if (!prompt) {
-      setErr('先打一句要生圖的描述');
-      return;
-    }
-    setErr('');
-    setPreview('');
-    setResult('');
-    setGenBusy(true);
-    setGenStage('載入生圖模型…');
-    try {
-      const steps = Number(modelSettings['bonsai']?.steps ?? '4') || 4;
-      const r = await LocalModel.bonsaiGenerate({ prompt, steps });
-      setPreview('data:image/png;base64,' + r.imageBase64);
-      setResult(
-        '生圖完成（' + Math.round(r.ms / 1000) + ' 秒，' + steps + ' 步，種子 ' + r.seed + '）。長按上面那張圖可以存下來。',
-      );
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : '生圖失敗');
-    } finally {
-      setGenBusy(false);
-      setGenStage('');
-    }
-  }
-
-  async function cancelGen() {
-    try {
-      await LocalModel.bonsaiCancel();
-      setGenStage('已停止');
-    } catch {
-      /* 停不下來就算了 */
-    }
-  }
-
-  async function freeLlm() {
-    try {
-      await LocalModel.llmFree();
-      setLlmStat(await LocalModel.llmStatus());
-      setLlmOut('地端大腦已從記憶體卸下，要用再問一句就會重新載入。');
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : '卸不下來');
     }
   }
 
@@ -456,45 +314,6 @@ export default function LocalModelsPage() {
     if (!diag) return true;
     return diag.availMemMb >= need;
   }
-
-  const fileRef = useRef<HTMLInputElement>(null);
-  const [pendingAction, setPendingAction] = useState<'bg' | 'upscale' | null>(null);
-
-  function pickImage(action: 'bg' | 'upscale') {
-    setPendingAction(action);
-    setResult('');
-    setPreview('');
-    fileRef.current?.click();
-  }
-
-  async function onFile(e: React.ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file || !pendingAction) return;
-    const action = pendingAction;
-    setPendingAction(null);
-    setBusy(action);
-    setErr('');
-    try {
-      const b64 = await readImageBase64(file);
-      setPreview('data:image/png;base64,' + b64);
-      if (action === 'bg') {
-        const r = await LocalModel.removeBackground({ imageBase64: b64 });
-        setPreview('data:image/png;base64,' + r.imageBase64);
-        setResult('去背完成，背景已變成透明。長按上面那張圖可以存下來。');
-      } else {
-        const r = await LocalModel.upscale({ imageBase64: b64 });
-        setPreview('data:image/png;base64,' + r.imageBase64);
-        setResult('放大完成（' + r.width + '×' + r.height + '）。長按上面那張圖可以存下來。');
-      }
-    } catch (err2) {
-      setErr(err2 instanceof Error ? err2.message : '執行失敗');
-    } finally {
-      setBusy('');
-    }
-  }
-
-  const whisperDownloaded = models.find((m) => m.id === 'whisper')?.downloaded ?? false;
 
   return (
     <div className="page">
@@ -558,142 +377,17 @@ export default function LocalModelsPage() {
       </div>
 
       <div className="card">
-        <h3>離線大腦（Gemma 4 E2B）</h3>
+        <h3>怎麼用</h3>
         <p className="muted">
-          沒網路、或你在對話裡打「/離線」，對談就交給這顆在手機上跑：全程不連網、不扣點數。
-          第一次要先下載 2.4 GB，中斷了再按一次會從斷點接續。
+          這裡只負責下載與管理模型。下載好之後，所有功能都在「對談」頁用講的：去背、放大、生圖、翻譯、即時聽翻譯、上網查資料，語言模型會自己挑對應的能力。
         </p>
-        <div className="muted" style={{ marginTop: 4 }}>
-          模型：{llmStat.ready ? '已下載 ' + formatSize(llmStat.bytes) : '還沒下載'} · 記憶體：
-          {llmStat.loaded ? '已載入（回話最快）' : '未載入（第一次問要等載入）'}
-        </div>
-        <div className="row wrap" style={{ marginTop: 10 }}>
-          {!llmStat.ready ? (
-            <button
-              className="primary"
-              disabled={!license.pro || busy === 'gemma4e2b'}
-              onClick={() => void downloadLlm()}
-            >
-              {!license.pro ? '🔒 未解鎖' : busy === 'gemma4e2b' ? '下載中…' : '下載 2.4 GB'}
-            </button>
-          ) : (
-            <>
-              <button className="primary" disabled={llmBusy} onClick={() => void askLlm()}>
-                {llmBusy ? '思考中…' : '問一句'}
-              </button>
-              <button className="ghost small" disabled={!llmStat.loaded || llmBusy} onClick={() => void freeLlm()}>
-                釋放記憶體
-              </button>
-            </>
-          )}
-        </div>
-        {progress['gemma4e2b'] ? (
-          <div style={{ marginTop: 8 }}>
-            <div className="muted">
-              下載中 {progress['gemma4e2b'].percent >= 0 ? progress['gemma4e2b'].percent + '%' : formatSize(progress['gemma4e2b'].doneBytes)}
-            </div>
-            <div style={{ height: 6, background: 'var(--border)', borderRadius: 3, marginTop: 4 }}>
-              <div
-                style={{
-                  height: 6,
-                  width: Math.max(2, progress['gemma4e2b'].percent) + '%',
-                  background: 'var(--primary)',
-                  borderRadius: 3,
-                }}
-              />
-            </div>
-          </div>
-        ) : null}
-        {llmStage ? <div className="muted" style={{ marginTop: 6 }}>{llmStage}</div> : null}
-        <textarea
-          value={llmAsk}
-          onChange={(e) => setLlmAsk(e.target.value)}
-          rows={2}
-          placeholder="問它一句話，例如：幫我用三句話說明什麼是通膨"
-          style={{ marginTop: 10 }}
-        />
-        {llmOut ? <div style={{ marginTop: 8, whiteSpace: 'pre-wrap' }}>{llmOut}</div> : null}
-        {!isNative() ? <div className="muted" style={{ marginTop: 6 }}>網頁預覽跑不了，裝到手機才能用。</div> : null}
-      </div>
-
-      <div className="card">
-        <h3>即時聽翻譯（完全離線）</h3>
-        <p className="muted">
-          手機放在旁邊，聽到外語就邊跑原文、邊跑中文字幕。聽打用 Whisper 在地端跑，翻譯用 Google
-          離線翻譯；第一次要連網下載模型與語言包，之後不連網也能用、不扣點數。
-        </p>
-        <div className="row wrap" style={{ marginTop: 8 }}>
-          <label>來源</label>
-          <select value={fromLang} disabled={liveOn} onChange={(e) => setFromLang(e.target.value)}>
-            <option value="auto">自動（以英文處理）</option>
-            <option value="en">英文</option>
-            <option value="ja">日文</option>
-            <option value="ko">韓文</option>
-            <option value="zh">中文</option>
-          </select>
-          <label style={{ marginLeft: 8 }}>翻成</label>
-          <select value={toLang} disabled={liveOn} onChange={(e) => setToLang(e.target.value)}>
-            <option value="zh">中文</option>
-            <option value="en">英文</option>
-            <option value="ja">日文</option>
-            <option value="ko">韓文</option>
-          </select>
-        </div>
-        <div className="row wrap" style={{ marginTop: 10 }}>
-          {!liveOn ? (
-            <button
-              className="primary"
-              disabled={liveBusy || !whisperDownloaded}
-              onClick={() => void startLive()}
-            >
-              {liveBusy ? '正在開麥克風…' : whisperDownloaded ? '開始聽' : '先下載 Whisper 模型'}
-            </button>
-          ) : (
-            <button className="danger" onClick={() => void stopLive()}>
-              停止
-            </button>
-          )}
-          <button className="ghost small" disabled={!lines.length} onClick={() => setLines([])}>
-            清除
-          </button>
-          {lines.length ? (
-            <button
-              className="ghost small"
-              onClick={() => void copyText(lines.map((l) => l.text + (l.translation ? '\n' + l.translation : '')).join('\n'))}
-            >
-              複製全部
-            </button>
-          ) : null}
-        </div>
-        {liveMsg ? <div className="muted" style={{ marginTop: 6 }}>{liveMsg}</div> : null}
-        <div className="muted" style={{ marginTop: 4 }}>
-          Whisper 模型：{whisperDownloaded ? '已下載' : '還沒下載'} · 麥克風：{live.micReady ? '已授權' : '還沒授權'}
-        </div>
-        {!isNative() ? (
-          <div className="muted" style={{ marginTop: 6 }}>網頁預覽沒有麥克風，裝到手機才能用。</div>
-        ) : null}
-        {lines.length ? (
-          <div className="live-now">
-            <div className="live-now-dst">{lines[lines.length - 1].translation || lines[lines.length - 1].text}</div>
-            {lines[lines.length - 1].translation ? (
-              <div className="muted">{lines[lines.length - 1].text}</div>
-            ) : null}
-          </div>
-        ) : null}
-        <div className="live-lines">
-          {lines.map((l, i) => (
-            <div className="live-line" key={l.at + '-' + i}>
-              <div className="live-src">{l.text}</div>
-              {l.translation ? <div className="live-dst">{l.translation}</div> : null}
-            </div>
-          ))}
-        </div>
+        {autoMsg ? <div className="muted" style={{ marginTop: 6 }}>{autoMsg}</div> : null}
       </div>
 
       <div className="card">
         <h3>錯誤紀錄</h3>
         <p className="muted">
-          「開始聽」這類地端功能如果閃退或出錯，原因會記在這裡。重現一次後回來按「重新整理」，就能看到是哪一步掛掉。
+          地端功能如果閃退或出錯，原因會記在這裡。重現一次後回來按「重新整理」，就能看到是哪一步掛掉。
         </p>
         <div className="row wrap" style={{ marginTop: 8 }}>
           <button className="ghost small" disabled={!isNative()} onClick={() => void refreshErrLog()}>
@@ -738,24 +432,7 @@ export default function LocalModelsPage() {
         )}
       </div>
 
-      {busy === 'bg' ? (
-        <div className="card">
-          <h3>處理中</h3>
-          <p className="muted">正在把背景拿掉…</p>
-        </div>
-      ) : null}
-
       {err ? <div className="err">{err}</div> : null}
-
-      {preview ? (
-        <div className="card" ref={resultRef}>
-          <h3>結果</h3>
-          <img src={preview} alt="處理結果" style={{ width: '100%', borderRadius: 10, background: '#fff' }} />
-          {result ? <div style={{ marginTop: 8, whiteSpace: 'pre-wrap' }}>{result}</div> : null}
-        </div>
-      ) : null}
-
-      <input ref={fileRef} type="file" accept="image/*" style={{ display: 'none' }} onChange={(e) => void onFile(e)} />
 
       {models.map((m) => {
         const p = progress[m.id];
@@ -764,6 +441,7 @@ export default function LocalModelsPage() {
         const fits = ramOk(m.id);
         const defs = SETTINGS_DEF[m.id] ?? [];
         const open = openSettings === m.id;
+        const hasUpdate = !!updates[m.id] && (m.version ?? 1) > (m.installedVersion ?? 1);
         return (
           <div className="card" key={m.id}>
             <div className="row">
@@ -773,6 +451,7 @@ export default function LocalModelsPage() {
                   {m.kind}
                   {m.bytes ? ' · 約 ' + formatSize(m.bytes) : ''}
                   {m.downloaded ? ' · 已下載 ' + formatSize(m.downloadedBytes) : ''}
+                  {hasUpdate ? ' · 有新版本 v' + m.version : ''}
                 </div>
               </div>
               {!ready ? <span className="badge">施工中</span> : null}
@@ -783,7 +462,11 @@ export default function LocalModelsPage() {
 
             {p ? (
               <div style={{ marginTop: 8 }}>
-                <div className="muted">下載中 {p.percent >= 0 ? p.percent + '%' : formatSize(p.doneBytes)}</div>
+                <div className="muted">
+                  {p.message
+                    ? p.message
+                    : '下載中 ' + (p.percent >= 0 ? p.percent + '%' : formatSize(p.doneBytes)) + (p.file ? '（' + p.file + '）' : '')}
+                </div>
                 <div style={{ height: 6, background: 'var(--border)', borderRadius: 3, marginTop: 4 }}>
                   <div
                     style={{
@@ -816,14 +499,9 @@ export default function LocalModelsPage() {
                 </button>
               ) : (
                 <>
-                  {m.id === 'modnet' ? (
-                    <button className="primary" disabled={busy === 'bg'} onClick={() => pickImage('bg')}>
-                      {busy === 'bg' ? '處理中…' : '選一張圖去背'}
-                    </button>
-                  ) : null}
-                  {m.id === 'esrgan' ? (
-                    <button className="primary" disabled={busy === 'upscale'} onClick={() => pickImage('upscale')}>
-                      {busy === 'upscale' ? '放大中…' : '選一張圖放大'}
+                  {hasUpdate ? (
+                    <button className="primary" disabled={busy === m.id} onClick={() => void download(m.id)}>
+                      {busy === m.id ? '更新中…' : '更新到 v' + m.version}
                     </button>
                   ) : null}
                   <button className="ghost small" disabled={busy === m.id} onClick={() => void remove(m.id)}>
@@ -831,6 +509,11 @@ export default function LocalModelsPage() {
                   </button>
                 </>
               )}
+              {busy === m.id ? (
+                <button className="danger small" onClick={() => void stopDownload(m.id)}>
+                  停止下載
+                </button>
+              ) : null}
               {defs.length > 0 ? (
                 <button className="ghost small" onClick={() => setOpenSettings(open ? '' : m.id)}>
                   {open ? '收起設定' : '⚙ 細項設定'}
@@ -864,29 +547,6 @@ export default function LocalModelsPage() {
                     {f.hint && f.type === 'select' ? <div className="muted">{f.hint}</div> : null}
                   </div>
                 ))}
-              </div>
-            ) : null}
-
-            {m.id === 'bonsai' && m.downloaded ? (
-              <div style={{ marginTop: 10 }}>
-                <textarea
-                  value={genPrompt}
-                  onChange={(e) => setGenPrompt(e.target.value)}
-                  rows={2}
-                  placeholder="描述你要的畫面，例如：一隻戴著草帽的柴犬坐在夏日海邊，插畫風"
-                />
-                <div className="row wrap" style={{ marginTop: 8 }}>
-                  {!genBusy ? (
-                    <button className="primary" disabled={!isNative()} onClick={() => void genImage()}>
-                      生一張圖
-                    </button>
-                  ) : (
-                    <button className="danger" onClick={() => void cancelGen()}>
-                      停止
-                    </button>
-                  )}
-                </div>
-                {genStage ? <div className="muted" style={{ marginTop: 6 }}>{genStage}</div> : null}
               </div>
             ) : null}
 

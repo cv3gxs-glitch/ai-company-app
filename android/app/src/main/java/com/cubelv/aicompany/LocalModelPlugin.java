@@ -3,6 +3,7 @@ package com.cubelv.aicompany;
 import android.Manifest;
 import android.app.ActivityManager;
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -94,6 +95,15 @@ public class LocalModelPlugin extends Plugin {
 
     private static final String BONSAI_BASE = "https://huggingface.co/litert-community/Bonsai-Image-ternary-4B/resolve/main/";
 
+    /** App 與模型的版本清單（公開 gist，只放版號與檔案網址）。 */
+    private static final String MODELS_JSON_URL =
+            "https://gist.githubusercontent.com/cv3gxs-glitch/84f29c8e3da960aee503ecee97790806/raw/models.json";
+
+    /** 下載中的取消旗標：按「停止下載」時設 true。 */
+    private volatile boolean cancelDownload = false;
+    private volatile JSONObject remoteModels = null;
+    private volatile long remoteFetchedAt = 0;
+
     /** 本機生圖：Bonsai Image 4B（FLUX.2 klein 架構、三張圖、512×512）。 */
     private static final List<BundleDef> BUNDLES = Arrays.asList(
             new BundleDef("bonsai", "本機生圖 · Bonsai 4B（FLUX 架構）", "生圖", new FileDef[]{
@@ -134,6 +144,166 @@ public class LocalModelPlugin extends Plugin {
     private ModelDef find(String id) {
         for (ModelDef m : MODELS) if (m.id.equals(id)) return m;
         return null;
+    }
+
+    /* --------------------------------------------------- 版本清單與模型更新 */
+
+    private SharedPreferences prefs() {
+        return getContext().getSharedPreferences("local_models", Context.MODE_PRIVATE);
+    }
+
+    private int installedVersion(String id) {
+        return prefs().getInt("ver_" + id, 1);
+    }
+
+    private void setInstalledVersion(String id, int version) {
+        prefs().edit().putInt("ver_" + id, version).apply();
+    }
+
+    /** 抓遠端 models.json；10 分鐘內用快取，force 才重抓。抓不到回 null（照內建清單跑）。 */
+    private JSONObject remoteModels(boolean force) {
+        long now = System.currentTimeMillis();
+        if (!force && remoteModels != null && now - remoteFetchedAt < 10 * 60 * 1000L) return remoteModels;
+        HttpURLConnection conn = null;
+        InputStream in = null;
+        try {
+            conn = (HttpURLConnection) new URL(MODELS_JSON_URL).openConnection();
+            conn.setConnectTimeout(15000);
+            conn.setReadTimeout(20000);
+            conn.setRequestProperty("Cache-Control", "no-cache");
+            int code = conn.getResponseCode();
+            if (code < 200 || code >= 300) return remoteModels;
+            in = conn.getInputStream();
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+            JSONObject root = new JSONObject(new String(bos.toByteArray(), "UTF-8"));
+            JSONObject models = root.optJSONObject("models");
+            if (models != null) {
+                remoteModels = models;
+                remoteFetchedAt = now;
+            }
+            return remoteModels;
+        } catch (Throwable t) {
+            return remoteModels;
+        } finally {
+            if (in != null) try { in.close(); } catch (Exception ignored) {}
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    /** 只用已經抓過的清單（不會在畫面執行緒上連網）。 */
+    private int remoteVersion(String id) {
+        JSONObject models = remoteModels;
+        if (models == null) return 1;
+        JSONObject m = models.optJSONObject(id);
+        return m == null ? 1 : m.optInt("version", 1);
+    }
+
+    /** 某個模型現在該抓哪些檔：遠端清單有就用遠端的，沒有才用內建的。 */
+    private BundleDef bundleFor(String id) {
+        JSONObject models = remoteModels;
+        if (models != null) {
+            JSONObject m = models.optJSONObject(id);
+            if (m != null) {
+                org.json.JSONArray arr = m.optJSONArray("files");
+                if (arr != null && arr.length() > 0) {
+                    List<FileDef> files = new ArrayList<>();
+                    for (int i = 0; i < arr.length(); i++) {
+                        JSONObject f = arr.optJSONObject(i);
+                        if (f == null) continue;
+                        String name = f.optString("name", "");
+                        String url = f.optString("url", "");
+                        if (name.isEmpty() || url.isEmpty()) continue;
+                        files.add(new FileDef(name, url, f.optLong("bytes", 0)));
+                    }
+                    if (!files.isEmpty()) {
+                        ModelDef builtin = find(id);
+                        BundleDef builtinBundle = findBundle(id);
+                        String name = m.optString("name", builtin != null ? builtin.name : (builtinBundle != null ? builtinBundle.name : id));
+                        String kind = m.optString("kind", builtin != null ? builtin.kind : (builtinBundle != null ? builtinBundle.kind : ""));
+                        return new BundleDef(id, name, kind, files.toArray(new FileDef[0]));
+                    }
+                }
+            }
+        }
+        ModelDef def = find(id);
+        if (def != null) return new BundleDef(def.id, def.name, def.kind, new FileDef[]{new FileDef(def.fileName, def.url, def.bytes)});
+        return findBundle(id);
+    }
+
+    @PluginMethod
+    public void appVersion(PluginCall call) {
+        JSObject ret = new JSObject();
+        try {
+            android.content.pm.PackageInfo pi = getContext().getPackageManager()
+                    .getPackageInfo(getContext().getPackageName(), 0);
+            ret.put("versionCode", Build.VERSION.SDK_INT >= 28 ? pi.getLongVersionCode() : pi.versionCode);
+            ret.put("versionName", pi.versionName);
+        } catch (Exception e) {
+            ret.put("versionCode", 0);
+            ret.put("versionName", "");
+        }
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void cancelDownload(PluginCall call) {
+        cancelDownload = true;
+        JSObject ret = new JSObject();
+        ret.put("ok", true);
+        call.resolve(ret);
+    }
+
+    /** 比對已下載的模型在雲端有沒有新版。 */
+    @PluginMethod
+    public void checkModelUpdates(final PluginCall call) {
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                JSONObject models = remoteModels(true);
+                JSArray arr = buildUpdates(models);
+                JSObject ret = new JSObject();
+                ret.put("updates", arr);
+                ret.put("checked", models != null);
+                call.resolve(ret);
+            }
+        }).start();
+    }
+
+    private JSArray buildUpdates(JSONObject models) {
+        JSArray arr = new JSArray();
+        if (models != null) {
+            java.util.Iterator<String> it = models.keys();
+            while (it.hasNext()) {
+                String id = it.next();
+                JSONObject m = models.optJSONObject(id);
+                if (m == null) continue;
+                int version = m.optInt("version", 1);
+                BundleDef b = bundleFor(id);
+                if (b == null) continue;
+                boolean downloaded = true;
+                for (FileDef f : b.files) {
+                    File file = new File(modelDir(), f.name);
+                    if (!file.exists() || file.length() <= 0) {
+                        downloaded = false;
+                        break;
+                    }
+                }
+                if (!downloaded) continue;
+                int have = installedVersion(id);
+                if (version > have) {
+                    JSObject o = new JSObject();
+                    o.put("id", id);
+                    o.put("name", b.name);
+                    o.put("from", have);
+                    o.put("to", version);
+                    arr.put(o);
+                }
+            }
+        }
+        return arr;
     }
 
     @PluginMethod
@@ -204,6 +374,8 @@ public class LocalModelPlugin extends Plugin {
             boolean downloaded = !m.fileName.isEmpty() && f.exists() && f.length() > 0;
             o.put("downloaded", downloaded);
             o.put("downloadedBytes", downloaded ? f.length() : 0);
+            o.put("version", remoteVersion(m.id));
+            o.put("installedVersion", installedVersion(m.id));
             arr.put(o);
         }
         for (BundleDef b : BUNDLES) {
@@ -223,6 +395,8 @@ public class LocalModelPlugin extends Plugin {
             }
             o.put("downloaded", all);
             o.put("downloadedBytes", got);
+            o.put("version", remoteVersion(b.id));
+            o.put("installedVersion", installedVersion(b.id));
             arr.put(o);
         }
         JSObject ret = new JSObject();
@@ -238,29 +412,33 @@ public class LocalModelPlugin extends Plugin {
     @PluginMethod
     public void downloadModel(final PluginCall call) {
         final String id = call.getString("id", "");
-        final List<FileDef> files = new ArrayList<>();
-        ModelDef def = find(id);
-        if (def != null) {
-            if (def.url.isEmpty()) {
-                call.reject("這個模型還沒接上下載來源");
-                return;
-            }
-            files.add(new FileDef(def.fileName, def.url, def.bytes));
-        } else {
-            BundleDef b = findBundle(id);
-            if (b == null) {
-                call.reject("找不到這個模型");
-                return;
-            }
-            files.addAll(Arrays.asList(b.files));
-        }
-        final long declaredTotal = sumBytes(files);
+        cancelDownload = false;
         new Thread(new Runnable() {
             @Override
             public void run() {
                 long grand = 0;
                 try {
+                    // 先抓一次最新清單，才知道這版要抓哪些檔（網路在背景執行緒上跑）
+                    remoteModels(true);
+                    BundleDef bundle = bundleFor(id);
+                    if (bundle == null) {
+                        call.reject("找不到這個模型");
+                        return;
+                    }
+                    List<FileDef> files = Arrays.asList(bundle.files);
                     for (FileDef f : files) {
+                        if (f.url == null || f.url.isEmpty()) {
+                            call.reject("這個模型還沒接上下載來源");
+                            return;
+                        }
+                    }
+                    final int version = remoteVersion(id);
+                    final long declaredTotal = sumBytes(files);
+                    for (FileDef f : files) {
+                        if (cancelDownload) {
+                            call.reject("已停止下載");
+                            return;
+                        }
                         File out = new File(modelDir(), f.name);
                         if (out.exists() && (f.bytes <= 0 || out.length() == f.bytes)) {
                             grand += out.length();
@@ -269,13 +447,15 @@ public class LocalModelPlugin extends Plugin {
                         if (out.exists() && f.bytes > 0 && out.length() != f.bytes) {
                             out.delete();
                         }
-                        long got = downloadOne(call, id, f, grand, declaredTotal);
-                        if (got < 0) return; // downloadOne 已經回報錯誤
+                        long got = downloadFileWithRetry(call, id, f, grand, declaredTotal);
+                        if (got < 0) return; // 錯誤或取消，訊息已回給前端
                         grand += got;
                     }
+                    setInstalledVersion(id, version);
                     JSObject ret = new JSObject();
                     ret.put("ok", true);
                     ret.put("bytes", grand);
+                    ret.put("version", version);
                     call.resolve(ret);
                 } catch (Exception e) {
                     call.reject("下載失敗：" + (e.getMessage() == null ? "未知錯誤" : e.getMessage()));
@@ -284,13 +464,57 @@ public class LocalModelPlugin extends Plugin {
         }).start();
     }
 
+    /** 同一個檔一直重試到下載完成或使用者按停止；每次重試都從斷點接續。 */
+    private long downloadFileWithRetry(PluginCall call, String id, FileDef def, long baseDone, long grandTotal) {
+        int attempt = 0;
+        while (true) {
+            if (cancelDownload) {
+                call.reject("已停止下載");
+                return -1;
+            }
+            long got;
+            try {
+                got = downloadOne(call, id, def, baseDone, grandTotal);
+            } catch (Throwable t) {
+                got = -1;
+            }
+            if (got >= 0) return got;
+            if (got == -2) return -1;      // 檔案不存在這類，重試也沒用
+            if (got == -3) {
+                call.reject("已停止下載");
+                return -1;
+            }
+            attempt++;
+            long backoff = Math.min(60000L, 2000L * (1L << Math.min(attempt - 1, 5)));
+            JSObject p = new JSObject();
+            p.put("id", id);
+            p.put("file", def.name);
+            p.put("percent", grandTotal > 0 ? (int) (baseDone * 100 / grandTotal) : -1);
+            p.put("doneBytes", baseDone);
+            p.put("totalBytes", grandTotal);
+            p.put("retry", attempt);
+            p.put("message", "連線中斷，第 " + attempt + " 次重試（" + (backoff / 1000) + " 秒後）");
+            notifyListeners("modelProgress", p);
+            try {
+                Thread.sleep(backoff);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                call.reject("已停止下載");
+                return -1;
+            }
+        }
+    }
+
     private static long sumBytes(List<FileDef> files) {
         long t = 0;
         for (FileDef f : files) if (f.bytes > 0) t += f.bytes;
         return t;
     }
 
-    /** 抓一個檔；回傳這次抓到的位元組數，失敗回 -1（錯誤已回給前端）。 */
+    /**
+     * 抓一個檔；回傳這次抓到的位元組數。
+     * -1＝可以重試（斷線、逾時、5xx）、-2＝重試也沒用（檔案不存在）、-3＝使用者按了停止。
+     */
     private long downloadOne(PluginCall call, String id, FileDef def, long baseDone, long grandTotal) throws Exception {
         HttpURLConnection conn = null;
         FileOutputStream fos = null;
@@ -315,8 +539,10 @@ public class LocalModelPlugin extends Plugin {
                 have = 0;
                 total = conn.getContentLengthLong();
                 append = false;
+            } else if (code == 404 || code == 403 || code == 410) {
+                call.reject("下載失敗：伺服器回應 " + code + "（檔案不存在）");
+                return -2;
             } else {
-                call.reject("下載失敗：伺服器回應 " + code);
                 return -1;
             }
             if (total <= 0 && def.bytes > 0) total = def.bytes;
@@ -327,6 +553,9 @@ public class LocalModelPlugin extends Plugin {
             int n;
             int lastPct = -1;
             while ((n = in.read(buf)) > 0) {
+                if (cancelDownload) {
+                    return -3;
+                }
                 fos.write(buf, 0, n);
                 done += n;
                 int pct = grandTotal > 0 ? (int) ((baseDone + done) * 100 / grandTotal) : -1;
@@ -338,6 +567,7 @@ public class LocalModelPlugin extends Plugin {
                     p.put("percent", pct);
                     p.put("doneBytes", baseDone + done);
                     p.put("totalBytes", grandTotal);
+                    p.put("retry", 0);
                     notifyListeners("modelProgress", p);
                 }
             }
@@ -346,13 +576,13 @@ public class LocalModelPlugin extends Plugin {
             in.close();
             in = null;
             if (total > 0 && done < total) {
-                call.reject("下載中斷（" + def.name + " 已抓 " + (done / (1024 * 1024)) + " MB），再按一次會從斷點接續");
+                // 還差一點：保留 .part，交給重試迴圈從斷點接續
                 return -1;
             }
             if (out.exists()) out.delete();
             if (!tmp.renameTo(out)) {
                 call.reject("下載完成但存不進手機，請確認空間夠不夠");
-                return -1;
+                return -2;
             }
             return out.length();
         } finally {

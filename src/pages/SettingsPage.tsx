@@ -1,4 +1,7 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
+import { Browser } from '@capacitor/browser';
+import { isNative, LocalModel } from '../lib/native';
+import { checkAppUpdate, type AppRelease } from '../lib/updates';
 import {
   PROVIDER_PRESETS,
   keyVision,
@@ -37,6 +40,31 @@ export default function SettingsPage({ keys, onChange, settings, onSettings }: P
   const [editing, setEditing] = useState<string | null>(null);
   const [testing, setTesting] = useState('');
   const [testResult, setTestResult] = useState<Record<string, string>>({});
+  const [versionText, setVersionText] = useState('');
+  const [latest, setLatest] = useState<AppRelease | null>(null);
+  const [checking, setChecking] = useState(false);
+
+  useEffect(() => {
+    if (!isNative()) return;
+    void LocalModel.appVersion()
+      .then((v) => setVersionText(v.versionName || String(v.versionCode)))
+      .catch(() => undefined);
+  }, []);
+
+  async function checkUpdate() {
+    if (!isNative()) return;
+    setChecking(true);
+    try {
+      const v = await LocalModel.appVersion();
+      const r = await checkAppUpdate(Number(v.versionCode));
+      setLatest(r.hasUpdate ? r.latest : null);
+      if (!r.hasUpdate) setVersionText((t) => (t || '') + '（已是最新版）');
+    } catch {
+      /* 檢查不到就算了 */
+    } finally {
+      setChecking(false);
+    }
+  }
 
   async function persist(next: KeyEntry[]) {
     onChange(next);
@@ -322,6 +350,26 @@ export default function SettingsPage({ keys, onChange, settings, onSettings }: P
           onChange={(e) => void patchSettings({ systemPrompt: e.target.value })}
           placeholder="例：回答一律用條列，先給結論再說明。"
         />
+      </div>
+
+      <div className="card">
+        <h3>App 版本</h3>
+        <p className="muted">
+          目前版本：{versionText || (isNative() ? '讀取中…' : '網頁預覽')}
+          {latest ? ' · 有新版本 ' + latest.versionName : ''}
+        </p>
+        {latest ? (
+          <>
+            {latest.notes ? <p className="muted">{latest.notes}</p> : null}
+            <button className="primary" onClick={() => void Browser.open({ url: latest.apkUrl })}>
+              下載新版本 {latest.versionName}
+            </button>
+          </>
+        ) : (
+          <button className="ghost small" disabled={!isNative() || checking} onClick={() => void checkUpdate()}>
+            {checking ? '檢查中…' : '檢查更新'}
+          </button>
+        )}
       </div>
 
       <div className="card">

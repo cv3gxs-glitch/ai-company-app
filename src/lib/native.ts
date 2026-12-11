@@ -20,13 +20,18 @@ export interface ModelInfo {
   hasSource: boolean;
   downloaded: boolean;
   downloadedBytes: number;
+  version?: number;
+  installedVersion?: number;
 }
 
 export interface DownloadProgress {
   id: string;
+  file?: string;
   percent: number;
   doneBytes: number;
   totalBytes: number;
+  retry?: number;
+  message?: string;
 }
 
 export interface LiveStatus {
@@ -61,7 +66,13 @@ export interface LocalModelPlugin {
   echo(options: { text: string }): Promise<{ text: string; native: boolean }>;
   diagnose(): Promise<DiagnoseResult>;
   listModels(): Promise<{ models: ModelInfo[] }>;
-  downloadModel(options: { id: string }): Promise<{ ok: boolean; bytes: number }>;
+  downloadModel(options: { id: string }): Promise<{ ok: boolean; bytes: number; version?: number }>;
+  cancelDownload(): Promise<{ ok: boolean }>;
+  checkModelUpdates(): Promise<{
+    checked: boolean;
+    updates: { id: string; name: string; from: number; to: number }[];
+  }>;
+  appVersion(): Promise<{ versionCode: number; versionName: string }>;
   deleteModel(options: { id: string }): Promise<{ ok: boolean }>;
   storageInfo(): Promise<{ usedBytes: number; freeBytes: number }>;
   clearAllModels(): Promise<{ freed: number }>;
