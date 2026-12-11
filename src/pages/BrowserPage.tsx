@@ -19,6 +19,8 @@ interface Answer {
   text: string;
   note: string;
   images?: string[];
+  /** 圖片在網頁裡的原始網址：可以拿來存「原尺寸」的檔 */
+  imageUrls?: string[];
 }
 
 interface Round {
@@ -127,6 +129,7 @@ export default function BrowserPage() {
                       text: d.text,
                       note: d.note ?? '',
                       images: d.images ?? [],
+                      imageUrls: d.imageUrls ?? [],
                     },
                   },
                 }
@@ -356,6 +359,18 @@ export default function BrowserPage() {
     }
   }
 
+  /** 用網頁裡的原始網址，把原尺寸的檔存到手機下載資料夾 */
+  async function saveOriginal(url: string) {
+    setErr('');
+    try {
+      await WebAI.saveRemote({ url, name: 'ai-image-' + Date.now() });
+      setNotice('開始抓原圖了，好了會跳提示。');
+      setTimeout(() => setNotice(''), 3000);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : '抓不到原圖');
+    }
+  }
+
   async function onSaveImage(url: string) {
     setErr('');
     try {
@@ -446,6 +461,9 @@ export default function BrowserPage() {
                   ) : null}
                   <div className="msg-actions">
                     <button onClick={() => void onCopy(a.text)}>⧉ 複製</button>
+                    {a.imageUrls && a.imageUrls.length > 0 ? (
+                      <button onClick={() => void saveOriginal(a.imageUrls?.[0] ?? '')}>⬇ 存原圖</button>
+                    ) : null}
                     <button onClick={() => void bringBack(site, r.id)}>▤ 帶回畫面</button>
                     <button onClick={() => void openSite(site)}>▣ 開啟對話</button>
                     <button onClick={() => deleteRound(r.id)}>✕ 刪除</button>

@@ -29,6 +29,8 @@ export interface ResultEvent {
   images?: string[];
   /** 補充說明（例如生圖卻沒抓到圖時的原因） */
   note?: string;
+  /** 圖片在網頁裡的原始網址（可拿來存原尺寸） */
+  imageUrls?: string[];
 }
 
 export interface SiteState {
@@ -53,6 +55,8 @@ export interface WebAIPlugin {
   diagnose(options: { site: WebSite }): Promise<{ site: string; raw: string }>;
   /** 把網頁當下的畫面截成一張圖（卡片上的「帶回畫面」用） */
   snapshot(options: { site: WebSite }): Promise<{ dataUrl: string }>;
+  /** 用原始網址把圖抓回手機（卡片上的「存原圖」用，原始尺寸） */
+  saveRemote(options: { url: string; name?: string }): Promise<{ started: boolean }>;
   ask(options: {
     text: string;
     requestId: string;
