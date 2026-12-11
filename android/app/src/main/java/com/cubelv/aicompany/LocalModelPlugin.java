@@ -269,7 +269,10 @@ public class LocalModelPlugin extends Plugin {
                         BundleDef builtinBundle = findBundle(id);
                         String name = m.optString("name", builtin != null ? builtin.name : (builtinBundle != null ? builtinBundle.name : id));
                         String kind = m.optString("kind", builtin != null ? builtin.kind : (builtinBundle != null ? builtinBundle.kind : ""));
-                        return new BundleDef(id, name, kind, files.toArray(new FileDef[0]));
+                        // 遠端清單只換檔案網址；「下載完要解開」這種本質設定照內建的走，
+                        // 不然 zip 型的模型（聲音克隆）下載完不會解壓，永遠顯示沒下載。
+                        boolean unzip = builtinBundle != null && builtinBundle.unzip;
+                        return new BundleDef(id, name, kind, files.toArray(new FileDef[0]), unzip);
                     }
                 }
             }
