@@ -1,5 +1,6 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import { isNative } from '../lib/native';
+import { t, useLocale } from '../lib/i18n';
 import { copyText, saveImage } from '../lib/save';
 import { isImageFile, readFileDataUrl, readImageDataUrl } from '../lib/image';
 import {
@@ -77,6 +78,8 @@ function loadSaved(): Round[] {
 }
 
 export default function BrowserPage() {
+  const locale = useLocale();
+  void locale;
   const [site, setSite] = useState<WebSite>('chatgpt');
   const [rounds, setRounds] = useState<Round[]>(() => loadSaved());
   const [input, setInput] = useState('');
@@ -140,7 +143,7 @@ export default function BrowserPage() {
                 [d.site]: {
                   ...cur,
                   state: d.state,
-                  note: d.state === 'error' ? d.message || '沒有完成' : cur.note,
+                  note: d.state === 'error' ? d.message || t('br_not_done') : cur.note,
                 },
               },
             };
@@ -228,7 +231,7 @@ export default function BrowserPage() {
     opts?: { forceSingle?: boolean; image?: boolean },
   ) {
     if (!isNative()) {
-      setErr('三個網路 AI 是網頁版視窗，要裝到手機上才打得開。');
+      setErr(t('br_phone_only'));
       return;
     }
     const id = 'r' + Date.now();
@@ -255,10 +258,10 @@ export default function BrowserPage() {
         setAttach(null);
       }
       const nameOf = SITES.find((s) => s.id === single)?.name ?? '';
-      setNotice(targets.length > 1 ? '三家都送出去了。' : '只送給 ' + nameOf + '。');
+      setNotice(targets.length > 1 ? t('br_sent_all') : t('br_sent_one', { n: nameOf }));
       setTimeout(() => setNotice(''), 2500);
     } catch (e) {
-      setErr(e instanceof Error ? e.message : '送不出去');
+      setErr(e instanceof Error ? e.message : t('br_send_fail'));
     } finally {
       setBusy(false);
     }
@@ -278,7 +281,7 @@ export default function BrowserPage() {
     const p = input.trim();
     setPlusOpen(false);
     if (!p) {
-      setErr('先打一句你想生什麼畫面，再按生成圖片。');
+      setErr(t('br_gen_need'));
       return;
     }
     setInput('');
@@ -294,7 +297,7 @@ export default function BrowserPage() {
     if (!file) return;
     // 檔案內容要整包塞進網頁，太大會拖垮 App
     if (file.size > 8 * 1024 * 1024) {
-      setErr('這個檔案 ' + (file.size / 1048576).toFixed(1) + 'MB，超過 8MB，請換小一點的。');
+      setErr(t('br_file_big', { s: (file.size / 1048576).toFixed(1) }));
       return;
     }
     try {
@@ -308,10 +311,10 @@ export default function BrowserPage() {
       if (isNative()) await WebAI.setAttachment({ name, base64: b64, mime });
       setAttach({ name, preview: img ? dataUrl : '', isImage: img });
       setMode('single');
-      setNotice('已附上，發送只會給 ' + activeSite.name);
+      setNotice(t('br_attached', { n: activeSite.name }));
       setTimeout(() => setNotice(''), 3000);
     } catch (e2) {
-      setErr(e2 instanceof Error ? e2.message : '讀不到這個檔案');
+      setErr(e2 instanceof Error ? e2.message : t('br_file_fail'));
     }
   }
 
@@ -322,20 +325,20 @@ export default function BrowserPage() {
 
   async function openSite(target: WebSite) {
     if (!isNative()) {
-      setErr('要裝到手機上才打得開。');
+      setErr(t('br_open_phone'));
       return;
     }
     try {
       await WebAI.show({ site: target });
     } catch (e) {
-      setErr(e instanceof Error ? e.message : '打不開這個網站');
+      setErr(e instanceof Error ? e.message : t('br_open_fail'));
     }
   }
 
   /** 按「紀錄」：讀這家網站自己的對話清單 */
   async function openHistory() {
     if (!isNative()) {
-      setErr('要裝到手機上才讀得到網站裡的對話。');
+      setErr(t('br_history_phone'));
       return;
     }
     setHistoryOpen(true);
@@ -356,10 +359,10 @@ export default function BrowserPage() {
     setHistoryOpen(false);
     try {
       await WebAI.openConversation({ site, url: it.h });
-      setNotice('已切到「' + it.t + '」，可以直接在下面接著問。');
+      setNotice(t('br_switched', { n: it.t }));
       setTimeout(() => setNotice(''), 4000);
     } catch (e) {
-      setErr(e instanceof Error ? e.message : '切不過去這段對話');
+      setErr(e instanceof Error ? e.message : t('br_switch_fail'));
     }
   }
 
@@ -379,9 +382,9 @@ export default function BrowserPage() {
     try {
       await WebAI.logout();
       setSiteStates(null);
-      setNotice('三家的登入都清掉了，重新按「開啟」登入。');
+      setNotice(t('br_logout_done'));
     } catch (e) {
-      setErr(e instanceof Error ? e.message : '清不掉');
+      setErr(e instanceof Error ? e.message : t('br_clear_fail'));
     }
   }
 
@@ -399,10 +402,10 @@ export default function BrowserPage() {
       const name = 'ai-image-' + new Date(roundId.slice(1) || Date.now()).getTime();
       // 一律交給原生端判斷：一般網址直接抓原檔，頁面內的暫存圖就從頁面分塊搬回來
       await WebAI.savePage({ site: siteId, url, name });
-      setNotice('開始存原尺寸了，好了會跳提示。');
+      setNotice(t('br_save_start'));
       setTimeout(() => setNotice(''), 3000);
     } catch (e) {
-      setErr(e instanceof Error ? e.message : '抓不到原圖');
+      setErr(e instanceof Error ? e.message : t('br_no_orig'));
     }
   }
 
@@ -413,17 +416,17 @@ export default function BrowserPage() {
       setNotice(r.where);
       setTimeout(() => setNotice(''), 2500);
     } catch (e) {
-      setErr(e instanceof Error ? e.message : '存不下來');
+      setErr(e instanceof Error ? e.message : t('save_failed'));
     }
   }
 
   async function onCopy(text: string) {
     try {
       await copyText(text);
-      setNotice('已複製');
+      setNotice(t('copied'));
       setTimeout(() => setNotice(''), 1500);
     } catch {
-      setErr('複製失敗，長按文字自己選取');
+      setErr(t('copy_failed'));
     }
   }
 
@@ -458,9 +461,9 @@ export default function BrowserPage() {
             <Fragment key={r.id}>
               <div className="msg user">{r.q}</div>
               {a.state === 'running' ? (
-                <div className="msg ai muted">正在輸入…</div>
+                <div className="msg ai muted">{t('br_typing')}</div>
               ) : a.state === 'sent' ? (
-                <div className="msg ai muted">已送出，等 {activeSite.name} 回答…</div>
+                <div className="msg ai muted">{t('br_waiting', { n: activeSite.name })}</div>
               ) : a.state === 'done' ? (
                 <div className="msg ai">
                   {a.images && a.images.length ? (
@@ -469,7 +472,7 @@ export default function BrowserPage() {
                         <div className="msg-image" key={i}>
                           <img className="msg-img" src={src} alt="" />
                           <button className="imgbtn" onClick={() => void onSaveImage(src)}>
-                            ⬇ 下載
+                            {t('download_img')}
                           </button>
                         </div>
                       ))}
@@ -480,7 +483,7 @@ export default function BrowserPage() {
                     <div className="msg-text">{a.text}</div>
                   ) : null}
                   {!a.text && (!a.images || a.images.length === 0) ? (
-                    <div className="muted">這次沒帶回內容。按右上「檢查」看它卡在哪一步。</div>
+                    <div className="muted">{t('br_no_content')}</div>
                   ) : null}
                   {a.note ? (
                     <div className="muted" style={{ fontSize: 12, marginTop: 6 }}>
@@ -488,22 +491,22 @@ export default function BrowserPage() {
                     </div>
                   ) : null}
                   <div className="msg-actions">
-                    <button onClick={() => void onCopy(a.text)}>⧉ 複製</button>
+                    <button onClick={() => void onCopy(a.text)}>{t('copy_msg')}</button>
                     {a.images && a.images.length > 0 ? (
                       <button onClick={() => void saveOriginal(site, a.imageUrls?.[0] ?? '', r.id)}>
-                        ⬇ 存原尺寸
+                        {t('br_save_orig')}
                       </button>
                     ) : null}
-                    <button onClick={() => void openSite(site)}>▣ 開啟對話</button>
-                    <button onClick={() => deleteRound(r.id)}>✕ 刪除</button>
+                    <button onClick={() => void openSite(site)}>{t('br_open_chat')}</button>
+                    <button onClick={() => deleteRound(r.id)}>{t('delete_msg')}</button>
                   </div>
                 </div>
               ) : (
                 <div className="msg ai">
-                  <div className="err">{a.note || '這一家沒有完成'}</div>
+                  <div className="err">{a.note || t('br_failed_one')}</div>
                   <div className="msg-actions">
-                    <button onClick={() => void openSite(site)}>▣ 開啟自己看</button>
-                    <button onClick={() => deleteRound(r.id)}>✕ 刪除</button>
+                    <button onClick={() => void openSite(site)}>{t('br_open_self')}</button>
+                    <button onClick={() => deleteRound(r.id)}>{t('delete_msg')}</button>
                   </div>
                 </div>
               )}
@@ -514,8 +517,8 @@ export default function BrowserPage() {
         {running > 0 ? (
           <div className="muted center">
             {mode === 'single'
-              ? '還有 ' + running + ' 則在等 ' + activeSite.name + ' 回答。'
-              : '還有 ' + running + ' 家在跑，可以先切分頁看別家。'}
+              ? t('br_running_one', { n: running, m: activeSite.name })
+              : t('br_running_all', { n: running })}
           </div>
         ) : null}
         {notice ? <div className="muted center">{notice}</div> : null}
@@ -527,11 +530,11 @@ export default function BrowserPage() {
       {settingsOpen ? (
         <div className="card panel-sheet">
           <div className="row">
-            <div className="grow" style={{ fontWeight: 600 }}>設定</div>
-            <button className="ghost small" onClick={() => setSettingsOpen(false)}>收起</button>
+            <div className="grow" style={{ fontWeight: 600 }}>{t('settings_btn')}</div>
+            <button className="ghost small" onClick={() => setSettingsOpen(false)}>{t('collapse')}</button>
           </div>
           <div className="muted" style={{ marginTop: 6 }}>
-            三家網站的登入狀態。顯示「未登入」就按「開啟」進去登入一次。
+            {t('br_login_hint')}
           </div>
           {SITES.map((s) => {
             const st = siteStates?.[s.id];
@@ -540,28 +543,28 @@ export default function BrowserPage() {
                 <div className="grow">
                   <div>{s.name}</div>
                   <div className="muted">
-                    {st ? (st.loggedIn ? '已登入' : '未登入或登入頁') + (st.ready ? '' : ' · 載入中') : s.home}
+                    {st ? (st.loggedIn ? t('br_logged_in') : t('br_not_logged')) + (st.ready ? '' : ' · ' + t('br_loading')) : s.home}
                   </div>
                 </div>
-                <button className="ghost small" onClick={() => void openSite(s.id)}>開啟</button>
+                <button className="ghost small" onClick={() => void openSite(s.id)}>{t('br_open')}</button>
                 <button
                   className="ghost small"
                   onClick={() => void WebAI.reset({ site: s.id }).catch(() => undefined)}
                 >
-                  重新載入
+                  {t('br_reload')}
                 </button>
               </div>
             );
           })}
           <div className="row" style={{ marginTop: 10 }}>
-            <button className="danger small" onClick={() => void doLogout()}>清除三家登入</button>
+            <button className="danger small" onClick={() => void doLogout()}>{t('br_logout')}</button>
           </div>
         </div>
       ) : null}
 
       {confirmClear ? (
         <div className="card confirm">
-          <div>要清掉這個頁面的紀錄嗎？三家網站裡的對話不會被刪。</div>
+          <div>{t('br_clear_page_confirm')}</div>
           <div className="row" style={{ marginTop: 8 }}>
             <button
               className="danger"
@@ -570,9 +573,9 @@ export default function BrowserPage() {
                 setConfirmClear(false);
               }}
             >
-              清除
+              {t('clear')}
             </button>
-            <button className="ghost" onClick={() => setConfirmClear(false)}>取消</button>
+            <button className="ghost" onClick={() => setConfirmClear(false)}>{t('cancel')}</button>
           </div>
         </div>
       ) : null}
@@ -596,15 +599,15 @@ export default function BrowserPage() {
           <button className="plus-item" onClick={() => void askImage()}>
             <span className="plus-ico">🖼</span>
             <span>
-              生成圖片
-              <em>先在下面打一句話，再按這裡；只交給 {activeSite.name} 做</em>
+              {t('br_gen_image')}
+              <em>{t('br_gen_hint', { n: activeSite.name })}</em>
             </span>
           </button>
           <button className="plus-item" onClick={() => fileRef.current?.click()}>
             <span className="plus-ico">📎</span>
             <span>
-              附加檔案
-              <em>圖片、PDF、文件、影音都行，只送 {activeSite.name}</em>
+              {t('br_attach')}
+              <em>{t('br_attach_hint', { n: activeSite.name })}</em>
             </span>
           </button>
         </div>
@@ -613,40 +616,40 @@ export default function BrowserPage() {
         {toolsOpen ? (
           <div className="tools" onTouchStart={onBarTouchStart} onTouchEnd={onBarTouchEnd}>
             <button className="tool" onClick={() => void openHistory()}>
-              🕘 紀錄
+              {t('br_history')}
             </button>
             <button className="tool" onClick={() => void openSite(site)}>
-              ▣ 開啟 {activeSite.name}
+              {t('br_open_site', { n: activeSite.name })}
             </button>
-            <button className="tool" onClick={() => void openSettings()}>⚙ 設定</button>
+            <button className="tool" onClick={() => void openSettings()}>⚙ {t('settings_btn')}</button>
             <button
               className="tool"
               disabled={rounds.length === 0}
               onClick={() => setConfirmClear(true)}
             >
-              🗑 清除
+              {t('clear_chat')}
             </button>
             <button
               className={'tool' + (mode === 'single' ? ' on' : '')}
               onClick={() => setMode(mode === 'single' ? 'all' : 'single')}
             >
-              {mode === 'single' ? '單次發送' : '全部發送'}
+              {mode === 'single' ? t('br_mode_single') : t('br_mode_all')}
             </button>
           </div>
         ) : null}
         <div className="tools-handle" onTouchStart={onBarTouchStart} onTouchEnd={onBarTouchEnd} onClick={onHandleClick} />
         <div className="row">
-          <button className="plus-btn" onClick={() => setPlusOpen((v) => !v)} aria-label="更多功能">
+          <button className="plus-btn" onClick={() => setPlusOpen((v) => !v)} aria-label={t('br_more')}>
             ＋
           </button>
           <textarea
             value={input}
             onChange={(e) => setInput(e.target.value)}
-            placeholder={mode === 'single' ? '打一句話，送給 ' + activeSite.name : '打一句話，一次送給三家…'}
+            placeholder={mode === 'single' ? t('br_ph_single', { n: activeSite.name }) : t('br_ph_all')}
             rows={1}
           />
           <button className="primary" onClick={() => void send()} disabled={busy}>
-            {busy ? '發送中…' : '發送'}
+            {busy ? t('br_sending') : t('br_send')}
           </button>
         </div>
       </div>
@@ -656,20 +659,20 @@ export default function BrowserPage() {
           <div className="lightbox-box history-box" onClick={(e) => e.stopPropagation()}>
             <div className="row">
               <div className="grow" style={{ fontWeight: 600 }}>
-                {activeSite.name} 的對話紀錄
+                {t('br_history_title', { n: activeSite.name })}
               </div>
               <button className="ghost small" onClick={() => setHistoryOpen(false)}>
                 關閉
               </button>
             </div>
             <div className="muted" style={{ marginTop: 4 }}>
-              點一段就切過去，接著送的話會留在那段對話裡。
+              {t('br_history_hint')}
             </div>
             <div className="history-list">
-              {historyLoading ? <div className="muted">讀取中…</div> : null}
+              {historyLoading ? <div className="muted">{t('br_reading')}</div> : null}
               {!historyLoading && historyItems.length === 0 ? (
                 <div className="muted">
-                  讀不到清單。按「開啟 {activeSite.name}」自己點也可以。
+                  {t('br_history_empty', { n: activeSite.name })}
                 </div>
               ) : null}
               {historyItems.map((it, i) => (
