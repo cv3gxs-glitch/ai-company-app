@@ -26,7 +26,7 @@ const FALLBACK: ModelInfo[] = [
     id: 'bonsai',
     name: '本機生圖 · Bonsai 4B（FLUX 架構）',
     kind: '生圖',
-    bytes: 4264853504,
+    bytes: 4264287292,
     hasSource: true,
     downloaded: false,
     downloadedBytes: 0,

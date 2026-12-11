@@ -97,9 +97,9 @@ public class LocalModelPlugin extends Plugin {
     /** 本機生圖：Bonsai Image 4B（FLUX.2 klein 架構、三張圖、512×512）。 */
     private static final List<BundleDef> BUNDLES = Arrays.asList(
             new BundleDef("bonsai", "本機生圖 · Bonsai 4B（FLUX 架構）", "生圖", new FileDef[]{
-                    new FileDef("dit_int4b32.tflite", BONSAI_BASE + "dit_int4b32.tflite", 2267452928L),
-                    new FileDef("textenc_int4.tflite", BONSAI_BASE + "textenc_int4.tflite", 1798619648L),
-                    new FileDef("vae_dec_fp32.tflite", BONSAI_BASE + "vae_dec_fp32.tflite", 198780928L)
+                    new FileDef("dit_int4b32.tflite", BONSAI_BASE + "dit_int4b32.tflite", 2267355872L),
+                    new FileDef("textenc_int4.tflite", BONSAI_BASE + "textenc_int4.tflite", 1798100240L),
+                    new FileDef("vae_dec_fp32.tflite", BONSAI_BASE + "vae_dec_fp32.tflite", 198831180L)
             })
     );
 
