@@ -54,7 +54,7 @@ function blank(): Answer {
 }
 
 function blankAnswers(): Record<WebSite, Answer> {
-  return { chatgpt: blank(), gemini: blank(), deepseek: blank() };
+  return { chatgpt: blank(), gemini: blank(), meta: blank() };
 }
 
 function loadSaved(): Round[] {
@@ -62,7 +62,9 @@ function loadSaved(): Round[] {
     const raw = localStorage.getItem(STORE_KEY);
     if (!raw) return [];
     const o = JSON.parse(raw) as { rounds?: Round[] };
-    return Array.isArray(o.rounds) ? o.rounds : [];
+    if (!Array.isArray(o.rounds)) return [];
+    // 分頁換過（例如舊的 DeepSeek 換成 Meta AI）：缺的分頁補成空白，畫面才不會壞
+    return o.rounds.map((r) => ({ ...r, answers: { ...blankAnswers(), ...r.answers } }));
   } catch {
     return [];
   }
@@ -103,7 +105,7 @@ export default function BrowserPage() {
         answers: {
           chatgpt: { ...r.answers.chatgpt, images: undefined },
           gemini: { ...r.answers.gemini, images: undefined },
-          deepseek: { ...r.answers.deepseek, images: undefined },
+          meta: { ...r.answers.meta, images: undefined },
         },
       }));
       localStorage.setItem(STORE_KEY, JSON.stringify({ rounds: slim }));

@@ -1,6 +1,6 @@
 import { registerPlugin, type PluginListenerHandle } from '@capacitor/core';
 
-export type WebSite = 'chatgpt' | 'gemini' | 'deepseek';
+export type WebSite = 'chatgpt' | 'gemini' | 'meta';
 
 export interface SiteInfo {
   id: WebSite;
@@ -11,7 +11,7 @@ export interface SiteInfo {
 export const SITES: SiteInfo[] = [
   { id: 'chatgpt', name: 'ChatGPT', home: 'chatgpt.com' },
   { id: 'gemini', name: 'Gemini', home: 'gemini.google.com' },
-  { id: 'deepseek', name: 'DeepSeek', home: 'chat.deepseek.com' },
+  { id: 'meta', name: 'Meta AI', home: 'meta.ai' },
 ];
 
 export interface ProgressEvent {

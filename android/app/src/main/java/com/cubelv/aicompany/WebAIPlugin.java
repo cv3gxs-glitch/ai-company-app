@@ -75,7 +75,7 @@ public class WebAIPlugin extends Plugin {
             "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 "
                     + "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
 
-    private static final String[] SITES = {"chatgpt", "gemini", "deepseek"};
+    private static final String[] SITES = {"chatgpt", "gemini", "meta"};
     private static final long POLL_MS = 1500L;
     private static final long TIMEOUT_MS = 180000L;
     private static final int MAX_POLLS = 120;
@@ -141,13 +141,13 @@ public class WebAIPlugin extends Plugin {
 
     private String urlOf(String site) {
         if ("gemini".equals(site)) return "https://gemini.google.com/app";
-        if ("deepseek".equals(site)) return "https://chat.deepseek.com/";
+        if ("meta".equals(site)) return "https://www.meta.ai/";
         return "https://chatgpt.com/";
     }
 
     private String labelOf(String site) {
         if ("gemini".equals(site)) return "Gemini";
-        if ("deepseek".equals(site)) return "DeepSeek";
+        if ("meta".equals(site)) return "Meta AI";
         return "ChatGPT";
     }
 
@@ -1824,9 +1824,7 @@ public class WebAIPlugin extends Plugin {
             final int baseImgs = bi;
             // Gemini 認「先清空、再插入」這一種；其他站用全選覆蓋
             final boolean legacy = "gemini".equals(site);
-            // DeepSeek 預設講簡體，每句後面附一句要求它用台灣繁體中文（卡片上看不到這句）
-            final String fillText = "deepseek".equals(site) ? text + "\n\n" + ZH_TW_TIP : text;
-            wv.evaluateJavascript(fillJs(site, fillText, legacy), raw2 -> {
+            wv.evaluateJavascript(fillJs(site, text, legacy), raw2 -> {
                 final String rawRes = unquote(raw2);
                 String code = "err";
                 int filled = 0;
@@ -1923,10 +1921,6 @@ public class WebAIPlugin extends Plugin {
         });
     }
 
-    /** DeepSeek 預設回簡體，每句後面附這句要求它改用台灣繁體中文 */
-    private static final String ZH_TW_TIP =
-            "（請一律使用台灣的繁體中文回答：繁體字、台灣用語，不要簡體字或中國大陸用語。）";
-
     /** 一次送出期間要記住的東西：上一輪讀到多少字、幾張圖，才判斷得出「已經講完了」 */
     private static class PollState {
         final String site;
@@ -2007,11 +2001,11 @@ public class WebAIPlugin extends Plugin {
                 /* 這輪還沒好 */
             }
 
-            // DeepSeek 把訊息退回首頁：什麼都沒有、網址回到首頁，就不用再空等 3 分鐘
-            if ("deepseek".equals(st.site) && turns == 0 && st.polls >= 10
-                    && urlNow.replaceAll("/+$", "").endsWith("chat.deepseek.com")) {
+            // Meta AI 把訊息退回首頁：什麼都沒有、網址回到首頁，就不用再空等 3 分鐘
+            if ("meta".equals(st.site) && turns == 0 && st.polls >= 10
+                    && urlNow.replaceAll("/+$", "").endsWith("meta.ai")) {
                 notifyState(st.rid, st.site, "error",
-                        "DeepSeek 把訊息退回首頁，可能要按「開啟 DeepSeek」重新登入或通過驗證");
+                        "Meta AI 把訊息退回首頁，可能要按「開啟 Meta AI」重新登入 Facebook／Instagram");
                 markFinished(st.site);
                 return;
             }
@@ -2536,7 +2530,7 @@ public class WebAIPlugin extends Plugin {
     private String readHistoryJs(String site) {
         String pat = "chatgpt".equals(site) ? "(\\/c\\/[0-9a-zA-Z])"
                 : "gemini".equals(site) ? "(\\/app\\/[0-9a-zA-Z])"
-                : "(\\/a\\/chat\\/s\\/|\\/chat\\/s\\/)";
+                : "(\\/prompt\\/[0-9a-zA-Z]|\\/chat\\/[0-9a-zA-Z])";
         return "(function(){try{"
                 + "var re=new RegExp(" + JSONObject.quote(pat) + ");"
                 + "var seen={},out=[];"
@@ -2602,9 +2596,9 @@ public class WebAIPlugin extends Plugin {
                     + "'div.ql-editor[contenteditable=\"true\"]',"
                     + "'textarea[aria-label]','div[contenteditable=\"true\"]','textarea']";
         }
-        if ("deepseek".equals(site)) {
-            return "['textarea#chat-input','textarea[placeholder]','textarea',"
-                    + "'div[contenteditable=\"true\"]']";
+        if ("meta".equals(site)) {
+            return "['div[contenteditable=\"true\"][role=\"textbox\"]',"
+                    + "'textarea[placeholder]','div[contenteditable=\"true\"]','textarea']";
         }
         return "['#prompt-textarea','div[contenteditable=\"true\"].ProseMirror',"
                 + "'textarea[placeholder]','div[contenteditable=\"true\"]','textarea']";
@@ -2701,7 +2695,7 @@ public class WebAIPlugin extends Plugin {
                     + "return 'noform';})()";
         }
         if (strategy == 4) {
-            // DeepSeek 的送出是一顆沒有文字的箭頭圖示：跟輸入框同一排、最右邊那顆就是它
+            // 有些站的送出是一顆沒有文字的箭頭圖示：跟輸入框同一排、最右邊那顆就是它
             return "(function(){" + box
                     + "var best=null,bx=-1e9;"
                     + "for(var j=0;j<all.length;j++){var b=all[j];var br=b.getBoundingClientRect();"
@@ -2713,8 +2707,8 @@ public class WebAIPlugin extends Plugin {
                     + "if(best){best.click();return 'rightmost';}"
                     + "return 'nosend';})()";
         }
-        // Gemini 的送出流程已經穩定，不動它認按鈕的規則；中文名字只在 ChatGPT、DeepSeek 這一邊加
-        final String nameRe = ("chatgpt".equals(site) || "deepseek".equals(site))
+        // Gemini 的送出流程已經穩定，不動它認按鈕的規則；中文名字只在 ChatGPT、Meta AI 這一邊加
+        final String nameRe = ("chatgpt".equals(site) || "meta".equals(site))
                 ? "/send|submit|傳送|送出|發送/"
                 : "/send|submit/";
         return "(function(){" + box
@@ -2791,8 +2785,10 @@ public class WebAIPlugin extends Plugin {
             return "['model-response .markdown','message-content .markdown',"
                     + "'model-response','message-content','.model-response-text']";
         }
-        if ("deepseek".equals(site)) {
-            return "['div[class*=\"ds-markdown\"]','div[class*=\"markdown\"]','.markdown']";
+        if ("meta".equals(site)) {
+            // Meta AI 的畫面用 React 產生，class 名稱常變；多準備幾種，最後退到整頁文字
+            return "['[data-testid=\"assistant-message\"]','div[class*=\"assistant\"]',"
+                    + "'div[class*=\"markdown\"]','div.markdown','article']";
         }
         // ChatGPT 的畫面改版過很多次，這裡多準備幾種寫法，最後才退到整篇文章
         return "['[data-message-author-role=\"assistant\"]',"
@@ -2813,8 +2809,8 @@ public class WebAIPlugin extends Plugin {
         if ("gemini".equals(site)) {
             return "['model-response','message-content','.conversation-container']";
         }
-        if ("deepseek".equals(site)) {
-            return "['div[class*=\"ds-markdown\"]','div[class*=\"markdown\"]']";
+        if ("meta".equals(site)) {
+            return "['[data-testid=\"assistant-message\"]','div[class*=\"assistant\"]','article']";
         }
         return "['[data-message-author-role=\"assistant\"]',"
                 + "'[data-message-author-role]',"
