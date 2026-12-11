@@ -103,6 +103,9 @@ public class WebAIPlugin extends Plugin {
     /** 每一家上一次交回 App 的內容摘要：文字幾個字、圖片幾張多大 */
     private final Map<String, String> lastResult = new HashMap<>();
 
+    /** 每一次送出等了多久、判定成生圖還是普通問答、網站有沒有忙過（給「檢查」看） */
+    private final Map<String, String> lastWait = new HashMap<>();
+
     /**
      * 使用者從「紀錄」挑了一段舊對話：這家之後送出的話要接著留在那段對話裡，
      * 不能再用「開新對話」的方式送出。值是那段對話的網址。
@@ -909,20 +912,31 @@ public class WebAIPlugin extends Plugin {
 
     // ---------------------------------------------------------------- 送出
 
-    /** 這句話是不是在叫 AI 生圖（直接打在輸入框的那種也要認得出來） */
+    /**
+     * 這句話是不是在叫 AI 生圖。
+     * 使用者不會照固定說法打，所以除了常見句型，
+     * 只要「圖／圖片／插畫…」和「生成／畫／做／設計…」一起出現就當生圖。
+     */
     private static boolean looksLikeImage(String t) {
         if (t == null) return false;
         String s = t.toLowerCase();
         String[] keys = {
-                "生成一張圖", "生成圖片", "生成一張圖片", "產生圖片", "產生一張圖",
-                "畫一張", "畫個", "畫一幅", "幫我畫", "幫我生成", "繪製", "插畫", "生圖",
-                "generate an image", "create an image", "draw an image", "draw me",
-                "image of", "imagine"
+                "生成圖片", "生成一張", "產生圖片", "產生一張", "畫一張", "畫一幅", "畫個",
+                "幫我畫", "幫我生成", "繪製", "插畫", "生圖", "來一張圖", "做一張圖",
+                "設計一張", "generate an image", "create an image", "draw an image", "draw me",
+                "make an image", "make a picture", "image of", "picture of", "imagine"
         };
         for (String k : keys) {
             if (s.contains(k)) return true;
         }
-        return false;
+        final boolean subject = s.contains("圖") || s.contains("海報") || s.contains("貼圖")
+                || s.contains("桌布") || s.contains("照片") || s.contains("image")
+                || s.contains("picture") || s.contains("drawing");
+        final boolean action = s.contains("生成") || s.contains("畫") || s.contains("做")
+                || s.contains("設計") || s.contains("給我") || s.contains("來一張")
+                || s.contains("generate") || s.contains("draw") || s.contains("make")
+                || s.contains("create");
+        return subject && action;
     }
 
     /**
@@ -978,7 +992,7 @@ public class WebAIPlugin extends Plugin {
                 // 有附件時才退回填字流程（網址帶不了檔案）。
                 // 從「紀錄」挑了舊對話之後，要留在那段對話裡接著問，不能再開新對話。
                 if ("chatgpt".equals(site) && attachUri == null && !pinnedConv.containsKey(site)) {
-                    startAskByUrl(site, text, rid);
+                    startAskByUrl(site, text, rid, image);
                 } else if ("chatgpt".equals(site) && pinnedConv.containsKey(site)) {
                     startAskPinned(site, text, rid, image);
                 } else {
@@ -1138,6 +1152,10 @@ public class WebAIPlugin extends Plugin {
         if (wv == null) return;
         wv.evaluateJavascript(probeJs(site), raw -> {
             StringBuilder sb = new StringBuilder(formatProbe(unquote(raw)));
+            String wait = lastWait.get(site);
+            if (wait != null && !wait.isEmpty()) {
+                sb.append("\n── 上一次送出 ──\n").append(wait).append('\n');
+            }
             String last = lastResult.get(site);
             if (last != null && !last.isEmpty()) {
                 sb.append("\n── 上一次交回 App ──\n").append(last).append('\n');
@@ -1362,7 +1380,8 @@ public class WebAIPlugin extends Plugin {
     // ---------------------------------------------------------------- 送出流程
 
     /** ChatGPT 專用：用它自己的 ?q= 網址，等於開一個新對話並自動送出，不需要模擬輸入 */
-    private void startAskByUrl(final String site, final String text, final String rid) {
+    private void startAskByUrl(final String site, final String text, final String rid,
+                               final boolean image) {
         final WebView wv = ensureView(site);
         notifyState(rid, site, "running", "");
         try {
@@ -1388,7 +1407,7 @@ public class WebAIPlugin extends Plugin {
                     if (tries++ >= 6) {
                         // 新版 ChatGPT 用網址帶問題只會把字放進輸入框、不會自己送出，
                         // 所以在這裡確認字還在不在，還有一律按一次送出
-                        ensureSentByUrl(site, wv, rid, 0);
+                        ensureSentByUrl(site, wv, rid, 0, image);
                         return;
                     }
                 } else if (tries++ > 60) {
@@ -1406,7 +1425,7 @@ public class WebAIPlugin extends Plugin {
      * 輸入框裡還有字＝只放進去、沒有送出，就按一次送出鍵；最多試三次。
      */
     private void ensureSentByUrl(final String site, final WebView wv, final String rid,
-                                 final int attempt) {
+                                 final int attempt, final boolean image) {
         wv.evaluateJavascript(composerLenJs(site), raw -> {
             int len = -1;
             try {
@@ -1419,11 +1438,11 @@ public class WebAIPlugin extends Plugin {
                 wv.evaluateJavascript(sendJs(site, attempt), r -> {
                     dlog("送出第 " + (attempt + 1) + " 招 → " + unquote(r));
                     notifyState(rid, site, "sent", "");
-                    ui.postDelayed(() -> ensureSentByUrl(site, wv, rid, attempt + 1), 2200L);
+                    ui.postDelayed(() -> ensureSentByUrl(site, wv, rid, attempt + 1, image), 2200L);
                 });
                 return;
             }
-            startPoll(site, wv, rid, "", 0, 0, false);
+            startPoll(site, wv, rid, "", 0, 0, image);
         });
     }
 
@@ -1724,6 +1743,8 @@ public class WebAIPlugin extends Plugin {
         int lastImgN;
         int stableImg;
         int polls;
+        int busyCount;
+        boolean wantImgSeen;
         boolean resent;
         String lastText = "";
         String lastImages = "[]";
@@ -1762,12 +1783,14 @@ public class WebAIPlugin extends Plugin {
             int len = 0;
             String t = "";
             String imgsJson = "[]";
+            boolean siteBusy = false;
             try {
                 JSONObject o = new JSONObject(unquote(raw));
                 turns = o.optInt("turns", 0);
                 imgN = o.optInt("imgN", 0);
                 t = o.optString("text", "");
                 len = o.optInt("len", t.length());
+                siteBusy = o.optBoolean("busy", false);
                 JSONArray ia = o.optJSONArray("images");
                 if (ia != null) imgsJson = ia.toString();
             } catch (Exception ignored) {
@@ -1782,13 +1805,19 @@ public class WebAIPlugin extends Plugin {
                     || t.contains("正在生成") || t.contains("Nano Banana")
                     || t.contains("Imagen")
                     || low.contains("generating image") || low.contains("creating image"));
-            // 還停在「正在思考」這種字樣就算還沒講完
-            final boolean thinking = t.contains("正在思考") || t.contains("Thinking")
+            // 還停在「正在思考」這種字樣就算還沒講完；網站自己說還在忙也算
+            final boolean thinking = siteBusy
+                    || t.contains("正在思考") || t.contains("Thinking")
                     || t.contains("Thought for") || t.contains("思考中")
                     || t.contains("搜尋中") || t.contains("Searching")
                     || t.contains("停止生成") || t.contains("Stop generating")
                     || genBusy;
             final boolean textReady = newTurn && len >= 4 && !thinking;
+
+            // 這一句到底是不是在生圖：除了送出時的判斷，AI 回覆自己講到「生成圖片／畫好了」
+            // 也算，這樣使用者直接打字按發送也接得住
+            final boolean wantImg = st.isImage || looksLikeImage(t);
+            if (wantImg) st.wantImgSeen = true;
 
             final int nextStable = (textReady && st.lastLen > 0
                     && Math.abs(len - st.lastLen) <= 3) ? st.stable + 1 : 0;
@@ -1796,18 +1825,19 @@ public class WebAIPlugin extends Plugin {
             final int nextStableImg = (newImg && imgN == st.lastImgN) ? st.stableImg + 1 : 0;
 
             // 生圖只認圖：文字停下來不代表畫完，要真的看到圖才算完。
-            // 所以生圖不管文字穩不穩，一律等圖出現且連續兩輪不變；
-            // 最多等 90 秒（60 輪），那時候才收手並把頁面狀況寫出來。
-            final boolean textDone = textReady && nextStable >= 2 && !st.isImage;
-            final boolean imgDone = newImg && nextStableImg >= 2;
+            // 網站還在忙（有停止鈕）時連圖片穩定都不算，免得把生成中的佔位圖當成品。
+            final boolean textDone = textReady && nextStable >= 2 && !wantImg;
+            final boolean imgDone = newImg && nextStableImg >= 2
+                    && (!siteBusy || nextStableImg >= 4);
 
             // 整個頁面結構都認不出來（ChatGPT 常見）：只要整頁文字穩定不再變，就當它講完了
             final int stableAll = (len > 0 && len == st.lastLen) ? st.stableAll + 1 : 0;
-            final boolean blindDone = !st.isImage && st.baseTurns == 0 && len > 40
+            final boolean blindDone = !wantImg && st.baseTurns == 0 && len > 40
                     && stableAll >= 3 && !thinking;
 
-            // 生圖等滿 90 秒（60 輪）還沒圖，才不再空等
-            final boolean imageGiveUp = st.isImage && st.polls >= 60 && !newImg;
+            // 生圖：等滿 120 秒（80 輪）還沒圖才開始考慮收手；網站還在忙就延到 150 秒
+            final boolean imageGiveUp = wantImg && !newImg
+                    && ((st.polls >= 80 && !siteBusy) || st.polls >= 100);
 
             if (textDone || imgDone || blindDone || imageGiveUp) {
                 finish(st, t, imgsJson);
@@ -1816,7 +1846,7 @@ public class WebAIPlugin extends Plugin {
 
             // 送了卻沒動靜：重新填一次字再按送出。
             // 生圖不重送，同一句送兩次會生出兩張圖；用網址送出的那種沒有原文可填，也不能重送。
-            final boolean needResend = !st.resent && !st.isImage
+            final boolean needResend = !st.resent && !wantImg
                     && st.text != null && !st.text.isEmpty()
                     && st.polls >= RESEND_AFTER_POLLS && turns <= st.baseTurns;
             if (needResend) {
@@ -1824,6 +1854,7 @@ public class WebAIPlugin extends Plugin {
                 ui.postDelayed(() -> st.wv.evaluateJavascript(sendJs(st.site), null), 700L);
             }
             st.resent = st.resent || needResend;
+            if (siteBusy) st.busyCount++;
             st.lastLen = len;
             st.stable = nextStable;
             st.stableAll = stableAll;
@@ -1884,6 +1915,9 @@ public class WebAIPlugin extends Plugin {
 
     /** 講完了：有圖就先在網頁裡轉成 App 看得到的格式，再交回去 */
     private void finish(final PollState st, final String text, final String imagesJson) {
+        lastWait.put(st.site, "等了 " + st.polls + " 輪（約 " + (st.polls * POLL_MS / 1000)
+                + " 秒）、判定 " + ((st.isImage || st.wantImgSeen) ? "生圖" : "一般問答")
+                + "、網站忙碌 " + (st.busyCount > 0 ? st.busyCount + " 輪" : "沒有"));
         final String shown = cleanAnswer(text, st.text);
         if (imagesJson == null || imagesJson.isEmpty() || "[]".equals(imagesJson)) {
             // 一張圖都沒找到：生圖，或整段文字清完根本不像回答（只抓到網站介面字）→ 直接截畫面
@@ -2625,8 +2659,19 @@ public class WebAIPlugin extends Plugin {
                 // 只拿最大的三張：最後三張常常是小圖示，真正的圖在上面
                 + "items.sort(function(a,b){return b.a-a.a;});"
                 + "var imgs=items.slice(0,3).map(function(x){return x.u;});"
+                // 網站現在還在不在忙（生成中）：有停止鈕、或字裡寫著正在生成。
+                // 這個訊號比「文字有沒有停下來」可靠，忙的時候一律不准收尾。
+                + "var busy=false;"
+                + "try{var bss=document.querySelectorAll('button,[role=\"button\"]');"
+                + "for(var bz=0;bz<bss.length;bz++){var bb=bss[bz];var br2=bb.getBoundingClientRect();"
+                + "if(br2.width<8||br2.height<8)continue;"
+                + "var bn=((bb.getAttribute('aria-label')||'')+' '+(bb.getAttribute('data-testid')||'')"
+                + "+' '+(bb.getAttribute('title')||'')).toLowerCase();"
+                + "if(/stop-button|停止生成|停止回應|停止回答|stop generating|stop response/.test(bn))"
+                + "{busy=true;break;}}}catch(e9){}"
+                + "if(!busy&&/正在生成|正在建立|生成中|generating|creating image/.test(String(t).toLowerCase()))busy=true;"
                 + "return JSON.stringify({count:n,turns:turns,text:t,len:t.length,"
-                + "imgN:items.length,images:imgs});"
+                + "imgN:items.length,images:imgs,busy:busy});"
                 + "}catch(e){return JSON.stringify({count:0,turns:0,text:'',len:0,imgN:0,images:[]});}})()";
     }
 
