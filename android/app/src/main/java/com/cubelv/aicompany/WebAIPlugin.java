@@ -106,6 +106,9 @@ public class WebAIPlugin extends Plugin {
     /** 每一次送出等了多久、判定成生圖還是普通問答、網站有沒有忙過（給「檢查」看） */
     private final Map<String, String> lastWait = new HashMap<>();
 
+    /** 上一次用第幾招送出、輸入框最後剩幾個字（給「檢查」看） */
+    private final Map<String, String> lastSend = new HashMap<>();
+
     /**
      * 使用者從「紀錄」挑了一段舊對話：這家之後送出的話要接著留在那段對話裡，
      * 不能再用「開新對話」的方式送出。值是那段對話的網址。
@@ -1152,6 +1155,10 @@ public class WebAIPlugin extends Plugin {
         if (wv == null) return;
         wv.evaluateJavascript(probeJs(site), raw -> {
             StringBuilder sb = new StringBuilder(formatProbe(unquote(raw)));
+            String snd = lastSend.get(site);
+            if (snd != null && !snd.isEmpty()) {
+                sb.append("\n── 上一次送出方式 ──\n").append(snd).append('\n');
+            }
             String wait = lastWait.get(site);
             if (wait != null && !wait.isEmpty()) {
                 sb.append("\n── 上一次送出 ──\n").append(wait).append('\n');
@@ -1817,7 +1824,9 @@ public class WebAIPlugin extends Plugin {
             final int baseImgs = bi;
             // Gemini 認「先清空、再插入」這一種；其他站用全選覆蓋
             final boolean legacy = "gemini".equals(site);
-            wv.evaluateJavascript(fillJs(site, text, legacy), raw2 -> {
+            // DeepSeek 預設講簡體，每句後面附一句要求它用台灣繁體中文（卡片上看不到這句）
+            final String fillText = "deepseek".equals(site) ? text + "\n\n" + ZH_TW_TIP : text;
+            wv.evaluateJavascript(fillJs(site, fillText, legacy), raw2 -> {
                 final String rawRes = unquote(raw2);
                 String code = "err";
                 int filled = 0;
@@ -1837,19 +1846,86 @@ public class WebAIPlugin extends Plugin {
                     markFinished(site);
                     return;
                 }
-                ui.postDelayed(() -> wv.evaluateJavascript(sendJs(site), raw3 -> {
-                    final String r3 = unquote(raw3);
-                    if ("nofield".equals(r3)) {
-                        notifyState(rid, site, "error", "找不到輸入框，請按「開啟」確認已登入");
+                // Gemini 的送出流程已經穩定，維持原樣，一個字都不動
+                if ("gemini".equals(site)) {
+                    ui.postDelayed(() -> wv.evaluateJavascript(sendJs(site), raw3 -> {
+                        final String r3 = unquote(raw3);
+                        if ("nofield".equals(r3)) {
+                            notifyState(rid, site, "error", "找不到輸入框，請按「開啟」確認已登入");
+                            markFinished(site);
+                            return;
+                        }
+                        lastSend.put(site, "第 1 招（" + r3 + "）");
+                        notifyState(rid, site, "sent", "");
+                        startPoll(site, wv, rid, text, baseTurns, baseImgs, image);
+                    }), 800L);
+                    return;
+                }
+                // 填完再回頭看一眼：網站如果把字清掉（輸入框改版），就不要假裝送出
+                ui.postDelayed(() -> wv.evaluateJavascript(composerLenJs(site), rawLen -> {
+                    int clen = -1;
+                    try {
+                        clen = Integer.parseInt(unquote(rawLen).trim());
+                    } catch (Exception ignored) {
+                        /* 讀不到就照常往下送 */
+                    }
+                    if (clen == 0) {
+                        notifyState(rid, site, "error",
+                                "字打進去了、但網站馬上把它清掉，請按「開啟 "
+                                        + labelOf(site) + "」自己打一次");
                         markFinished(site);
                         return;
                     }
-                    notifyState(rid, site, "sent", "");
-                    startPoll(site, wv, rid, text, baseTurns, baseImgs, image);
-                }), 800L);
+                    sendVerify(site, wv, rid, text, baseTurns, baseImgs, image, 0);
+                }), 500L);
             });
         });
     }
+
+    /**
+     * 送出之後一定要回頭確認輸入框真的清空，才算送出去。
+     * 還有字就換下一招；五招都試過還送不出去就明說，不再假裝已送出。
+     */
+    private void sendVerify(final String site, final WebView wv, final String rid,
+                            final String text, final int baseTurns, final int baseImgs,
+                            final boolean image, final int strategy) {
+        wv.evaluateJavascript(sendJs(site, strategy), r -> {
+            final String res = unquote(r);
+            if ("nofield".equals(res)) {
+                notifyState(rid, site, "error", "找不到輸入框，請按「開啟」確認已登入");
+                markFinished(site);
+                return;
+            }
+            dlog("送出第 " + (strategy + 1) + " 招 → " + res);
+            ui.postDelayed(() -> wv.evaluateJavascript(composerLenJs(site), raw -> {
+                int left = -1;
+                try {
+                    left = Integer.parseInt(unquote(raw).trim());
+                } catch (Exception ignored) {
+                    /* 讀不到就當作已送出 */
+                }
+                lastSend.put(site, "第 " + (strategy + 1) + " 招（" + res + "）、輸入框剩 "
+                        + (left < 0 ? "?" : left + " 字"));
+                if (left <= 0) {
+                    notifyState(rid, site, "sent", "");
+                    startPoll(site, wv, rid, text, baseTurns, baseImgs, image);
+                    return;
+                }
+                if (strategy < 4) {
+                    sendVerify(site, wv, rid, text, baseTurns, baseImgs, image, strategy + 1);
+                    return;
+                }
+                notifyState(rid, site, "error",
+                        "試了 5 種送出方式，輸入框還有字——訊息送不出去，請按「開啟 "
+                                + labelOf(site) + "」自己按送出");
+                markFinished(site);
+            }), 1800L);
+        });
+    }
+
+    /** DeepSeek 預設回簡體，每句後面附這句要求它改用台灣繁體中文 */
+    private static final String ZH_TW_TIP =
+            "（請一律使用台灣的繁體中文回答：繁體字、台灣用語，不要簡體字或中國大陸用語。）";
 
     /** 一次送出期間要記住的東西：上一輪讀到多少字、幾張圖，才判斷得出「已經講完了」 */
     private static class PollState {
@@ -1912,6 +1988,7 @@ public class WebAIPlugin extends Plugin {
             String t = "";
             String imgsJson = "[]";
             String imgKey = "";
+            String urlNow = "";
             boolean flatImg = false;
             boolean siteBusy = false;
             try {
@@ -1923,10 +2000,20 @@ public class WebAIPlugin extends Plugin {
                 siteBusy = o.optBoolean("busy", false);
                 imgKey = o.optString("imgKey", "");
                 flatImg = o.optBoolean("flat", false);
+                urlNow = o.optString("url", "");
                 JSONArray ia = o.optJSONArray("images");
                 if (ia != null) imgsJson = ia.toString();
             } catch (Exception ignored) {
                 /* 這輪還沒好 */
+            }
+
+            // DeepSeek 把訊息退回首頁：什麼都沒有、網址回到首頁，就不用再空等 3 分鐘
+            if ("deepseek".equals(st.site) && turns == 0 && st.polls >= 10
+                    && urlNow.replaceAll("/+$", "").endsWith("chat.deepseek.com")) {
+                notifyState(st.rid, st.site, "error",
+                        "DeepSeek 把訊息退回首頁，可能要按「開啟 DeepSeek」重新登入或通過驗證");
+                markFinished(st.site);
+                return;
             }
 
             final boolean newTurn = turns > st.baseTurns;
@@ -2613,8 +2700,21 @@ public class WebAIPlugin extends Plugin {
                     + "return 'submit';}catch(e){}}"
                     + "return 'noform';})()";
         }
-        // Gemini 的送出流程已經穩定，不動它認按鈕的規則；中文名字只在 ChatGPT 這一邊加
-        final String nameRe = "chatgpt".equals(site)
+        if (strategy == 4) {
+            // DeepSeek 的送出是一顆沒有文字的箭頭圖示：跟輸入框同一排、最右邊那顆就是它
+            return "(function(){" + box
+                    + "var best=null,bx=-1e9;"
+                    + "for(var j=0;j<all.length;j++){var b=all[j];var br=b.getBoundingClientRect();"
+                    + "if(br.width<12||br.height<12)continue;"
+                    + "var cy=br.top+br.height/2;"
+                    + "if(cy<r.top-14||cy>r.bottom+14)continue;"
+                    + "if(br.left<r.left-40)continue;"
+                    + "if(br.left>bx){bx=br.left;best=b;}}"
+                    + "if(best){best.click();return 'rightmost';}"
+                    + "return 'nosend';})()";
+        }
+        // Gemini 的送出流程已經穩定，不動它認按鈕的規則；中文名字只在 ChatGPT、DeepSeek 這一邊加
+        final String nameRe = ("chatgpt".equals(site) || "deepseek".equals(site))
                 ? "/send|submit|傳送|送出|發送/"
                 : "/send|submit/";
         return "(function(){" + box
@@ -2832,7 +2932,8 @@ public class WebAIPlugin extends Plugin {
                 + "try{if(turns&&tn){var rawT=String(tn[turns-1].innerText||'');"
                 + "if(/正在生成|正在建立|生成中|generating/i.test(rawT))busy=true;}}catch(e11){}"
                 + "return JSON.stringify({count:n,turns:turns,text:t,len:t.length,"
-                + "imgN:items.length,images:imgs,busy:busy,imgKey:imgKey,flat:flat});"
+                + "imgN:items.length,images:imgs,busy:busy,imgKey:imgKey,flat:flat,"
+                + "url:String(location.href).slice(0,120)});"
                 + "}catch(e){return JSON.stringify({count:0,turns:0,text:'',len:0,imgN:0,images:[]});}})()";
     }
 
