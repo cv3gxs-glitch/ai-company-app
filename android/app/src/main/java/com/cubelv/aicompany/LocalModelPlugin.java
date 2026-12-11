@@ -385,14 +385,14 @@ public class LocalModelPlugin extends Plugin {
                             notifyListeners("llmToken", p);
                         }
                     });
-                    if (out.text == null || out.text.trim().isEmpty()) {
+                    if (out.getText() == null || out.getText().trim().isEmpty()) {
                         call.reject("地端大腦這次沒有回話，再問一次看看");
                         return;
                     }
                     JSObject ret = new JSObject();
-                    ret.put("text", out.text);
+                    ret.put("text", out.getText());
                     ret.put("ms", System.currentTimeMillis() - t0);
-                    ret.put("tokens", out.tokens > 0 ? out.tokens : lastTokens[0]);
+                    ret.put("tokens", out.getTokens() > 0 ? out.getTokens() : lastTokens[0]);
                     call.resolve(ret);
                 } catch (Throwable e) {
                     Log.e("LocalModel", "localChat failed", e);
