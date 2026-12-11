@@ -33,6 +33,23 @@ export interface ClassifyResult {
   top: Array<{ label: string; score: number }>;
 }
 
+export interface LiveStatus {
+  modelReady: boolean;
+  micReady: boolean;
+  running: boolean;
+}
+
+export interface LiveLine {
+  text: string;
+  translation: string;
+  at: number;
+}
+
+export interface LiveStateEvent {
+  state: 'listening' | 'thinking' | 'error' | 'idle';
+  message: string;
+}
+
 export interface LocalModelPlugin {
   echo(options: { text: string }): Promise<{ text: string; native: boolean }>;
   diagnose(): Promise<DiagnoseResult>;
@@ -41,9 +58,21 @@ export interface LocalModelPlugin {
   deleteModel(options: { id: string }): Promise<{ ok: boolean }>;
   classifyImage(options: { imageBase64: string }): Promise<ClassifyResult>;
   removeBackground(options: { imageBase64: string }): Promise<{ imageBase64: string }>;
+  liveStatus(): Promise<LiveStatus>;
+  liveStart(options: { from: string; to: string }): Promise<{ ok: boolean }>;
+  liveStop(): Promise<{ ok: boolean }>;
+  translateText(options: { text: string; from: string; to: string }): Promise<{ text: string }>;
   addListener(
     eventName: 'modelProgress',
     listener: (data: DownloadProgress) => void,
+  ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: 'liveText',
+    listener: (data: LiveLine) => void,
+  ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: 'liveState',
+    listener: (data: LiveStateEvent) => void,
   ): Promise<PluginListenerHandle>;
 }
 

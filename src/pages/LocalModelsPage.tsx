@@ -6,9 +6,13 @@ import {
   nativeDiagnose,
   type DiagnoseResult,
   type DownloadProgress,
+  type LiveLine,
+  type LiveStateEvent,
+  type LiveStatus,
   type ModelInfo,
 } from '../lib/native';
 import { disablePro, enableTrial, loadLicense, type License } from '../lib/pro';
+import { copyText } from '../lib/save';
 
 /** 網頁預覽時沒有原生層，用這份固定清單讓畫面還是看得懂。 */
 const FALLBACK: ModelInfo[] = [
@@ -16,8 +20,7 @@ const FALLBACK: ModelInfo[] = [
   { id: 'modnet', name: '人像去背（Selfie Multiclass）', kind: '去背', bytes: 0, hasSource: true, downloaded: false, downloadedBytes: 0 },
   { id: 'vosr2', name: 'VOSR 2.0', kind: '圖片放大', bytes: 0, hasSource: false, downloaded: false, downloadedBytes: 0 },
   { id: 'gemma4e4b', name: 'Gemma 4 E4B', kind: '離線大腦', bytes: 0, hasSource: false, downloaded: false, downloadedBytes: 0 },
-  { id: 'whisper', name: 'Whisper 小型', kind: '即時聽打', bytes: 0, hasSource: false, downloaded: false, downloadedBytes: 0 },
-  { id: 'translate', name: '離線翻譯（OPUS-MT）', kind: '即時翻譯', bytes: 0, hasSource: false, downloaded: false, downloadedBytes: 0 },
+  { id: 'whisper', name: 'Whisper 小型', kind: '即時聽打（地端）', bytes: 41116288, hasSource: true, downloaded: false, downloadedBytes: 0 },
   { id: 'clip', name: 'CLIP ViT-B/32', kind: '用文字找圖', bytes: 0, hasSource: false, downloaded: false, downloadedBytes: 0 },
   { id: 'flux2-klein', name: 'FLUX.2 klein 4B', kind: '生圖', bytes: 0, hasSource: false, downloaded: false, downloadedBytes: 0 },
   { id: 'qwen-image', name: 'Qwen-Image 2.1', kind: '生圖', bytes: 0, hasSource: false, downloaded: false, downloadedBytes: 0 },
@@ -27,7 +30,7 @@ const FALLBACK: ModelInfo[] = [
 ];
 
 /** 這幾顆目前手機上有原生推論可用；其餘已列進清單，推論要等原生層接上。 */
-const READY_IDS = ['mobilenet', 'modnet'];
+const READY_IDS = ['mobilenet', 'modnet', 'whisper'];
 
 /** 每顆模型跑得動的記憶體門檻（MB）與說明 */
 const NEEDS: Record<string, { ramMb: number; note: string }> = {
@@ -35,8 +38,7 @@ const NEEDS: Record<string, { ramMb: number; note: string }> = {
   modnet: { ramMb: 1024, note: '需要 1 GB 可用記憶體' },
   vosr2: { ramMb: 3072, note: '1.4B，建議 6 GB 以上機型，放大要幾十秒' },
   gemma4e4b: { ramMb: 6144, note: '離線大型語言模型，建議 8 GB 以上、預留 6 GB 空間' },
-  whisper: { ramMb: 2048, note: '即時聽打，中階機即可' },
-  translate: { ramMb: 1024, note: '離線翻譯，很輕' },
+  whisper: { ramMb: 2048, note: '即時聽打，中階機即可；第一次要下載 41 MB' },
   clip: { ramMb: 2048, note: '用文字找圖，需要先建索引' },
   'flux2-klein': { ramMb: 8192, note: '4B 生圖，旗艦機才跑得動，一張約一到三分鐘' },
   'qwen-image': { ramMb: 8192, note: '4B 生圖，同上' },
@@ -77,10 +79,6 @@ const SETTINGS_DEF: Record<string, FieldDef[]> = {
   whisper: [
     { key: 'lang', label: '語言', type: 'select', options: ['自動', '中文', '英文', '日文'], def: '自動' },
     { key: 'live', label: '即時模式', type: 'select', options: ['開', '關'], def: '開', hint: '開＝邊說邊出字，較耗電' },
-  ],
-  translate: [
-    { key: 'from', label: '來源語言', type: 'select', options: ['自動', '中文', '英文'], def: '自動' },
-    { key: 'to', label: '翻成', type: 'select', options: ['英文', '中文', '日文'], def: '英文' },
   ],
   clip: [
     { key: 'index', label: '索引範圍', type: 'select', options: ['這台裝置的圖片', 'App 內的圖'], def: '這台裝置的圖片' },
@@ -155,6 +153,14 @@ export default function LocalModelsPage() {
   const [modelSettings, setModelSettings] = useState<Record<string, Record<string, string>>>({});
   const [preview, setPreview] = useState('');
   const [result, setResult] = useState('');
+  // 即時聽翻譯
+  const [live, setLive] = useState<LiveStatus>({ modelReady: false, micReady: false, running: false });
+  const [liveOn, setLiveOn] = useState(false);
+  const [liveMsg, setLiveMsg] = useState('');
+  const [liveBusy, setLiveBusy] = useState(false);
+  const [lines, setLines] = useState<LiveLine[]>([]);
+  const [fromLang, setFromLang] = useState('auto');
+  const [toLang, setToLang] = useState('zh');
   const resultRef = useRef<HTMLDivElement | null>(null);
 
   const refresh = useCallback(async () => {
@@ -197,6 +203,54 @@ export default function LocalModelsPage() {
   useEffect(() => {
     if (preview || err) resultRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   }, [preview, err]);
+
+  useEffect(() => {
+    if (!isNative()) return;
+    let h1: { remove: () => void } | null = null;
+    let h2: { remove: () => void } | null = null;
+    void LocalModel.addListener('liveText', (d: LiveLine) => {
+      setLines((prev) => [...prev.slice(-199), d]);
+    }).then((h) => {
+      h1 = h;
+    });
+    void LocalModel.addListener('liveState', (d: LiveStateEvent) => {
+      setLiveMsg(d.message || '');
+      if (d.state === 'idle' || d.state === 'error') setLiveOn(false);
+    }).then((h) => {
+      h2 = h;
+    });
+    void LocalModel.liveStatus().then(setLive).catch(() => {});
+    return () => {
+      h1?.remove();
+      h2?.remove();
+      void LocalModel.liveStop().catch(() => {});
+    };
+  }, []);
+
+  async function startLive() {
+    setErr('');
+    setLiveBusy(true);
+    try {
+      await LocalModel.liveStart({ from: fromLang, to: toLang });
+      setLiveOn(true);
+      setLiveMsg('正在聽…');
+      setLive({ modelReady: true, micReady: true, running: true });
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : '開不起來');
+    } finally {
+      setLiveBusy(false);
+    }
+  }
+
+  async function stopLive() {
+    try {
+      await LocalModel.liveStop();
+    } catch {
+      /* 停不下來就算了 */
+    }
+    setLiveOn(false);
+    setLiveMsg('已停止');
+  }
 
   async function saveModelSetting(id: string, key: string, value: string) {
     const next = { ...modelSettings, [id]: { ...(modelSettings[id] ?? {}), [key]: value } };
@@ -283,6 +337,8 @@ export default function LocalModelsPage() {
     }
   }
 
+  const whisperDownloaded = models.find((m) => m.id === 'whisper')?.downloaded ?? false;
+
   return (
     <div className="page">
       <div className="card">
@@ -312,6 +368,80 @@ export default function LocalModelsPage() {
             </div>
           </>
         )}
+      </div>
+
+      <div className="card">
+        <h3>即時聽翻譯（完全離線）</h3>
+        <p className="muted">
+          手機放在旁邊，聽到外語就邊跑原文、邊跑中文字幕。聽打用 Whisper 在地端跑，翻譯用 Google
+          離線翻譯；第一次要連網下載模型與語言包，之後不連網也能用、不扣點數。
+        </p>
+        <div className="row wrap" style={{ marginTop: 8 }}>
+          <label>來源</label>
+          <select value={fromLang} disabled={liveOn} onChange={(e) => setFromLang(e.target.value)}>
+            <option value="auto">自動（以英文處理）</option>
+            <option value="en">英文</option>
+            <option value="ja">日文</option>
+            <option value="ko">韓文</option>
+            <option value="zh">中文</option>
+          </select>
+          <label style={{ marginLeft: 8 }}>翻成</label>
+          <select value={toLang} disabled={liveOn} onChange={(e) => setToLang(e.target.value)}>
+            <option value="zh">中文</option>
+            <option value="en">英文</option>
+            <option value="ja">日文</option>
+            <option value="ko">韓文</option>
+          </select>
+        </div>
+        <div className="row wrap" style={{ marginTop: 10 }}>
+          {!liveOn ? (
+            <button
+              className="primary"
+              disabled={liveBusy || !whisperDownloaded}
+              onClick={() => void startLive()}
+            >
+              {liveBusy ? '正在開麥克風…' : whisperDownloaded ? '開始聽' : '先下載 Whisper 模型'}
+            </button>
+          ) : (
+            <button className="danger" onClick={() => void stopLive()}>
+              停止
+            </button>
+          )}
+          <button className="ghost small" disabled={!lines.length} onClick={() => setLines([])}>
+            清除
+          </button>
+          {lines.length ? (
+            <button
+              className="ghost small"
+              onClick={() => void copyText(lines.map((l) => l.text + (l.translation ? '\n' + l.translation : '')).join('\n'))}
+            >
+              複製全部
+            </button>
+          ) : null}
+        </div>
+        {liveMsg ? <div className="muted" style={{ marginTop: 6 }}>{liveMsg}</div> : null}
+        <div className="muted" style={{ marginTop: 4 }}>
+          Whisper 模型：{whisperDownloaded ? '已下載' : '還沒下載'} · 麥克風：{live.micReady ? '已授權' : '還沒授權'}
+        </div>
+        {!isNative() ? (
+          <div className="muted" style={{ marginTop: 6 }}>網頁預覽沒有麥克風，裝到手機才能用。</div>
+        ) : null}
+        {lines.length ? (
+          <div className="live-now">
+            <div className="live-now-dst">{lines[lines.length - 1].translation || lines[lines.length - 1].text}</div>
+            {lines[lines.length - 1].translation ? (
+              <div className="muted">{lines[lines.length - 1].text}</div>
+            ) : null}
+          </div>
+        ) : null}
+        <div className="live-lines">
+          {lines.map((l, i) => (
+            <div className="live-line" key={l.at + '-' + i}>
+              <div className="live-src">{l.text}</div>
+              {l.translation ? <div className="live-dst">{l.translation}</div> : null}
+            </div>
+          ))}
+        </div>
       </div>
 
       <div className="card">

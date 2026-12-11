@@ -38,6 +38,8 @@
     <!-- Permissions -->
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- 即時聽翻譯要收音 -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <!-- 舊版 Android 存到「下載」資料夾要這個；Android 10 以後不用 -->
     <uses-permission
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"

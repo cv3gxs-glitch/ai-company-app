@@ -1,0 +1,254 @@
+package com.cubelv.aicompany;
+
+import android.Manifest;
+import android.content.pm.PackageManager;
+import android.media.AudioFormat;
+import android.media.AudioRecord;
+import android.media.MediaRecorder;
+import android.util.Log;
+
+import androidx.core.content.ContextCompat;
+
+import com.google.mlkit.common.model.DownloadConditions;
+import com.google.mlkit.nl.translate.TranslateLanguage;
+import com.google.mlkit.nl.translate.Translation;
+import com.google.mlkit.nl.translate.Translator;
+import com.google.mlkit.nl.translate.TranslatorOptions;
+
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+/**
+ * 即時聽翻譯：麥克風收音 → 斷句 → Whisper 轉文字（地端）→ 離線翻譯 → 交給畫面。
+ * 一句講完（安靜約 0.6 秒）就送一次，字幕因此會慢一句，但完全在手機上跑。
+ */
+final class LiveTranslator {
+
+    interface Sink {
+        void onState(String state, String message);
+
+        void onLine(String text, String translation);
+    }
+
+    private static final String TAG = "LiveTranslate";
+    private static final int SR = 16000;
+
+    private final WhisperEngine engine;
+    private final String whisperLang;   // en / zh / ja / ko
+    private final String targetLang;    // zh / en / ja / ko
+    private final Sink sink;
+
+    private AudioRecord record;
+    private Thread reader;
+    private volatile boolean running;
+    private final ExecutorService work = Executors.newSingleThreadExecutor();
+
+    private Translator translator;
+
+    LiveTranslator(WhisperEngine engine, String whisperLang, String targetLang, Sink sink) {
+        this.engine = engine;
+        this.whisperLang = whisperLang;
+        this.targetLang = targetLang;
+        this.sink = sink;
+    }
+
+    static boolean hasMic(android.content.Context ctx) {
+        return ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO)
+                == PackageManager.PERMISSION_GRANTED;
+    }
+
+    void start() {
+        int min = AudioRecord.getMinBufferSize(SR, AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT);
+        int bufSize = Math.max(min, SR * 2);   // 至少一秒
+        record = new AudioRecord(MediaRecorder.AudioSource.MIC, SR,
+                AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, bufSize);
+        if (record.getState() != AudioRecord.STATE_INITIALIZED) {
+            sink.onState("error", "麥克風開不起來，可能有其他程式正在用。");
+            return;
+        }
+        running = true;
+        record.startRecording();
+        sink.onState("listening", "正在聽…講一句停下來就會出字幕");
+        reader = new Thread(this::loop, "live-mic");
+        reader.start();
+    }
+
+    private void loop() {
+        short[] buf = new short[1600];          // 0.1 秒
+        short[] utter = new short[SR * 16];     // 一句最多 16 秒
+        int utterLen = 0;
+        int silence = 0;
+        boolean speaking = false;
+        long lastEmit = 0;
+
+        while (running) {
+            int n = record.read(buf, 0, buf.length);
+            if (n <= 0) continue;
+            double sum = 0;
+            for (int i = 0; i < n; i++) sum += (double) buf[i] * buf[i];
+            double rms = Math.sqrt(sum / n);
+
+            boolean voiced = rms > 400;
+            if (!speaking) {
+                if (voiced) {
+                    speaking = true;
+                    silence = 0;
+                    // 回頭留一點點前音，字頭比較不會被切掉
+                    utterLen = 0;
+                    append(utter, utterLen, buf, n);
+                    utterLen += n;
+                }
+                continue;
+            }
+            append(utter, utterLen, buf, n);
+            utterLen += n;
+            if (voiced) {
+                silence = 0;
+            } else {
+                silence += n;
+            }
+
+            boolean done = silence >= SR * 6 / 10;             // 安靜 0.6 秒
+            boolean tooLong = utterLen >= SR * 15;
+            if (done || tooLong) {
+                speaking = false;
+                if (utterLen >= SR / 2) {
+                    final short[] seg = new short[utterLen];
+                    System.arraycopy(utter, 0, seg, 0, utterLen);
+                    final int segLen = utterLen;
+                    long now = System.currentTimeMillis();
+                    boolean busy = now - lastEmit < 300;
+                    lastEmit = now;
+                    if (!busy) submit(seg, segLen);
+                }
+                utterLen = 0;
+                silence = 0;
+            }
+        }
+    }
+
+    private static void append(short[] dst, int at, short[] src, int n) {
+        int room = dst.length - at;
+        int take = Math.min(room, n);
+        if (take > 0) System.arraycopy(src, 0, dst, at, take);
+    }
+
+    private void submit(final short[] seg, final int len) {
+        sink.onState("thinking", "正在轉成文字…");
+        work.execute(() -> {
+            long t0 = System.currentTimeMillis();
+            String text;
+            try {
+                text = engine.transcribe(seg, len, whisperLang);
+            } catch (Throwable e) {
+                Log.w(TAG, "transcribe failed", e);
+                sink.onState("error", "轉文字失敗：" + e.getMessage());
+                return;
+            }
+            final String src = text == null ? "" : text.trim();
+            if (src.isEmpty() || src.length() < 2) {
+                sink.onState("listening", "正在聽…");
+                return;
+            }
+            Log.d(TAG, "whisper " + (System.currentTimeMillis() - t0) + "ms: " + src);
+            translate(src);
+        });
+    }
+
+    private void translate(final String src) {
+        if (whisperLang.equals(targetLang)) {
+            sink.onLine(src, src);
+            sink.onState("listening", "正在聽…");
+            return;
+        }
+        try {
+            if (translator == null) {
+                TranslatorOptions opts = new TranslatorOptions.Builder()
+                        .setSourceLanguage(codeOf(whisperLang, TranslateLanguage.ENGLISH))
+                        .setTargetLanguage(codeOf(targetLang, TranslateLanguage.CHINESE))
+                        .build();
+                translator = Translation.getClient(opts);
+            }
+            translator.downloadModelIfNeeded(new DownloadConditions.Builder().build())
+                    .addOnSuccessListener(v -> translator.translate(src)
+                            .addOnSuccessListener(out -> {
+                                sink.onLine(src, out);
+                                sink.onState("listening", "正在聽…");
+                            })
+                            .addOnFailureListener(e -> {
+                                sink.onLine(src, "");
+                                sink.onState("listening", "翻譯失敗，先顯示原文：" + e.getMessage());
+                            }))
+                    .addOnFailureListener(e -> {
+                        sink.onLine(src, "");
+                        sink.onState("error", "離線翻譯的語言包下載失敗，第一次要連網路：" + e.getMessage());
+                    });
+        } catch (Throwable e) {
+            sink.onLine(src, "");
+            sink.onState("error", "翻譯引擎開不起來：" + e.getMessage());
+        }
+    }
+
+    private static String codeOf(String lang, String fallback) {
+        switch (lang) {
+            case "zh":
+                return TranslateLanguage.CHINESE;
+            case "en":
+                return TranslateLanguage.ENGLISH;
+            case "ja":
+                return TranslateLanguage.JAPANESE;
+            case "ko":
+                return TranslateLanguage.KOREAN;
+            default:
+                return fallback;
+        }
+    }
+
+    void stop() {
+        running = false;
+        try {
+            if (record != null) {
+                record.stop();
+                record.release();
+            }
+        } catch (Throwable ignored) {
+        }
+        record = null;
+        try {
+            if (reader != null) reader.join(1200);
+        } catch (Throwable ignored) {
+        }
+        reader = null;
+        work.shutdownNow();
+        if (translator != null) {
+            translator.close();
+            translator = null;
+        }
+        sink.onState("idle", "已停止");
+    }
+
+    /** 一次性翻譯（手動貼上一句也能用） */
+    static void translateOnce(String text, String from, String to,
+                              java.util.function.BiConsumer<String, String> cb) {
+        TranslatorOptions opts = new TranslatorOptions.Builder()
+                .setSourceLanguage(codeOf(from, TranslateLanguage.ENGLISH))
+                .setTargetLanguage(codeOf(to, TranslateLanguage.CHINESE))
+                .build();
+        Translator t = Translation.getClient(opts);
+        t.downloadModelIfNeeded(new DownloadConditions.Builder().build())
+                .addOnSuccessListener(v -> t.translate(text)
+                        .addOnSuccessListener(out -> {
+                            cb.accept(out, "");
+                            t.close();
+                        })
+                        .addOnFailureListener(e -> {
+                            cb.accept(null, e.getMessage());
+                            t.close();
+                        }))
+                .addOnFailureListener(e -> {
+                    cb.accept(null, "語言包下載失敗：" + e.getMessage());
+                    t.close();
+                });
+    }
+}

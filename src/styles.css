@@ -322,3 +322,36 @@ button.source {
   display: block;
   background: #111;
 }
+
+/* 即時聽翻譯 */
+.live-now {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--card, rgba(127, 127, 127, 0.08));
+}
+.live-now-dst {
+  font-size: 19px;
+  font-weight: 600;
+  line-height: 1.45;
+}
+.live-lines {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 46vh;
+  overflow-y: auto;
+}
+.live-line {
+  border-left: 3px solid var(--primary);
+  padding: 4px 0 4px 8px;
+}
+.live-src {
+  font-size: 13px;
+  opacity: 0.72;
+}
+.live-dst {
+  font-size: 16px;
+  line-height: 1.45;
+}

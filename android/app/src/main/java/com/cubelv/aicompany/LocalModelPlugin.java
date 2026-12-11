@@ -1,7 +1,9 @@
 package com.cubelv.aicompany;
 
+import android.Manifest;
 import android.app.ActivityManager;
 import android.content.Context;
+import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.os.Build;
@@ -14,6 +16,8 @@ import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
+
+import androidx.core.app.ActivityCompat;
 
 import org.json.JSONException;
 import org.tensorflow.lite.Interpreter;
@@ -64,6 +68,10 @@ public class LocalModelPlugin extends Plugin {
                     "selfie_multiclass.tflite",
                     "https://huggingface.co/litert-community/MediaPipe-Selfie-Segmentation/resolve/main/selfie_multiclass.tflite",
                     0L),
+            new ModelDef("whisper", "Whisper 小型", "即時聽打（地端）",
+                    "whisper_tiny_i8.tflite",
+                    "https://huggingface.co/litert-community/whisper-tiny/resolve/main/whisper_tiny_30s_i8.tflite",
+                    41116288L),
             new ModelDef("swin2sr", "Swin2SR x2", "放大", "", "", 0L),
             new ModelDef("clip", "CLIP ViT-B/32", "用文字找圖", "", "", 0L),
             new ModelDef("flux2-klein", "FLUX.2 klein 4B", "生圖", "", "", 0L),
@@ -238,6 +246,157 @@ public class LocalModelPlugin extends Plugin {
         JSObject ret = new JSObject();
         ret.put("ok", ok);
         call.resolve(ret);
+    }
+
+    /* ---------------------------------------------------------- 即時聽翻譯 */
+
+    private static final int REQ_MIC = 9101;
+    private WhisperEngine whisper;
+    private LiveTranslator live;
+    private PluginCall pendingLive;
+    private String pendingFrom = "en";
+    private String pendingTo = "zh";
+
+    private File whisperModel() {
+        return new File(modelDir(), "whisper_tiny_i8.tflite");
+    }
+
+    private boolean whisperReady() {
+        return whisperModel().length() > 1024 * 1024;
+    }
+
+    private synchronized WhisperEngine engine() throws Exception {
+        if (whisper == null) {
+            if (!whisperReady()) throw new Exception("Whisper 模型還沒下載");
+            whisper = new WhisperEngine(whisperModel(),
+                    getContext().getAssets().open("whisper_vocab.bin"));
+        }
+        return whisper;
+    }
+
+    /** 現在能不能即時聽：模型在不在、麥克風給了沒 */
+    @PluginMethod
+    public void liveStatus(PluginCall call) {
+        JSObject ret = new JSObject();
+        ret.put("modelReady", whisperReady());
+        ret.put("micReady", LiveTranslator.hasMic(getContext()));
+        ret.put("running", live != null);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void liveStart(PluginCall call) {
+        final String from = mapLang(call.getString("from", "auto"));
+        final String to = mapLang(call.getString("to", "zh"));
+        if (!whisperReady()) {
+            call.reject("先下載 Whisper 小型模型");
+            return;
+        }
+        if (live != null) {
+            call.reject("已經在聽了，先按停止");
+            return;
+        }
+        if (!LiveTranslator.hasMic(getContext())) {
+            pendingLive = call;
+            pendingFrom = from;
+            pendingTo = to;
+            ActivityCompat.requestPermissions(getActivity(),
+                    new String[]{Manifest.permission.RECORD_AUDIO}, REQ_MIC);
+            return;
+        }
+        startLiveNow(call, from, to);
+    }
+
+    private void startLiveNow(PluginCall call, String from, String to) {
+        try {
+            final WhisperEngine eng = engine();
+            live = new LiveTranslator(eng, from, to, new LiveTranslator.Sink() {
+                @Override
+                public void onState(String state, String message) {
+                    JSObject p = new JSObject();
+                    p.put("state", state);
+                    p.put("message", message);
+                    notifyListeners("liveState", p);
+                    if ("idle".equals(state)) live = null;
+                }
+
+                @Override
+                public void onLine(String text, String translation) {
+                    JSObject p = new JSObject();
+                    p.put("text", text);
+                    p.put("translation", translation);
+                    p.put("at", System.currentTimeMillis());
+                    notifyListeners("liveText", p);
+                }
+            });
+            live.start();
+            JSObject ret = new JSObject();
+            ret.put("ok", true);
+            call.resolve(ret);
+        } catch (Exception e) {
+            live = null;
+            call.reject(e.getMessage() == null ? "聽寫引擎開不起來" : e.getMessage());
+        }
+    }
+
+    @PluginMethod
+    public void liveStop(PluginCall call) {
+        if (live != null) {
+            live.stop();
+            live = null;
+        }
+        JSObject ret = new JSObject();
+        ret.put("ok", true);
+        call.resolve(ret);
+    }
+
+    /** 手動翻一句：貼上一段文字，用同一套離線翻譯 */
+    @PluginMethod
+    public void translateText(PluginCall call) {
+        final String text = call.getString("text", "");
+        final String from = mapLang(call.getString("from", "auto"));
+        final String to = mapLang(call.getString("to", "zh"));
+        if (text.trim().isEmpty()) {
+            call.reject("沒有文字可以翻");
+            return;
+        }
+        LiveTranslator.translateOnce(text, from, to, (out, err) -> {
+            if (out == null) {
+                call.reject(err == null ? "翻譯失敗" : err);
+                return;
+            }
+            JSObject ret = new JSObject();
+            ret.put("text", out);
+            call.resolve(ret);
+        });
+    }
+
+    private static String mapLang(String v) {
+        if (v == null) return "en";
+        String s = v.trim().toLowerCase();
+        if (s.isEmpty() || "auto".equals(s)) return "en";
+        if ("zh-tw".equals(s) || "zh-hant".equals(s) || "chinese".equals(s)) return "zh";
+        if ("english".equals(s)) return "en";
+        if ("japanese".equals(s)) return "ja";
+        if ("korean".equals(s)) return "ko";
+        return s;
+    }
+
+    @Override
+    public void handleRequestPermissionsResult(int requestCode, String[] permissions,
+                                              int[] grantResults) {
+        super.handleRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode != REQ_MIC) return;
+        PluginCall call = pendingLive;
+        pendingLive = null;
+        if (call == null) return;
+        boolean ok = grantResults.length > 0
+                && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+        if (!ok) {
+            call.reject("沒有麥克風權限，聽不到聲音");
+            return;
+        }
+        startLiveNow(call, pendingFrom, pendingTo);
     }
 
     private List<String> readLabels() {
