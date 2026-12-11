@@ -100,6 +100,9 @@ public class WebAIPlugin extends Plugin {
     /** 下載過程中發生的事，給「檢查」畫面看：按了沒、走哪條路、存成功還是失敗 */
     private final List<String> dlLog = new ArrayList<>();
 
+    /** 每一家上一次交回 App 的內容摘要：文字幾個字、圖片幾張多大 */
+    private final Map<String, String> lastResult = new HashMap<>();
+
     private Uri attachUri;
     private String attachName = "";
     private String attachMime = "image/jpeg";
@@ -1027,6 +1030,10 @@ public class WebAIPlugin extends Plugin {
         if (wv == null) return;
         wv.evaluateJavascript(probeJs(site), raw -> {
             StringBuilder sb = new StringBuilder(formatProbe(unquote(raw)));
+            String last = lastResult.get(site);
+            if (last != null && !last.isEmpty()) {
+                sb.append("\n── 上一次交回 App ──\n").append(last).append('\n');
+            }
             sb.append("\n── 動作紀錄 ──\n");
             if (dlLog.isEmpty()) {
                 sb.append("（還沒有任何送出或下載動作）");
@@ -1983,13 +1990,24 @@ public class WebAIPlugin extends Plugin {
         o.put("site", site);
         o.put("text", text == null ? "" : text);
         if (note != null && !note.isEmpty()) o.put("note", note);
+        int nimg = 0;
+        long bytes = 0;
         if (imagesJson != null && !imagesJson.isEmpty() && !"[]".equals(imagesJson)) {
             try {
-                o.put("images", new JSONArray(imagesJson));
+                JSONArray ia = new JSONArray(imagesJson);
+                o.put("images", ia);
+                nimg = ia.length();
+                for (int i = 0; i < ia.length(); i++) {
+                    String s = ia.optString(i, "");
+                    bytes += s.length();
+                }
             } catch (Exception ignored) {
                 /* 圖片格式不對就只給文字 */
             }
         }
+        lastResult.put(site, "文字 " + (text == null ? 0 : text.length()) + " 字、圖片 " + nimg
+                + " 張" + (nimg > 0 ? "（合計約 " + (bytes / 1024) + " KB）" : "")
+                + (note != null && !note.isEmpty() ? "、備註：" + note : ""));
         // 這幾張圖在網頁裡的原始網址：卡片上的「存原圖」用得到（原始尺寸、不是截圖）
         if (urlsJson != null && !urlsJson.isEmpty() && !"[]".equals(urlsJson)) {
             try {
@@ -2335,11 +2353,16 @@ public class WebAIPlugin extends Plugin {
                 + "if(window.__webaiLeft<=0)window.__webaiImgDone=true;};"
                 + "var toData=function(el,idx){"
                 + "try{var w=el.naturalWidth||el.width,h=el.naturalHeight||el.height;"
-                + "var sc=Math.min(1,1400/Math.max(w,h));"
+                + "var mk=function(cap,q){var sc=Math.min(1,cap/Math.max(w,h));"
                 + "var cw=Math.max(1,Math.round(w*sc)),ch=Math.max(1,Math.round(h*sc));"
                 + "var cv=document.createElement('canvas');cv.width=cw;cv.height=ch;"
                 + "cv.getContext('2d').drawImage(el,0,0,cw,ch);"
-                + "window.__webaiImgs[idx]=cv.toDataURL('image/jpeg',0.92);"
+                + "return cv.toDataURL('image/jpeg',q);};"
+                // 卡片上只有 350px 寬，1000px 就夠；太大會被傳輸吃掉，所以超過就再降一級
+                + "var d=mk(1000,0.85);"
+                + "if(d.length>1200000)d=mk(800,0.75);"
+                + "if(d.length>1200000)d=mk(600,0.7);"
+                + "window.__webaiImgs[idx]=d;"
                 + "}catch(e){window.__webaiImgs[idx]='';}};"
                 // 找頁面上「這張圖的原件」。Gemini 的圖是 blob:，網址一被作廢就重抓不到，
                 // 但頁面上那張早就解碼好了，直接畫下來最保險。

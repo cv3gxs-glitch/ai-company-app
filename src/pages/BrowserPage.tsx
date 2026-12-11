@@ -326,39 +326,6 @@ export default function BrowserPage() {
     setRounds((prev) => prev.filter((r) => r.id !== id));
   }
 
-  /** 把網頁當下的畫面截成一張圖放進卡片（不管網站怎麼畫圖，這條一定拿得到） */
-  async function bringBack(siteId: WebSite, roundId: string) {
-    if (!isNative()) return;
-    setErr('');
-    setNotice('正在把畫面收成圖…');
-    try {
-      const r = await WebAI.snapshot({ site: siteId });
-      if (!r.dataUrl) throw new Error('沒有拿到畫面');
-      setRounds((prev) =>
-        prev.map((r0) => {
-          if (r0.id !== roundId) return r0;
-          const cur = r0.answers[siteId];
-          return {
-            ...r0,
-            answers: {
-              ...r0.answers,
-              [siteId]: {
-                ...cur,
-                images: [r.dataUrl, ...(cur.images ?? [])].slice(0, 4),
-                note: '這張是當下網頁的畫面，按圖片下面的「下載」可以存到相簿。',
-              },
-            },
-          };
-        }),
-      );
-      setNotice('畫面已經放進卡片了。');
-      setTimeout(() => setNotice(''), 2500);
-    } catch (e) {
-      setNotice('');
-      setErr(e instanceof Error ? e.message : '抓不到畫面');
-    }
-  }
-
   /**
    * 存原尺寸的圖。
    * 一般網址就自己抓；blob 那種網址抓不到，改成直接從網頁把畫面上那張畫下來存。
@@ -461,7 +428,10 @@ export default function BrowserPage() {
                       ))}
                     </div>
                   ) : null}
-                  <div className="msg-text">{a.text}</div>
+                  {a.text ? <div className="msg-text">{a.text}</div> : null}
+                  {!a.text && (!a.images || a.images.length === 0) ? (
+                    <div className="muted">這次沒帶回內容。按右上「檢查」看它卡在哪一步。</div>
+                  ) : null}
                   {a.note ? (
                     <div className="muted" style={{ fontSize: 12, marginTop: 6 }}>
                       {a.note}
@@ -474,7 +444,6 @@ export default function BrowserPage() {
                         ⬇ 存原尺寸
                       </button>
                     ) : null}
-                    <button onClick={() => void bringBack(site, r.id)}>▤ 帶回畫面</button>
                     <button onClick={() => void openSite(site)}>▣ 開啟對話</button>
                     <button onClick={() => deleteRound(r.id)}>✕ 刪除</button>
                   </div>
