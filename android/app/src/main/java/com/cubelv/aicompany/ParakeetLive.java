@@ -133,7 +133,7 @@ final class ParakeetLive {
             String text = "";
             try {
                 AudioTranscriber t = transcriber;
-                if (t != null) text = t.transcribe(java.util.Arrays.copyOf(buf, n));
+                if (t != null) text = t.transcribe(java.util.Arrays.copyOf(buf, n)).getText();
             } catch (Throwable e) {
                 Log.w(TAG, "transcribe failed", e);
             }
