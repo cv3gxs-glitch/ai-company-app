@@ -63,8 +63,8 @@ export interface WebAIPlugin {
   snapshot(options: { site: WebSite }): Promise<{ dataUrl: string }>;
   /** 用原始網址把圖抓回手機（卡片上的「存原圖」用，原始尺寸） */
   saveRemote(options: { url: string; name?: string }): Promise<{ started: boolean }>;
-  /** 直接從網頁把畫面上最大的那張圖用原尺寸存下來（網址抓不到時用） */
-  savePage(options: { site: WebSite; name?: string }): Promise<{ started: boolean }>;
+  /** 存原尺寸：帶圖的網址，由原生端判斷要走直接下載或從頁面搬原檔 */
+  savePage(options: { site: WebSite; url?: string; name?: string }): Promise<{ started: boolean }>;
   /** 讀這家網站自己的對話清單 */
   history(options: { site: WebSite }): Promise<{ site: string; items: HistoryItem[] }>;
   /** 切到某一段舊對話；之後送出的話會接著留在那段對話裡 */

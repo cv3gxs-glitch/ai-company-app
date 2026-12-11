@@ -27,7 +27,24 @@ interface Answer {
 interface Round {
   id: string;
   q: string;
+  /** 這一句是不是在叫它生圖（生圖的結果只顯示圖，不顯示底下那串文字） */
+  image?: boolean;
   answers: Record<WebSite, Answer>;
+}
+
+/** 句子是不是在叫 AI 生圖（跟原生端同一套判斷，前端只用來決定卡片顯示） */
+function looksLikeImageText(t: string): boolean {
+  const s = t.toLowerCase();
+  if (
+    /生成圖片|生成一張|產生圖片|產生一張|畫一張|畫一幅|畫個|幫我畫|幫我生成|繪製|插畫|生圖|來一張圖|做一張圖|設計一張|generate an image|create an image|draw an image|draw me|make an image|make a picture|image of|picture of|imagine/.test(
+      s,
+    )
+  ) {
+    return true;
+  }
+  const subject = /圖|海報|貼圖|桌布|照片|image|picture|drawing/.test(s);
+  const action = /生成|畫|做|設計|給我|來一張|generate|draw|make|create/.test(s);
+  return subject && action;
 }
 
 const STORE_KEY = 'ai_company_browser_v1';
@@ -212,8 +229,9 @@ export default function BrowserPage() {
     const targets: WebSite[] = single ? [single] : SITES.map((s) => s.id);
     const answers = blankAnswers();
     for (const t of targets) answers[t] = { state: 'running', text: '', note: '' };
+    const image = Boolean(opts?.image) || looksLikeImageText(text);
 
-    setRounds((prev) => [...prev, { id, q: text, answers }]);
+    setRounds((prev) => [...prev, { id, q: text, image, answers }]);
     setErr('');
     setNotice('');
     setBusy(true);
@@ -223,7 +241,7 @@ export default function BrowserPage() {
         requestId: id,
         only: single,
         forceSingle: opts?.forceSingle,
-        image: opts?.image,
+        image,
       });
       if (attach) {
         void WebAI.clearAttachment().catch(() => undefined);
@@ -372,11 +390,8 @@ export default function BrowserPage() {
     setErr('');
     try {
       const name = 'ai-image-' + new Date(roundId.slice(1) || Date.now()).getTime();
-      if (url.startsWith('https://')) {
-        await WebAI.saveRemote({ url, name });
-      } else {
-        await WebAI.savePage({ site: siteId, name });
-      }
+      // 一律交給原生端判斷：一般網址直接抓原檔，頁面內的暫存圖就從頁面分塊搬回來
+      await WebAI.savePage({ site: siteId, url, name });
       setNotice('開始存原尺寸了，好了會跳提示。');
       setTimeout(() => setNotice(''), 3000);
     } catch (e) {
@@ -428,19 +443,6 @@ export default function BrowserPage() {
       </div>
 
       <div className="thread">
-        {rounds.length === 0 ? (
-          <div className="card guide">
-            <h3>三個網路 AI，一次問完</h3>
-            <p className="muted">
-              第一次使用：按下面的「開啟 {activeSite.name}」在視窗裡登入一次，另外兩家也各做一次。
-              之後打一句話按「發送」，同一句會同時給三家；回來後點上面的分頁切換看三家的回答。
-            </p>
-            <p className="muted">
-              要用網站自己的功能（上傳檔案、生圖那些），切到「單次發送」，就只作用在目前這一家。
-            </p>
-          </div>
-        ) : null}
-
         {rounds.map((r) => {
           const a = r.answers[site];
           // 這一句沒送給這一家，就整輪不顯示（不然切到別家會看到不屬於它的對話）
@@ -466,7 +468,10 @@ export default function BrowserPage() {
                       ))}
                     </div>
                   ) : null}
-                  {a.text ? <div className="msg-text">{a.text}</div> : null}
+                  {/* 生圖的結果只給圖；網站自己加的那幾句說明不要 */}
+                  {a.text && !(r.image && a.images && a.images.length > 0) ? (
+                    <div className="msg-text">{a.text}</div>
+                  ) : null}
                   {!a.text && (!a.images || a.images.length === 0) ? (
                     <div className="muted">這次沒帶回內容。按右上「檢查」看它卡在哪一步。</div>
                   ) : null}

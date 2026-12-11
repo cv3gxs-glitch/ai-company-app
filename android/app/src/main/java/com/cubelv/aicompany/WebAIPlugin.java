@@ -1295,28 +1295,153 @@ public class WebAIPlugin extends Plugin {
             return;
         }
         dlog("存原圖：" + url.substring(0, Math.min(url.length(), 24)) + "…");
-        downloadHttpAsync(url, name, "image/jpeg");
         JSObject o = new JSObject();
         o.put("started", true);
         call.resolve(o);
+        try {
+            if (url.startsWith("data:")) {
+                int comma = url.indexOf(',');
+                byte[] bytes = Base64.decode(url.substring(comma + 1), Base64.DEFAULT);
+                String fn = safeName(name, "image/jpeg");
+                saveDownload(bytes, fn, "image/jpeg");
+                dlog("資料網址存好：" + fn + " " + bytes.length + " bytes");
+                toast("已存到手機的「下載」資料夾：" + fn);
+                return;
+            }
+            downloadHttpAsync(url, name, "image/jpeg");
+        } catch (Throwable t) {
+            dlog("存原圖失敗：" + t);
+            toast("原圖存不下來：" + (t.getMessage() == null ? "出錯了" : t.getMessage()));
+        }
     }
 
-    /** 卡片上的「存原圖」：直接從那個網頁把畫面上最大的那張圖用原尺寸存下來 */
+    /**
+     * 卡片上的「存原圖」：存網站給的原尺寸檔。
+     * 一定要在畫面執行緒做——WebView 從別條執行緒叫會直接讓 App 當掉。
+     */
     @PluginMethod
     public void savePage(PluginCall call) {
         final String want = call.getString("site", shown);
         final String name = call.getString("name", "ai-image-" + System.currentTimeMillis());
+        final String url = call.getString("url", "");
         final String s = Arrays.asList(SITES).contains(want) ? want : shown;
         final WebView wv = views.get(s);
         if (wv == null) {
             call.reject("這個網頁還沒開");
             return;
         }
-        dlog("存原圖（畫面）：" + s);
-        savePageImage(wv, name);
+        dlog("存原圖（" + s + "）：" + (url == null || url.isEmpty()
+                ? "畫面上最大的圖" : url.substring(0, Math.min(url.length(), 24)) + "…"));
         JSObject o = new JSObject();
         o.put("started", true);
         call.resolve(o);
+        getActivity().runOnUiThread(() -> {
+            try {
+                saveRawImage(wv, url, name);
+            } catch (Throwable t) {
+                dlog("存原圖失敗：" + t);
+                toast("原圖存不下來：" + (t.getMessage() == null ? "出錯了" : t.getMessage()));
+            }
+        });
+    }
+
+    /** 原尺寸存檔：https 直接抓檔；頁面內的 blob／data 分塊搬回 App */
+    private void saveRawImage(final WebView wv, final String url, final String name) {
+        if (url != null && url.startsWith("https://")) {
+            downloadHttpAsync(url, name, "image/jpeg");
+            return;
+        }
+        wv.evaluateJavascript(rawGrabJs(url), r -> {
+            final String res = unquote(r);
+            dlog("原圖讀取 → " + res);
+            if ("noimg".equals(res) || "err".equals(res)) {
+                toast("原圖抓不回來，改存畫面上那張");
+                savePageImage(wv, stripImageExt(name) + ".jpg");
+                return;
+            }
+            pullRaw(wv, stripImageExt(name), 0);
+        });
+    }
+
+    private static String stripImageExt(String name) {
+        if (name == null || name.isEmpty()) return "ai-image-" + System.currentTimeMillis();
+        String n = name.replaceAll("\\.(jpg|jpeg|png|webp)$", "");
+        return n.isEmpty() ? "ai-image-" + System.currentTimeMillis() : n;
+    }
+
+    private static String extForMime(String mime) {
+        if (mime == null) return ".jpg";
+        String m = mime.toLowerCase();
+        if (m.contains("png")) return ".png";
+        if (m.contains("webp")) return ".webp";
+        if (m.contains("gif")) return ".gif";
+        return ".jpg";
+    }
+
+    /** 等網頁把原檔讀成資料（最長 60 秒），好了就開始分塊搬 */
+    private void pullRaw(final WebView wv, final String base, final int tries) {
+        wv.evaluateJavascript("(function(){try{var r=window.__webaiRaw||{ready:0,mime:'',d:''};"
+                        + "return JSON.stringify({ready:r.ready||0,mime:r.mime||'',"
+                        + "len:String(r.d||'').length});}catch(e){return JSON.stringify({ready:-1});}})()",
+                raw -> {
+                    int ready = 0;
+                    String mime = "image/jpeg";
+                    int len = 0;
+                    try {
+                        JSONObject o = new JSONObject(unquote(raw));
+                        ready = o.optInt("ready", 0);
+                        mime = o.optString("mime", "image/jpeg");
+                        len = o.optInt("len", 0);
+                    } catch (Exception ignored) {
+                        /* 還沒好 */
+                    }
+                    if (ready == 1 && len > 0) {
+                        pullChunk(wv, base, mime, len, 0, new StringBuilder(len + 1024));
+                        return;
+                    }
+                    if (ready < 0 || tries >= 120) {
+                        dlog("原圖讀不到：" + (ready < 0 ? "失敗" : "逾時"));
+                        toast("原圖抓不回來，改存畫面上那張");
+                        savePageImage(wv, base + ".jpg");
+                        return;
+                    }
+                    ui.postDelayed(() -> pullRaw(wv, base, tries + 1), 500L);
+                });
+    }
+
+    /** 分塊搬：一次搬 20 萬字，避免好幾 MB 的字串一口氣跨過橋造成記憶體爆掉 */
+    private static final int RAW_CHUNK = 200000;
+
+    private void pullChunk(final WebView wv, final String base, final String mime,
+                           final int total, final int at, final StringBuilder sb) {
+        final int end = Math.min(total, at + RAW_CHUNK);
+        wv.evaluateJavascript("window.__webaiRaw.d.slice(" + at + "," + end + ")", raw -> {
+            try {
+                sb.append(unquote(raw));
+            } catch (Throwable ignored) {
+                /* 這段沒拿到就少一段，最後解碼會失敗，會走提示 */
+            }
+            if (end < total) {
+                pullChunk(wv, base, mime, total, end, sb);
+                return;
+            }
+            try {
+                final String data = sb.toString();
+                final int comma = data.indexOf(',');
+                if (comma < 0) throw new Exception("資料不完整");
+                byte[] bytes = Base64.decode(data.substring(comma + 1), Base64.DEFAULT);
+                if (bytes.length == 0) throw new Exception("檔案是空的");
+                final String fn = safeName(base + extForMime(mime),
+                        (mime == null || mime.isEmpty()) ? "image/jpeg" : mime);
+                saveDownload(bytes, fn, (mime == null || mime.isEmpty()) ? "image/jpeg" : mime);
+                dlog("原圖存好：" + fn + " " + bytes.length + " bytes");
+                toast("已存到手機的「下載」資料夾：" + fn);
+            } catch (Throwable t) {
+                dlog("原圖解碼失敗：" + t);
+                toast("原圖存不下來，改存畫面上那張");
+                savePageImage(wv, base + ".jpg");
+            }
+        });
     }
 
     /** 卡片上的「帶回畫面」：把網頁當下看得到的畫面截成一張圖交回去 */
@@ -2766,6 +2891,41 @@ public class WebAIPlugin extends Plugin {
                 + "byTag(src,idx);"
                 + "}catch(e){window.__webaiTick();}"
                 + "})(u[i],i);}"
+                + "return 'started';}catch(e){return 'err';}})()";
+    }
+
+    /**
+     * 把原檔讀成資料，放進 window.__webaiRaw，之後由 App 分塊搬回去。
+     * 先試著直接抓原始檔（PNG 就是 PNG，不重新壓縮）；抓不到才把畫面上那張畫成原尺寸。
+     */
+    private String rawGrabJs(String url) {
+        return "(function(){try{"
+                + "window.__webaiRaw={ready:0,mime:'image/jpeg',d:''};"
+                + "var want=" + JSONObject.quote(url == null ? "" : url) + ";"
+                + "var all=document.querySelectorAll('img');var el=null,best=0;"
+                + "for(var i=0;i<all.length;i++){var e=all[i];var src=e.currentSrc||e.src||'';"
+                + "if(want&&src===want){el=e;break;}"
+                + "if(!want){var r=e.getBoundingClientRect();"
+                + "var w=Math.max(e.naturalWidth||0,Math.round(r.width||0));"
+                + "var h=Math.max(e.naturalHeight||0,Math.round(r.height||0));"
+                + "if(w>200&&h>200&&w*h>best){best=w*h;el=e;}}}"
+                + "if(!el)return 'noimg';"
+                + "var src2=want||el.currentSrc||el.src||'';"
+                + "var finish=function(d,m){window.__webaiRaw.d=d;"
+                + "window.__webaiRaw.mime=m||'image/jpeg';window.__webaiRaw.ready=1;};"
+                + "if(src2.indexOf('data:')===0){finish(src2,(src2.split(';')[0]||'').replace('data:',''));return 'ok';}"
+                + "var draw=function(){try{"
+                + "var w=el.naturalWidth||el.width,h=el.naturalHeight||el.height;"
+                + "var cv=document.createElement('canvas');cv.width=w;cv.height=h;"
+                + "cv.getContext('2d').drawImage(el,0,0,w,h);"
+                + "finish(cv.toDataURL('image/jpeg',0.95),'image/jpeg');"
+                + "}catch(e2){window.__webaiRaw.ready=-1;}};"
+                + "fetch(src2,{credentials:'include'}).then(function(r){return r.blob();})"
+                + ".then(function(b){window.__webaiRaw.mime=b.type||'image/jpeg';"
+                + "var fr=new FileReader();"
+                + "fr.onload=function(){window.__webaiRaw.d=fr.result;window.__webaiRaw.ready=1;};"
+                + "fr.onerror=function(){draw();};fr.readAsDataURL(b);})"
+                + ".catch(function(){draw();});"
                 + "return 'started';}catch(e){return 'err';}})()";
     }
 
