@@ -15,7 +15,6 @@ const FALLBACK: ModelInfo[] = [
   { id: 'mobilenet', name: '圖片分類（EfficientNet-Lite0）', kind: '認圖片', bytes: 18582189, hasSource: true, downloaded: false, downloadedBytes: 0 },
   { id: 'modnet', name: '人像去背（Selfie Multiclass）', kind: '去背', bytes: 0, hasSource: true, downloaded: false, downloadedBytes: 0 },
   { id: 'vosr2', name: 'VOSR 2.0', kind: '圖片放大', bytes: 0, hasSource: false, downloaded: false, downloadedBytes: 0 },
-  { id: 'sheetsage2', name: 'SheetSage 2', kind: '聽歌轉樂譜', bytes: 0, hasSource: false, downloaded: false, downloadedBytes: 0 },
   { id: 'gemma4e4b', name: 'Gemma 4 E4B', kind: '離線大腦', bytes: 0, hasSource: false, downloaded: false, downloadedBytes: 0 },
   { id: 'whisper', name: 'Whisper 小型', kind: '即時聽打', bytes: 0, hasSource: false, downloaded: false, downloadedBytes: 0 },
   { id: 'translate', name: '離線翻譯（OPUS-MT）', kind: '即時翻譯', bytes: 0, hasSource: false, downloaded: false, downloadedBytes: 0 },
@@ -35,7 +34,6 @@ const NEEDS: Record<string, { ramMb: number; note: string }> = {
   mobilenet: { ramMb: 512, note: '很輕，幾乎所有手機都能跑' },
   modnet: { ramMb: 1024, note: '需要 1 GB 可用記憶體' },
   vosr2: { ramMb: 3072, note: '1.4B，建議 6 GB 以上機型，放大要幾十秒' },
-  sheetsage2: { ramMb: 2048, note: '約 229 MB 模型，中階機可跑，一首歌一到兩分鐘' },
   gemma4e4b: { ramMb: 6144, note: '離線大型語言模型，建議 8 GB 以上、預留 6 GB 空間' },
   whisper: { ramMb: 2048, note: '即時聽打，中階機即可' },
   translate: { ramMb: 1024, note: '離線翻譯，很輕' },
@@ -70,10 +68,6 @@ const SETTINGS_DEF: Record<string, FieldDef[]> = {
     { key: 'scale', label: '放大倍率', type: 'select', options: ['2', '4'], def: '2' },
     { key: 'steps', label: '生成步數', type: 'select', options: ['1', '2', '4'], def: '1', hint: '這是單步模型，1 步通常就夠' },
     { key: 'tile', label: '分塊大小', type: 'select', options: ['256', '512', '768'], def: '512' },
-  ],
-  sheetsage2: [
-    { key: 'output', label: '輸出格式', type: 'select', options: ['簡譜', '五線譜', 'MIDI'], def: '簡譜' },
-    { key: 'parts', label: '抓哪些部分', type: 'select', options: ['旋律', '旋律＋和弦', '全部（含節拍調性）'], def: '全部（含節拍調性）' },
   ],
   gemma4e4b: [
     { key: 'temp', label: '創意度', type: 'select', options: ['0.2', '0.5', '0.7', '1.0'], def: '0.7' },
@@ -378,6 +372,7 @@ export default function LocalModelsPage() {
                   {m.downloaded ? ' · 已下載 ' + formatSize(m.downloadedBytes) : ''}
                 </div>
               </div>
+              {!ready ? <span className="badge">施工中</span> : null}
               <span className={fits ? 'badge ok' : 'badge bad'}>{fits ? '跑得動' : '記憶體不足'}</span>
             </div>
 
@@ -411,7 +406,7 @@ export default function LocalModelsPage() {
                     : !fits
                       ? '記憶體不足'
                       : !m.hasSource
-                        ? '尚未上架模型檔'
+                        ? '施工中（模型檔還沒上架）'
                         : busy === m.id
                           ? '下載中…'
                           : '下載'}
@@ -469,9 +464,9 @@ export default function LocalModelsPage() {
               </div>
             ) : null}
 
-            {m.downloaded && !ready ? (
+            {!ready ? (
               <p className="muted" style={{ marginTop: 8 }}>
-                這顆的推論還在原生層施工中，模型已經可以下載。
+                這顆還沒接上，接好會直接變成可用。
               </p>
             ) : null}
           </div>

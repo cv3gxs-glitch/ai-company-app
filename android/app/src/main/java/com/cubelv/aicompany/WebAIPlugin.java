@@ -77,7 +77,7 @@ public class WebAIPlugin extends Plugin {
             "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 "
                     + "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
 
-    private static final String[] SITES = {"chatgpt", "gemini", "meta"};
+    private static final String[] SITES = {"chatgpt", "gemini"};
     private static final long POLL_MS = 1500L;
     private static final long TIMEOUT_MS = 180000L;
     private static final int MAX_POLLS = 120;
@@ -143,13 +143,11 @@ public class WebAIPlugin extends Plugin {
 
     private String urlOf(String site) {
         if ("gemini".equals(site)) return "https://gemini.google.com/app";
-        if ("meta".equals(site)) return "https://www.meta.ai/";
         return "https://chatgpt.com/";
     }
 
     private String labelOf(String site) {
         if ("gemini".equals(site)) return "Gemini";
-        if ("meta".equals(site)) return "Meta AI";
         return "ChatGPT";
     }
 
@@ -2106,15 +2104,6 @@ public class WebAIPlugin extends Plugin {
                 /* 這輪還沒好 */
             }
 
-            // Meta AI 把訊息退回首頁：什麼都沒有、網址回到首頁，就不用再空等 3 分鐘
-            if ("meta".equals(st.site) && turns == 0 && st.polls >= 10
-                    && urlNow.replaceAll("/+$", "").endsWith("meta.ai")) {
-                notifyState(st.rid, st.site, "error",
-                        "Meta AI 把訊息退回首頁，可能要按「開啟 Meta AI」重新登入 Facebook／Instagram");
-                markFinished(st.site);
-                return;
-            }
-
             final boolean newTurn = turns > st.baseTurns;
             final boolean newImg = imgN > st.baseImgs;
             // 「正在使用 Nano Banana 3 生成圖片」這種是狀態提示，不是答案
@@ -2701,10 +2690,6 @@ public class WebAIPlugin extends Plugin {
                     + "'div.ql-editor[contenteditable=\"true\"]',"
                     + "'textarea[aria-label]','div[contenteditable=\"true\"]','textarea']";
         }
-        if ("meta".equals(site)) {
-            return "['div[contenteditable=\"true\"][role=\"textbox\"]',"
-                    + "'textarea[placeholder]','div[contenteditable=\"true\"]','textarea']";
-        }
         return "['#prompt-textarea','div[contenteditable=\"true\"].ProseMirror',"
                 + "'textarea[placeholder]','div[contenteditable=\"true\"]','textarea']";
     }
@@ -2739,20 +2724,6 @@ public class WebAIPlugin extends Plugin {
                       + "try{document.execCommand('insertText',false,t);}catch(e3){}"
                       + "if(typed()<1){try{el.textContent=t;}catch(e4){}}"
                       + "try{el.dispatchEvent(new InputEvent('input',{bubbles:true,data:t,inputType:'insertText'}));}catch(e5){}"
-                    // Meta AI 的編輯器是它自己的元件，選取要透過編輯指令才會同步，
-                    // 不然重送會變成疊字（檢查裡看到 15 字其實是同一句三次）
-                    : "meta".equals(site)
-                      ? "el.focus();"
-                        + "try{document.execCommand('selectAll',false,null);"
-                        + "document.execCommand('delete',false,null);}catch(c0){}"
-                        + "try{document.execCommand('insertText',false,t);}catch(e1){}"
-                        + "if(typed()<1){try{var dt0=new DataTransfer();dt0.setData('text/plain',t);"
-                        + "el.dispatchEvent(new ClipboardEvent('paste',{clipboardData:dt0,bubbles:true,cancelable:true}));}catch(e2){}}"
-                        + "if(typed()<1){try{el.textContent=t;"
-                        + "el.dispatchEvent(new InputEvent('input',{bubbles:true,data:t,inputType:'insertText'}));}catch(e3){}}"
-                        + "if(typed()>t.length+2){try{document.execCommand('selectAll',false,null);"
-                        + "document.execCommand('delete',false,null);"
-                        + "document.execCommand('insertText',false,t);}catch(e4){}}"
                     // 其他站：全選後覆蓋
                     : "var sel=window.getSelection();var r=document.createRange();"
                       + "r.selectNodeContents(el);sel.removeAllRanges();sel.addRange(r);"
@@ -2855,8 +2826,8 @@ public class WebAIPlugin extends Plugin {
                     + "try{best.dispatchEvent(ev(MouseEvent,0));}catch(e4){}"
                     + "return 'pointer';})()";
         }
-        // Gemini 的送出流程已經穩定，不動它認按鈕的規則；中文名字只在 ChatGPT、Meta AI 這一邊加
-        final String nameRe = ("chatgpt".equals(site) || "meta".equals(site))
+        // Gemini 的送出流程已經穩定，不動它認按鈕的規則；ChatGPT 這一邊多認中文名字
+        final String nameRe = "chatgpt".equals(site)
                 ? "/send|submit|傳送|送出|發送/"
                 : "/send|submit/";
         return "(function(){" + box
@@ -2933,11 +2904,6 @@ public class WebAIPlugin extends Plugin {
             return "['model-response .markdown','message-content .markdown',"
                     + "'model-response','message-content','.model-response-text']";
         }
-        if ("meta".equals(site)) {
-            // Meta AI 的畫面用 React 產生，class 名稱常變；多準備幾種，最後退到整頁文字
-            return "['[data-testid=\"assistant-message\"]','div[class*=\"assistant\"]',"
-                    + "'div[class*=\"markdown\"]','div.markdown','article']";
-        }
         // ChatGPT 的畫面改版過很多次，這裡多準備幾種寫法，最後才退到整篇文章
         return "['[data-message-author-role=\"assistant\"]',"
                 + "'[data-message-author-role]',"
@@ -2956,9 +2922,6 @@ public class WebAIPlugin extends Plugin {
     private String turnSelectors(String site) {
         if ("gemini".equals(site)) {
             return "['model-response','message-content','.conversation-container']";
-        }
-        if ("meta".equals(site)) {
-            return "['[data-testid=\"assistant-message\"]','div[class*=\"assistant\"]','article']";
         }
         return "['[data-message-author-role=\"assistant\"]',"
                 + "'[data-message-author-role]',"
