@@ -18,6 +18,17 @@ final class TtsEngine implements TextToSpeech.OnInitListener {
         void onReady(boolean ok, String message);
     }
 
+    /** 播報進度：start 開始唸、done 唸完或失敗（畫面用來收掉「停止」鍵） */
+    interface Progress {
+        void onEvent(String state, String utteranceId);
+    }
+
+    private volatile Progress progress;
+
+    void setProgress(Progress p) {
+        progress = p;
+    }
+
     private final Context ctx;
     private TextToSpeech tts;
     private volatile boolean ready = false;
@@ -105,6 +116,25 @@ final class TtsEngine implements TextToSpeech.OnInitListener {
         TextToSpeech t = tts;
         if (t == null || !ready || text == null || text.trim().isEmpty()) return;
         try {
+            t.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+                @Override
+                public void onStart(String id) {
+                    Progress p = progress;
+                    if (p != null) p.onEvent("start", id);
+                }
+
+                @Override
+                public void onDone(String id) {
+                    Progress p = progress;
+                    if (p != null) p.onEvent("done", id);
+                }
+
+                @Override
+                public void onError(String id) {
+                    Progress p = progress;
+                    if (p != null) p.onEvent("done", id);
+                }
+            });
             t.setLanguage(localeOf(lang));
             t.setSpeechRate(rate <= 0f ? 1f : rate);
             Bundle params = new Bundle();

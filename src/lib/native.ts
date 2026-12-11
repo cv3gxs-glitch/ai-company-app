@@ -38,6 +38,8 @@ export interface LiveStatus {
   modelReady: boolean;
   whisperReady?: boolean;
   parakeetReady?: boolean;
+  /** Whisper 檔案不完整：載入一定出錯，要到地端模型頁重新下載 */
+  whisperBroken?: boolean;
   micReady: boolean;
   running: boolean;
 }
@@ -72,7 +74,7 @@ export interface LiveLine {
 }
 
 export interface LiveStateEvent {
-  state: 'listening' | 'thinking' | 'error' | 'idle';
+  state: 'listening' | 'thinking' | 'error' | 'idle' | 'info';
   message: string;
 }
 
@@ -104,7 +106,7 @@ export interface LocalModelPlugin {
   storageInfo(): Promise<{ usedBytes: number; freeBytes: number }>;
   clearAllModels(): Promise<{ freed: number }>;
   removeBackground(options: { imageBase64: string }): Promise<{ imageBase64: string }>;
-  upscale(options: { imageBase64: string }): Promise<{ imageBase64: string; width: number; height: number }>;
+  upscale(options: { imageBase64: string; tile?: number }): Promise<{ imageBase64: string; width: number; height: number }>;
   bonsaiStatus(): Promise<{ ready: boolean; running: boolean }>;
   bonsaiGenerate(options: {
     prompt: string;
@@ -118,11 +120,15 @@ export interface LocalModelPlugin {
     to: string;
     engine?: 'auto' | 'whisper' | 'parakeet';
     speak?: boolean;
+    /** 講完停多久算一句（毫秒，預設 700） */
+    silenceMs?: number;
   }): Promise<LiveSession>;
+  /** 只載入模型、不開麥克風，先確認這顆引擎在這台手機載得起來 */
+  liveSelfTest(options?: { engine?: 'whisper' | 'parakeet' }): Promise<{ ok: boolean; ms: number }>;
   liveStop(): Promise<{ ok: boolean; sessionId?: string }>;
   liveSession(): Promise<{ sessionId: string }>;
   /** 圖片轉文字（有下載 PP-OCRv5 就用它，沒有就用 ML Kit） */
-  ocrImage(options: { imageBase64: string; engine?: 'auto' | 'ppocr' | 'mlkit' }): Promise<{
+  ocrImage(options: { imageBase64: string; engine?: 'auto' | 'ppocr' | 'mlkit'; maxSide?: number }): Promise<{
     text: string;
     lines: number;
     engine?: 'ppocr' | 'mlkit';
@@ -181,6 +187,11 @@ export interface LocalModelPlugin {
   addListener(
     eventName: 'imageProgress',
     listener: (data: { stage: string; message: string; percent: number }) => void,
+  ): Promise<PluginListenerHandle>;
+  /** 朗讀狀態：start 開始唸、done 唸完或失敗 */
+  addListener(
+    eventName: 'ttsState',
+    listener: (data: { state: 'start' | 'done'; id: string }) => void,
   ): Promise<PluginListenerHandle>;
 }
 

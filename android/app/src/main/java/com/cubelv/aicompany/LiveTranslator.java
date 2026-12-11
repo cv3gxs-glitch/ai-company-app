@@ -37,6 +37,8 @@ final class LiveTranslator {
     private final String whisperLang;   // en / zh / ja / ko
     private final String targetLang;    // zh / en / ja / ko
     private final Sink sink;
+    /** 一句話講完停多久算講完（預設 0.7 秒，可在設定裡調） */
+    private int silenceMs = 700;
 
     private AudioRecord record;
     private Thread reader;
@@ -57,6 +59,10 @@ final class LiveTranslator {
         this.whisperLang = whisperLang;
         this.targetLang = targetLang;
         this.sink = sink;
+    }
+
+    void setSilenceMs(int ms) {
+        silenceMs = Math.max(200, Math.min(3000, ms));
     }
 
     static boolean hasMic(android.content.Context ctx) {
@@ -131,7 +137,7 @@ final class LiveTranslator {
                 silence += n;
             }
 
-            boolean done = silence >= SR * 7 / 10;             // 安靜 0.7 秒
+            boolean done = silence >= SR * silenceMs / 1000;   // 安靜到設定的秒數
             boolean tooLong = utterLen >= SR * 12;
             if (done || tooLong) {
                 speaking = false;

@@ -2,7 +2,7 @@
 
 把「AI智能公司」的架構做成一支手機 App（Android、iPhone 共用同一份網頁程式，再用 Capacitor 包成原生殼）。
 
-目前的版本：**0.13.0**
+目前的版本：**0.13.1**
 
 ## 現在有什麼
 
@@ -23,7 +23,7 @@
 | Gemma 4 E2B（2.6 GB） | 離線聊天、看圖 | 可用 |
 | EmbeddingGemma 2 text 270m（164 MB） | 紀錄語意搜尋（RAG） | 0.12.0 |
 | Selfie Multiclass（16 MB） | 人像去背 | 可用 |
-| Real-ESRGAN x4plus（67 MB） | 圖片放大 | 可用 |
+| 4x-UltraSharp（67 MB） | 圖片放大（ONNX，固定 4 倍） | 0.13.1 |
 | ML Kit 中文辨識 | 掃描文字（備援，不用下載模型） | 0.12.0 |
 | PP-OCRv5（21 MB） | 高精度掃描文字（印刷中文／英文／日文） | 0.13.0 |
 
@@ -46,8 +46,9 @@ android/        Android 原生殼（含自己寫的 LocalModel 原生模組）
 - `diagnose`：看這台手機的記憶體、核心數、能不能跑原生推論
 - `listModels` / `downloadModel` / `deleteModel`：模型的新增與刪除（存在 App 的私有目錄）
 - `removeBackground`：人像去背，回透明背景的 PNG
-- `upscale`：Real-ESRGAN 圖片放大
-- `liveStart` / `liveStop`：即時聽譯（Whisper 多語或 Parakeet 英歐語）
+- `upscale`：4x-UltraSharp 圖片放大（ONNX Runtime，固定 4 倍，大圖分塊處理）
+- `liveStart` / `liveStop`：即時聽譯（Whisper 多語或 Parakeet 英歐語）；開聽譯前先放掉其他大模型，載入分「放模型 → 載引擎 → 開麥克風」三段記錄，Whisper 載不起來會自動改用 Parakeet
+- `liveSelfTest`：只載入聽打模型、不開麥克風，先確認這台手機載得起來
 - `ocrImage`：掃描文字。有下載 PP-OCRv5 就用它（ONNX Runtime，偵測＋辨識），沒有或失敗就回頭用 ML Kit
 - `ragAdd` / `ragSearch`：紀錄語意搜尋（EmbeddingGemma 2 + 本機向量比對）
 - `localChat`：Gemma 4 E2B 離線對談（可附一張圖）

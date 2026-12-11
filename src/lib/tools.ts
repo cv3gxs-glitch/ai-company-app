@@ -5,6 +5,7 @@ import type { AppSettings, KeyEntry } from './store';
 import { isNative, LocalModel } from './native';
 import { enrichHits, generateImage, webSearch, type SearchHit } from './web';
 import { t, translateTarget } from './i18n';
+import { getModelNumber } from './modelPrefs';
 
 export interface ToolSpec {
   type: 'function';
@@ -218,7 +219,8 @@ export async function runTool(name: string, rawArgs: Record<string, unknown>, ct
         handle = null;
       }
       try {
-        const r = await LocalModel.bonsaiGenerate({ prompt, steps: 4 });
+        const steps = await getModelNumber('bonsai', 'steps', 4);
+        const r = await LocalModel.bonsaiGenerate({ prompt, steps });
         return {
           text: t('kit_local_image_done', { p: prompt, s: Math.round(r.ms / 1000), seed: r.seed }),
           images: ['data:image/png;base64,' + r.imageBase64],

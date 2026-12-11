@@ -18,7 +18,8 @@ const SHORT_NAME: Record<string, string> = {
   gemma4e2b: 'Gemma 4 E2B',
   whisper: 'Whisper 小型',
   parakeet: 'Parakeet 0.6B',
-  esrgan: 'Real-ESRGAN',
+  embed: 'EmbeddingGemma',
+  ultrasharp: '4x-UltraSharp',
   bonsai: 'Bonsai 4B',
   ppocr: 'PP-OCRv5',
   'z-image': 'Z-Image Turbo',
@@ -41,7 +42,7 @@ const FALLBACK: ModelInfo[] = [
   { id: 'gemma4e2b', name: 'Gemma 4 E2B', kind: '離線聊天', bytes: 2588147712, hasSource: true, downloaded: false, downloadedBytes: 0 },
   { id: 'whisper', name: 'Whisper 小型', kind: '即時聽打（地端）', bytes: 41116288, hasSource: true, downloaded: false, downloadedBytes: 0 },
   { id: 'parakeet', name: 'Parakeet 0.6B', kind: '即時聽打（地端）', bytes: 614588752, hasSource: true, downloaded: false, downloadedBytes: 0 },
-  { id: 'esrgan', name: 'Real-ESRGAN', kind: '放大', bytes: 67024900, hasSource: true, downloaded: false, downloadedBytes: 0 },
+  { id: 'ultrasharp', name: '4x-UltraSharp', kind: '放大', bytes: 67002795, hasSource: true, downloaded: false, downloadedBytes: 0 },
   { id: 'bonsai', name: 'Bonsai 4B', kind: '生圖', bytes: 4264287292, hasSource: true, downloaded: false, downloadedBytes: 0 },
   { id: 'ppocr', name: 'PP-OCRv5', kind: '掃描文字', bytes: 21469411, hasSource: true, downloaded: false, downloadedBytes: 0 },
   { id: 'z-image', name: 'Z-Image Turbo', kind: '生圖', bytes: 0, hasSource: false, downloaded: false, downloadedBytes: 0 },
@@ -49,12 +50,13 @@ const FALLBACK: ModelInfo[] = [
 ];
 
 /** 這幾顆目前手機上有原生推論可用；其餘已列進清單，推論要等原生層接上。 */
-const READY_IDS = ['modnet', 'whisper', 'parakeet', 'gemma4e2b', 'esrgan', 'bonsai', 'ppocr'];
+const READY_IDS = ['modnet', 'whisper', 'parakeet', 'gemma4e2b', 'ultrasharp', 'bonsai', 'ppocr', 'embed'];
 
 /** 每顆模型跑得動的記憶體門檻（MB）與一行說明 */
 const NEEDS: Record<string, { ramMb: number; note: string }> = {
   modnet: { ramMb: 1024, note: 'note_modnet' },
-  esrgan: { ramMb: 2048, note: 'note_esrgan' },
+  ultrasharp: { ramMb: 2048, note: 'note_esrgan' },
+  embed: { ramMb: 2048, note: 'note_embed' },
   gemma4e2b: { ramMb: 5120, note: 'note_gemma' },
   whisper: { ramMb: 2048, note: 'note_whisper' },
   parakeet: { ramMb: 3072, note: 'note_parakeet' },
@@ -75,19 +77,54 @@ interface FieldDef {
 
 /** 每顆模型的細項設定（點開卡片才看到） */
 const SETTINGS_DEF: Record<string, FieldDef[]> = {
-  modnet: [
-    { key: 'size', label: '處理尺寸', type: 'select', options: ['512', '768', '1024'], def: '768', hint: '越大邊緣越細，越慢' },
-    { key: 'feather', label: '邊緣羽化', type: 'select', options: ['0', '1', '2'], def: '1' },
+  ultrasharp: [
+    {
+      key: 'tile',
+      label: '分塊大小',
+      type: 'select',
+      options: ['96', '128', '192'],
+      def: '128',
+      hint: '越大細節越多、越吃記憶體；很慢就調小',
+    },
   ],
-  esrgan: [{ key: 'scale', label: '放大倍率', type: 'select', options: ['4'], def: '4', hint: '這顆固定 4 倍' }],
-  gemma4e2b: [
-    { key: 'maxtok', label: '最長回覆', type: 'select', options: ['256', '512', '1024', '2048'], def: '1024' },
-    { key: 'ctx', label: '記憶長度', type: 'select', options: ['2K', '4K', '8K'], def: '4K', hint: '越長越吃記憶體' },
-  ],
+  gemma4e2b: [{ key: 'maxtok', label: '最長回覆', type: 'select', options: ['256', '512', '1024', '2048'], def: '1024' }],
   whisper: [
-    { key: 'lang', label: '語言', type: 'select', options: ['自動', '中文', '英文', '日文'], def: '自動' },
-    { key: 'live', label: '即時模式', type: 'select', options: ['開', '關'], def: '開', hint: '開＝邊說邊出字，較耗電' },
+    {
+      key: 'engine',
+      label: '聽打引擎',
+      type: 'select',
+      options: ['自動', 'Whisper', 'Parakeet'],
+      def: '自動',
+      hint: '自動＝中文與自動判斷交給 Whisper，英文可用 Parakeet',
+    },
+    {
+      key: 'silence',
+      label: '講完停多久算一句',
+      type: 'select',
+      options: ['400', '700', '1000', '1500'],
+      def: '700',
+      hint: '單位毫秒；句子常被切斷就調大',
+    },
   ],
+  ppocr: [
+    {
+      key: 'engine',
+      label: '辨識引擎',
+      type: 'select',
+      options: ['自動', 'PP-OCRv5', 'ML Kit'],
+      def: '自動',
+      hint: '自動＝有下載 PP-OCRv5 就用它，失敗才退回 ML Kit',
+    },
+    {
+      key: 'maxSide',
+      label: '辨識尺寸',
+      type: 'select',
+      options: ['640', '960', '1280'],
+      def: '960',
+      hint: '越大越準、越慢；小字看不清楚就調大',
+    },
+  ],
+  embed: [{ key: 'topk', label: '找幾段紀錄', type: 'select', options: ['3', '5', '8', '10'], def: '5' }],
   bonsai: [{ key: 'steps', label: '生成步數', type: 'select', options: ['4', '6', '8'], def: '4', hint: '4 步就成形；多加步數會慢，細部不一定更好' }],
   'z-image': [
     { key: 'steps', label: '生成步數', type: 'select', options: ['8', '12', '20'], def: '8' },

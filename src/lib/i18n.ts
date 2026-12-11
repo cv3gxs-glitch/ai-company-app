@@ -275,6 +275,7 @@ const D: Record<string, Row> = {
   live_lang_ja: ['日文', '日文', 'Japanese', '日本語', '일본어', 'ญี่ปุ่น', 'Tiếng Nhật', 'Jepang'],
   live_lang_ko: ['韓文', '韩文', 'Korean', '韓国語', '한국어', 'เกาหลี', 'Tiếng Hàn', 'Korea'],
   speak_msg: ['🔊 唸出來', '🔊 念出来', '🔊 Read aloud', '🔊 読み上げ', '🔊 읽어 주기', '🔊 อ่านออกเสียง', '🔊 Đọc to', '🔊 Bacakan'],
+  stop_speak: ['停止', '停止', 'Stop', '停止', '정지', 'หยุด', 'Dừng', 'Berhenti'],
   speak_done: ['正在唸。', '正在念。', 'Reading aloud.', '読み上げています。', '읽어 주는 중입니다.', 'กำลังอ่านออกเสียง', 'Đang đọc.', 'Sedang membacakan.'],
   tts_missing_lang: ['這台手機還沒裝這個語言的離線語音（到手機設定 → 文字轉語音下載），先唸原文或換語言。', '这台手机还没装这个语言的离线语音（到手机设置 → 文字转语音下载），先念原文或换语言。', 'This phone has no offline voice for that language. Install it in Settings → Text-to-speech, or read the original instead.', 'この言語のオフライン音声が入っていません（設定 → テキスト読み上げで追加）。原文を読むか言語を変えてください。', '이 언어의 오프라인 음성이 없습니다(설정 → 텍스트 음성 변환에서 설치). 원문을 읽거나 언어를 바꾸세요.', 'เครื่องนี้ยังไม่มีเสียงออฟไลน์ของภาษานี้ (ตั้งค่า → แปลงข้อความเป็นเสียง) ลองอ่านต้นฉบับหรือเปลี่ยนภาษา', 'Máy chưa có giọng đọc ngoại tuyến cho ngôn ngữ này (Cài đặt → Chuyển văn bản thành giọng nói).', 'Ponsel belum punya suara offline untuk bahasa ini (Setelan → Teks ke ucapan).'],
   live_autospeak: ['自動朗讀譯文', '自动朗读译文', 'Read translations aloud', '訳文を自動で読み上げ', '번역문 자동 읽기', 'อ่านคำแปลอัตโนมัติ', 'Tự đọc bản dịch', 'Bacakan terjemahan otomatis'],
@@ -403,6 +404,7 @@ const D: Record<string, Row> = {
   // 模型說明
   note_modnet: ['需要 1 GB 可用記憶體', '需要 1 GB 可用内存', 'Needs 1 GB free RAM', '空きメモリ 1 GB が必要', '여유 메모리 1 GB 필요', 'ต้องมี RAM ว่าง 1 GB', 'Cần 1 GB RAM trống', 'Butuh 1 GB RAM bebas'],
   note_esrgan: ['4 倍放大，大圖分塊跑，約十幾秒到一分鐘', '4 倍放大，大图分块处理，约十几秒到一分钟', '4× upscale, tiled for large images; seconds to a minute', '4倍拡大。大きな画像は分割処理で数十秒〜1分', '4배 확대, 큰 이미지는 분할 처리로 수십 초~1분', 'ขยาย 4 เท่า รูปใหญ่แบ่งบล็อก ใช้เวลาหลักสิบวินาทีถึงหนึ่งนาที', 'Phóng 4×, ảnh lớn chia khối, vài chục giây đến một phút', 'Perbesar 4×, gambar besar per blok, puluhan detik sampai semenit'],
+  note_embed: ['把紀錄變成可以搜尋的向量，約吃 2 GB 記憶體', '把纪录变成可以搜索的向量，约吃 2 GB 内存', 'Turns records into searchable vectors, about 2 GB RAM', '記録を検索できるベクトルに変換。約 2 GB のメモリを使用', '기록을 검색 가능한 벡터로 변환, 약 2 GB 메모리 사용', 'แปลงบันทึกเป็นเวกเตอร์ที่ค้นหาได้ ใช้หน่วยความจำราว 2 GB', 'Biến ghi chép thành vector tìm kiếm được, dùng khoảng 2 GB RAM', 'Mengubah catatan menjadi vektor yang bisa dicari, sekitar 2 GB RAM'],
   note_gemma: [
     '沒網路時的對談大腦。下載 2.4 GB，跑起來占用約 3 GB 記憶體，建議 8 GB 以上機型',
     '没网络时的对话大脑。下载 2.4 GB，运行占用约 3 GB 内存，建议 8 GB 以上机型',

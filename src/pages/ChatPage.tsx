@@ -21,6 +21,7 @@ import { route, type ToolName } from '../lib/router';
 import { isNative, LocalModel, type LlmStateEvent, type LlmStatus } from '../lib/native';
 import type { AppSettings, KeyEntry } from '../lib/store';
 import { checkAppUpdate, type AppRelease } from '../lib/updates';
+import { getModelNumber, getModelSetting } from '../lib/modelPrefs';
 import { t, translateTarget, useLocale } from '../lib/i18n';
 
 interface Props {
@@ -66,6 +67,8 @@ export default function ChatPage({ keys, settings }: Props) {
   const [localReady, setLocalReady] = useState({ image: false, video: false });
   const [appUpdate, setAppUpdate] = useState<AppRelease | null>(null);
   const [liveSpeak, setLiveSpeak] = useState(false);
+  /** 正在朗讀的那一則文字；空字串＝沒在唸 */
+  const [speakingText, setSpeakingText] = useState('');
 
   const fileRef = useRef<HTMLInputElement>(null);
   const ocrRef = useRef<HTMLInputElement>(null);
@@ -103,6 +106,23 @@ export default function ChatPage({ keys, settings }: Props) {
       h = handle;
     });
     return () => {
+      h?.remove();
+    };
+  }, []);
+
+  // 朗讀唸完（或失敗）就把「停止」按鈕收回來
+  useEffect(() => {
+    if (!isNative()) return;
+    let alive = true;
+    let h: { remove: () => void } | null = null;
+    void LocalModel.addListener('ttsState', (d) => {
+      if (alive && d.state === 'done') setSpeakingText('');
+    }).then((handle) => {
+      if (alive) h = handle;
+      else handle.remove();
+    });
+    return () => {
+      alive = false;
       h?.remove();
     };
   }, []);
@@ -222,11 +242,15 @@ export default function ChatPage({ keys, settings }: Props) {
         pushNote(t('live_need_model'), [], [], t('via_listen'));
         return;
       }
+      const enginePref = await getModelSetting('whisper', 'engine', '自動');
+      const silenceMs = await getModelNumber('whisper', 'silence', 700);
+      const engine = enginePref === 'Whisper' ? 'whisper' : enginePref === 'Parakeet' ? 'parakeet' : 'auto';
       await LocalModel.liveStart({
         from: settings.liveFrom || 'auto',
         to: translateTarget(locale),
-        engine: 'auto',
+        engine,
         speak: liveSpeak,
+        silenceMs,
       });
       setLiveActive(true);
       pushNote(t('listening_started'), [], [], t('via_listen'));
@@ -268,7 +292,10 @@ export default function ChatPage({ keys, settings }: Props) {
     try {
       const url = await readImageDataUrl(f);
       const b64 = url.includes(',') ? url.slice(url.indexOf(',') + 1) : url;
-      const r = await LocalModel.ocrImage({ imageBase64: b64 });
+      const ocrPref = await getModelSetting('ppocr', 'engine', '自動');
+      const maxSide = await getModelNumber('ppocr', 'maxSide', 960);
+      const ocrEngine = ocrPref === 'PP-OCRv5' ? 'ppocr' : ocrPref === 'ML Kit' ? 'mlkit' : 'auto';
+      const r = await LocalModel.ocrImage({ imageBase64: b64, engine: ocrEngine, maxSide });
       const text = (r.text || '').trim();
       if (!text) {
         pushNote(t('ocr_empty'), [], [], t('via_ocr'));
@@ -299,7 +326,8 @@ export default function ChatPage({ keys, settings }: Props) {
     pushUser(q);
     setToolBusy('rag');
     try {
-      const hits = await searchRecords(q, 5);
+      const topK = await getModelNumber('embed', 'topk', 5);
+      const hits = await searchRecords(q, topK);
       if (hits.length === 0) {
         pushNote(t('rag_empty'), [], [], t('via_rag'));
         return;
@@ -308,10 +336,11 @@ export default function ChatPage({ keys, settings }: Props) {
       const ctx = hits.map((h, i) => `[${i + 1}] ${h.text}`).join('\n\n');
       let answer = '';
       try {
+        const maxTok = await getModelNumber('gemma4e2b', 'maxtok', 1024);
         const r = await LocalModel.localChat({
           text: q,
           system: '以下是我手機裡的紀錄。只根據這些內容回答，找不到就說找不到，不要編造。\n\n' + ctx,
-          maxNumTokens: 2048,
+          maxNumTokens: maxTok,
         });
         answer = (r.text || '').trim();
       } catch {
@@ -327,18 +356,28 @@ export default function ChatPage({ keys, settings }: Props) {
     }
   }
 
-  /** 用系統語音把這則回覆唸出來 */
+  /** 用系統語音把這則回覆唸出來；正在唸的這一則再按一次就是停止 */
   async function speak(text: string): Promise<void> {
     if (!isNative()) {
       setToolErr(t('tool_web_only'));
       return;
     }
     setToolErr('');
+    if (speakingText === text) {
+      setSpeakingText('');
+      setToolMsg('');
+      await LocalModel.ttsStop().catch(() => undefined);
+      return;
+    }
     try {
+      setSpeakingText(text);
       const r = await LocalModel.ttsSpeak({ text, lang: translateTarget(locale) });
-      if (!r.lang) setToolErr(t('tts_missing_lang'));
-      else setToolMsg(t('speak_done'));
+      if (!r.lang) {
+        setSpeakingText('');
+        setToolErr(t('tts_missing_lang'));
+      } else setToolMsg(t('speak_done'));
     } catch (e) {
+      setSpeakingText('');
       setToolErr(e instanceof Error ? e.message : t('processing'));
     }
   }
@@ -372,7 +411,8 @@ export default function ChatPage({ keys, settings }: Props) {
         pushNote(t('bg_done'), ['data:image/png;base64,' + r.imageBase64], [], t(TOOL_VIA[tool]));
       } else if (tool === 'upscale') {
         setToolMsg(t('up_progress'));
-        const r = await LocalModel.upscale({ imageBase64: b64 });
+        const tile = await getModelNumber('ultrasharp', 'tile', 128);
+        const r = await LocalModel.upscale({ imageBase64: b64, tile });
         pushNote(
           t('up_done', { w: r.width, h: r.height }),
           ['data:image/png;base64,' + r.imageBase64],
@@ -593,7 +633,11 @@ export default function ChatPage({ keys, settings }: Props) {
             {m.role === 'assistant' ? (
               <div className="msg-actions">
                 <button onClick={() => void onCopy(m.text)}>{t('copy_msg')}</button>
-                {isNative() && m.text ? <button onClick={() => void speak(m.text)}>{t('speak_msg')}</button> : null}
+                {isNative() && m.text ? (
+                  <button onClick={() => void speak(m.text)}>
+                    {speakingText === m.text ? `⏹ ${t('stop_speak')}` : t('speak_msg')}
+                  </button>
+                ) : null}
                 <button onClick={() => deleteMessage(m.id)}>{t('delete_msg')}</button>
               </div>
             ) : null}

@@ -147,10 +147,10 @@ public class LocalModelPlugin extends Plugin {
                     "embeddinggemma-2-text-270m.litertlm",
                     "https://huggingface.co/litert-community/embeddinggemma-2-text-270m-litert-lm/resolve/main/embeddinggemma-2-text-270m.litertlm",
                     164626432L),
-            new ModelDef("esrgan", "Real-ESRGAN x4plus（圖片放大）", "放大",
-                    "real_esrgan_x4plus.tflite",
-                    "https://cdn.cubelv.com/uploads/6a46f1f3013d79e6f40868/6b1b974e01afa14ca94fc5ef.tflite",
-                    67024900L),
+            new ModelDef("ultrasharp", "4x-UltraSharp（圖片放大）", "放大",
+                    "4x-UltraSharp.onnx",
+                    "https://cdn.cubelv.com/uploads/6a46f1f3013d79e6f40868/6b1bffc00429e4932329a6b2.onnx",
+                    67002795L),
             new ModelDef("z-image", "Z-Image Turbo", "生圖", "", "", 0L),
             new ModelDef("ltx-video", "LTX-Video 2B", "圖片生影片", "", "", 0L)
     );
@@ -159,6 +159,12 @@ public class LocalModelPlugin extends Plugin {
         File dir = new File(getContext().getFilesDir(), "models");
         if (!dir.exists()) dir.mkdirs();
         return dir;
+    }
+
+    /** 已經換掉的舊模型（清單上沒有了）順手刪掉，不占使用者的空間 */
+    private void cleanupRetiredModels() {
+        File old = new File(modelDir(), "real_esrgan_x4plus.tflite");
+        if (old.exists()) old.delete();
     }
 
     private ModelDef find(String id) {
@@ -397,6 +403,7 @@ public class LocalModelPlugin extends Plugin {
     /** 列出所有模型在這台手機上的狀態。 */
     @PluginMethod
     public void listModels(PluginCall call) {
+        cleanupRetiredModels();
         JSArray arr = new JSArray();
         for (ModelDef m : MODELS) {
             JSObject o = new JSObject();
@@ -841,6 +848,7 @@ public class LocalModelPlugin extends Plugin {
     public void ocrImage(final PluginCall call) {
         final String b64 = call.getString("imageBase64", "");
         final String wanted = call.getString("engine", "auto");
+        final Integer side = call.getInt("maxSide", 960);
         new Thread(() -> {
             Bitmap bmp = null;
             try {
@@ -863,6 +871,7 @@ public class LocalModelPlugin extends Plugin {
                         || (!"mlkit".equalsIgnoreCase(wanted) && ppocrReady());
                 if (usePp) {
                     try {
+                        ppocr().setMaxSide(side == null ? 960 : side);
                         String text = ppocr().recognize(bmp);
                         int lines = text.isEmpty() ? 0 : text.split("\n").length;
                         JSObject ret = new JSObject();
@@ -1069,6 +1078,7 @@ public class LocalModelPlugin extends Plugin {
     private String pendingTo = "zh";
     private String pendingEngine = "auto";
     private boolean pendingSpeak = false;
+    private int pendingSilenceMs = 700;
     private PluginCall pendingMicTest;
     private TranscriptStore transcripts;
     private TtsEngine ttsEngine;
@@ -1083,12 +1093,76 @@ public class LocalModelPlugin extends Plugin {
         return new File(modelDir(), "parakeet_tdt_0.6b_v3_5s_i8_stateful.litertlm");
     }
 
+    /** 完整的 Whisper 模型就是這個大小；差太多代表下載沒完成或檔案壞掉 */
+    private static final long WHISPER_EXPECT_BYTES = 41116288L;
+    /** 檔案大小對不上，載入一定出事，記下來讓自動選引擎避開它 */
+    private volatile boolean whisperBroken = false;
+
     private boolean whisperReady() {
-        return whisperModel().length() > 1024 * 1024;
+        long n = whisperModel().length();
+        if (n <= 0) return false;
+        if (Math.abs(n - WHISPER_EXPECT_BYTES) > 65536L) {
+            whisperBroken = true;
+            return false;
+        }
+        return true;
     }
 
     private boolean parakeetReady() {
         return ParakeetLive.ready(parakeetModel());
+    }
+
+    /**
+     * 開聽寫前先放掉其他吃記憶體的大模型（地端大腦、紀錄索引、掃描）。
+     * 手機同時掛兩顆模型很容易被系統直接砍掉，畫面看起來就是「按下去整個消失」。
+     */
+    private void releaseHeavyForListen() {
+        try {
+            llm.close();
+        } catch (Throwable ignored) {
+        }
+        try {
+            rag.close();
+        } catch (Throwable ignored) {
+        }
+        if (ppocr != null) {
+            try {
+                ppocr.close();
+            } catch (Throwable ignored) {
+            }
+            ppocr = null;
+        }
+    }
+
+    /** 模型自檢：只把 Whisper 載進來、不開麥克風；有問題就回報，不讓它偷偷把 App 弄掛 */
+    @PluginMethod
+    public void liveSelfTest(final PluginCall call) {
+        final String wanted = call.getString("engine", "whisper");
+        new Thread(() -> {
+            long t0 = System.currentTimeMillis();
+            try {
+                if ("parakeet".equalsIgnoreCase(wanted)) {
+                    if (!parakeetReady()) throw new Exception("Parakeet 模型還沒下載完整");
+                    ParakeetLive.selfTest(getContext(), parakeetModel());
+                } else {
+                    if (!whisperReady()) {
+                        throw new Exception(whisperBroken
+                                ? "Whisper 檔案不完整（" + whisperModel().length() + " 位元組），請重新下載"
+                                : "Whisper 模型還沒下載");
+                    }
+                    releaseHeavyForListen();
+                    engine();
+                }
+                JSObject ret = new JSObject();
+                ret.put("ok", true);
+                ret.put("ms", System.currentTimeMillis() - t0);
+                call.resolve(ret);
+            } catch (Throwable e) {
+                Log.e("LocalModel", "liveSelfTest failed", e);
+                writeLiveError("liveSelfTest:" + wanted, e);
+                call.reject("模型自檢沒過：" + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()));
+            }
+        }).start();
     }
 
     private synchronized TranscriptStore transcripts() {
@@ -1097,7 +1171,16 @@ public class LocalModelPlugin extends Plugin {
     }
 
     private synchronized TtsEngine tts() {
-        if (ttsEngine == null) ttsEngine = new TtsEngine(getContext());
+        if (ttsEngine == null) {
+            ttsEngine = new TtsEngine(getContext());
+            // 開始唸／唸完都告訴畫面，訊息旁的按鈕才知道什麼時候換成「停止」
+            ttsEngine.setProgress((state, id) -> {
+                JSObject p = new JSObject();
+                p.put("state", state);
+                p.put("id", id == null ? "" : id);
+                notifyListeners("ttsState", p);
+            });
+        }
         return ttsEngine;
     }
 
@@ -1135,10 +1218,13 @@ public class LocalModelPlugin extends Plugin {
     /** 現在能不能即時聽：模型在不在、麥克風給了沒 */
     @PluginMethod
     public void liveStatus(PluginCall call) {
+        boolean w = whisperReady();
+        boolean p = parakeetReady();
         JSObject ret = new JSObject();
-        ret.put("modelReady", whisperReady() || parakeetReady());
-        ret.put("whisperReady", whisperReady());
-        ret.put("parakeetReady", parakeetReady());
+        ret.put("modelReady", w || p);
+        ret.put("whisperReady", w);
+        ret.put("parakeetReady", p);
+        ret.put("whisperBroken", whisperBroken);
         ret.put("micReady", LiveTranslator.hasMic(getContext()));
         ret.put("running", live != null || parakeetLive != null);
         call.resolve(ret);
@@ -1150,6 +1236,8 @@ public class LocalModelPlugin extends Plugin {
         final String to = mapLang(call.getString("to", "zh"));
         final String engineWanted = call.getString("engine", "auto");
         final boolean speak = Boolean.TRUE.equals(call.getBoolean("speak", false));
+        final Integer sm = call.getInt("silenceMs", 700);
+        final int silenceMs = sm == null ? 700 : Math.max(200, Math.min(3000, sm));
         if (live != null || parakeetLive != null) {
             call.reject("已經在聽了，先按停止");
             return;
@@ -1159,6 +1247,9 @@ public class LocalModelPlugin extends Plugin {
             useParakeet = true;
         } else if ("whisper".equalsIgnoreCase(engineWanted)) {
             useParakeet = false;
+        } else if (whisperBroken && parakeetReady()) {
+            // Whisper 檔案不完整，先讓能用的那顆上場
+            useParakeet = true;
         } else if ("auto".equals(from)) {
             // 語言自動：兩顆都有就用 Whisper（它會自己判斷中英日韓）；
             // 只有 Parakeet 的人也要能聽，不然按了只會失敗。
@@ -1174,7 +1265,9 @@ public class LocalModelPlugin extends Plugin {
             return;
         }
         if (!useParakeet && !whisperReady()) {
-            call.reject("先下載 Whisper 小型模型");
+            call.reject(whisperBroken
+                    ? "Whisper 檔案不完整，請到「地端模型」重新下載"
+                    : "先下載 Whisper 小型模型");
             return;
         }
         if (!LiveTranslator.hasMic(getContext())) {
@@ -1183,83 +1276,116 @@ public class LocalModelPlugin extends Plugin {
             pendingTo = to;
             pendingEngine = useParakeet ? "parakeet" : "whisper";
             pendingSpeak = speak;
+            pendingSilenceMs = silenceMs;
             ActivityCompat.requestPermissions(getActivity(),
                     new String[]{Manifest.permission.RECORD_AUDIO}, REQ_MIC);
             return;
         }
-        startLiveNow(call, from, to, useParakeet ? "parakeet" : "whisper", speak);
+        startLiveNow(call, from, to, useParakeet ? "parakeet" : "whisper", speak, silenceMs);
     }
 
     /** 一律在背景執行緒載入模型與開麥克風；出錯就寫進錯誤紀錄，不讓 App 直接掛掉 */
     private void startLiveNow(final PluginCall call, final String from, final String to,
-                              final String engineName, final boolean speak) {
+                              final String engineName, final boolean speak, final int silenceMs) {
         new Thread(new Runnable() {
             @Override
             public void run() {
+                // 卡在哪一段要看得出來：準備 → 載模型 → 開麥克風
+                String stage = "prepare";
                 try {
+                    liveNote("prepare", "先放掉其他大模型");
+                    releaseHeavyForListen();
+
                     final String sid = TranscriptStore.newId();
                     liveSessionId = sid;
                     liveTarget = to;
                     transcripts().begin(sid, engineName, from, to);
 
+                    String used;
                     if ("parakeet".equals(engineName)) {
-                        final java.util.function.BiConsumer<String, java.util.function.BiConsumer<String, String>> tr =
-                                (s, cb) -> LiveTranslator.translateOnce(s, from, to,
-                                        (out, err) -> cb.accept(out == null ? "" : out, err));
-                        ParakeetLive pl = new ParakeetLive(getContext(), parakeetModel(), from,
-                                new ParakeetLive.Sink() {
-                                    @Override
-                                    public void onState(String state, String message) {
-                                        emitState(state, message);
-                                        if ("idle".equals(state)) parakeetLive = null;
-                                    }
-
-                                    @Override
-                                    public void onLine(String text, String translation) {
-                                        afterLine(text, translation, speak, to);
-                                    }
-
-                                    @Override
-                                    public void onInterim(String text) {
-                                        JSObject p = new JSObject();
-                                        p.put("text", text);
-                                        notifyListeners("liveInterim", p);
-                                    }
-                                }, tr);
-                        pl.start();
-                        parakeetLive = pl;
+                        stage = "load-parakeet";
+                        used = startParakeet(from, to, speak, silenceMs);
                     } else {
-                        final WhisperEngine eng = engine();
-                        LiveTranslator lv = new LiveTranslator(eng, from, to, new LiveTranslator.Sink() {
-                            @Override
-                            public void onState(String state, String message) {
-                                emitState(state, message);
-                                if ("idle".equals(state)) live = null;
-                            }
-
-                            @Override
-                            public void onLine(String text, String translation) {
-                                afterLine(text, translation, speak, to);
-                            }
-                        });
-                        lv.start();
-                        live = lv;
+                        stage = "load-whisper";
+                        try {
+                            used = startWhisper(from, to, speak, silenceMs);
+                        } catch (Throwable first) {
+                            Log.e("LocalModel", "whisper start failed", first);
+                            writeLiveError("load-whisper", first);
+                            if (!parakeetReady()) throw first;
+                            // Whisper 這顆在這台手機載不起來：改用 Parakeet 先聽得動
+                            emitState("info", "Whisper 載不起來，這次改用 Parakeet 聽");
+                            stage = "load-parakeet";
+                            used = startParakeet(from, to, speak, silenceMs);
+                        }
                     }
                     JSObject ret = new JSObject();
                     ret.put("ok", true);
-                    ret.put("engine", engineName);
+                    ret.put("engine", used);
                     ret.put("sessionId", sid);
                     call.resolve(ret);
                 } catch (Throwable e) {
-                    Log.e("LocalModel", "liveStart failed", e);
-                    writeLiveError("liveStart", e);
+                    Log.e("LocalModel", "liveStart failed at " + stage, e);
+                    writeLiveError("liveStart:" + stage, e);
                     live = null;
                     parakeetLive = null;
-                    emitState("error", "聽寫引擎開不起來：" + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()));
+                    emitState("error", "聽寫引擎開不起來（" + stage + "）："
+                            + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()));
                     call.reject(e.getMessage() == null ? "聽寫引擎開不起來，錯誤已記錄" : e.getMessage());
                 }
             }
         }).start();
+    }
+
+    private String startWhisper(final String from, final String to, final boolean speak, final int silenceMs)
+            throws Exception {
+        final WhisperEngine eng = engine();
+        LiveTranslator lv = new LiveTranslator(eng, from, to, new LiveTranslator.Sink() {
+            @Override
+            public void onState(String state, String message) {
+                emitState(state, message);
+                if ("idle".equals(state)) live = null;
+            }
+
+            @Override
+            public void onLine(String text, String translation) {
+                afterLine(text, translation, speak, to);
+            }
+        });
+        lv.setSilenceMs(silenceMs);
+        lv.start();
+        live = lv;
+        return "whisper";
+    }
+
+    private String startParakeet(final String from, final String to, final boolean speak, final int silenceMs) {
+        final java.util.function.BiConsumer<String, java.util.function.BiConsumer<String, String>> tr =
+                (s, cb) -> LiveTranslator.translateOnce(s, from, to,
+                        (out, err) -> cb.accept(out == null ? "" : out, err));
+        ParakeetLive pl = new ParakeetLive(getContext(), parakeetModel(), from,
+                new ParakeetLive.Sink() {
+                    @Override
+                    public void onState(String state, String message) {
+                        emitState(state, message);
+                        if ("idle".equals(state)) parakeetLive = null;
+                    }
+
+                    @Override
+                    public void onLine(String text, String translation) {
+                        afterLine(text, translation, speak, to);
+                    }
+
+                    @Override
+                    public void onInterim(String text) {
+                        JSObject p = new JSObject();
+                        p.put("text", text);
+                        notifyListeners("liveInterim", p);
+                    }
+                }, tr);
+        pl.setSilenceMs(silenceMs);
+        pl.start();
+        parakeetLive = pl;
+        return "parakeet";
     }
 
     private void emitState(String state, String message) {
@@ -1311,6 +1437,20 @@ public class LocalModelPlugin extends Plugin {
 
     private void writeLiveError(String where, Throwable t) {
         appendCrashLog(getContext(), where, t);
+    }
+
+    /** 進度註記：沒有出錯也寫一行，才看得出卡在哪一段 */
+    private void liveNote(String where, String what) {
+        try {
+            File f = new File(getContext().getFilesDir(), "live_error.log");
+            if (f.length() > 64 * 1024) f.delete();
+            FileOutputStream fos = new FileOutputStream(f, true);
+            String line = "[" + new java.text.SimpleDateFormat("MM-dd HH:mm:ss", java.util.Locale.US)
+                    .format(new java.util.Date()) + "] " + where + " · " + what + "\n";
+            fos.write(line.getBytes());
+            fos.close();
+        } catch (Throwable ignored) {
+        }
     }
 
     /** 讀出最近一次的原生錯誤（地端模型頁顯示用） */
@@ -1596,7 +1736,7 @@ public class LocalModelPlugin extends Plugin {
             return;
         }
         if (call == null) return;
-        startLiveNow(call, pendingFrom, pendingTo, pendingEngine, pendingSpeak);
+        startLiveNow(call, pendingFrom, pendingTo, pendingEngine, pendingSpeak, pendingSilenceMs);
     }
 
     /** 去背：把人物留下來，背景變透明。同樣丟到背景執行緒。 */
@@ -1688,12 +1828,15 @@ public class LocalModelPlugin extends Plugin {
     }
 
     private void doUpscale(PluginCall call, String b64) {
-        File modelFile = new File(modelDir(), "real_esrgan_x4plus.tflite");
+        File modelFile = new File(modelDir(), "4x-UltraSharp.onnx");
         if (!modelFile.exists()) {
-            call.reject("還沒有下載圖片放大的模型");
+            // 舊版 Real-ESRGAN 不再使用，留在手機上也只佔空間
+            File old = new File(modelDir(), "real_esrgan_x4plus.tflite");
+            if (old.exists()) old.delete();
+            call.reject("還沒有下載圖片放大的模型（4x-UltraSharp）");
             return;
         }
-        Interpreter interp = null;
+        UpscaleEngine engine = null;
         try {
             byte[] bytes = Base64.decode(b64, Base64.DEFAULT);
             Bitmap src = BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
@@ -1713,41 +1856,43 @@ public class LocalModelPlugin extends Plugin {
                 sh = src.getHeight();
             }
 
-            final int TILE = 128;
-            final int OVER = 16;   // 重疊，避免接縫
+            int want = call.getInt("tile", 128);
+            final int TILE = Math.max(64, Math.min(256, want));
+            // UltraSharp 的感受野比舊模型大，重疊留多一點，接縫才不會跑出來
+            final int OVER = Math.max(16, TILE / 4);
             final int STRIDE = TILE - OVER;
             int cols = Math.max(1, (sw - OVER + STRIDE - 1) / STRIDE);
             int rows = Math.max(1, (sh - OVER + STRIDE - 1) / STRIDE);
             int ow = sw * 4;
             int oh = sh * 4;
-            Bitmap outBmp = Bitmap.createBitmap(ow, oh, Bitmap.Config.ARGB_8888);
             int[] srcPx = new int[sw * sh];
             src.getPixels(srcPx, 0, sw, 0, 0, sw, sh);
             int[] dstPx = new int[ow * oh];
 
-            Interpreter.Options opt = new Interpreter.Options();
-            opt.setNumThreads(2);
-            interp = new Interpreter(modelFile, opt);
-            ByteBuffer in = ByteBuffer.allocateDirect(TILE * TILE * 3 * 4).order(ByteOrder.nativeOrder());
-            float[][][][] out = new float[1][TILE * 4][TILE * 4][3];
+            engine = new UpscaleEngine(modelFile);
+            float[] in = new float[3 * TILE * TILE];
+            int[] outSize = new int[2];
+            int area = TILE * TILE;
 
             for (int ty = 0; ty < rows; ty++) {
                 for (int tx = 0; tx < cols; tx++) {
                     int ox = tx * STRIDE;
                     int oy = ty * STRIDE;
-                    in.clear();
                     for (int y = 0; y < TILE; y++) {
                         int sy = Math.min(sh - 1, oy + y);
                         for (int x = 0; x < TILE; x++) {
                             int sx = Math.min(sw - 1, ox + x);
                             int p = srcPx[sy * sw + sx];
-                            in.putFloat(((p >> 16) & 0xFF) / 255f);
-                            in.putFloat(((p >> 8) & 0xFF) / 255f);
-                            in.putFloat((p & 0xFF) / 255f);
+                            int i = y * TILE + x;
+                            in[i] = ((p >> 16) & 0xFF) / 255f;          // R
+                            in[area + i] = ((p >> 8) & 0xFF) / 255f;    // G
+                            in[2 * area + i] = (p & 0xFF) / 255f;       // B
                         }
                     }
-                    in.rewind();
-                    interp.run(in, out);
+                    float[] res = engine.run(in, TILE, TILE, outSize);
+                    int rw = outSize[0];
+                    int rh = outSize[1];
+                    int plane = rw * rh;
 
                     // 只貼這一塊「不跟隔壁重疊」的中央區域，接縫才會不見
                     int c0 = tx == 0 ? 0 : OVER / 2;
@@ -1756,24 +1901,29 @@ public class LocalModelPlugin extends Plugin {
                     int r1 = TILE - (ty == rows - 1 ? 0 : OVER / 2);
                     for (int y = r0; y < r1; y++) {
                         int dy = (oy + y) * 4;
-                        if (dy < 0 || dy >= oh) continue;
                         for (int x = c0; x < c1; x++) {
                             int dx = (ox + x) * 4;
-                            if (dx < 0 || dx >= ow) continue;
-                            float[] px = out[0][y * 4][x * 4];
-                            int r = (int) Math.max(0, Math.min(255, Math.round(px[0] * 255)));
-                            int g = (int) Math.max(0, Math.min(255, Math.round(px[1] * 255)));
-                            int b = (int) Math.max(0, Math.min(255, Math.round(px[2] * 255)));
-                            for (int yy = 0; yy < 4 && dy + yy < oh; yy++) {
-                                int row = (dy + yy) * ow;
-                                for (int xx = 0; xx < 4 && dx + xx < ow; xx++) {
-                                    dstPx[row + dx + xx] = 0xFF000000 | (r << 16) | (g << 8) | b;
+                            for (int yy = 0; yy < 4; yy++) {
+                                int oddY = dy + yy;
+                                if (oddY >= oh) break;
+                                int srcRow = (y * 4 + yy) * rw;
+                                int dstRow = oddY * ow;
+                                for (int xx = 0; xx < 4; xx++) {
+                                    int oddX = dx + xx;
+                                    if (oddX >= ow) break;
+                                    int si = srcRow + x * 4 + xx;
+                                    int r = clamp255(res[si]);
+                                    int g = clamp255(res[plane + si]);
+                                    int b = clamp255(res[2 * plane + si]);
+                                    dstPx[dstRow + oddX] = 0xFF000000 | (r << 16) | (g << 8) | b;
                                 }
                             }
                         }
                     }
                 }
             }
+
+            Bitmap outBmp = Bitmap.createBitmap(ow, oh, Bitmap.Config.ARGB_8888);
             outBmp.setPixels(dstPx, 0, ow, 0, 0, ow, oh);
 
             ByteArrayOutputStream bos = new ByteArrayOutputStream();
@@ -1788,13 +1938,13 @@ public class LocalModelPlugin extends Plugin {
             writeLiveError("upscale", e);
             call.reject("放大失敗：" + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()));
         } finally {
-            if (interp != null) {
-                try {
-                    interp.close();
-                } catch (Throwable ignored) {
-                }
-            }
+            if (engine != null) engine.close();
         }
+    }
+
+    private static int clamp255(float v) {
+        int n = Math.round(v * 255f);
+        return n < 0 ? 0 : (n > 255 ? 255 : n);
     }
 
     /* ---------------------------------------------------------- 本機生圖 */

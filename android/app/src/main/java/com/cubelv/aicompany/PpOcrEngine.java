@@ -38,8 +38,8 @@ final class PpOcrEngine {
     private static final float BOX_THRESH = 0.5f;
     /** 往外擴張的比例：太小會把字的邊切掉，太大會黏到隔壁行 */
     private static final float UNCLIP_RATIO = 1.6f;
-    /** 偵測前最長邊縮到多少（越大越準、越慢） */
-    private static final int MAX_SIDE = 960;
+    /** 偵測前最長邊縮到多少（越大越準、越慢）；預設 960，可在設定裡調 */
+    private int maxSide = 960;
     private static final int REC_H = 48;
     private static final int REC_MAX_W = 640;
 
@@ -61,6 +61,10 @@ final class PpOcrEngine {
         recIn = rec.getInputNames().iterator().next();
         dict = loadDict(dictFile);
         Log.i(TAG, "PP-OCRv5 就緒，字典 " + dict.size() + " 字");
+    }
+
+    void setMaxSide(int side) {
+        maxSide = Math.max(320, Math.min(1920, side));
     }
 
     private static List<String> loadDict(File file) throws Exception {
@@ -95,7 +99,7 @@ final class PpOcrEngine {
     private List<int[]> detect(Bitmap src) throws Exception {
         int sw = src.getWidth();
         int sh = src.getHeight();
-        float ratio = Math.min(1f, MAX_SIDE / (float) Math.max(sw, sh));
+        float ratio = Math.min(1f, maxSide / (float) Math.max(sw, sh));
         int nw = Math.max(32, Math.round(sw * ratio / 32f) * 32);
         int nh = Math.max(32, Math.round(sh * ratio / 32f) * 32);
         Bitmap small = Bitmap.createScaledBitmap(src, nw, nh, true);

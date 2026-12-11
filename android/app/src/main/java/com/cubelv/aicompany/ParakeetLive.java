@@ -50,8 +50,24 @@ final class ParakeetLive {
     private String lastEmitted = "";
     private long lastEmitAt = 0;
 
+    /** 一句話講完停多久算講完（預設 0.7 秒，可在設定裡調） */
+    private int silenceMs = 700;
+
     static boolean ready(File model) {
         return model != null && model.length() > 100L * 1024 * 1024;
+    }
+
+    /** 只把模型載進來、不開麥克風；載得起來代表等下按聽譯不會死在半路 */
+    static void selfTest(Context ctx, File model) throws Exception {
+        AudioTranscriber t = AudioTranscriber.createFromOptions(ctx, options(ctx, model, false));
+        try {
+            t.prewarm();
+        } finally {
+            try {
+                t.close();
+            } catch (Throwable ignored) {
+            }
+        }
     }
 
     ParakeetLive(Context ctx, File model, String from, Sink sink,
@@ -61,6 +77,10 @@ final class ParakeetLive {
         this.from = from;
         this.sink = sink;
         this.translator = translator;
+    }
+
+    void setSilenceMs(int ms) {
+        silenceMs = Math.max(200, Math.min(3000, ms));
     }
 
     private static AudioTranscriber.AudioTranscriberOptions options(Context ctx, File model, boolean interim) {
@@ -146,7 +166,7 @@ final class ParakeetLive {
                     if (!tail.isEmpty()) sink.onInterim(text);
                 }
 
-                if (silence >= SR * 7 / 10 && text.length() > emitted) {
+                if (silence >= SR * silenceMs / 1000 && text.length() > emitted) {
                     final String line = text.substring(emitted).trim();
                     emitted = text.length();
                     silence = 0;
