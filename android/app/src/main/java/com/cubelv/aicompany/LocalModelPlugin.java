@@ -21,6 +21,7 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 import androidx.core.app.ActivityCompat;
 
 import org.json.JSONException;
+import org.json.JSONObject;
 import org.tensorflow.lite.Interpreter;
 
 import java.io.BufferedReader;
