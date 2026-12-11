@@ -20,6 +20,7 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.webkit.CookieManager;
+import android.webkit.JavascriptInterface;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
@@ -353,8 +354,32 @@ public class WebAIPlugin extends Plugin {
             @Override
             public void onPageFinished(WebView view, String url) {
                 pageReady.put(site, true);
+                // 網頁自己用 JS 做的下載（暫存檔）不會經過系統下載，得在這裡攔住
+                view.evaluateJavascript(downloadHookJs(), null);
             }
         });
+        // 網頁把下載內容交回 App 的唯一通道
+        wv.addJavascriptInterface(new Object() {
+            @JavascriptInterface
+            public void save(String dataUrl, String name) {
+                final String d = dataUrl;
+                final String n = name;
+                ui.post(() -> {
+                    try {
+                        if (d == null || !d.startsWith("data:")) return;
+                        int comma = d.indexOf(',');
+                        if (comma < 0) return;
+                        String mime = "image/jpeg";
+                        int semi = d.indexOf(';');
+                        if (semi > 5 && semi < comma) mime = d.substring(5, semi);
+                        byte[] bytes = Base64.decode(d.substring(comma + 1), Base64.DEFAULT);
+                        saveDownload(bytes, safeName(n, mime), mime);
+                    } catch (Exception ignored) {
+                        /* 存不下來就算了 */
+                    }
+                });
+            }
+        }, "WebAINative");
         // 網頁裡按下載時由我們接手：暫存檔（blob）要就地讀出來才存得到
         wv.setDownloadListener((url, userAgent, contentDisposition, mimeType, contentLength) ->
                 handleDownload(wv, url, mimeType, contentDisposition));
@@ -653,6 +678,52 @@ public class WebAIPlugin extends Plugin {
                 + "fr.readAsDataURL(b);})"
                 + ".catch(function(){window.__webaiDl='';});"
                 + "return 'started';}catch(e){return 'err';}})()";
+    }
+
+    /**
+     * 在網頁裡攔下載。
+     * Gemini 這類網頁是用 JS 產生暫存檔再自己按一下連結，這種完全不會經過
+     * WebView 的下載事件，只能在頁面裡把點擊接住、把內容讀出來交給 App。
+     */
+    private String downloadHookJs() {
+        return "(function(){try{"
+                + "if(window.__webaiDlHook)return 'ok';window.__webaiDlHook=1;"
+                + "function take(a){try{if(a.__webaiTaken)return false;a.__webaiTaken=1;"
+                + "var href=a.href||a.getAttribute('href')||'';"
+                + "if(href.indexOf('blob:')!==0&&href.indexOf('data:')!==0)return false;"
+                + "var name=a.getAttribute('download')||'ai-download';"
+                + "if(href.indexOf('data:')===0){"
+                + "if(window.WebAINative)window.WebAINative.save(href,name);return true;}"
+                + "fetch(href).then(function(r){return r.blob();}).then(function(b){"
+                + "var fr=new FileReader();"
+                + "fr.onload=function(){if(window.WebAINative)window.WebAINative.save(fr.result,name);};"
+                + "fr.readAsDataURL(b);"
+                + "}).catch(function(){});"
+                + "return true;}catch(err){return false;}}"
+                // 一、頁面上真正的點擊
+                + "document.addEventListener('click',function(e){try{"
+                + "var t=e.target;var a=(t&&t.closest)?t.closest('a[download]'):null;"
+                + "if(!a)return;if(take(a)){e.preventDefault();e.stopPropagation();}"
+                + "}catch(err){}},true);"
+                // 二、程式自己按的那一下（Gemini 多半是這條，不會有人真的點）
+                + "try{var oc=HTMLAnchorElement.prototype.click;"
+                + "HTMLAnchorElement.prototype.click=function(){"
+                + "try{if(this.hasAttribute&&this.hasAttribute('download')&&take(this))return;}catch(e){}"
+                + "return oc.apply(this,arguments);};}catch(e){}"
+                + "return 'ok';}catch(e){return 'err';}})()";
+    }
+
+    private String safeName(String n, String mime) {
+        String base = (n == null || n.trim().isEmpty()) ? "ai-download" : n.trim();
+        base = base.replaceAll("[\\\\/:*?\"<>|]", "_");
+        if (base.contains(".")) return base;
+        String ext = ".jpg";
+        if ("image/png".equals(mime)) ext = ".png";
+        else if ("image/webp".equals(mime)) ext = ".webp";
+        else if ("application/pdf".equals(mime)) ext = ".pdf";
+        else if (mime != null && mime.startsWith("video/")) ext = ".mp4";
+        else if (mime != null && mime.startsWith("audio/")) ext = ".mp3";
+        return base + ext;
     }
 
     /** 存到手機的「下載」資料夾，事後在檔案管理員找得到 */
@@ -1024,6 +1095,7 @@ public class WebAIPlugin extends Plugin {
 
         int lastLen;
         int stable;
+        int stableAll;
         int lastImgN;
         int stableImg;
         int polls;
@@ -1055,8 +1127,7 @@ public class WebAIPlugin extends Plugin {
             if (st.lastLen > 0 || st.lastImgN > st.baseImgs) {
                 finish(st, st.lastText, st.lastImages);
             } else {
-                notifyState(st.rid, st.site, "error", "等太久沒有回答，請按「開啟」自己看");
-                markFinished(st.site);
+                diagPage(st);
             }
             return;
         }
@@ -1104,17 +1175,23 @@ public class WebAIPlugin extends Plugin {
                     && (!st.isImage || st.polls >= 27);
             final boolean imgDone = newImg && nextStableImg >= 2;
 
+            // 整個頁面結構都認不出來（ChatGPT 常見）：只要整頁文字穩定不再變，就當它講完了
+            final int stableAll = (len > 0 && len == st.lastLen) ? st.stableAll + 1 : 0;
+            final boolean blindDone = st.baseTurns == 0 && len > 40 && stableAll >= 3 && !thinking
+                    && (!st.isImage || st.polls >= 27);
+
             // 生圖等 60 秒還沒圖就不再空等，直接收手並寫出頁面狀況
             final boolean imageGiveUp = st.isImage && st.polls >= 40 && !newImg;
 
-            if (textDone || imgDone || imageGiveUp) {
+            if (textDone || imgDone || blindDone || imageGiveUp) {
                 finish(st, t, imgsJson);
                 return;
             }
 
             // 送了卻沒動靜：重新填一次字再按送出。
-            // 生圖不重送，同一句送兩次會生出兩張圖。
+            // 生圖不重送，同一句送兩次會生出兩張圖；用網址送出的那種沒有原文可填，也不能重送。
             final boolean needResend = !st.resent && !st.isImage
+                    && st.text != null && !st.text.isEmpty()
                     && st.polls >= RESEND_AFTER_POLLS && turns <= st.baseTurns;
             if (needResend) {
                 st.wv.evaluateJavascript(fillJs(st.site, st.text, "gemini".equals(st.site)), null);
@@ -1123,6 +1200,7 @@ public class WebAIPlugin extends Plugin {
             st.resent = st.resent || needResend;
             st.lastLen = len;
             st.stable = nextStable;
+            st.stableAll = stableAll;
             st.lastImgN = imgN;
             st.stableImg = nextStableImg;
             st.lastText = t;
@@ -1188,7 +1266,8 @@ public class WebAIPlugin extends Plugin {
             }
             if (w < 16 || h < 16) {
                 if (tries >= 6) {
-                    diagImages(st, text);
+                    // 連一張圖都定位不到：不猜了，直接把整個畫面截下來
+                    wholeShot(st, text);
                     return;
                 }
                 ui.postDelayed(() -> shotImage(st, text, tries + 1), 900L);
@@ -1202,6 +1281,36 @@ public class WebAIPlugin extends Plugin {
             // 等捲動到位再截
             ui.postDelayed(() -> cropShot(st, text, fx, fy, fw, fh, fd), 700L);
         });
+    }
+
+    /** 最後最後一招：整個畫面截下來，圖一定在裡面 */
+    private void wholeShot(final PollState st, final String text) {
+        try {
+            final int vw = st.wv.getWidth();
+            final int vh = st.wv.getHeight();
+            if (vw <= 0 || vh <= 0) {
+                diagImages(st, text);
+                return;
+            }
+            Bitmap full = Bitmap.createBitmap(vw, vh, Bitmap.Config.ARGB_8888);
+            st.wv.draw(new Canvas(full));
+            Bitmap out = full;
+            int max = Math.max(vw, vh);
+            if (max > 1000) {
+                float sc = 1000f / max;
+                out = Bitmap.createScaledBitmap(full,
+                        Math.max(1, Math.round(vw * sc)), Math.max(1, Math.round(vh * sc)), true);
+            }
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            out.compress(Bitmap.CompressFormat.JPEG, 85, bos);
+            String b64 = Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP);
+            notifyResult(st.rid, st.site, text,
+                    "[\"data:image/jpeg;base64," + b64 + "\"]", "這是生圖當下的整個畫面，圖在裡面。");
+            notifyState(st.rid, st.site, "done", "");
+            markFinished(st.site);
+        } catch (Throwable t) {
+            diagImages(st, text);
+        }
     }
 
     private void cropShot(final PollState st, final String text, int x, int y, int w, int h, double dpr) {
@@ -1260,6 +1369,46 @@ public class WebAIPlugin extends Plugin {
                 + "w:Math.round(r.width),h:Math.round(r.height),"
                 + "dpr:(window.devicePixelRatio||1)});"
                 + "}catch(e){return JSON.stringify({x:0,y:0,w:0,h:0,dpr:1});}})()";
+    }
+
+    /**
+     * 等到最後什麼都沒讀到：把「當下頁面上看得到的東西」交回去。
+     * 有文字就直接當答案（至少使用者讀得到），沒有就附上頁面狀況讓下一版好修。
+     */
+    private void diagPage(final PollState st) {
+        st.wv.evaluateJavascript(
+                "(function(){try{var b=document.body?document.body.innerText:'';"
+                        + "b=b.replace(/\\n{3,}/g,'\\n\\n').trim();"
+                        + "return JSON.stringify({u:String(location.href).slice(0,80),"
+                        + "t:String(document.title||'').slice(0,40),"
+                        + "n:b.length,x:b.slice(-1500)});}"
+                        + "catch(e){return JSON.stringify({u:'',t:'',n:0,x:''});}})()",
+                raw -> {
+                    String url = "";
+                    String title = "";
+                    String body = "";
+                    int n = 0;
+                    try {
+                        JSONObject o = new JSONObject(unquote(raw));
+                        url = o.optString("u", "");
+                        title = o.optString("t", "");
+                        body = o.optString("x", "");
+                        n = o.optInt("n", 0);
+                    } catch (Exception ignored) {
+                        /* 連頁面都讀不到 */
+                    }
+                    String shown = cleanAnswer(body);
+                    if (shown != null && shown.length() >= 20) {
+                        notifyResult(st.rid, st.site, shown, "",
+                                "這是網頁上直接看到的最後一段文字，不是從對話框讀到的。");
+                        notifyState(st.rid, st.site, "done", "");
+                    } else {
+                        notifyState(st.rid, st.site, "error",
+                                "等太久沒有回答，請按「開啟」自己看。"
+                                        + "（頁面：" + title + "｜字數 " + n + "｜" + url + "）");
+                    }
+                    markFinished(st.site);
+                });
     }
 
     /** 抓不到圖時的回報：頁面上有幾張圖、多大、網址開頭是什麼 */
@@ -1544,8 +1693,11 @@ public class WebAIPlugin extends Plugin {
         if ("deepseek".equals(site)) {
             return "['div[class*=\"ds-markdown\"]','div[class*=\"markdown\"]','.markdown']";
         }
+        // ChatGPT 的畫面改版過很多次，這裡多準備幾種寫法，最後才退到整篇文章
         return "['[data-message-author-role=\"assistant\"]',"
-                + "'article[data-testid^=\"conversation-turn\"]','article','div.markdown']";
+                + "'[data-message-author-role]',"
+                + "'article[data-testid^=\"conversation-turn\"]','article',"
+                + "'div[class*=\"markdown\"]','div.markdown']";
     }
 
     /**
@@ -1564,7 +1716,8 @@ public class WebAIPlugin extends Plugin {
             return "['div[class*=\"ds-markdown\"]','div[class*=\"markdown\"]']";
         }
         return "['[data-message-author-role=\"assistant\"]',"
-                + "'article[data-testid^=\"conversation-turn\"]']";
+                + "'[data-message-author-role]',"
+                + "'article[data-testid^=\"conversation-turn\"]','article']";
     }
 
     /**
@@ -1599,6 +1752,13 @@ public class WebAIPlugin extends Plugin {
                 + "var j2=c2.querySelectorAll('button,svg,[aria-hidden=\"true\"],[class*=\"thought\"]');"
                 + "for(var m=j2.length-1;m>=0;m--){if(j2[m].parentNode)j2[m].parentNode.removeChild(j2[m]);}"
                 + "t=(c2.innerText||c2.textContent||'').replace(/\\s+/g,' ').trim();}catch(e6){}}"
+                // 整個結構都對不上（ChatGPT 常這樣）：最後退到整頁文字，至少讀得到內容
+                + "if(!t){try{var m3=document.querySelector('main')||document.body;"
+                + "if(m3){var c3=m3.cloneNode(true);"
+                + "var j3=c3.querySelectorAll('button,svg,nav,header,aside,form,textarea,[aria-hidden=\"true\"]');"
+                + "for(var q3=j3.length-1;q3>=0;q3--){if(j3[q3].parentNode)j3[q3].parentNode.removeChild(j3[q3]);}"
+                + "var ft=(c3.innerText||'').replace(/\\s+/g,' ').trim();"
+                + "if(ft.length>0)t=ft.slice(-1500);}}catch(e8){}}"
                 // 圖片
                 + "var imgs=[];var seen={};"
                 + "var put=function(u,w,h){if(!u)return;"

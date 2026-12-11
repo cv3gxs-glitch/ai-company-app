@@ -285,3 +285,27 @@ button.source {
   border: 1px solid var(--border);
   background: var(--card);
 }
+
+/* 搜圖放大檢視 */
+.lightbox {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.86);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 18px;
+  z-index: 60;
+}
+.lightbox-box {
+  width: 100%;
+  max-width: 520px;
+  max-height: 88vh;
+  overflow-y: auto;
+}
+.lightbox-box img {
+  width: 100%;
+  border-radius: 12px;
+  display: block;
+  background: #111;
+}

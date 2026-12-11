@@ -414,7 +414,13 @@ export default function BrowserPage() {
           );
         })}
 
-        {running > 0 ? <div className="muted center">還有 {running} 家在跑，可以先切分頁看別家。</div> : null}
+        {running > 0 ? (
+          <div className="muted center">
+            {mode === 'single'
+              ? '還有 ' + running + ' 則在等 ' + activeSite.name + ' 回答。'
+              : '還有 ' + running + ' 家在跑，可以先切分頁看別家。'}
+          </div>
+        ) : null}
         {notice ? <div className="muted center">{notice}</div> : null}
         {err ? <div className="err">{err}</div> : null}
       </div>

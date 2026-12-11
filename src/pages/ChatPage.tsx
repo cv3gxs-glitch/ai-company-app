@@ -19,7 +19,6 @@ interface Props {
   settings: AppSettings;
 }
 
-type Panel = 'none' | 'image' | 'search';
 type GenProvider = 'agnes' | 'gemini' | 'other' | 'none';
 
 function providerOf(entry: KeyEntry | null): GenProvider {
@@ -34,9 +33,8 @@ export default function ChatPage({ keys, settings }: Props) {
   const [input, setInput] = useState('');
   const [pendingImages, setPendingImages] = useState<string[]>([]);
   const [useWeb, setUseWeb] = useState(settings.autoWeb);
-  const [panel, setPanel] = useState<Panel>('none');
-  const [promptText, setPromptText] = useState('');
   const [hits, setHits] = useState<ImageHit[]>([]);
+  const [viewing, setViewing] = useState<ImageHit | null>(null);
   const [toolBusy, setToolBusy] = useState('');
   const [toolMsg, setToolMsg] = useState('');
   const [toolErr, setToolErr] = useState('');
@@ -61,7 +59,7 @@ export default function ChatPage({ keys, settings }: Props) {
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
-  }, [state.messages.length, state.busy, panel]);
+  }, [state.messages.length, state.busy, confirmClear]);
 
   async function onPickFile(e: React.ChangeEvent<HTMLInputElement>) {
     const files = Array.from(e.target.files ?? []);
@@ -115,9 +113,12 @@ export default function ChatPage({ keys, settings }: Props) {
     await sendMessage(active, settings, { text, images, useWeb });
   }
 
-  async function runGenerate() {
-    const p = promptText.trim();
-    if (!p) return;
+  async function runGenerate(raw: string) {
+    const p = raw.trim();
+    if (!p) {
+      setToolErr('先在下面打一句話，再按生圖。');
+      return;
+    }
     setToolErr('');
     setToolBusy('generate');
     const useKey = settings.imageSource !== 'free' && imageKey;
@@ -128,8 +129,7 @@ export default function ChatPage({ keys, settings }: Props) {
         key: useKey ? imageKey.apiKey : '',
       });
       pushNote('這是我照「' + p + '」生的圖（' + r.via + '）。', [r.url]);
-      setPanel('none');
-      setPromptText('');
+      setInput('');
       setToolMsg('');
     } catch (e) {
       setToolErr(e instanceof Error ? e.message : '生圖失敗');
@@ -138,15 +138,19 @@ export default function ChatPage({ keys, settings }: Props) {
     }
   }
 
-  async function runImageSearch() {
-    const q = promptText.trim();
-    if (!q) return;
+  async function runImageSearch(raw: string) {
+    const q = raw.trim();
+    if (!q) {
+      setToolErr('先在下面打一句話，再按搜圖。');
+      return;
+    }
     setToolErr('');
     setToolBusy('search');
     setHits([]);
     try {
       const r = await imageSearch(q, settings);
-      setHits(r);
+      setHits(r.slice(0, 9));
+      setInput('');
       if (r.length === 0) setToolErr('找不到圖，換個關鍵字試試（中文找不到就換英文）。');
     } catch (e) {
       setToolErr(e instanceof Error ? e.message : '搜圖失敗');
@@ -196,26 +200,6 @@ export default function ChatPage({ keys, settings }: Props) {
           {active ? active.label : '選模型'} ⌄
         </button>
       )}
-
-      {confirmClear ? (
-        <div className="card confirm">
-          <div>要清掉整段對話嗎？清除後救不回來。</div>
-          <div className="row" style={{ marginTop: 8 }}>
-            <button
-              className="danger"
-              onClick={() => {
-                clearChat();
-                setConfirmClear(false);
-              }}
-            >
-              全部清除
-            </button>
-            <button className="ghost" onClick={() => setConfirmClear(false)}>
-              取消
-            </button>
-          </div>
-        </div>
-      ) : null}
 
       <div className="thread">
         {state.messages.length === 0 ? (
@@ -285,55 +269,43 @@ export default function ChatPage({ keys, settings }: Props) {
       ) : null}
 
       <div className="composer">
-        {panel !== 'none' ? (
+        {confirmClear ? (
+          <div className="card confirm">
+            <div>要清掉整段對話嗎？清除後救不回來。</div>
+            <div className="row" style={{ marginTop: 8 }}>
+              <button
+                className="danger"
+                onClick={() => {
+                  clearChat();
+                  setConfirmClear(false);
+                }}
+              >
+                全部清除
+              </button>
+              <button className="ghost" onClick={() => setConfirmClear(false)}>
+                取消
+              </button>
+            </div>
+          </div>
+        ) : null}
+
+        {hits.length > 0 ? (
           <div className="card panel">
             <div className="row">
               <div className="grow" style={{ fontWeight: 600 }}>
-                {panel === 'image' ? '生一張圖' : '搜圖'}
+                選一張圖
               </div>
-              <button className="ghost small" onClick={() => setPanel('none')}>
+              <button className="ghost small" onClick={() => setHits([])}>
                 收起
               </button>
             </div>
-            <div className="row" style={{ marginTop: 8 }}>
-              <input
-                value={promptText}
-                onChange={(e) => setPromptText(e.target.value)}
-                placeholder={panel === 'image' ? '形容你想要的畫面' : '要找什麼圖？'}
-              />
-              <button
-                className="primary"
-                disabled={toolBusy !== ''}
-                onClick={() => void (panel === 'image' ? runGenerate() : runImageSearch())}
-              >
-                {toolBusy ? '處理中…' : panel === 'image' ? '生圖' : '找圖'}
-              </button>
+            <div className="grid">
+              {hits.slice(0, 9).map((h, i) => (
+                <button key={i} className="thumb" onClick={() => setViewing(h)}>
+                  <img src={h.thumb} alt={h.title} loading="lazy" />
+                </button>
+              ))}
             </div>
-            <div className="muted" style={{ marginTop: 6 }}>
-              {panel === 'image'
-                ? settings.imageSource !== 'free' && imageKey
-                  ? '用你的金鑰生圖（' + imageKey.label + '）'
-                  : '用免費服務生圖（免金鑰，慢一點）'
-                : '點一張圖就會附在下一則訊息裡，可以直接問「這張是什麼」'}
-            </div>
-
-            {hits.length > 0 ? (
-              <div className="grid">
-                {hits.map((h, i) => (
-                  <button
-                    key={i}
-                    className="thumb"
-                    onClick={() => {
-                      setPendingImages((prev) => [...prev, h.full].slice(0, 4));
-                      setPanel('none');
-                      setToolMsg('已附上一張圖');
-                    }}
-                  >
-                    <img src={h.thumb} alt={h.title} loading="lazy" />
-                  </button>
-                ))}
-              </div>
-            ) : null}
           </div>
         ) : null}
 
@@ -343,18 +315,20 @@ export default function ChatPage({ keys, settings }: Props) {
               📎
             </button>
             <button
-              className="tool"
-              aria-label="生成圖片"
-              title="生成圖片"
-              onClick={() => setPanel(panel === 'image' ? 'none' : 'image')}
+              className={'tool' + (toolBusy === 'generate' ? ' on' : '')}
+              aria-label="用下面打的字生成圖片"
+              title="用下面打的字生成圖片"
+              disabled={toolBusy !== ''}
+              onClick={() => void runGenerate(input)}
             >
               🖼
             </button>
             <button
-              className="tool"
-              aria-label="搜尋圖片"
-              title="搜尋圖片"
-              onClick={() => setPanel(panel === 'search' ? 'none' : 'search')}
+              className={'tool' + (toolBusy === 'search' ? ' on' : '')}
+              aria-label="用下面打的字搜尋圖片"
+              title="用下面打的字搜尋圖片"
+              disabled={toolBusy !== ''}
+              onClick={() => void runImageSearch(input)}
             >
               🔍
             </button>
@@ -403,6 +377,22 @@ export default function ChatPage({ keys, settings }: Props) {
       </div>
 
       <input ref={fileRef} type="file" accept="image/*" multiple style={{ display: 'none' }} onChange={(e) => void onPickFile(e)} />
+
+      {viewing ? (
+        <div className="lightbox" onClick={() => setViewing(null)}>
+          <div className="lightbox-box" onClick={(e) => e.stopPropagation()}>
+            <img src={viewing.full} alt={viewing.title} />
+            <div className="row" style={{ marginTop: 10 }}>
+              <button className="primary grow" onClick={() => void onDownload(viewing.full)}>
+                下載這張
+              </button>
+              <button className="ghost" onClick={() => setViewing(null)}>
+                關閉
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }
