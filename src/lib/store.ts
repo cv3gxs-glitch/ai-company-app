@@ -22,7 +22,24 @@ export interface KeyEntry {
   baseUrl: string;
   apiKey: string;
   createdAt: number;
+  /** 這個模型能不能看圖；沒填就照 provider 預設 */
+  vision?: boolean;
 }
+
+/** 預設哪些服務的模型能看圖（只有使用者按過開關才會蓋掉） */
+export const DEFAULT_VISION: Record<ProviderId, boolean> = {
+  agnes: true,
+  gemini: true,
+  groq: false,
+  nvidia: false,
+  cohere: false,
+  openai: true,
+  anthropic: true,
+  deepseek: false,
+  xai: true,
+  openrouter: false,
+  custom: false,
+};
 
 export const PROVIDER_PRESETS: Record<Exclude<ProviderId, 'custom'>, { name: string; baseUrl: string; model: string }> = {
   agnes: { name: 'Agnes', baseUrl: 'https://api.agnes.ai/v1', model: 'agnes-3.0-flash' },
@@ -73,7 +90,12 @@ export function newKeyEntry(provider: ProviderId): KeyEntry {
     baseUrl: preset ? preset.baseUrl : '',
     apiKey: '',
     createdAt: Date.now(),
+    vision: DEFAULT_VISION[provider],
   };
+}
+
+export function keyVision(k: KeyEntry): boolean {
+  return typeof k.vision === 'boolean' ? k.vision : DEFAULT_VISION[k.provider];
 }
 
 // ---- 設定（工具來源、系統提示、背景行為） ----
@@ -87,6 +109,13 @@ export interface AppSettings extends WebToolSettings {
   preferLocal: boolean;
   /** 對談裡自動判斷這句話要用哪個能力（關掉就只有 /指令 才會叫工具） */
   autoRoute: boolean;
+  /**
+   * 「自動」挑大腦的優先順序：字串是 'local' 或金鑰 id。
+   * 沒列到的排後面；沒網路一律走地端，不看這個。
+   */
+  brainOrder: string[];
+  /** 選到的雲端模型不能看圖時，交給地端大腦看 */
+  imageLocalFallback: boolean;
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -95,6 +124,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   systemPrompt: '',
   preferLocal: true,
   autoRoute: true,
+  brainOrder: [],
+  imageLocalFallback: true,
 };
 
 export async function loadSettings(): Promise<AppSettings> {

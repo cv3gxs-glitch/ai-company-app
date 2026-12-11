@@ -11,6 +11,26 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(LocalModelPlugin.class);
         registerPlugin(WebAIPlugin.class);
         super.onCreate(savedInstanceState);
+        installCrashLogger();
+    }
+
+    /**
+     * 原生層出錯時把堆疊寫進檔案，下一次打開 App 在地端模型頁看得到，
+     * 不用接電腦抓 log 也能知道「開始聽」是掛在哪一步。
+     */
+    private void installCrashLogger() {
+        final Thread.UncaughtExceptionHandler prev = Thread.getDefaultUncaughtExceptionHandler();
+        Thread.setDefaultUncaughtExceptionHandler(new Thread.UncaughtExceptionHandler() {
+            @Override
+            public void uncaughtException(Thread t, Throwable e) {
+                try {
+                    LocalModelPlugin.appendCrashLog(getApplicationContext(),
+                            "uncaught/" + t.getName(), e);
+                } catch (Throwable ignored) {
+                }
+                if (prev != null) prev.uncaughtException(t, e);
+            }
+        });
     }
 
     /**

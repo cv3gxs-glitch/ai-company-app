@@ -76,12 +76,23 @@ export interface LocalModelPlugin {
   liveStop(): Promise<{ ok: boolean }>;
   translateText(options: { text: string; from: string; to: string }): Promise<{ text: string }>;
   llmStatus(): Promise<LlmStatus>;
-  localChat(options: { text: string; system?: string; maxNumTokens?: number }): Promise<{ text: string; ms: number }>;
+  localChat(options: {
+    text: string;
+    system?: string;
+    maxNumTokens?: number;
+    imageBase64?: string;
+  }): Promise<{ text: string; ms: number; tokens: number }>;
   localChatReset(): Promise<{ ok: boolean }>;
   llmFree(): Promise<{ ok: boolean }>;
+  micTest(): Promise<{ ok: boolean; peak: number; heard: boolean }>;
+  liveErrorLog(options?: { clear?: boolean }): Promise<{ text: string }>;
   addListener(
     eventName: 'llmState',
     listener: (data: LlmStateEvent) => void,
+  ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: 'llmToken',
+    listener: (data: { text: string; tokens: number; tps: number }) => void,
   ): Promise<PluginListenerHandle>;
   addListener(
     eventName: 'modelProgress',

@@ -58,20 +58,27 @@ final class LiveTranslator {
     }
 
     void start() {
-        int min = AudioRecord.getMinBufferSize(SR, AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT);
-        int bufSize = Math.max(min, SR * 2);   // 至少一秒
-        record = new AudioRecord(MediaRecorder.AudioSource.MIC, SR,
-                AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, bufSize);
-        if (record.getState() != AudioRecord.STATE_INITIALIZED) {
-            sink.onState("error", "麥克風開不起來，可能有其他程式正在用。");
-            return;
+        try {
+            int min = AudioRecord.getMinBufferSize(SR, AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT);
+            int bufSize = Math.max(min, SR * 2);   // 至少一秒
+            record = new AudioRecord(MediaRecorder.AudioSource.MIC, SR,
+                    AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, bufSize);
+            if (record.getState() != AudioRecord.STATE_INITIALIZED) {
+                sink.onState("error", "麥克風開不起來，可能有其他程式正在用。");
+                return;
+            }
+            running = true;
+            record.startRecording();
+            sink.onState("listening", "正在聽…講一句停下來就會出字幕");
+            reader = new Thread(this::loop, "live-mic");
+            reader.start();
+        } catch (Throwable e) {
+            Log.e(TAG, "start failed", e);
+            running = false;
+            safeRelease();
+            sink.onState("error", "麥克風開不起來：" + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()));
         }
-        running = true;
-        record.startRecording();
-        sink.onState("listening", "正在聽…講一句停下來就會出字幕");
-        reader = new Thread(this::loop, "live-mic");
-        reader.start();
     }
 
     private void loop() {
@@ -83,7 +90,16 @@ final class LiveTranslator {
         long lastEmit = 0;
 
         while (running) {
-            int n = record.read(buf, 0, buf.length);
+            AudioRecord r = record;
+            if (r == null) break;
+            int n;
+            try {
+                n = r.read(buf, 0, buf.length);
+            } catch (Throwable e) {
+                // 停止時麥克風已釋放，這裡不是錯誤
+                if (running) Log.w(TAG, "read failed", e);
+                break;
+            }
             if (n <= 0) continue;
             double sum = 0;
             for (int i = 0; i < n; i++) sum += (double) buf[i] * buf[i];
@@ -136,7 +152,8 @@ final class LiveTranslator {
 
     private void submit(final short[] seg, final int len) {
         sink.onState("thinking", "正在轉成文字…");
-        work.execute(() -> {
+        try {
+            work.execute(() -> {
             long t0 = System.currentTimeMillis();
             String text;
             try {
@@ -153,7 +170,11 @@ final class LiveTranslator {
             }
             Log.d(TAG, "whisper " + (System.currentTimeMillis() - t0) + "ms: " + src);
             translate(src);
-        });
+            });
+        } catch (Throwable e) {
+            Log.w(TAG, "submit failed", e);
+            sink.onState("error", "聽寫工作排不進去：" + e.getMessage());
+        }
     }
 
     private void translate(final String src) {
@@ -207,25 +228,34 @@ final class LiveTranslator {
 
     void stop() {
         running = false;
-        try {
-            if (record != null) {
-                record.stop();
-                record.release();
-            }
-        } catch (Throwable ignored) {
-        }
-        record = null;
+        // 先把錄音停掉，收音執行緒才不會讀到已釋放的麥克風（之前會因此閃退）
+        safeRelease();
         try {
             if (reader != null) reader.join(1200);
         } catch (Throwable ignored) {
         }
         reader = null;
         work.shutdownNow();
-        if (translator != null) {
-            translator.close();
-            translator = null;
+        try {
+            if (translator != null) translator.close();
+        } catch (Throwable ignored) {
         }
+        translator = null;
         sink.onState("idle", "已停止");
+    }
+
+    private void safeRelease() {
+        AudioRecord r = record;
+        record = null;
+        if (r == null) return;
+        try {
+            r.stop();
+        } catch (Throwable ignored) {
+        }
+        try {
+            r.release();
+        } catch (Throwable ignored) {
+        }
     }
 
     /** 一次性翻譯（手動貼上一句也能用） */

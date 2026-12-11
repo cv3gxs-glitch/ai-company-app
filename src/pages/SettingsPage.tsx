@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import {
   PROVIDER_PRESETS,
+  keyVision,
   newKeyEntry,
   saveKeys,
   saveSettings,
@@ -8,6 +9,7 @@ import {
   type KeyEntry,
   type ProviderId,
 } from '../lib/store';
+import { brainList } from '../lib/brains';
 import { testKey } from '../lib/llm';
 
 interface Props {
@@ -60,6 +62,16 @@ export default function SettingsPage({ keys, onChange, settings, onSettings }: P
 
   async function updateKey(id: string, patch: Partial<KeyEntry>) {
     await persist(keys.map((k) => (k.id === id ? { ...k, ...patch } : k)));
+  }
+
+  function moveBrain(id: string, dir: -1 | 1) {
+    const ids = brainList(keys, settings).map((b) => b.id);
+    const i = ids.indexOf(id);
+    const j = i + dir;
+    if (i < 0 || j < 0 || j >= ids.length) return;
+    const next = [...ids];
+    [next[i], next[j]] = [next[j], next[i]];
+    void patchSettings({ brainOrder: next });
   }
 
   async function runTest(entry: KeyEntry) {
@@ -143,6 +155,15 @@ export default function SettingsPage({ keys, onChange, settings, onSettings }: P
                     placeholder="貼上 API Key"
                   />
                 </div>
+                <div className="row">
+                  <div className="grow">這個模型能看圖</div>
+                  <input
+                    type="checkbox"
+                    style={{ width: 22, height: 22 }}
+                    checked={keyVision(entry)}
+                    onChange={(e) => void updateKey(entry.id, { vision: e.target.checked })}
+                  />
+                </div>
                 <div className="row wrap">
                   <button className="ghost small" disabled={testing === entry.id} onClick={() => void runTest(entry)}>
                     {testing === entry.id ? '測試中…' : '測試這組'}
@@ -173,6 +194,47 @@ export default function SettingsPage({ keys, onChange, settings, onSettings }: P
         </div>
         <p className="muted" style={{ marginTop: 8 }}>
           Claude、Grok、DeepSeek 要用官方端點；想一把金鑰打通全部就用 OpenRouter。
+        </p>
+      </div>
+
+      <div className="card">
+        <h3>自動挑模型（優先順序）</h3>
+        <p className="muted">
+          對談選「自動」時，照這個順序挑第一個能用的。沒網路一律走地端大腦，不受順序影響。
+        </p>
+        <div style={{ marginTop: 8 }}>
+          {brainList(keys, settings).map((b, i) => (
+            <div className="row" key={b.id} style={{ padding: '6px 0' }}>
+              <div className="grow">
+                {i + 1}. {b.label}
+              </div>
+              <button className="ghost small" disabled={i === 0} onClick={() => moveBrain(b.id, -1)}>
+                ↑
+              </button>
+              <button
+                className="ghost small"
+                disabled={i === brainList(keys, settings).length - 1}
+                onClick={() => moveBrain(b.id, 1)}
+              >
+                ↓
+              </button>
+            </div>
+          ))}
+          {brainList(keys, settings).length <= 1 ? (
+            <div className="muted">目前只有地端大腦，填一組雲端金鑰就會多一個選項。</div>
+          ) : null}
+        </div>
+        <div className="row" style={{ marginTop: 10 }}>
+          <div className="grow">雲端模型不能看圖時，交給地端大腦看</div>
+          <input
+            type="checkbox"
+            style={{ width: 22, height: 22 }}
+            checked={settings.imageLocalFallback}
+            onChange={(e) => void patchSettings({ imageLocalFallback: e.target.checked })}
+          />
+        </div>
+        <p className="muted" style={{ marginTop: 4 }}>
+          關掉的話，選到不會看圖的模型時會直接跟你說，不會自己換。
         </p>
       </div>
 

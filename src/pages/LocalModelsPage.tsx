@@ -18,25 +18,21 @@ import { copyText } from '../lib/save';
 
 /** 網頁預覽時沒有原生層，用這份固定清單讓畫面還是看得懂。 */
 const FALLBACK: ModelInfo[] = [
-  { id: 'mobilenet', name: '圖片分類（EfficientNet-Lite0）', kind: '認圖片', bytes: 18582189, hasSource: true, downloaded: false, downloadedBytes: 0 },
   { id: 'modnet', name: '人像去背（Selfie Multiclass）', kind: '去背', bytes: 0, hasSource: true, downloaded: false, downloadedBytes: 0 },
-  { id: 'swin2sr', name: 'Swin2SR x2', kind: '圖片放大', bytes: 0, hasSource: false, downloaded: false, downloadedBytes: 0 },
   { id: 'gemma4e2b', name: 'Gemma 4 E2B（離線大腦）', kind: '離線聊天', bytes: 2588147712, hasSource: true, downloaded: false, downloadedBytes: 0 },
   { id: 'whisper', name: 'Whisper 小型', kind: '即時聽打（地端）', bytes: 41116288, hasSource: true, downloaded: false, downloadedBytes: 0 },
+  { id: 'swin2sr', name: 'Swin2SR x2', kind: '圖片放大', bytes: 0, hasSource: false, downloaded: false, downloadedBytes: 0 },
   { id: 'clip', name: 'CLIP ViT-B/32', kind: '用文字找圖', bytes: 0, hasSource: false, downloaded: false, downloadedBytes: 0 },
   { id: 'flux2-klein', name: 'FLUX.2 klein 4B', kind: '生圖', bytes: 0, hasSource: false, downloaded: false, downloadedBytes: 0 },
   { id: 'qwen-image', name: 'Qwen-Image 2.1', kind: '生圖', bytes: 0, hasSource: false, downloaded: false, downloadedBytes: 0 },
   { id: 'minimax-h3', name: 'MiniMax-H3', kind: '圖片生影片', bytes: 0, hasSource: false, downloaded: false, downloadedBytes: 0 },
-  { id: 'fasth3', name: 'FastH3', kind: '文字生影片', bytes: 0, hasSource: false, downloaded: false, downloadedBytes: 0 },
-  { id: 'yue2', name: 'YuE2', kind: '生音樂', bytes: 0, hasSource: false, downloaded: false, downloadedBytes: 0 },
 ];
 
 /** 這幾顆目前手機上有原生推論可用；其餘已列進清單，推論要等原生層接上。 */
-const READY_IDS = ['mobilenet', 'modnet', 'whisper', 'gemma4e2b'];
+const READY_IDS = ['modnet', 'whisper', 'gemma4e2b'];
 
 /** 每顆模型跑得動的記憶體門檻（MB）與說明 */
 const NEEDS: Record<string, { ramMb: number; note: string }> = {
-  mobilenet: { ramMb: 512, note: '很輕，幾乎所有手機都能跑' },
   modnet: { ramMb: 1024, note: '需要 1 GB 可用記憶體' },
   swin2sr: { ramMb: 3072, note: '建議 6 GB 以上機型，放大要幾十秒' },
   gemma4e2b: {
@@ -48,8 +44,6 @@ const NEEDS: Record<string, { ramMb: number; note: string }> = {
   'flux2-klein': { ramMb: 8192, note: '4B 生圖，旗艦機才跑得動，一張約一到三分鐘' },
   'qwen-image': { ramMb: 8192, note: '4B 生圖，同上' },
   'minimax-h3': { ramMb: 12288, note: '影片生成在手機上非常吃緊，多數機型跑不動' },
-  fasth3: { ramMb: 12288, note: '同上，文字生影片' },
-  yue2: { ramMb: 8192, note: '生音樂，旗艦機慢速可跑' },
 };
 
 interface FieldDef {
@@ -63,10 +57,6 @@ interface FieldDef {
 
 /** 每顆模型的細項設定（預設收合，點開才看到） */
 const SETTINGS_DEF: Record<string, FieldDef[]> = {
-  mobilenet: [
-    { key: 'threads', label: '執行緒數', type: 'select', options: ['1', '2', '4'], def: '2', hint: '越小越省電，越大越快' },
-    { key: 'topk', label: '顯示前幾名', type: 'select', options: ['3', '5', '10'], def: '5' },
-  ],
   modnet: [
     { key: 'size', label: '處理尺寸', type: 'select', options: ['512', '768', '1024'], def: '768', hint: '越大邊緣越細，越慢' },
     { key: 'feather', label: '邊緣羽化', type: 'select', options: ['0', '1', '2'], def: '1' },
@@ -98,14 +88,6 @@ const SETTINGS_DEF: Record<string, FieldDef[]> = {
   'minimax-h3': [
     { key: 'seconds', label: '影片長度', type: 'select', options: ['2', '4', '6'], def: '2' },
     { key: 'fps', label: '影格率', type: 'select', options: ['8', '12', '24'], def: '12' },
-  ],
-  fasth3: [
-    { key: 'seconds', label: '影片長度', type: 'select', options: ['2', '4'], def: '2' },
-    { key: 'fps', label: '影格率', type: 'select', options: ['8', '12'], def: '8' },
-  ],
-  yue2: [
-    { key: 'seconds', label: '音樂長度', type: 'select', options: ['10', '20', '30'], def: '20' },
-    { key: 'style', label: '風格', type: 'text', def: '', hint: '例：lo-fi、鋼琴、電影配樂' },
   ],
 };
 
@@ -173,6 +155,7 @@ export default function LocalModelsPage() {
   const [llmOut, setLlmOut] = useState('');
   const [llmStage, setLlmStage] = useState('');
   const [llmBusy, setLlmBusy] = useState(false);
+  const [errLog, setErrLog] = useState('');
   const resultRef = useRef<HTMLDivElement | null>(null);
 
   const refresh = useCallback(async () => {
@@ -234,6 +217,7 @@ export default function LocalModelsPage() {
     void LocalModel.liveStatus().then(setLive).catch(() => {});
     void LocalModel.storageInfo().then(setStorage).catch(() => {});
     void LocalModel.llmStatus().then(setLlmStat).catch(() => {});
+    void LocalModel.liveErrorLog().then((r) => setErrLog(r.text)).catch(() => {});
     let h3: { remove: () => void } | null = null;
     void LocalModel.addListener('llmState', (d: LlmStateEvent) => {
       setLlmStage(d.message || '');
@@ -278,14 +262,42 @@ export default function LocalModelsPage() {
     setErr('');
     setLiveBusy(true);
     try {
+      // 先只測麥克風 3 秒：收音有問題就不會載入模型，也看得出是哪一段出錯
+      setLiveMsg('先測麥克風 3 秒，請隨便說一句話…');
+      const mic = await LocalModel.micTest();
+      if (!mic.ok || !mic.heard) {
+        throw new Error('麥克風沒有收到聲音（音量 ' + mic.peak + '），請確認麥克風沒被其他程式占用');
+      }
+      setLiveMsg('麥克風正常（音量 ' + mic.peak + '），正在載入 Whisper 模型…');
       await LocalModel.liveStart({ from: fromLang, to: toLang });
       setLiveOn(true);
       setLiveMsg('正在聽…');
       setLive({ modelReady: true, micReady: true, running: true });
     } catch (e) {
       setErr(e instanceof Error ? e.message : '開不起來');
+      await refreshErrLog();
     } finally {
       setLiveBusy(false);
+    }
+  }
+
+  async function refreshErrLog() {
+    if (!isNative()) return;
+    try {
+      const r = await LocalModel.liveErrorLog();
+      setErrLog(r.text);
+    } catch {
+      /* 讀不到就不顯示 */
+    }
+  }
+
+  async function clearErrLog() {
+    if (!isNative()) return;
+    try {
+      await LocalModel.liveErrorLog({ clear: true });
+      setErrLog('');
+    } catch {
+      /* 清不掉就算了 */
     }
   }
 
@@ -396,9 +408,9 @@ export default function LocalModelsPage() {
   }
 
   const fileRef = useRef<HTMLInputElement>(null);
-  const [pendingAction, setPendingAction] = useState<'classify' | 'bg' | null>(null);
+  const [pendingAction, setPendingAction] = useState<'bg' | null>(null);
 
-  function pickImage(action: 'classify' | 'bg') {
+  function pickImage(action: 'bg') {
     setPendingAction(action);
     setResult('');
     setPreview('');
@@ -416,15 +428,9 @@ export default function LocalModelsPage() {
     try {
       const b64 = await readImageBase64(file);
       setPreview('data:image/png;base64,' + b64);
-      if (action === 'classify') {
-        const r = await LocalModel.classifyImage({ imageBase64: b64 });
-        const lines = r.top.map((t, i) => i + 1 + '. ' + t.label + '（' + t.score.toFixed(1) + '%）');
-        setResult('這張圖最像：\n' + lines.join('\n'));
-      } else {
-        const r = await LocalModel.removeBackground({ imageBase64: b64 });
-        setPreview('data:image/png;base64,' + r.imageBase64);
-        setResult('去背完成，背景已變成透明。長按上面那張圖可以存下來。');
-      }
+      const r = await LocalModel.removeBackground({ imageBase64: b64 });
+      setPreview('data:image/png;base64,' + r.imageBase64);
+      setResult('去背完成，背景已變成透明。長按上面那張圖可以存下來。');
     } catch (err2) {
       setErr(err2 instanceof Error ? err2.message : '執行失敗');
     } finally {
@@ -629,6 +635,33 @@ export default function LocalModelsPage() {
       </div>
 
       <div className="card">
+        <h3>錯誤紀錄</h3>
+        <p className="muted">
+          「開始聽」這類地端功能如果閃退或出錯，原因會記在這裡。重現一次後回來按「重新整理」，就能看到是哪一步掛掉。
+        </p>
+        <div className="row wrap" style={{ marginTop: 8 }}>
+          <button className="ghost small" disabled={!isNative()} onClick={() => void refreshErrLog()}>
+            重新整理
+          </button>
+          <button className="ghost small" disabled={!errLog} onClick={() => void clearErrLog()}>
+            清空
+          </button>
+          {errLog ? (
+            <button className="ghost small" onClick={() => void copyText(errLog)}>
+              複製
+            </button>
+          ) : null}
+        </div>
+        {errLog ? (
+          <pre className="mono" style={{ marginTop: 8, maxHeight: 220, overflow: 'auto', whiteSpace: 'pre-wrap', fontSize: 11 }}>
+            {errLog}
+          </pre>
+        ) : (
+          <div className="muted" style={{ marginTop: 6 }}>目前沒有錯誤紀錄。</div>
+        )}
+      </div>
+
+      <div className="card">
         <h3>這台手機跑不跑得動</h3>
         {diag ? (
           <div className="mono" style={{ display: 'grid', gap: 4 }}>
@@ -649,10 +682,10 @@ export default function LocalModelsPage() {
         )}
       </div>
 
-      {busy === 'classify' || busy === 'bg' ? (
+      {busy === 'bg' ? (
         <div className="card">
           <h3>處理中</h3>
-          <p className="muted">{busy === 'classify' ? '正在看這張圖是什麼…' : '正在把背景拿掉…'}</p>
+          <p className="muted">正在把背景拿掉…</p>
         </div>
       ) : null}
 
@@ -727,11 +760,6 @@ export default function LocalModelsPage() {
                 </button>
               ) : (
                 <>
-                  {m.id === 'mobilenet' ? (
-                    <button className="primary" disabled={busy === 'classify'} onClick={() => pickImage('classify')}>
-                      {busy === 'classify' ? '辨識中…' : '選一張圖辨識'}
-                    </button>
-                  ) : null}
                   {m.id === 'modnet' ? (
                     <button className="primary" disabled={busy === 'bg'} onClick={() => pickImage('bg')}>
                       {busy === 'bg' ? '處理中…' : '選一張圖去背'}

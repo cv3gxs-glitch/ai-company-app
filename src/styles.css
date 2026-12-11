@@ -316,6 +316,19 @@ button.source {
   max-height: 88vh;
   overflow-y: auto;
 }
+.chat-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.tps {
+  font-size: 12px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  min-width: 56px;
+  text-align: right;
+}
 .onboard-box {
   padding: 18px;
   background: var(--bg);

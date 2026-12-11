@@ -70,7 +70,8 @@ final class WhisperEngine {
 
     WhisperEngine(File model, InputStream vocabStream) throws Exception {
         Interpreter.Options opt = new Interpreter.Options();
-        opt.setNumThreads(Math.max(2, Math.min(4, Runtime.getRuntime().availableProcessors())));
+        // 固定 2 緒：手機上 4 緒的記憶體尖峰反而容易把 App 撐掉
+        opt.setNumThreads(2);
         tflite = new Interpreter(model, opt);
         vocab = readVocab(vocabStream);
         for (int i = 0; i < N_FFT; i++) {

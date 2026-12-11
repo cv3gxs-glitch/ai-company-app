@@ -12,6 +12,11 @@ export interface ChatMessage {
 export interface ChatResult {
   text: string;
   model: string;
+  /** 這次用掉多少輸出 token（端點有回 usage 就用它，沒有就用串流段數估） */
+  tokens?: number;
+  seconds?: number;
+  /** 每秒幾個 token */
+  tps?: number;
 }
 
 export interface ChatOptions {
@@ -21,6 +26,8 @@ export interface ChatOptions {
   temperature?: number;
   maxTokens?: number;
   signal?: AbortSignal;
+  /** 有給就會用串流，邊回邊呼叫（第二個參數是目前為止的 tok/s） */
+  onDelta?: (text: string, tps: number) => void;
 }
 
 function joinUrl(base: string, path: string): string {
@@ -58,6 +65,8 @@ export async function chat(
   if (opts.systemPrompt) full.push({ role: 'system', content: opts.systemPrompt });
   full.push(...withImages(messages, opts.images ?? []));
 
+  const streaming = !!opts.onDelta;
+  const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
   const res = await fetch(joinUrl(entry.baseUrl, '/chat/completions'), {
     method: 'POST',
     headers: {
@@ -69,6 +78,7 @@ export async function chat(
       messages: full,
       temperature: opts.temperature ?? 0.7,
       max_tokens: opts.maxTokens ?? 2048,
+      ...(streaming ? { stream: true, stream_options: { include_usage: true } } : {}),
     }),
     signal: opts.signal,
   });
@@ -78,10 +88,71 @@ export async function chat(
     throw new Error(entry.label + ' 回應 ' + res.status + '：' + body.slice(0, 200));
   }
 
+  const elapsed = () => ((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0) / 1000;
+
+  const ctype = (res.headers.get('content-type') || '').toLowerCase();
+  if (streaming && ctype.includes('event-stream') && res.body) {
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let text = '';
+    let chunks = 0;
+    let usageTokens = 0;
+    let done = false;
+
+    while (!done) {
+      const { value, done: end } = await reader.read();
+      if (end) break;
+      buffer += decoder.decode(value, { stream: true });
+      const parts = buffer.split('\n');
+      buffer = parts.pop() ?? '';
+      for (const raw of parts) {
+        const line = raw.trim();
+        if (!line.startsWith('data:')) continue;
+        const payload = line.slice(5).trim();
+        if (payload === '[DONE]') {
+          done = true;
+          break;
+        }
+        try {
+          const json = JSON.parse(payload);
+          const delta = json?.choices?.[0]?.delta?.content;
+          if (typeof delta === 'string' && delta.length > 0) {
+            text += delta;
+            chunks += 1;
+            const sec = elapsed();
+            opts.onDelta?.(text, sec > 0 ? Math.round((chunks / sec) * 10) / 10 : 0);
+          }
+          if (json?.usage?.completion_tokens) usageTokens = Number(json.usage.completion_tokens);
+        } catch {
+          // 不是完整的一段就先跳過
+        }
+      }
+    }
+    if (!text.trim()) throw new Error(entry.label + ' 沒有回傳內容');
+    const sec = elapsed();
+    const tokens = usageTokens || chunks;
+    return {
+      text,
+      model: entry.model,
+      tokens,
+      seconds: Math.round(sec * 10) / 10,
+      tps: sec > 0 ? Math.round((tokens / sec) * 10) / 10 : 0,
+    };
+  }
+
   const data = await res.json();
   const text: string = data?.choices?.[0]?.message?.content ?? '';
   if (!text) throw new Error(entry.label + ' 沒有回傳內容');
-  return { text, model: entry.model };
+  const sec = elapsed();
+  const tokens = Number(data?.usage?.completion_tokens) || 0;
+  return {
+    text,
+    model: entry.model,
+    tokens: tokens || undefined,
+    seconds: Math.round(sec * 10) / 10,
+    tps: tokens > 0 && sec > 0 ? Math.round((tokens / sec) * 10) / 10 : undefined,
+  };
 }
 
 export async function testKey(entry: KeyEntry): Promise<string> {

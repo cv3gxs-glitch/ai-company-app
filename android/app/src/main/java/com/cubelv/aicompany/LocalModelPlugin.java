@@ -58,12 +58,8 @@ public class LocalModelPlugin extends Plugin {
         }
     }
 
-    /** 使用者挑的九顆。ready 代表這個版本已經接上推論。 */
+    /** 目前清單上的模型。ready 代表這個版本已經接上推論。 */
     private static final List<ModelDef> MODELS = Arrays.asList(
-            new ModelDef("mobilenet", "圖片分類（EfficientNet-Lite0）", "認圖片",
-                    "efficientnet_lite0.tflite",
-                    "https://storage.googleapis.com/mediapipe-models/image_classifier/efficientnet_lite0/float32/1/efficientnet_lite0.tflite",
-                    18582189L),
             new ModelDef("modnet", "人像去背（Selfie Multiclass）", "去背",
                     "selfie_multiclass.tflite",
                     "https://huggingface.co/litert-community/MediaPipe-Selfie-Segmentation/resolve/main/selfie_multiclass.tflite",
@@ -80,9 +76,7 @@ public class LocalModelPlugin extends Plugin {
             new ModelDef("clip", "CLIP ViT-B/32", "用文字找圖", "", "", 0L),
             new ModelDef("flux2-klein", "FLUX.2 klein 4B", "生圖", "", "", 0L),
             new ModelDef("qwen-image", "Qwen-Image 2.1", "生圖", "", "", 0L),
-            new ModelDef("minimax-h3", "MiniMax-H3", "圖片生影片", "", "", 0L),
-            new ModelDef("fasth3", "FastH3", "文字生影片", "", "", 0L),
-            new ModelDef("yue2", "YuE2", "生音樂", "", "", 0L)
+            new ModelDef("minimax-h3", "MiniMax-H3", "圖片生影片", "", "", 0L)
     );
 
     private File modelDir() {
@@ -342,11 +336,12 @@ public class LocalModelPlugin extends Plugin {
         call.resolve(ret);
     }
 
-    /** 沒網路時的對談大腦：文字進去、回覆出來，全程不連網 */
+    /** 沒網路時的對談大腦：文字（可附一張圖）進去、回覆串流出來，全程不連網 */
     @PluginMethod
     public void localChat(final PluginCall call) {
         final String text = call.getString("text", "");
         final String system = call.getString("system", "");
+        final String imageB64 = call.getString("imageBase64", "");
         final Integer mt = call.getInt("maxNumTokens", 4096);
         final int maxTokens = mt == null ? 4096 : mt;
         if (text == null || text.trim().isEmpty()) {
@@ -361,23 +356,47 @@ public class LocalModelPlugin extends Plugin {
             @Override
             public void run() {
                 try {
+                    byte[] image = null;
+                    if (imageB64 != null && !imageB64.isEmpty()) {
+                        image = Base64.decode(imageB64, Base64.DEFAULT);
+                    }
                     boolean first = !llm.isLoaded();
                     if (first) notifyListeners("llmState", state("loading", "載入地端大腦…第一次約 10～30 秒"));
                     llm.prepare(llmModel().getAbsolutePath(), modelDir().getAbsolutePath(),
                             system == null ? "" : system, maxTokens);
                     notifyListeners("llmState", state("thinking", "地端大腦思考中…"));
-                    long t0 = System.currentTimeMillis();
-                    String out = llm.chat(text);
-                    if (out == null || out.trim().isEmpty()) {
+                    final long t0 = System.currentTimeMillis();
+                    final long[] lastNotify = {0};
+                    final int[] lastTokens = {0};
+                    LocalLlm.Out out = llm.chat(text, image, new java.util.function.Consumer<String>() {
+                        @Override
+                        public void accept(String acc) {
+                            long now = System.currentTimeMillis();
+                            // 每 200 毫秒丟一次就好，太密會把畫面卡住
+                            if (now - lastNotify[0] < 200) return;
+                            lastNotify[0] = now;
+                            int tokens = Math.max(1, acc.length() / 2); // 粗估：中文約兩字一 token
+                            lastTokens[0] = tokens;
+                            double sec = (now - t0) / 1000.0;
+                            JSObject p = new JSObject();
+                            p.put("text", acc);
+                            p.put("tokens", tokens);
+                            p.put("tps", sec > 0 ? Math.round(tokens / sec * 10) / 10.0 : 0);
+                            notifyListeners("llmToken", p);
+                        }
+                    });
+                    if (out.text == null || out.text.trim().isEmpty()) {
                         call.reject("地端大腦這次沒有回話，再問一次看看");
                         return;
                     }
                     JSObject ret = new JSObject();
-                    ret.put("text", out);
+                    ret.put("text", out.text);
                     ret.put("ms", System.currentTimeMillis() - t0);
+                    ret.put("tokens", out.tokens > 0 ? out.tokens : lastTokens[0]);
                     call.resolve(ret);
                 } catch (Throwable e) {
                     Log.e("LocalModel", "localChat failed", e);
+                    writeLiveError("localChat", e);
                     String m = e.getMessage() == null ? "未知錯誤" : e.getMessage();
                     call.reject("地端大腦跑不動：" + m);
                 }
@@ -437,6 +456,7 @@ public class LocalModelPlugin extends Plugin {
     private PluginCall pendingLive;
     private String pendingFrom = "en";
     private String pendingTo = "zh";
+    private PluginCall pendingMicTest;
 
     private File whisperModel() {
         return new File(modelDir(), "whisper_tiny_i8.tflite");
@@ -488,36 +508,159 @@ public class LocalModelPlugin extends Plugin {
         startLiveNow(call, from, to);
     }
 
-    private void startLiveNow(PluginCall call, String from, String to) {
-        try {
-            final WhisperEngine eng = engine();
-            live = new LiveTranslator(eng, from, to, new LiveTranslator.Sink() {
-                @Override
-                public void onState(String state, String message) {
-                    JSObject p = new JSObject();
-                    p.put("state", state);
-                    p.put("message", message);
-                    notifyListeners("liveState", p);
-                    if ("idle".equals(state)) live = null;
-                }
+    /** 一律在背景執行緒載入模型與開麥克風；出錯就寫進錯誤紀錄，不讓 App 直接掛掉 */
+    private void startLiveNow(final PluginCall call, final String from, final String to) {
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    final WhisperEngine eng = engine();
+                    final LiveTranslator lv = new LiveTranslator(eng, from, to, new LiveTranslator.Sink() {
+                        @Override
+                        public void onState(String state, String message) {
+                            JSObject p = new JSObject();
+                            p.put("state", state);
+                            p.put("message", message);
+                            notifyListeners("liveState", p);
+                            if ("idle".equals(state)) live = null;
+                        }
 
-                @Override
-                public void onLine(String text, String translation) {
+                        @Override
+                        public void onLine(String text, String translation) {
+                            JSObject p = new JSObject();
+                            p.put("text", text);
+                            p.put("translation", translation);
+                            p.put("at", System.currentTimeMillis());
+                            notifyListeners("liveText", p);
+                        }
+                    });
+                    lv.start();
+                    live = lv;
+                    JSObject ret = new JSObject();
+                    ret.put("ok", true);
+                    call.resolve(ret);
+                } catch (Throwable e) {
+                    Log.e("LocalModel", "liveStart failed", e);
+                    writeLiveError("liveStart", e);
+                    live = null;
                     JSObject p = new JSObject();
-                    p.put("text", text);
-                    p.put("translation", translation);
-                    p.put("at", System.currentTimeMillis());
-                    notifyListeners("liveText", p);
+                    p.put("state", "error");
+                    p.put("message", "聽寫引擎開不起來：" + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()));
+                    notifyListeners("liveState", p);
+                    call.reject(e.getMessage() == null ? "聽寫引擎開不起來，錯誤已記錄" : e.getMessage());
                 }
-            });
-            live.start();
-            JSObject ret = new JSObject();
-            ret.put("ok", true);
-            call.resolve(ret);
-        } catch (Exception e) {
-            live = null;
-            call.reject(e.getMessage() == null ? "聽寫引擎開不起來" : e.getMessage());
+            }
+        }).start();
+    }
+
+    /* ---------------------------------------------------------- 錯誤紀錄 */
+
+    /** 給 MainActivity 的未捕捉例外處理呼叫 */
+    public static void appendCrashLog(Context ctx, String where, Throwable t) {
+        if (ctx == null || t == null) return;
+        try {
+            File f = new File(ctx.getFilesDir(), "live_error.log");
+            if (f.length() > 64 * 1024) f.delete();
+            java.io.StringWriter sw = new java.io.StringWriter();
+            t.printStackTrace(new java.io.PrintWriter(sw));
+            FileOutputStream fos = new FileOutputStream(f, true);
+            String head = "\n[" + new java.text.SimpleDateFormat("MM-dd HH:mm:ss", java.util.Locale.US)
+                    .format(new java.util.Date()) + "] " + where + "\n";
+            fos.write(head.getBytes());
+            fos.write(sw.toString().getBytes());
+            fos.close();
+        } catch (Throwable ignored) {
         }
+    }
+
+    private void writeLiveError(String where, Throwable t) {
+        appendCrashLog(getContext(), where, t);
+    }
+
+    /** 讀出最近一次的原生錯誤（地端模型頁顯示用） */
+    @PluginMethod
+    public void liveErrorLog(PluginCall call) {
+        File f = new File(getContext().getFilesDir(), "live_error.log");
+        String text = "";
+        if (f.exists()) {
+            try {
+                byte[] b = new byte[(int) Math.min(f.length(), 64 * 1024)];
+                java.io.FileInputStream in = new java.io.FileInputStream(f);
+                int n = in.read(b);
+                in.close();
+                text = new String(b, 0, Math.max(0, n));
+            } catch (Throwable ignored) {
+            }
+        }
+        boolean clear = Boolean.TRUE.equals(call.getBoolean("clear", false));
+        if (clear && f.exists()) f.delete();
+        JSObject ret = new JSObject();
+        ret.put("text", text);
+        call.resolve(ret);
+    }
+
+    /** 只測麥克風 3 秒：看音量有沒有進來，用來分辨是收音還是模型出問題 */
+    @PluginMethod
+    public void micTest(final PluginCall call) {
+        if (!LiveTranslator.hasMic(getContext())) {
+            pendingMicTest = call;
+            ActivityCompat.requestPermissions(getActivity(),
+                    new String[]{Manifest.permission.RECORD_AUDIO}, REQ_MIC);
+            return;
+        }
+        runMicTest(call);
+    }
+
+    private void runMicTest(final PluginCall call) {
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                android.media.AudioRecord r = null;
+                try {
+                    int min = android.media.AudioRecord.getMinBufferSize(16000,
+                            android.media.AudioFormat.CHANNEL_IN_MONO,
+                            android.media.AudioFormat.ENCODING_PCM_16BIT);
+                    r = new android.media.AudioRecord(android.media.MediaRecorder.AudioSource.MIC, 16000,
+                            android.media.AudioFormat.CHANNEL_IN_MONO,
+                            android.media.AudioFormat.ENCODING_PCM_16BIT, Math.max(min, 32000));
+                    if (r.getState() != android.media.AudioRecord.STATE_INITIALIZED) {
+                        call.reject("麥克風開不起來，可能有其他程式正在用");
+                        return;
+                    }
+                    r.startRecording();
+                    short[] buf = new short[1600];
+                    long end = System.currentTimeMillis() + 3000;
+                    double peak = 0;
+                    while (System.currentTimeMillis() < end) {
+                        int n = r.read(buf, 0, buf.length);
+                        if (n <= 0) continue;
+                        for (int i = 0; i < n; i++) {
+                            double v = Math.abs(buf[i]);
+                            if (v > peak) peak = v;
+                        }
+                    }
+                    JSObject ret = new JSObject();
+                    ret.put("ok", true);
+                    ret.put("peak", Math.round(peak));
+                    ret.put("heard", peak > 300);
+                    call.resolve(ret);
+                } catch (Throwable e) {
+                    writeLiveError("micTest", e);
+                    call.reject("麥克風測試失敗：" + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()));
+                } finally {
+                    if (r != null) {
+                        try {
+                            r.stop();
+                        } catch (Throwable ignored) {
+                        }
+                        try {
+                            r.release();
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+            }
+        }).start();
     }
 
     @PluginMethod
@@ -568,98 +711,23 @@ public class LocalModelPlugin extends Plugin {
                                               int[] grantResults) {
         super.handleRequestPermissionsResult(requestCode, permissions, grantResults);
         if (requestCode != REQ_MIC) return;
+        PluginCall micCall = pendingMicTest;
+        pendingMicTest = null;
         PluginCall call = pendingLive;
         pendingLive = null;
-        if (call == null) return;
         boolean ok = grantResults.length > 0
                 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
         if (!ok) {
-            call.reject("沒有麥克風權限，聽不到聲音");
+            if (micCall != null) micCall.reject("沒有麥克風權限，聽不到聲音");
+            if (call != null) call.reject("沒有麥克風權限，聽不到聲音");
             return;
         }
+        if (micCall != null) {
+            runMicTest(micCall);
+            return;
+        }
+        if (call == null) return;
         startLiveNow(call, pendingFrom, pendingTo);
-    }
-
-    private List<String> readLabels() {
-        List<String> labels = new ArrayList<>();
-        try {
-            InputStream is = getContext().getAssets().open("imagenet_labels.txt");
-            BufferedReader br = new BufferedReader(new InputStreamReader(is));
-            String line;
-            while ((line = br.readLine()) != null) {
-                labels.add(line.trim());
-            }
-            br.close();
-        } catch (Exception ignored) {
-        }
-        return labels;
-    }
-
-    /** 認圖片：圖片進去，前五名出來。推論很吃 CPU，一律丟到背景執行緒，畫面才不會凍住。 */
-    @PluginMethod
-    public void classifyImage(final PluginCall call) {
-        final String b64 = call.getString("imageBase64", "");
-        new Thread(new Runnable() {
-            @Override
-            public void run() {
-                doClassify(call, b64);
-            }
-        }).start();
-    }
-
-    private void doClassify(PluginCall call, String b64) {
-        File modelFile = new File(modelDir(), "efficientnet_lite0.tflite");
-        if (!modelFile.exists()) {
-            call.reject("還沒有下載認圖片的模型");
-            return;
-        }
-        try {
-            byte[] bytes = Base64.decode(b64, Base64.DEFAULT);
-            Bitmap src = BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
-            if (src == null) {
-                call.reject("這張圖讀不進來");
-                return;
-            }
-            Bitmap bmp = Bitmap.createScaledBitmap(src, 224, 224, true);
-
-            ByteBuffer input = ByteBuffer.allocateDirect(224 * 224 * 3 * 4).order(ByteOrder.nativeOrder());
-            int[] px = new int[224 * 224];
-            bmp.getPixels(px, 0, 224, 0, 0, 224, 224);
-            for (int p : px) {
-                input.putFloat(((p >> 16) & 0xFF) / 255f);
-                input.putFloat(((p >> 8) & 0xFF) / 255f);
-                input.putFloat((p & 0xFF) / 255f);
-            }
-            input.rewind();
-
-            float[][] out = new float[1][1000];
-            Interpreter interp = new Interpreter(modelFile, new Interpreter.Options());
-            interp.run(input, out);
-            interp.close();
-
-            List<String> labels = readLabels();
-            Integer[] idx = new Integer[out[0].length];
-            for (int i = 0; i < idx.length; i++) idx[i] = i;
-            final float[] scores = out[0];
-            Arrays.sort(idx, (a, b) -> Float.compare(scores[b], scores[a]));
-
-            JSArray top = new JSArray();
-            for (int i = 0; i < 5; i++) {
-                JSObject o = new JSObject();
-                int id = idx[i];
-                String label = labels.isEmpty() ? String.valueOf(id)
-                        : labels.get(Math.min(id + (labels.size() > 1000 ? 1 : 0), labels.size() - 1));
-                o.put("label", label);
-                o.put("score", Math.round(scores[id] * 1000) / 10.0);
-                top.put(o);
-            }
-            JSObject ret = new JSObject();
-            ret.put("top", top);
-            call.resolve(ret);
-        } catch (Throwable e) {
-            Log.e("LocalModel", "classify failed", e);
-            call.reject("辨識失敗：" + (e.getMessage() == null ? "未知錯誤" : e.getMessage()));
-        }
     }
 
     /** 去背：把人物留下來，背景變透明。同樣丟到背景執行緒。 */

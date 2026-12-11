@@ -9,12 +9,12 @@ import {
   pushNote,
   pushUser,
   sendMessage,
-  setSelectedKey,
   stopChat,
   useChatState,
 } from '../lib/chatStore';
+import { pickBrain } from '../lib/brains';
 import { route, TOOL_LABEL, type ToolName } from '../lib/router';
-import { isNative, LocalModel, type LlmStateEvent } from '../lib/native';
+import { isNative, LocalModel, type LlmStateEvent, type LlmStatus } from '../lib/native';
 import type { AppSettings, KeyEntry } from '../lib/store';
 
 interface Props {
@@ -46,16 +46,13 @@ export default function ChatPage({ keys, settings }: Props) {
   const [toolsOpen, setToolsOpen] = useState(false);
   const [online, setOnline] = useState(typeof navigator === 'undefined' ? true : navigator.onLine !== false);
   const [llmMsg, setLlmMsg] = useState('');
+  const [choice, setChoice] = useState('');
+  const [localStat, setLocalStat] = useState<LlmStatus>({ ready: false, loaded: false, bytes: 0 });
 
   const fileRef = useRef<HTMLInputElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   const touchY = useRef(0);
   const swiped = useRef(false);
-
-  const active = useMemo(() => {
-    if (state.selectedKeyId) return keys.find((k) => k.id === state.selectedKeyId) ?? null;
-    return keys.find((k) => k.apiKey) ?? null;
-  }, [keys, state.selectedKeyId]);
 
   const imageKey = useMemo(
     () => keys.find((k) => k.id === settings.imageKeyId) ?? keys.find((k) => k.apiKey) ?? null,
@@ -93,6 +90,11 @@ export default function ChatPage({ keys, settings }: Props) {
   useEffect(() => {
     if (!state.busy) setLlmMsg('');
   }, [state.busy]);
+
+  useEffect(() => {
+    if (!isNative()) return;
+    void LocalModel.llmStatus().then(setLocalStat).catch(() => undefined);
+  }, [online, choice]);
 
   async function onPickFile(e: React.ChangeEvent<HTMLInputElement>) {
     const files = Array.from(e.target.files ?? []);
@@ -134,7 +136,7 @@ export default function ChatPage({ keys, settings }: Props) {
   async function runTool(tool: ToolName, body: string, images: string[]): Promise<void> {
     setToolErr('');
     setToolMsg('');
-    if (!isNative() && (tool === 'bg' || tool === 'classify' || tool === 'translate')) {
+    if (!isNative() && (tool === 'bg' || tool === 'translate')) {
       setToolErr('地端能力要裝到手機才能用（網頁預覽沒有原生層）。');
       return;
     }
@@ -157,7 +159,7 @@ export default function ChatPage({ keys, settings }: Props) {
       return;
     }
     if (images.length === 0) {
-      setToolErr(tool === 'bg' ? '要去背要先附一張圖。' : '要辨識要先附一張圖。');
+      setToolErr('要去背要先附一張圖。');
       return;
     }
     const b64 = images[0].includes(',') ? images[0].slice(images[0].indexOf(',') + 1) : images[0];
@@ -166,10 +168,6 @@ export default function ChatPage({ keys, settings }: Props) {
       if (tool === 'bg') {
         const r = await LocalModel.removeBackground({ imageBase64: b64 });
         pushNote('去背完成，背景已變成透明。長按上面那張圖可以存下來。', ['data:image/png;base64,' + r.imageBase64], [], TOOL_LABEL.bg);
-      } else if (tool === 'classify') {
-        const r = await LocalModel.classifyImage({ imageBase64: b64 });
-        const lines = r.top.map((t, i) => i + 1 + '. ' + t.label + '（' + t.score.toFixed(1) + '%）');
-        pushNote('這張圖最像：\n' + lines.join('\n'), [], [], TOOL_LABEL.classify);
       } else if (tool === 'translate') {
         if (!body.trim()) {
           setToolErr('要翻譯要先打一段文字，例如「/翻譯 Good morning」。');
@@ -204,16 +202,43 @@ export default function ChatPage({ keys, settings }: Props) {
       await runTool(r.tool, r.text, images);
       return;
     }
-    if (!online) {
-      await sendMessage(active, settings, { text, images, useWeb: false, mode: 'local' });
+
+    // /離線 或下拉選單指定誰；其他照設定自動挑
+    let manualBrain = choice === '' ? 'auto' : choice === 'local' ? 'local' : 'key:' + choice;
+    if (r.prefer === 'local') manualBrain = 'local';
+    if (r.prefer === 'cloud' && !online) {
+      pushNote('現在沒有網路，雲端模型連不上；先連上網路，或改用 /離線 交給地端大腦。', [], [], '自動挑模型');
       return;
     }
-    await sendMessage(active, settings, {
+    if (!online && choice !== '' && choice !== 'local') {
+      const k = keys.find((x) => x.id === choice);
+      pushNote('現在沒有網路，' + (k?.label ?? '這個雲端模型') + ' 連不上；先連上網路，或改用 /離線 交給地端大腦。', [], [], '自動挑模型');
+      return;
+    }
+    const pick = pickBrain({
+      keys,
+      settings,
+      online,
+      needsImage: images.length > 0,
+      manual: manualBrain,
+    });
+    if (!pick.brain) {
+      pushNote(pick.reason, [], [], '自動挑模型');
+      return;
+    }
+    if (pick.brain.kind === 'local' && isNative() && !localStat.ready) {
+      pushNote(
+        '這次要用地端大腦，但它還沒下載。到「地端模型」下載 Gemma 4 E2B（2.4 GB），或到「設定」填一組雲端金鑰。',
+        [],
+        [],
+        '地端 · 未下載',
+      );
+      return;
+    }
+    await sendMessage(pick.brain, settings, {
       text: r.text,
       images,
-      useWeb,
-      mode: r.prefer,
-      via: r.prefer === 'local' ? '地端 · 大腦' : undefined,
+      useWeb: useWeb && pick.brain.kind === 'cloud',
     });
   }
 
@@ -285,25 +310,36 @@ export default function ChatPage({ keys, settings }: Props) {
 
   return (
     <div className="chat-wrap">
-      {headOpen ? (
-        <div className="chat-head">
-          <select value={active?.id ?? ''} onChange={(e) => setSelectedKey(e.target.value)}>
-            <option value="">（自動選第一組有金鑰的）</option>
-            {keys.map((k) => (
-              <option key={k.id} value={k.id}>
-                {k.label} · {k.model || '未填模型'}
+      <div className="chat-top">
+        {headOpen ? (
+          <div className="chat-head grow">
+            <select value={choice} onChange={(e) => setChoice(e.target.value)}>
+              <option value="">自動（照設定挑）</option>
+              <option value="local">
+                地端 · Gemma 4 E2B{localStat.ready ? '' : '（未下載）'}
               </option>
-            ))}
-          </select>
-          <button className="ghost small" onClick={() => setHeadOpen(false)}>
-            收起
+              {keys.map((k) => (
+                <option key={k.id} value={k.id}>
+                  雲端 · {k.label} · {k.model || '未填模型'}
+                </option>
+              ))}
+            </select>
+            <button className="ghost small" onClick={() => setHeadOpen(false)}>
+              收起
+            </button>
+          </div>
+        ) : (
+          <button className="bar-collapsed grow" onClick={() => setHeadOpen(true)}>
+            {choice === ''
+              ? '自動'
+              : choice === 'local'
+                ? '地端 · Gemma 4 E2B'
+                : '雲端 · ' + (keys.find((k) => k.id === choice)?.label ?? '')}{' '}
+            ⌄
           </button>
-        </div>
-      ) : (
-        <button className="bar-collapsed" onClick={() => setHeadOpen(true)}>
-          {active ? active.label : '選模型'} ⌄
-        </button>
-      )}
+        )}
+        <span className="tps">{state.tps > 0 ? state.tps + ' tok/s' : ''}</span>
+      </div>
 
       <div className="thread">
         {state.messages.length === 0 ? (
@@ -356,7 +392,14 @@ export default function ChatPage({ keys, settings }: Props) {
         ))}
 
         {llmMsg ? <div className="muted center">{llmMsg}</div> : null}
-        {state.busy ? <div className="msg ai muted">{state.stage || '處理中…'}</div> : null}
+        {state.streaming ? (
+          <div className="msg ai">
+            <div className="via">{state.streamingVia}</div>
+            <div className="msg-text">{state.streaming}</div>
+          </div>
+        ) : state.busy ? (
+          <div className="msg ai muted">{state.stage || '處理中…'}</div>
+        ) : null}
         {state.error ? <div className="err">{state.error}</div> : null}
         {toolMsg ? <div className="muted center">{toolMsg}</div> : null}
         {toolErr ? <div className="err">{toolErr}</div> : null}

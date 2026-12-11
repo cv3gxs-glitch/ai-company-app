@@ -7,10 +7,13 @@ import com.google.ai.edge.litertlm.ConversationConfig
 import com.google.ai.edge.litertlm.Engine
 import com.google.ai.edge.litertlm.EngineConfig
 import com.google.ai.edge.litertlm.Message
+import com.google.ai.edge.litertlm.MessageCallback
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
  * 離線大腦：把 Gemma 4 E2B 的 .litertlm 檔載進 LiteRT-LM，在手機上直接對話。
- * Java 端只會呼叫這三個方法，Kotlin 這邊把套件預設參數的細節收乾淨。
+ * 文字與圖片都吃（多模態），回話用串流一段一段丟給 Java 端。
  */
 class LocalLlm {
 
@@ -19,14 +22,12 @@ class LocalLlm {
     private var path = ""
     private var system = ""
 
-    /** 已經載入、隨時可以問 */
+    /** 一次回話的結果 */
+    class Out(val text: String, val tokens: Int)
+
     @Synchronized
     fun isLoaded(): Boolean = engine != null
 
-    /**
-     * 載入模型。第一次要幾秒到幾十秒；同一個檔案第二次呼叫直接沿用。
-     * 系統提示換了就把對話重開，讓新的角色設定生效。
-     */
     @Synchronized
     fun prepare(modelPath: String, cacheDir: String, systemPrompt: String, maxNumTokens: Int) {
         if (engine != null && path == modelPath) {
@@ -50,9 +51,12 @@ class LocalLlm {
         system = systemPrompt
     }
 
-    /** 送一句進去，回一段話。同一顆引擎會自己記得前面聊過什麼。 */
+    /**
+     * 送一段文字（可附一張圖）進去，邊回邊丟給 onDelta。
+     * onDelta 收到的是「到目前為止的完整回覆」，前端直接整段換掉就不會漏字。
+     */
     @Synchronized
-    fun chat(text: String): String {
+    fun chat(text: String, image: ByteArray?, onDelta: java.util.function.Consumer<String>?): Out {
         val e = engine ?: throw IllegalStateException("地端大腦還沒載入")
         var c = conversation
         if (c == null) {
@@ -61,17 +65,67 @@ class LocalLlm {
             )
             conversation = c
         }
-        return textOf(c.sendMessage(text))
+        val input: Contents = if (image != null && image.isNotEmpty()) {
+            Contents.of(Content.Text(text), Content.ImageBytes(image))
+        } else {
+            Contents.of(text)
+        }
+
+        val before = c.tokenCount
+        val acc = StringBuilder()
+        val latch = CountDownLatch(1)
+        var failure: Throwable? = null
+
+        c.sendMessageAsync(input, object : MessageCallback {
+            override fun onMessage(message: Message) {
+                val t = textOf(message)
+                if (t.isEmpty()) return
+                if (acc.isEmpty()) {
+                    acc.append(t)
+                } else if (t.startsWith(acc.toString())) {
+                    // 累積式：整段就是最新的
+                    acc.setLength(0)
+                    acc.append(t)
+                } else if (!acc.contains(t)) {
+                    // 增量式：只有新的一段
+                    acc.append(t)
+                }
+                try {
+                    onDelta?.accept(acc.toString())
+                } catch (_: Throwable) {
+                }
+            }
+
+            override fun onDone() {
+                latch.countDown()
+            }
+
+            override fun onError(error: Throwable) {
+                failure = error
+                latch.countDown()
+            }
+        })
+
+        if (!latch.await(10, TimeUnit.MINUTES)) {
+            try {
+                c.cancelProcess()
+            } catch (_: Throwable) {
+            }
+            throw IllegalStateException("地端大腦太久沒有回應")
+        }
+        failure?.let { throw IllegalStateException(it.message ?: "地端大腦出錯", it) }
+
+        val after = c.tokenCount
+        val tokens = if (after > before) after - before else 0
+        return Out(acc.toString().trim(), tokens)
     }
 
-    /** 重開一段對話（清掉前面聊過的內容，引擎還留著） */
     @Synchronized
     fun resetChat() {
         conversation?.close()
         conversation = null
     }
 
-    /** 整個放掉，把記憶體還給手機 */
     @Synchronized
     fun close() {
         try {

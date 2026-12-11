@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from 'react';
 import { Preferences } from '@capacitor/preferences';
+import type { Brain } from './brains';
 import { chat, type ChatMessage } from './llm';
 import { isNative, LocalModel } from './native';
 import { enrichHits, webSearch, type SearchHit } from './web';
@@ -24,12 +25,27 @@ export interface ChatState {
   stage: string;
   error: string;
   selectedKeyId: string;
+  /** 正在串流回來的文字（還沒成為正式訊息） */
+  streaming: string;
+  /** 目前每秒幾個 token */
+  tps: number;
+  /** 這則由哪個大腦在回 */
+  streamingVia: string;
 }
 
 const STORAGE = 'ai_company_chat_v1';
 const MAX_STORED = 80;
 
-let state: ChatState = { messages: [], busy: false, stage: '', error: '', selectedKeyId: '' };
+let state: ChatState = {
+  messages: [],
+  busy: false,
+  stage: '',
+  error: '',
+  selectedKeyId: '',
+  streaming: '',
+  tps: 0,
+  streamingVia: '',
+};
 const listeners = new Set<() => void>();
 let abort: AbortController | null = null;
 
@@ -136,9 +152,13 @@ export interface SendOptions {
   text: string;
   images?: string[];
   useWeb?: boolean;
-  /** auto＝照網路與設定決定；local／cloud 是這次明確指定 */
-  mode?: 'auto' | 'local' | 'cloud';
   via?: string;
+}
+
+/** 把 dataURL 的頭拿掉，原生端只要純 base64 */
+function stripDataUrl(s: string): string {
+  const i = s.indexOf(',');
+  return i >= 0 ? s.slice(i + 1) : s;
 }
 
 function buildSystem(settings: AppSettings, sources: SearchHit[]): string {
@@ -161,28 +181,36 @@ function buildSystem(settings: AppSettings, sources: SearchHit[]): string {
   return parts.join('\n\n');
 }
 
-export async function sendMessage(entry: KeyEntry | null, settings: AppSettings, opts: SendOptions): Promise<void> {
+export async function sendMessage(brain: Brain | null, settings: AppSettings, opts: SendOptions): Promise<void> {
   const text = opts.text.trim();
   if (!text || state.busy) return;
-  if (!entry) {
-    set({ error: '還沒設定可以用的模型，先到「設定」加一組模型與金鑰。' });
-    return;
-  }
+  const images = opts.images ?? [];
 
   const userMsg: ChatMsg = {
     id: makeId(),
     role: 'user',
     text,
-    images: opts.images ?? [],
+    images,
     sources: [],
     at: Date.now(),
   };
-  set({ messages: [...state.messages, userMsg], busy: true, error: '', stage: '準備中…' });
+  set({
+    messages: [...state.messages, userMsg],
+    busy: true,
+    error: '',
+    stage: '準備中…',
+    streaming: '',
+    tps: 0,
+    streamingVia: '',
+  });
   await persist();
 
-  const online = typeof navigator === 'undefined' ? true : navigator.onLine !== false;
-  const mode = opts.mode && opts.mode !== 'auto' ? opts.mode : online ? 'cloud' : 'local';
-  if (mode === 'local') {
+  if (!brain) {
+    set({ busy: false, stage: '', error: '找不到可以用的大腦，先到「設定」加一組金鑰，或下載離線大腦。' });
+    return;
+  }
+
+  if (brain.kind === 'local') {
     if (!isNative()) {
       const note: ChatMsg = {
         id: makeId(),
@@ -197,13 +225,24 @@ export async function sendMessage(entry: KeyEntry | null, settings: AppSettings,
       await persist();
       return;
     }
+    const via = '地端 · Gemma 4 E2B' + (images.length > 0 ? '（看圖）' : '');
+    set({ stage: '地端大腦準備中…', streamingVia: via });
+    let handle: { remove: () => void } | null = null;
     try {
-      set({ stage: '地端大腦準備中…' });
+      handle = await LocalModel.addListener('llmToken', (d) => {
+        set({ streaming: d.text, tps: d.tps });
+      });
+    } catch {
+      handle = null;
+    }
+    try {
       const r = await LocalModel.localChat({
         text,
         system: buildSystem(settings, []),
         maxNumTokens: 4096,
+        imageBase64: images.length > 0 ? stripDataUrl(images[0]) : '',
       });
+      const tps = r.ms > 0 && r.tokens > 0 ? Math.round((r.tokens / (r.ms / 1000)) * 10) / 10 : 0;
       const aiMsg: ChatMsg = {
         id: makeId(),
         role: 'assistant',
@@ -211,16 +250,24 @@ export async function sendMessage(entry: KeyEntry | null, settings: AppSettings,
         images: [],
         sources: [],
         at: Date.now(),
-        via: (opts.via || '地端 · Gemma 4 E2B') + '（' + (r.ms / 1000).toFixed(1) + ' 秒）',
+        via: via + '（' + (r.ms / 1000).toFixed(1) + ' 秒' + (tps > 0 ? ' · ' + tps + ' tok/s' : '') + '）',
       };
-      set({ messages: [...state.messages, aiMsg], busy: false, stage: '' });
+      set({ messages: [...state.messages, aiMsg], busy: false, stage: '', streaming: '', tps });
       await persist();
     } catch (e) {
-      set({ busy: false, stage: '', error: e instanceof Error ? e.message : '地端大腦沒有回應' });
+      set({
+        busy: false,
+        stage: '',
+        streaming: '',
+        error: e instanceof Error ? e.message : '地端大腦沒有回應',
+      });
+    } finally {
+      handle?.remove();
     }
     return;
   }
 
+  const entry: KeyEntry = brain.key;
   abort = new AbortController();
   const signal = abort.signal;
 
@@ -235,7 +282,7 @@ export async function sendMessage(entry: KeyEntry | null, settings: AppSettings,
       }
     }
 
-    set({ stage: '思考中…' });
+    set({ stage: '思考中…', streamingVia: opts.via || '雲端 · ' + (entry.label || entry.model) });
 
     const history: ChatMessage[] = state.messages
       .filter((m) => !m.failed)
@@ -244,8 +291,9 @@ export async function sendMessage(entry: KeyEntry | null, settings: AppSettings,
 
     const res = await chat(entry, history, {
       systemPrompt: buildSystem(settings, sources),
-      images: opts.images,
+      images,
       signal,
+      onDelta: (acc, tps) => set({ streaming: acc, tps, stage: '回覆中…' }),
     });
 
     const aiMsg: ChatMsg = {
@@ -255,16 +303,26 @@ export async function sendMessage(entry: KeyEntry | null, settings: AppSettings,
       images: [],
       sources,
       at: Date.now(),
-      via: opts.via || '雲端 · ' + (entry.label || '模型'),
+      via:
+        opts.via ||
+        '雲端 · ' +
+          (entry.label || entry.model) +
+          (res.tps ? '（' + res.tps + ' tok/s）' : ''),
     };
-    set({ messages: [...state.messages, aiMsg], busy: false, stage: '' });
+    set({
+      messages: [...state.messages, aiMsg],
+      busy: false,
+      stage: '',
+      streaming: '',
+      tps: res.tps ?? 0,
+    });
     await persist();
   } catch (e) {
     if (signal.aborted) {
-      set({ busy: false, stage: '' });
+      set({ busy: false, stage: '', streaming: '' });
       return;
     }
-    set({ busy: false, stage: '', error: e instanceof Error ? e.message : '呼叫失敗' });
+    set({ busy: false, stage: '', streaming: '', error: e instanceof Error ? e.message : '呼叫失敗' });
   } finally {
     abort = null;
   }
