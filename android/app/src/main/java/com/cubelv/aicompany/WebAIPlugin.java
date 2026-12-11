@@ -1746,6 +1746,9 @@ public class WebAIPlugin extends Plugin {
         int busyCount;
         boolean wantImgSeen;
         boolean resent;
+        boolean sawImage;
+        boolean flatSeen;
+        String lastImgKey = "";
         String lastText = "";
         String lastImages = "[]";
 
@@ -1783,6 +1786,8 @@ public class WebAIPlugin extends Plugin {
             int len = 0;
             String t = "";
             String imgsJson = "[]";
+            String imgKey = "";
+            boolean flatImg = false;
             boolean siteBusy = false;
             try {
                 JSONObject o = new JSONObject(unquote(raw));
@@ -1791,6 +1796,8 @@ public class WebAIPlugin extends Plugin {
                 t = o.optString("text", "");
                 len = o.optInt("len", t.length());
                 siteBusy = o.optBoolean("busy", false);
+                imgKey = o.optString("imgKey", "");
+                flatImg = o.optBoolean("flat", false);
                 JSONArray ia = o.optJSONArray("images");
                 if (ia != null) imgsJson = ia.toString();
             } catch (Exception ignored) {
@@ -1821,14 +1828,16 @@ public class WebAIPlugin extends Plugin {
 
             final int nextStable = (textReady && st.lastLen > 0
                     && Math.abs(len - st.lastLen) <= 3) ? st.stable + 1 : 0;
-            // 圖片張數連續兩輪不再變，就當它畫完了
-            final int nextStableImg = (newImg && imgN == st.lastImgN) ? st.stableImg + 1 : 0;
+            // 圖片指紋（網址）連續兩輪不再變，就當它畫完了。
+            // 只看張數會被 Gemini 的佔位圖騙：佔位圖換成真圖時張數一樣是 1。
+            final boolean newSig = !imgKey.equals(st.lastImgKey);
+            final int nextStableImg = (newImg && !newSig) ? st.stableImg + 1 : 0;
 
-            // 生圖只認圖：文字停下來不代表畫完，要真的看到圖才算完。
-            // 網站還在忙（有停止鈕）時連圖片穩定都不算，免得把生成中的佔位圖當成品。
+            // 生圖只認「真的圖」：要有一張不模糊（不是佔位圖）、指紋穩定的圖，
+            // 而且至少等 9 秒；網站還在忙時要多穩定兩輪才收。
             final boolean textDone = textReady && nextStable >= 2 && !wantImg;
-            final boolean imgDone = newImg && nextStableImg >= 2
-                    && (!siteBusy || nextStableImg >= 4);
+            final boolean imgDone = newImg && !flatImg && nextStableImg >= 2
+                    && st.polls >= 6 && (!siteBusy || nextStableImg >= 4);
 
             // 整個頁面結構都認不出來（ChatGPT 常見）：只要整頁文字穩定不再變，就當它講完了
             final int stableAll = (len > 0 && len == st.lastLen) ? st.stableAll + 1 : 0;
@@ -1855,6 +1864,11 @@ public class WebAIPlugin extends Plugin {
             }
             st.resent = st.resent || needResend;
             if (siteBusy) st.busyCount++;
+            if (imgN > st.baseImgs) {
+                st.flatSeen = flatImg;
+                st.sawImage = true;
+            }
+            st.lastImgKey = imgKey;
             st.lastLen = len;
             st.stable = nextStable;
             st.stableAll = stableAll;
@@ -1917,7 +1931,9 @@ public class WebAIPlugin extends Plugin {
     private void finish(final PollState st, final String text, final String imagesJson) {
         lastWait.put(st.site, "等了 " + st.polls + " 輪（約 " + (st.polls * POLL_MS / 1000)
                 + " 秒）、判定 " + ((st.isImage || st.wantImgSeen) ? "生圖" : "一般問答")
-                + "、網站忙碌 " + (st.busyCount > 0 ? st.busyCount + " 輪" : "沒有"));
+                + "、網站忙碌 " + (st.busyCount > 0 ? st.busyCount + " 輪" : "沒有")
+                + "、圖 " + (!st.sawImage ? "沒看到"
+                        : (st.flatSeen ? "只看到佔位圖（一片色）" : "有真圖")));
         final String shown = cleanAnswer(text, st.text);
         if (imagesJson == null || imagesJson.isEmpty() || "[]".equals(imagesJson)) {
             // 一張圖都沒找到：生圖，或整段文字清完根本不像回答（只抓到網站介面字）→ 直接截畫面
@@ -2629,9 +2645,9 @@ public class WebAIPlugin extends Plugin {
                 + "var okU=function(u){if(!u)return '';"
                 + "if(u.indexOf('blob:')!==0&&u.indexOf('data:image')!==0&&u.indexOf('https://')!==0)return '';"
                 + "if(u.indexOf('googleusercontent.com/a/')>=0)return '';return u;};"
-                + "var put=function(u,w,h){u=okU(u);if(!u||seen[u])return;"
+                + "var put=function(u,w,h,el){u=okU(u);if(!u||seen[u])return;"
                 + "if(w>0&&h>0&&Math.max(w,h)<200)return;seen[u]=1;"
-                + "items.push({u:u,a:(w||0)*(h||0)});};"
+                + "items.push({u:u,a:(w||0)*(h||0),el:el||null});};"
                 + "var collect=function(root,depth){if(!root||depth>4||!root.querySelectorAll)return;"
                 + "var im=root.querySelectorAll('img');"
                 + "for(var z=0;z<im.length;z++){var e=im[z];"
@@ -2640,12 +2656,13 @@ public class WebAIPlugin extends Plugin {
                 + "var r=e.getBoundingClientRect?e.getBoundingClientRect():{width:0,height:0};"
                 + "var w=Math.max(e.naturalWidth||0,Math.round(r.width||0));"
                 + "var h=Math.max(e.naturalHeight||0,Math.round(r.height||0));"
-                + "put(e.currentSrc||e.src||'',w,h);}"
+                + "put(e.currentSrc||e.src||'',w,h,e);}"
                 + "var cv=root.querySelectorAll('canvas');"
                 + "for(var z2=0;z2<cv.length;z2++){var cc=cv[z2];"
                 + "var rr=cc.getBoundingClientRect?cc.getBoundingClientRect():{width:0,height:0};"
                 + "if(Math.max(rr.width||0,rr.height||0)<200)continue;"
-                + "try{put(cc.toDataURL('image/png'),Math.round(rr.width),Math.round(rr.height));}catch(e0){}}"
+                + "try{put(cc.toDataURL('image/png'),Math.round(rr.width),Math.round(rr.height),cc);"
+                + "}catch(e0){}}"
                 + "var nodes=root.querySelectorAll('*');var lim=Math.min(nodes.length,4000);"
                 + "for(var z3=0;z3<lim;z3++){var sr=nodes[z3].shadowRoot;if(sr)collect(sr,depth+1);}};"
                 + "collect(document,0);"
@@ -2656,9 +2673,25 @@ public class WebAIPlugin extends Plugin {
                 + "var mm=/url\\([\"']?(.*?)[\"']?\\)/.exec(bg);if(!mm||!mm[1])continue;"
                 + "var br=be.getBoundingClientRect?be.getBoundingClientRect():{width:0,height:0};"
                 + "put(mm[1],Math.round(br.width||0),Math.round(br.height||0));}}"
+                // 先記住「最新那張」（DOM 最後面），生圖的佔位圖就是它
+                + "var newest=items.length?items[items.length-1]:null;"
                 // 只拿最大的三張：最後三張常常是小圖示，真正的圖在上面
                 + "items.sort(function(a,b){return b.a-a.a;});"
                 + "var imgs=items.slice(0,3).map(function(x){return x.u;});"
+                // 圖片指紋：佔位圖換成真圖時網址會變，只看張數會誤判成「畫完了」
+                + "var imgKey=imgs.join('|');"
+                // 這張是不是真圖：抽樣縮成 32×32 算顏色標準差，幾乎一片色就是佔位圖。
+                // 看的是「最新那張」，不是最大的那張（舊對話的大圖會蓋掉判斷）。
+                + "var flat=false;"
+                + "try{if(newest&&newest.el){var e2=newest.el;"
+                + "var cv2=document.createElement('canvas');cv2.width=32;cv2.height=32;"
+                + "var c2=cv2.getContext('2d');c2.drawImage(e2,0,0,32,32);"
+                + "var pd=c2.getImageData(0,0,32,32).data;var cnt=0,s1=0,s2v=0;"
+                + "for(var pi=0;pi<pd.length;pi+=4){"
+                + "var gv=0.299*pd[pi]+0.587*pd[pi+1]+0.114*pd[pi+2];"
+                + "cnt++;s1+=gv;s2v+=gv*gv;}"
+                + "if(cnt>0){var mn=s1/cnt;flat=Math.sqrt(Math.max(0,s2v/cnt-mn*mn))<6;}"
+                + "}}catch(e10){}"
                 // 網站現在還在不在忙（生成中）：有停止鈕、或字裡寫著正在生成。
                 // 這個訊號比「文字有沒有停下來」可靠，忙的時候一律不准收尾。
                 + "var busy=false;"
@@ -2670,8 +2703,11 @@ public class WebAIPlugin extends Plugin {
                 + "if(/stop-button|停止生成|停止回應|停止回答|stop generating|stop response/.test(bn))"
                 + "{busy=true;break;}}}catch(e9){}"
                 + "if(!busy&&/正在生成|正在建立|生成中|generating|creating image/.test(String(t).toLowerCase()))busy=true;"
+                // 只檢查清乾淨的答案會漏掉（生圖時答案文字常是 0 字），再看整則回覆的原文
+                + "try{if(turns&&tn){var rawT=String(tn[turns-1].innerText||'');"
+                + "if(/正在生成|正在建立|生成中|generating/i.test(rawT))busy=true;}}catch(e11){}"
                 + "return JSON.stringify({count:n,turns:turns,text:t,len:t.length,"
-                + "imgN:items.length,images:imgs,busy:busy});"
+                + "imgN:items.length,images:imgs,busy:busy,imgKey:imgKey,flat:flat});"
                 + "}catch(e){return JSON.stringify({count:0,turns:0,text:'',len:0,imgN:0,images:[]});}})()";
     }
 
