@@ -71,7 +71,7 @@ class LocalLlm {
             Contents.of(text)
         }
 
-        val before = c.tokenCount
+        val before = c.getTokenCount()
         val acc = StringBuilder()
         val latch = CountDownLatch(1)
         var failure: Throwable? = null
@@ -115,7 +115,7 @@ class LocalLlm {
         }
         failure?.let { throw IllegalStateException(it.message ?: "地端大腦出錯", it) }
 
-        val after = c.tokenCount
+        val after = c.getTokenCount()
         val tokens = if (after > before) after - before else 0
         return Out(acc.toString().trim(), tokens)
     }
