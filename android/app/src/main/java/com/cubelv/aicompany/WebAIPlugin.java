@@ -61,12 +61,12 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * 三個網路 AI 的網頁版視窗。
+ * 網路 AI（ChatGPT 與 Gemini）的網頁版視窗。
  *
  * 每個站一個 WebView，使用者在裡面登入；送出時把同一句話填進輸入框、按下送出，
- * 再從畫面把最新回答讀回來。三家可以同時送，也可以只送目前這一家。
+ * 再從畫面把最新回答讀回來。可以同時送，也可以只送目前這一家。
  *
- * 送出時三個視窗一定要「可見」——被隱藏的 WebView，Android 會把裡面的 JS 節流，
+ * 送出時所有視窗一定要「可見」——被隱藏的 WebView，Android 會把裡面的 JS 節流，
  * 回答不會跑也讀不到。所以上面蓋一層不透明的處理中畫面，底下照樣在跑。
  */
 @CapacitorPlugin(name = "WebAI")
@@ -277,7 +277,7 @@ public class WebAIPlugin extends Plugin {
         root.addView(container);
     }
 
-    /** 送出時蓋在網頁上面的處理中畫面：看不到三個網頁擠在一起，只看到進度 */
+    /** 送出時蓋在網頁上面的處理中畫面：看不到多個網頁擠在一起，只看到進度 */
     private FrameLayout buildOverlay(Activity act) {
         FrameLayout ov = new FrameLayout(act);
         ov.setBackgroundColor(Color.parseColor("#0F0F12"));
@@ -304,7 +304,7 @@ public class WebAIPlugin extends Plugin {
         box.addView(title);
 
         ovSub = new TextView(act);
-        ovSub.setText("三家同時跑，好了會自動收起");
+        ovSub.setText("全部同時跑，好了會自動收起");
         ovSub.setTextColor(Color.parseColor("#8A8A96"));
         ovSub.setTextSize(13f);
         ovSub.setGravity(Gravity.CENTER);
@@ -542,7 +542,7 @@ public class WebAIPlugin extends Plugin {
         call.resolve();
     }
 
-    /** 清除三家網站的登入狀態（換帳號用） */
+    /** 清除所有網站的登入狀態（換帳號用） */
     @PluginMethod
     public void logout(PluginCall call) {
         getActivity().runOnUiThread(() -> {
@@ -560,7 +560,7 @@ public class WebAIPlugin extends Plugin {
         call.resolve();
     }
 
-    /** 三家目前的網址與載入狀態，設定頁用來顯示「已登入／未登入」 */
+    /** 各站目前的網址與載入狀態，設定頁用來顯示「已登入／未登入」 */
     @PluginMethod
     public void state(PluginCall call) {
         final JSObject out = new JSObject();
@@ -943,7 +943,7 @@ public class WebAIPlugin extends Plugin {
     }
 
     /**
-     * 送出：only 有值就只送那一家，空白就三家一起送。
+     * 送出：only 有值就只送那一家，空白就全部一起送。
      */
     @PluginMethod
     public void ask(PluginCall call) {
@@ -982,10 +982,10 @@ public class WebAIPlugin extends Plugin {
             }
             attach(targets.get(0));
             layoutViews(targets.size() > 1);
-            if (titleView != null) titleView.setText(targets.size() > 1 ? "三家同時送出" : labelOf(targets.get(0)));
+            if (titleView != null) titleView.setText(targets.size() > 1 ? "同時送出" : labelOf(targets.get(0)));
             if (ovSub != null) {
                 ovSub.setText(targets.size() > 1
-                        ? "三家同時跑，好了會自動收起"
+                        ? "全部同時跑，好了會自動收起"
                         : "只送給 " + labelOf(targets.get(0)) + "，好了會自動收起");
             }
             if (overlay != null) overlay.setVisibility(View.VISIBLE);

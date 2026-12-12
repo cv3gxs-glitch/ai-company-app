@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Browser } from '@capacitor/browser';
+import { Preferences } from '@capacitor/preferences';
 import { isNative, LocalModel } from '../lib/native';
 import { downloadAndInstallApk } from '../lib/apk';
 import {
@@ -51,8 +52,25 @@ const PROVIDERS: Array<{ id: ProviderId; label: string }> = [
   { id: 'custom', label: 'Custom' },
 ];
 
+type SetTab = 'sub' | 'ai' | 'chat' | 'app';
+const SETTINGS_TAB_KEY = 'settings_tab_v1';
+
 export default function SettingsPage({ keys, onChange, settings, onSettings, ent, onEnt }: Props) {
   const locale = useLocale();
+  /** 設定頁分四頁，記住上次看的那一頁 */
+  const [tab, setTab] = useState<SetTab>('ai');
+
+  useEffect(() => {
+    void Preferences.get({ key: SETTINGS_TAB_KEY }).then(({ value }) => {
+      if (value === 'sub' || value === 'ai' || value === 'chat' || value === 'app') setTab(value);
+    });
+  }, []);
+
+  function pickTab(next: SetTab) {
+    setTab(next);
+    void Preferences.set({ key: SETTINGS_TAB_KEY, value: next });
+  }
+
   const [buying, setBuying] = useState('');
   const [subMsg, setSubMsg] = useState('');
   const [restoreNo, setRestoreNo] = useState('');
@@ -149,6 +167,8 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
   const [apkBusy, setApkBusy] = useState(false);
   const [apkPct, setApkPct] = useState(-1);
   const [apkMsg, setApkMsg] = useState('');
+  /** 「＋ 新增金鑰」按下去才列出 11 家，平常不佔版面 */
+  const [addOpen, setAddOpen] = useState(false);
   const [finmind, setFinmind] = useState('');
   const [finmindMsg, setFinmindMsg] = useState('');
   const [finmindBusy, setFinmindBusy] = useState(false);
@@ -277,6 +297,33 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
   return (
     <div className="page">
       <div className="card">
+        <div className="row wrap">
+          <button className={tab === 'sub' ? 'primary small' : 'ghost small'} onClick={() => pickTab('sub')}>
+            {t('set_tab_sub')}
+          </button>
+          <button className={tab === 'ai' ? 'primary small' : 'ghost small'} onClick={() => pickTab('ai')}>
+            {t('set_tab_ai')}
+          </button>
+          <button className={tab === 'chat' ? 'primary small' : 'ghost small'} onClick={() => pickTab('chat')}>
+            {t('set_tab_chat')}
+          </button>
+          <button className={tab === 'app' ? 'primary small' : 'ghost small'} onClick={() => pickTab('app')}>
+            {t('set_tab_app')}
+          </button>
+        </div>
+        <div className="muted" style={{ marginTop: 8 }}>
+          {ent?.dev
+            ? t('sub_dev')
+            : ent?.inTrial
+              ? t('sub_trial', { d: String(ent.daysLeft) })
+              : ent?.pro
+                ? t('sub_paid', { d: String(ent.daysLeft) })
+                : t('sub_expired')}
+        </div>
+      </div>
+
+      {tab === 'chat' ? (
+      <div className="card">
         <h3>{t('language')}</h3>
         <select value={locale} onChange={(e) => void setLocale(e.target.value as Locale)}>
           {LOCALES.map((l) => (
@@ -289,7 +336,10 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
           {t('language_note')}
         </p>
       </div>
+      ) : null}
 
+      {tab === 'ai' ? (
+      <>
       <div className="card">
         <h3>{t('keys_title')}</h3>
         <p className="muted">{t('keys_body')}</p>
@@ -401,13 +451,18 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
 
       <div className="card">
         <h3>{t('add_group')}</h3>
-        <div className="row wrap">
-          {PROVIDERS.map((p) => (
-            <button key={p.id} className="ghost small" onClick={() => void addKey(p.id)}>
-              ＋ {p.label}
-            </button>
-          ))}
-        </div>
+        <button className="primary small" onClick={() => setAddOpen((v) => !v)}>
+          ＋ {t('add_group')}
+        </button>
+        {addOpen ? (
+          <div className="row wrap" style={{ marginTop: 8 }}>
+            {PROVIDERS.map((p) => (
+              <button key={p.id} className="ghost small" onClick={() => void addKey(p.id)}>
+                ＋ {p.label}
+              </button>
+            ))}
+          </div>
+        ) : null}
         <p className="muted" style={{ marginTop: 8 }}>
           {t('add_hint')}
         </p>
@@ -510,7 +565,10 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
           {t('set_finmind_note')}
         </p>
       </div>
+      </>
+      ) : null}
 
+      {tab === 'chat' ? (
       <div className="card">
         <h3>{t('chat_settings')}</h3>
         <label>{t('live_lang_label')}</label>
@@ -561,7 +619,9 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
           placeholder={t('sysprompt_ph')}
         />
       </div>
+      ) : null}
 
+      {tab === 'sub' ? (
       <div className="card">
         <h3>{t('sub_title')}</h3>
         {ent?.dev ? (
@@ -612,7 +672,9 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
           </>
         )}
       </div>
+      ) : null}
 
+      {tab === 'app' ? (
       <div className="card">
         <h3>{t('app_version')}</h3>
         <p className="muted" onClick={tapVersion} style={{ cursor: 'default' }}>
@@ -672,11 +734,14 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
         <h4 style={{ marginTop: 12 }}>{t('app_highlights_title')}</h4>
         <div className="muted" style={{ whiteSpace: 'pre-line' }}>{t('app_highlights')}</div>
       </div>
+      ) : null}
 
+      {tab === 'ai' ? (
       <div className="card">
         <h3>{t('key_security')}</h3>
         <p className="muted">{t('key_security_body')}</p>
       </div>
+      ) : null}
     </div>
   );
 }
