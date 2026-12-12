@@ -1207,11 +1207,13 @@ public class WebAIPlugin extends Plugin {
                 + "if(el){o.inputLen=(el.tagName==='TEXTAREA'||el.tagName==='INPUT')"
                 + "?(el.value||'').length:((el.innerText||el.textContent||'').trim()).length;}"
                 + "var all=document.querySelectorAll('button,[role=\"button\"]');var sb=null;"
-                + "for(var j=0;j<all.length;j++){var nm=((all[j].getAttribute('aria-label')||'')"
-                + "+' '+(all[j].getAttribute('data-testid')||'')).toLowerCase();"
-                + "if(/send|submit/.test(nm)){sb=all[j];break;}}"
-                + "o.sendBtn=sb?(String(sb.getAttribute('data-testid')"
-                + "||sb.getAttribute('aria-label')||'?')).slice(0,30)"
+                + "for(var j=0;j<all.length;j++){var b=all[j];"
+                + "var nm=((b.getAttribute('aria-label')||'')+' '+(b.getAttribute('data-testid')||'')"
+                + "+' '+(b.getAttribute('title')||'')+' '+(b.getAttribute('class')||'')"
+                + "+' '+(b.innerText||b.textContent||'')).toLowerCase();"
+                + "if(/send|submit|傳送|送出|發送/.test(nm)){sb=b;break;}}"
+                + "o.sendBtn=sb?(String(sb.getAttribute('aria-label')||sb.getAttribute('data-testid')"
+                + "||sb.innerText||'?')).trim().slice(0,30)"
                 + "+(sb.disabled?'（不可按）':'（可按）'):'沒有';"
                 // 輸入框附近有哪些按鈕、叫什麼名字：送出鈕叫什麼一眼就看到
                 + "var nb=[];if(el){var rr=el.getBoundingClientRect();"
@@ -1844,22 +1846,9 @@ public class WebAIPlugin extends Plugin {
                     markFinished(site);
                     return;
                 }
-                // Gemini 的送出流程已經穩定，維持原樣，一個字都不動
-                if ("gemini".equals(site)) {
-                    ui.postDelayed(() -> wv.evaluateJavascript(sendJs(site), raw3 -> {
-                        final String r3 = unquote(raw3);
-                        if ("nofield".equals(r3)) {
-                            notifyState(rid, site, "error", "找不到輸入框，請按「開啟」確認已登入");
-                            markFinished(site);
-                            return;
-                        }
-                        lastSend.put(site, "第 1 招（" + r3 + "）");
-                        notifyState(rid, site, "sent", "");
-                        startPoll(site, wv, rid, text, baseTurns, baseImgs, image);
-                    }), 800L);
-                    return;
-                }
                 // 填完再回頭看一眼：網站如果把字清掉（輸入框改版），就不要假裝送出
+                // Gemini 的輸入框是 Angular 元件，字打完要等它把送出鈕變可按，所以多等一下
+                final long waitFill = "gemini".equals(site) ? 900L : 500L;
                 ui.postDelayed(() -> wv.evaluateJavascript(composerLenJs(site), rawLen -> {
                     int clen = -1;
                     try {
@@ -1875,7 +1864,7 @@ public class WebAIPlugin extends Plugin {
                         return;
                     }
                     sendVerify(site, wv, rid, text, baseTurns, baseImgs, image, 0);
-                }), 500L);
+                }), waitFill);
             });
         });
     }
@@ -2721,6 +2710,9 @@ public class WebAIPlugin extends Plugin {
                     ? "try{el.textContent='';}catch(e1){try{el.innerHTML='';}catch(e2){}}"
                       + "var r0=document.createRange();r0.selectNodeContents(el);r0.collapse(false);"
                       + "var s0=window.getSelection();s0.removeAllRanges();s0.addRange(r0);"
+                      // Gemini 是 Angular 元件：先告訴它「要插字了」，它的送出鈕才會跟著可按
+                      + "try{el.dispatchEvent(new InputEvent('beforeinput',{bubbles:true,cancelable:true,"
+                      + "data:t,inputType:'insertText'}));}catch(e2b){}"
                       + "try{document.execCommand('insertText',false,t);}catch(e3){}"
                       + "if(typed()<1){try{el.textContent=t;}catch(e4){}}"
                       + "try{el.dispatchEvent(new InputEvent('input',{bubbles:true,data:t,inputType:'insertText'}));}catch(e5){}"
@@ -2826,10 +2818,9 @@ public class WebAIPlugin extends Plugin {
                     + "try{best.dispatchEvent(ev(MouseEvent,0));}catch(e4){}"
                     + "return 'pointer';})()";
         }
-        // Gemini 的送出流程已經穩定，不動它認按鈕的規則；ChatGPT 這一邊多認中文名字
-        final String nameRe = "chatgpt".equals(site)
-                ? "/send|submit|傳送|送出|發送/"
-                : "/send|submit/";
+        // 兩家都認中英文線索：Gemini 的送出鈕 aria-label 是「傳送訊息」、class 是 send-button、
+        // 圖示是 mat-icon 的 send 連字，任何一個對到都算，不再只認英文
+        final String nameRe = "/send|submit|傳送|送出|發送/";
         return "(function(){" + box
                 + "var named=null,near=null,nearD=1e9;"
                 + "for(var j=0;j<all.length;j++){var b=all[j];var br=b.getBoundingClientRect();"
@@ -2837,8 +2828,11 @@ public class WebAIPlugin extends Plugin {
                 + "var cx=br.left+br.width/2,cy=br.top+br.height/2;"
                 + "if(cy<r.top-40||cy>r.bottom+40)continue;"
                 + "var nm=((b.getAttribute('aria-label')||'')+' '+(b.getAttribute('data-testid')||'')"
-                + "+' '+(b.getAttribute('title')||'')).toLowerCase();"
+                + "+' '+(b.getAttribute('title')||'')+' '+(b.getAttribute('class')||'')"
+                + "+' '+(b.innerText||b.textContent||'')).toLowerCase();"
                 + "if(!named&&!b.disabled&&" + nameRe + ".test(nm)){named=b;}"
+                // 麥克風、語音鍵不能當送出：Gemini 沒字時同一格就是麥克風
+                + "if(b.disabled||/(麥克風|語音|mic|voice)/.test(nm))continue;"
                 + "if(cx<r.right-r.width*0.55)continue;"
                 + "var d=Math.abs(cx-(r.right-16))+Math.abs(cy-(r.bottom-16));"
                 + "if(d<nearD){nearD=d;near=b;}}"

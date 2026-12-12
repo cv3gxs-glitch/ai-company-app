@@ -205,9 +205,22 @@ label { font-size: 12px; color: var(--muted); display: block; margin-bottom: 4px
   background: var(--card); color: var(--fg);
   border: 1px solid var(--border); border-radius: 14px;
   font-size: 22px; line-height: 1; font-family: inherit; white-space: nowrap;
+  /* 生圖圖示裡的小雲用它描邊、上色，按鈕變色時雲也跟著換 */
+  --tool-bg: var(--card);
+  --tool-cloud: var(--primary);
 }
 .tool:active { background: var(--border); }
-.tool.on { background: var(--primary); color: var(--primary-fg); border-color: var(--primary); }
+.tool.on {
+  background: var(--primary); color: var(--primary-fg); border-color: var(--primary);
+  --tool-bg: var(--primary);
+  --tool-cloud: var(--primary-fg);
+}
+/* 文字型工具鈕（瀏覽器頁）：寬度自己撐開，字不會擠出格子疊在一起 */
+.tool.txt {
+  width: auto; min-width: 46px; height: 38px; padding: 0 12px;
+  font-size: 13px; font-weight: 500; border-radius: 999px;
+  white-space: nowrap;
+}
 
 /* 模型卡：平常只兩行（名字＋狀態／一行說明），點開才展開 */
 .model-card { padding: 0; overflow: hidden; }

@@ -5,7 +5,6 @@ import { keyImage, type AppSettings, type KeyEntry } from './store';
 import { isNative, LocalModel } from './native';
 import { enrichHits, generateImage, generateVideo, webSearch, type SearchHit } from './web';
 import { t, translateTarget } from './i18n';
-import { getModelNumber, getModelSetting } from './modelPrefs';
 
 export interface ToolSpec {
   type: 'function';
@@ -208,12 +207,12 @@ export async function runTool(name: string, rawArgs: Record<string, unknown>, ct
       if (!isNative()) return { text: t('kit_local_image_offline'), via: t('via_localimage') };
       let ready = false;
       try {
-        ready = (await LocalModel.bonsaiStatus()).ready;
+        ready = (await LocalModel.irisStatus()).ready;
       } catch {
         ready = false;
       }
       if (!ready) {
-        return { text: t('kit_local_image_missing'), via: t('via_localimage') };
+        return { text: t('gen_local_missing'), via: t('via_localimage') };
       }
       ctx.stage?.(t('kit_local_image_working'));
       let handle: { remove: () => void } | null = null;
@@ -225,8 +224,12 @@ export async function runTool(name: string, rawArgs: Record<string, unknown>, ct
         handle = null;
       }
       try {
-        const steps = await getModelNumber('bonsai', 'steps', 4);
-        const r = await LocalModel.bonsaiGenerate({ prompt, steps });
+        try {
+          await LocalModel.freeOtherModels({ keep: 'iris' });
+        } catch {
+          /* 釋放失敗照樣試 */
+        }
+        const r = await LocalModel.irisGenerate({ prompt });
         return {
           text: t('kit_local_image_done', { p: prompt, s: Math.round(r.ms / 1000), seed: r.seed }),
           images: ['data:image/png;base64,' + r.imageBase64],
@@ -241,13 +244,12 @@ export async function runTool(name: string, rawArgs: Record<string, unknown>, ct
         handle?.remove();
       }
     }
-    // 生圖：本機 iris-3b 下載好了就照「本機優先／雲端優先」的設定走，其餘用金鑰
+    // 生圖：有金鑰走雲端；沒有金鑰才用本機 iris-3b（跟對談頁兩顆按鍵同一套規則）
     const key = imageKeyOf(ctx);
-    if (isNative()) {
+    if (isNative() && (!key || !key.apiKey)) {
       try {
         const st = await LocalModel.irisStatus();
-        const prefer = await getModelSetting('iris', 'prefer', '本機優先');
-        if (st.ready && (prefer === '本機優先' || !key)) {
+        if (st.ready) {
           ctx.stage?.(t('iris_local_start'));
           try {
             await LocalModel.freeOtherModels({ keep: 'iris' });

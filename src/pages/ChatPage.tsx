@@ -24,6 +24,7 @@ import { isNative, LocalModel, type LlmStateEvent, type LlmStatus } from '../lib
 import { keyImage, type AppSettings, type KeyEntry } from '../lib/store';
 import { checkAppUpdate, type AppRelease } from '../lib/updates';
 import { downloadAndInstallApk } from '../lib/apk';
+import { PaintToolIcon } from '../components/PaintToolIcon';
 import { getModelNumber, getModelSetting } from '../lib/modelPrefs';
 import { localeName, t, translateTarget, useLocale } from '../lib/i18n';
 import { chat } from '../lib/llm';
@@ -790,46 +791,11 @@ export default function ChatPage({ keys, settings, pro }: Props) {
     });
   }
 
-  async function runGenerate(raw: string) {
+  /** 生圖（雲端）：用你設定的 Agnes／Gemini 金鑰，比例照地端模型頁的設定 */
+  async function runGenerateCloud(raw: string) {
     const p = raw.trim();
     if (!p) {
       setToolErr(t('gen_need_text'));
-      return;
-    }
-    setToolErr('');
-    // 生圖走哪邊在地端模型頁的 iris 卡設定：本機優先、雲端優先；沒下載本機就照金鑰
-    const prefer = await getModelSetting('iris', 'prefer', '本機優先');
-    const ratio = await getModelSetting('iris', 'ratio', '1:1');
-    let localReady = false;
-    if (isNative()) {
-      try {
-        localReady = (await LocalModel.irisStatus()).ready;
-      } catch {
-        localReady = false;
-      }
-    }
-    if (localReady && (prefer === '本機優先' || !imageKey)) {
-      setToolBusy('generate');
-      setToolMsg('🖌 ' + t('iris_local_start'));
-      try {
-        try {
-          await LocalModel.freeOtherModels({ keep: 'iris' });
-        } catch {
-          /* 釋放失敗照樣試 */
-        }
-        const r = await LocalModel.irisGenerate({ prompt: p });
-        pushNote(
-          t('kit_local_image_done', { p, s: Math.round(r.ms / 1000), seed: r.seed }),
-          ['data:image/png;base64,' + r.imageBase64],
-        );
-        setActionNote(t('took_sec', { n: String(Math.round(r.ms / 1000)) }) + ' · ' + t('gen_label'));
-        setInput('');
-        setToolMsg('');
-      } catch (e) {
-        setToolErr(t('kit_local_image_fail') + (e instanceof Error ? e.message : String(e)));
-      } finally {
-        setToolBusy('');
-      }
       return;
     }
     const useKey = imageKey;
@@ -837,7 +803,9 @@ export default function ChatPage({ keys, settings, pro }: Props) {
       setToolErr(t('need_image_key'));
       return;
     }
-    setToolBusy('generate');
+    const ratio = await getModelSetting('iris', 'ratio', '1:1');
+    setToolErr('');
+    setToolBusy('gen-cloud');
     setToolMsg(t('gen_with', { n: useKey.label }));
     try {
       const t0 = Date.now();
@@ -855,6 +823,57 @@ export default function ChatPage({ keys, settings, pro }: Props) {
     } finally {
       setToolBusy('');
     }
+  }
+
+  /** 生圖（地端）：手機上的 iris-3b，離線、不扣點、固定正方形、比較慢 */
+  async function runGenerateLocal(raw: string) {
+    const p = raw.trim();
+    if (!p) {
+      setToolErr(t('gen_need_text'));
+      return;
+    }
+    if (!isNative()) {
+      setToolErr(t('tool_web_only'));
+      return;
+    }
+    let ready = false;
+    try {
+      ready = (await LocalModel.irisStatus()).ready;
+    } catch {
+      ready = false;
+    }
+    if (!ready) {
+      setToolErr(t('gen_local_missing'));
+      return;
+    }
+    setToolErr('');
+    setToolBusy('gen-local');
+    setToolMsg('🖌 ' + t('iris_local_start'));
+    try {
+      try {
+        await LocalModel.freeOtherModels({ keep: 'iris' });
+      } catch {
+        /* 釋放失敗照樣試 */
+      }
+      const r = await LocalModel.irisGenerate({ prompt: p });
+      pushNote(
+        t('kit_local_image_done', { p, s: Math.round(r.ms / 1000), seed: r.seed }),
+        ['data:image/png;base64,' + r.imageBase64],
+      );
+      setActionNote(t('took_sec', { n: String(Math.round(r.ms / 1000)) }) + ' · ' + t('gen_label'));
+      setInput('');
+      setToolMsg('');
+    } catch (e) {
+      setToolErr(t('kit_local_image_fail') + (e instanceof Error ? e.message : String(e)));
+    } finally {
+      setToolBusy('');
+    }
+  }
+
+  /** 文字指令「生圖」：有金鑰走雲端，沒有才走地端 */
+  async function runGenerate(raw: string) {
+    if (imageKey && imageKey.apiKey) return runGenerateCloud(raw);
+    return runGenerateLocal(raw);
   }
 
   /** 生影片：用 Agnes 的影片模型，送出任務後等它算完（約 1～3 分鐘） */
@@ -1215,13 +1234,22 @@ export default function ChatPage({ keys, settings, pro }: Props) {
               🧠
             </button>
             <button
-              className={'tool' + (toolBusy === 'generate' ? ' on' : '')}
-              aria-label={t('gen_from_text')}
-              title={t('gen_from_text')}
+              className={'tool' + (toolBusy === 'gen-cloud' ? ' on' : '')}
+              aria-label={t('gen_cloud')}
+              title={t('gen_cloud')}
               disabled={toolBusy !== ''}
-              onClick={() => void runGenerate(input)}
+              onClick={() => void runGenerateCloud(input)}
             >
-              🎨
+              <PaintToolIcon cloud />
+            </button>
+            <button
+              className={'tool' + (toolBusy === 'gen-local' ? ' on' : '')}
+              aria-label={t('gen_local')}
+              title={t('gen_local')}
+              disabled={toolBusy !== ''}
+              onClick={() => void runGenerateLocal(input)}
+            >
+              <PaintToolIcon />
             </button>
             <button
               className={'tool' + (toolBusy === 'video' ? ' on' : '')}

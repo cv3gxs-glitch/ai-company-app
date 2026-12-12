@@ -158,20 +158,12 @@ const SETTINGS_DEF: Record<string, FieldDef[]> = {
   embed: [{ key: 'topk', label: '找幾段紀錄', type: 'select', options: ['3', '5', '8', '10'], def: '5' }],
   iris: [
     {
-      key: 'prefer',
-      label: '生圖走哪邊',
-      type: 'select',
-      options: ['本機優先', '雲端優先'],
-      def: '本機優先',
-      hint: '本機＝下載好的 iris-3b 在手機畫，離線、不扣點但要幾分鐘；雲端＝用你的 Agnes／Gemini 金鑰',
-    },
-    {
       key: 'ratio',
       label: '雲端生圖比例',
       type: 'select',
       options: ['1:1', '4:3', '3:4', '16:9', '9:16'],
       def: '1:1',
-      hint: '雲端會照這個比例；本機固定 768×768 正方形',
+      hint: '對談頁的「雲端生圖」按鍵會照這個比例；「地端生圖」固定 768×768 正方形',
     },
   ],
   bonsai: [{ key: 'steps', label: '生成步數', type: 'select', options: ['4', '6', '8'], def: '4', hint: '4 步就成形；多加步數會慢，細部不一定更好' }],

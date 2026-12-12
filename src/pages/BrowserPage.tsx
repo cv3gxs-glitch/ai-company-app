@@ -615,22 +615,22 @@ export default function BrowserPage() {
 
         {toolsOpen ? (
           <div className="tools" onTouchStart={onBarTouchStart} onTouchEnd={onBarTouchEnd}>
-            <button className="tool" onClick={() => void openHistory()}>
+            <button className="tool txt" onClick={() => void openHistory()}>
               {t('br_history')}
             </button>
-            <button className="tool" onClick={() => void openSite(site)}>
+            <button className="tool txt" onClick={() => void openSite(site)}>
               {t('br_open_site', { n: activeSite.name })}
             </button>
-            <button className="tool" onClick={() => void openSettings()}>⚙ {t('settings_btn')}</button>
+            <button className="tool txt" onClick={() => void openSettings()}>⚙ {t('settings_btn')}</button>
             <button
-              className="tool"
+              className="tool txt"
               disabled={rounds.length === 0}
               onClick={() => setConfirmClear(true)}
             >
               {t('clear_chat')}
             </button>
             <button
-              className={'tool' + (mode === 'single' ? ' on' : '')}
+              className={'tool txt' + (mode === 'single' ? ' on' : '')}
               onClick={() => setMode(mode === 'single' ? 'all' : 'single')}
             >
               {mode === 'single' ? t('br_mode_single') : t('br_mode_all')}
