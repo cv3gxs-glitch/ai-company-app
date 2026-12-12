@@ -1,7 +1,7 @@
 // 對談的能力層：把地端模型與網路工具包成「工具」，讓語言模型自己決定什麼時候用。
 // 規則：先用零成本的文字規則判斷（router），判斷不出來才交給模型挑工具。
 
-import type { AppSettings, KeyEntry } from './store';
+import { keyImage, type AppSettings, type KeyEntry } from './store';
 import { isNative, LocalModel } from './native';
 import { enrichHits, generateImage, generateVideo, webSearch, type SearchHit } from './web';
 import { t, translateTarget } from './i18n';
@@ -48,7 +48,11 @@ function stripDataUrl(s: string): string {
 }
 
 function imageKeyOf(ctx: ToolCtx): KeyEntry | null {
-  return ctx.keys.find((k) => k.id === ctx.settings.imageKeyId) ?? ctx.keys.find((k) => k.apiKey) ?? null;
+  return (
+    ctx.keys.find((k) => k.id === ctx.settings.imageKeyId) ??
+    ctx.keys.find((k) => k.apiKey && keyImage(k)) ??
+    null
+  );
 }
 
 /** 給雲端模型看的工具清單。enabled 的才放進去，沒下載的模型不要讓模型亂叫。 */
@@ -245,6 +249,11 @@ export async function runTool(name: string, rawArgs: Record<string, unknown>, ct
         const prefer = await getModelSetting('iris', 'prefer', '本機優先');
         if (st.ready && (prefer === '本機優先' || !key)) {
           ctx.stage?.(t('iris_local_start'));
+          try {
+            await LocalModel.freeOtherModels({ keep: 'iris' });
+          } catch {
+            /* 釋放失敗照樣試 */
+          }
           const r = await LocalModel.irisGenerate({ prompt });
           return {
             text: t('kit_local_image_done', { p: prompt, s: Math.round(r.ms / 1000), seed: r.seed }),

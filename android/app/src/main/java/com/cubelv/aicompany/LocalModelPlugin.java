@@ -1279,6 +1279,8 @@ public class LocalModelPlugin extends Plugin {
                     }
                     boolean first = !llm.isLoaded();
                     if (first) notifyListeners("llmState", state("loading", "載入地端大腦…第一次約 10～30 秒"));
+                    // 地端大腦 2.6 GB：先放掉其他地端引擎，記憶體才夠、也不會互搶
+                    releaseOthers("llm");
                     llm.prepare(llmModel().getAbsolutePath(), modelDir().getAbsolutePath(),
                             system == null ? "" : system, maxTokens);
                     notifyListeners("llmState", state("thinking", "地端大腦思考中…"));
@@ -2710,6 +2712,83 @@ public class LocalModelPlugin extends Plugin {
         }).start();
     }
 
+    /* ------------------------------------------- 記憶體：大型模型前先放掉別的 */
+
+    /** 系統現在可用記憶體（MB） */
+    private long availMb() {
+        ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
+        ActivityManager am = (ActivityManager) getContext().getSystemService(Context.ACTIVITY_SERVICE);
+        if (am == null) return 0;
+        am.getMemoryInfo(mi);
+        return mi.availMem / (1024 * 1024);
+    }
+
+    /**
+     * 用到吃記憶體的地端模型前，先把其他引擎關掉。keep 寫這次要留下的那一個
+     * （llm／iris／tts／zipvoice／ppocr／sensevoice／rag），沒列到的都放掉。
+     * 回傳被關掉的引擎名稱，前端可以顯示「已釋放…」。
+     */
+    private synchronized List<String> releaseOthers(String keep) {
+        List<String> closed = new ArrayList<>();
+        if (!"llm".equals(keep) && llm != null && llm.isLoaded()) {
+            try { llm.close(); closed.add("離線大腦"); } catch (Throwable ignored) {}
+        }
+        if (!"tts".equals(keep) && ttsEngine != null) {
+            try { ttsEngine.shutdown(); } catch (Throwable ignored) {}
+            ttsEngine = null;
+            closed.add("系統朗讀");
+        }
+        if (!"zipvoice".equals(keep) && voiceClone != null) {
+            try { voiceClone.close(); } catch (Throwable ignored) {}
+            voiceClone = null;
+            closed.add("聲音克隆");
+        }
+        if (!"ppocr".equals(keep) && ppocr != null) {
+            try { ppocr.close(); } catch (Throwable ignored) {}
+            ppocr = null;
+            closed.add("PP-OCR");
+        }
+        if (!"sensevoice".equals(keep) && sensevoice != null) {
+            try { sensevoice.close(); } catch (Throwable ignored) {}
+            sensevoice = null;
+            closed.add("即時聽打");
+        }
+        try { rag.close(); } catch (Throwable ignored) {}
+        if (!"iris".equals(keep)) {
+            try { IrisBridge.INSTANCE.release(); } catch (Throwable ignored) {}
+        }
+        if (!"bonsai".equals(keep) && bonsaiRunner != null) {
+            try { bonsaiRunner.cancel(); } catch (Throwable ignored) {}
+        }
+        System.gc();
+        System.runFinalization();
+        return closed;
+    }
+
+    /** 前端在跑大模型前先叫這個；回釋放前後的可記憶體與關掉的引擎 */
+    @PluginMethod
+    public void freeOtherModels(final PluginCall call) {
+        final String keep = call.getString("keep", "");
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                long before = availMb();
+                List<String> closed = releaseOthers(keep);
+                try { Thread.sleep(350); } catch (InterruptedException ignored) {}
+                System.gc();
+                long after = availMb();
+                JSObject ret = new JSObject();
+                ret.put("beforeMb", before);
+                ret.put("afterMb", after);
+                ret.put("freedMb", Math.max(0, after - before));
+                JSArray arr = new JSArray();
+                for (String name : closed) arr.put(name);
+                ret.put("closed", arr);
+                call.resolve(ret);
+            }
+        }).start();
+    }
+
     /* ------------------------------------------------- 本機生圖 iris-3b */
 
     private volatile boolean irisRunning = false;
@@ -2751,6 +2830,7 @@ public class LocalModelPlugin extends Plugin {
             @Override
             public void run() {
                 try {
+                    releaseOthers("iris");
                     notifyListeners("imageProgress", progress("loading", "準備生圖模型…", -1));
                     final long t0 = System.currentTimeMillis();
                     Bitmap bmp = IrisBridge.INSTANCE.generate(

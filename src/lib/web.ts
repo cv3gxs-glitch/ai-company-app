@@ -355,8 +355,13 @@ export async function generateImage(
   prompt: string,
   opts: { provider: 'agnes' | 'gemini' | 'other' | 'none'; key: string; ratio?: string },
 ): Promise<GeneratedImage> {
-  if (opts.provider === 'agnes' && opts.key) return agnesImage(opts.key, prompt, opts.ratio);
-  if (opts.provider === 'gemini' && opts.key) return geminiImage(opts.key, prompt, opts.ratio);
+  // 畫面上容易冒出假文字：一律補一句英文「不要文字」，使用者原句不動
+  const clean = /no text/i.test(prompt)
+    ? prompt
+    : prompt.trim().replace(/[.。,，]+$/, '') +
+      ', no text, no letters, no words, no watermark, no signature, clean image';
+  if (opts.provider === 'agnes' && opts.key) return agnesImage(opts.key, clean, opts.ratio);
+  if (opts.provider === 'gemini' && opts.key) return geminiImage(opts.key, clean, opts.ratio);
 
   if (opts.key && opts.provider === 'other') {
     // 其他家走 OpenAI 相容的 /images/generations

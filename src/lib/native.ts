@@ -130,6 +130,13 @@ export interface LocalModelPlugin {
     seed?: number;
   }): Promise<{ imageBase64: string; width: number; height: number; ms: number; seed: number }>;
   irisCancel(): Promise<{ ok: boolean }>;
+  /** 跑大型地端模型前放掉其他引擎；keep 是這次要留下的（llm／iris／…） */
+  freeOtherModels(options?: { keep?: string }): Promise<{
+    beforeMb: number;
+    afterMb: number;
+    freedMb: number;
+    closed: string[];
+  }>;
   liveStatus(): Promise<LiveStatus>;
   liveStart(options: {
     from: string;

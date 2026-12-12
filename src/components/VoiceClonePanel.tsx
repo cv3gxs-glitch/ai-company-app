@@ -7,6 +7,8 @@ interface Props {
   onError: (msg: string) => void;
   /** 生成完成：把一句說明放進對話 */
   onDone: (url: string, note: string) => void;
+  /** 嵌在語音朗讀卡裡：不要外框與自己的標題列，只留設定內容 */
+  inline?: boolean;
 }
 
 /** 一段音檔（Blob）解成 16 kHz 單聲道的 16-bit PCM base64 */
@@ -71,7 +73,7 @@ function saveRef(r: VoiceRef): void {
   }
 }
 
-export default function VoiceClonePanel({ onClose, onError, onDone }: Props) {
+export default function VoiceClonePanel({ onClose, onError, onDone, inline = false }: Props) {
   const [saved, setSaved] = useState<VoiceRef | null>(() => loadRef());
   const [editing, setEditing] = useState(() => !loadRef());
 
@@ -266,15 +268,17 @@ export default function VoiceClonePanel({ onClose, onError, onDone }: Props) {
   }
 
   return (
-    <div className="card panel">
-      <div className="row">
-        <div className="grow" style={{ fontWeight: 600 }}>
-          🎭 {t('clone_title')}
+    <div className={inline ? 'voice-clone-inline' : 'card panel'}>
+      {inline ? null : (
+        <div className="row">
+          <div className="grow" style={{ fontWeight: 600 }}>
+            🎭 {t('clone_title')}
+          </div>
+          <button className="ghost small" onClick={onClose}>
+            {t('collapse')}
+          </button>
         </div>
-        <button className="ghost small" onClick={onClose}>
-          {t('collapse')}
-        </button>
-      </div>
+      )}
 
       {needModel ? (
         <div className="hint" style={{ marginTop: 6 }}>

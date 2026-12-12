@@ -228,8 +228,6 @@ export default function LocalModelsPage() {
   const [confirmDel, setConfirmDel] = useState<string[] | null>(null);
   const [cloneOpen, setCloneOpen] = useState(false);
   const [voiceUrl, setVoiceUrl] = useState('');
-  const [draw, setDraw] = useState<{ url: string; ms: number } | null>(null);
-  const [drawing, setDrawing] = useState(false);
   const [checking, setChecking] = useState(false);
   const [ttsRate, setTtsRate] = useState(readTtsRate);
   const stopRef = useRef(false);
@@ -437,25 +435,6 @@ export default function LocalModelsPage() {
       setProbe({ id, ok: false, message: e instanceof Error ? e.message : t('probe_fail') });
     } finally {
       setProbing('');
-    }
-  }
-
-  async function runDraw(id: string) {
-    setDrawing(true);
-    setErr('');
-    try {
-      const r =
-        id === 'iris'
-          ? await LocalModel.irisGenerate({ prompt: 'a cozy coffee shop at dusk, warm light' })
-          : await LocalModel.bonsaiGenerate({
-              prompt: 'a cozy coffee shop at dusk, warm light',
-              steps: Number(modelSettings.bonsai?.steps ?? 4),
-            });
-      setDraw({ url: 'data:image/png;base64,' + r.imageBase64, ms: r.ms });
-    } catch (e) {
-      setErr(t('try_draw_fail', { m: e instanceof Error ? e.message : t('processing') }));
-    } finally {
-      setDrawing(false);
     }
   }
 
@@ -712,13 +691,16 @@ export default function LocalModelsPage() {
                   {probing === m.id ? t('probe_running') : t('probe_run')}
                 </button>
               ) : null}
-              {(m.id === 'iris' || m.id === 'bonsai') && m.downloaded ? (
-                <button className="ghost small" disabled={drawing} onClick={() => void runDraw(m.id)}>
-                  {drawing ? t('try_drawing') : t('try_draw')}
-                </button>
-              ) : null}
+
               {m.id === 'zipvoice' && m.downloaded ? (
-                <button className="ghost small" onClick={() => setCloneOpen(!cloneOpen)}>
+                <button
+                  className="ghost small"
+                  onClick={() => {
+                    // 聲音設定在「語音朗讀」卡裡：一起把那一張打開，看得到錄音與選音檔
+                    setOpenId(TTS_ID);
+                    setCloneOpen(true);
+                  }}
+                >
                   {t('clone_tool')}
                 </button>
               ) : null}
@@ -737,13 +719,6 @@ export default function LocalModelsPage() {
             {probe && probe.id === m.id ? (
               <div className={probe.ok ? 'muted' : 'err'} style={{ marginTop: 6 }}>
                 {probe.message}
-              </div>
-            ) : null}
-
-            {m.id === 'bonsai' && draw ? (
-              <div style={{ marginTop: 8 }}>
-                <img src={draw.url} alt="bonsai" style={{ width: '100%', borderRadius: 8 }} />
-                <div className="muted">{Math.round(draw.ms / 1000)}s</div>
               </div>
             ) : null}
 
@@ -818,9 +793,17 @@ export default function LocalModelsPage() {
                   <div className="muted">{t('voice_clone_need')}</div>
                   <div>
                     <button className="ghost small" onClick={() => setCloneOpen(!cloneOpen)}>
-                      {t('clone_tool')}
+                      {cloneOpen ? t('collapse') : t('clone_setup_title')}
                     </button>
                   </div>
+                  {cloneOpen ? (
+                    <VoiceClonePanel
+                      inline
+                      onClose={() => setCloneOpen(false)}
+                      onError={(m) => setErr(m)}
+                      onDone={(url) => setVoiceUrl(url)}
+                    />
+                  ) : null}
                 </>
               ) : (
                 <div>
@@ -881,11 +864,15 @@ export default function LocalModelsPage() {
 
       {/* 這一台：裝置規格、儲存、已安裝與可更新數量，以及全域的檢查動作 */}
       <div className="card">
-        <h3>
-          {diag?.deviceModel || (isNative() ? t('device_check') : t('device_web'))}
-          {installedN ? <span className="badge ok"> {t('installed_n', { n: installedN })}</span> : null}
-          {updN ? <span className="badge"> {t('upd_n', { n: updN })}</span> : null}
-        </h3>
+        <div className="row device-head">
+          <h3 className="grow">
+            {diag?.deviceModel || (isNative() ? t('device_check') : t('device_web'))}
+          </h3>
+          <span className="device-badges">
+            {installedN ? <span className="badge ok">{t('installed_n', { n: installedN })}</span> : null}
+            {updN ? <span className="badge">{t('upd_n', { n: updN })}</span> : null}
+          </span>
+        </div>
         {diag ? (
           <>
             <div className="mono" style={{ display: 'grid', gap: 4 }}>
@@ -1006,16 +993,6 @@ export default function LocalModelsPage() {
       {err ? <div className="err">{err}</div> : null}
       {autoMsg ? <div className="muted">{autoMsg}</div> : null}
 
-      {cloneOpen ? (
-        <VoiceClonePanel
-          onClose={() => setCloneOpen(false)}
-          onError={(m) => setErr(m)}
-          onDone={(url) => {
-            setVoiceUrl(url);
-            setCloneOpen(false);
-          }}
-        />
-      ) : null}
       {voiceUrl ? (
         <div className="card">
           <div className="muted">{t('kind_clone')}</div>

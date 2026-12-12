@@ -20,7 +20,7 @@ import {
 import { pickBrain } from '../lib/brains';
 import { route, type ToolName } from '../lib/router';
 import { isNative, LocalModel, type LlmStateEvent, type LlmStatus } from '../lib/native';
-import type { AppSettings, KeyEntry } from '../lib/store';
+import { keyImage, type AppSettings, type KeyEntry } from '../lib/store';
 import { checkAppUpdate, type AppRelease } from '../lib/updates';
 import { getModelNumber, getModelSetting } from '../lib/modelPrefs';
 import { t, translateTarget, useLocale } from '../lib/i18n';
@@ -75,6 +75,8 @@ export default function ChatPage({ keys, settings }: Props) {
   const [speakPhase, setSpeakPhase] = useState<'idle' | 'preparing' | 'playing'>('idle');
   /** ZipVoice 唸出來的 wav 用到的播放器，換句或按停止時要停掉 */
   const cloneAudioRef = useRef<HTMLAudioElement | null>(null);
+  /** 上方那一欄的第二種內容：生圖／語音這些沒有 token 的動作顯示花多久 */
+  const [actionNote, setActionNote] = useState('');
 
   const fileRef = useRef<HTMLInputElement>(null);
   const ocrRef = useRef<HTMLInputElement>(null);
@@ -85,7 +87,11 @@ export default function ChatPage({ keys, settings }: Props) {
   const swiped = useRef(false);
 
   const imageKey = useMemo(
-    () => keys.find((k) => k.id === settings.imageKeyId) ?? keys.find((k) => k.apiKey) ?? null,
+    () =>
+      keys.find((k) => k.id === settings.imageKeyId) ??
+      keys.find((k) => k.apiKey && keyImage(k)) ??
+      keys.find((k) => k.apiKey) ??
+      null,
     [keys, settings.imageKeyId],
   );
 
@@ -495,6 +501,7 @@ export default function ChatPage({ keys, settings }: Props) {
     try {
       const steps = await getModelNumber('zipvoice', 'steps', 8);
       setToolMsg(t('clone_first_run'));
+      const t0 = Date.now();
       const r = await LocalModel.voiceClone({
         text,
         refText: ref.refText,
@@ -502,6 +509,7 @@ export default function ChatPage({ keys, settings }: Props) {
         refRate: 16000,
         steps,
       });
+      setActionNote(t('took_sec', { n: String(Math.round((Date.now() - t0) / 1000)) }) + ' · ' + t('voice_label'));
       // 合成途中按了停止或換了句子，就不要突然播出來
       if (speakingIdRef.current !== token) return;
       const audio = new Audio('data:audio/wav;base64,' + r.audioBase64);
@@ -688,6 +696,14 @@ export default function ChatPage({ keys, settings }: Props) {
       pushNote(t('local_not_ready'), [], [], t('local_gemma'));
       return;
     }
+    if (pick.brain.kind === 'local' && isNative()) {
+      // 地端大腦 2.6 GB：先放掉其他地端引擎，手機記憶體留給它
+      try {
+        await LocalModel.freeOtherModels({ keep: 'llm' });
+      } catch {
+        /* 釋放失敗不擋對話 */
+      }
+    }
     await sendMessage(pick.brain, settings, {
       text: r.text,
       images,
@@ -723,11 +739,17 @@ export default function ChatPage({ keys, settings }: Props) {
       setToolBusy('generate');
       setToolMsg('🖌 ' + t('iris_local_start'));
       try {
+        try {
+          await LocalModel.freeOtherModels({ keep: 'iris' });
+        } catch {
+          /* 釋放失敗照樣試 */
+        }
         const r = await LocalModel.irisGenerate({ prompt: p });
         pushNote(
           t('kit_local_image_done', { p, s: Math.round(r.ms / 1000), seed: r.seed }),
           ['data:image/png;base64,' + r.imageBase64],
         );
+        setActionNote(t('took_sec', { n: String(Math.round(r.ms / 1000)) }) + ' · ' + t('gen_label'));
         setInput('');
         setToolMsg('');
       } catch (e) {
@@ -745,11 +767,13 @@ export default function ChatPage({ keys, settings }: Props) {
     setToolBusy('generate');
     setToolMsg(t('gen_with', { n: useKey.label }));
     try {
+      const t0 = Date.now();
       const r = await generateImage(p, {
         provider: providerOf(useKey),
         key: useKey.apiKey,
         ratio,
       });
+      setActionNote(t('took_sec', { n: String(Math.round((Date.now() - t0) / 1000)) }) + ' · ' + t('gen_label'));
       pushNote(t('via_genimage') + '：' + p, [r.url]);
       setInput('');
       setToolMsg('');
@@ -881,7 +905,9 @@ export default function ChatPage({ keys, settings }: Props) {
             ⌄
           </button>
         )}
-        <span className="tps">{state.tps > 0 ? state.tps + ' tok/s' : ''}</span>
+        <span className="tps">
+          {state.tps > 0 ? state.tps + ' tok/s' : actionNote}
+        </span>
       </div>
 
       <div className="thread">

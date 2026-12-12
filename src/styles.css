@@ -110,6 +110,25 @@ label { font-size: 12px; color: var(--muted); display: block; margin-bottom: 4px
 
 /* ---- 對談頁 ---- */
 .chat-wrap { display: flex; flex-direction: column; padding-bottom: 168px; }
+/* 0.17.0：頂列真的黏在最上面（之前只寫了 .chat-head，.chat-top 沒有樣式所以不會黏） */
+.chat-top {
+  display: flex; gap: 8px; align-items: center;
+  padding: calc(8px + env(safe-area-inset-top)) 12px 8px;
+  background: var(--bg); border-bottom: 1px solid var(--border);
+  position: sticky; top: 0; z-index: 12;
+}
+.chat-top .chat-head {
+  position: static; padding: 0; border-bottom: 0; background: transparent; z-index: auto;
+}
+.chat-top .tps {
+  flex: none; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.chat-top .tps:empty { display: none; }
+/* 裝置卡：名稱靠左、已安裝／可更新標籤貼最右 */
+.device-head { align-items: center; gap: 8px; }
+.device-head h3 { margin: 0; }
+.device-badges { display: flex; gap: 4px; flex: none; }
 .chat-head {
   display: flex; gap: 8px; align-items: center;
   padding: calc(8px + env(safe-area-inset-top)) 12px 8px;
@@ -209,6 +228,11 @@ label { font-size: 12px; color: var(--muted); display: block; margin-bottom: 4px
 .sel-box { width: 20px; height: 20px; margin: 14px 0 0 10px; flex: none; accent-color: var(--primary); }
 .specs { font-variant-numeric: tabular-nums; }
 .model-group { display: flex; flex-direction: column; gap: 8px; }
+/* 聲音設定嵌在語音朗讀卡裡：不要外框，只留一條分隔線 */
+.voice-clone-inline {
+  border-top: 1px dashed var(--border); margin-top: 8px; padding-top: 10px;
+  display: flex; flex-direction: column; gap: 6px;
+}
 .group-title { margin: 12px 2px 0; font-size: 12px; font-weight: 600; color: var(--muted); letter-spacing: .04em; }
 
 /* 模型列展開、模型細項設定、工具列收起 */

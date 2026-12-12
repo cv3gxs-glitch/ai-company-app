@@ -121,6 +121,8 @@ object IrisBridge {
     ): Bitmap {
         cancelled = false
         val pipe = prepare(context, dir)
+        // iris 對中文提示容易在畫面上畫出假文字：一律補一句英文「不要文字」，原句不動
+        val fullPrompt = prompt.trim().trimEnd('。', '.', '，', ',') + IRIS_NO_TEXT
         listener.onProgress("整理提示詞…", -1.0)
         val random = Random(seed)
         val noise = FloatArray(HostOps.IMAGE_FLOATS) { random.nextGaussian().toFloat() }
@@ -130,7 +132,7 @@ object IrisBridge {
             listener = { ev -> listener.onProgress(stageText(ev.stage, ev.graph, ev.step), -1.0) },
         )
         try {
-            val result = pipe.generate(prompt, noise, log)
+            val result = pipe.generate(fullPrompt, noise, log)
             val size = HostOps.IMAGE_SIZE
             val plane = size * size
             val pixels = IntArray(plane) { i ->
@@ -163,6 +165,10 @@ object IrisBridge {
             else -> if (step >= 0) "第 ${step + 1}/4 步：畫圖中（$graph）…" else "$graph…"
         }
     }
+
+    /** 加在提示詞後面的英文指示：不要文字、字母、浮水印 */
+    private const val IRIS_NO_TEXT =
+        ", no text, no letters, no words, no watermark, no signature, clean image"
 
     private const val LOW_MEMORY_BYTES = 200L * 1024 * 1024
 

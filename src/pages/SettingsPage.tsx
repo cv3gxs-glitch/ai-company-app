@@ -5,6 +5,7 @@ import { checkAppUpdate, type AppRelease } from '../lib/updates';
 import {
   PROVIDER_PRESETS,
   keyVision,
+  keyImage,
   newKeyEntry,
   saveKeys,
   saveSettings,
@@ -207,6 +208,15 @@ export default function SettingsPage({ keys, onChange, settings, onSettings }: P
                     style={{ width: 22, height: 22 }}
                     checked={keyVision(entry)}
                     onChange={(e) => void updateKey(entry.id, { vision: e.target.checked })}
+                  />
+                </div>
+                <div className="row">
+                  <div className="grow">{t('image_capable')}</div>
+                  <input
+                    type="checkbox"
+                    style={{ width: 22, height: 22 }}
+                    checked={keyImage(entry)}
+                    onChange={(e) => void updateKey(entry.id, { image: e.target.checked })}
                   />
                 </div>
                 <div className="row wrap">

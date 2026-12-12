@@ -24,7 +24,24 @@ export interface KeyEntry {
   createdAt: number;
   /** 這個模型能不能看圖；沒填就照 provider 預設 */
   vision?: boolean;
+  /** 這組金鑰能不能生圖；沒填就照 provider 預設 */
+  image?: boolean;
 }
+
+/** 預設哪些服務的金鑰能生圖（只有使用者按過開關才會蓋掉） */
+export const DEFAULT_IMAGE: Record<ProviderId, boolean> = {
+  agnes: true,
+  gemini: true,
+  groq: false,
+  nvidia: false,
+  cohere: false,
+  openai: true,
+  anthropic: false,
+  deepseek: false,
+  xai: true,
+  openrouter: false,
+  custom: false,
+};
 
 /** 預設哪些服務的模型能看圖（只有使用者按過開關才會蓋掉） */
 export const DEFAULT_VISION: Record<ProviderId, boolean> = {
@@ -91,11 +108,16 @@ export function newKeyEntry(provider: ProviderId): KeyEntry {
     apiKey: '',
     createdAt: Date.now(),
     vision: DEFAULT_VISION[provider],
+    image: DEFAULT_IMAGE[provider],
   };
 }
 
 export function keyVision(k: KeyEntry): boolean {
   return typeof k.vision === 'boolean' ? k.vision : DEFAULT_VISION[k.provider];
+}
+
+export function keyImage(k: KeyEntry): boolean {
+  return typeof k.image === 'boolean' ? k.image : DEFAULT_IMAGE[k.provider];
 }
 
 // ---- 設定（工具來源、系統提示、背景行為） ----
