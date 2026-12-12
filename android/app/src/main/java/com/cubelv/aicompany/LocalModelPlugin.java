@@ -653,9 +653,10 @@ public class LocalModelPlugin extends Plugin {
                         width, height, frames, fps, steps, cfg, seed, backend, threads,
                         (stage, step, total) -> pushVideoProgress(lastPush, stage, step, total));
 
-                // Vulkan 這台不吃（少見的驅動問題）：換 CPU 再跑一次，慢但至少出得來。
-                // 取消或模型、提示詞本身的問題就不重試，重試也只會再失敗一次。
-                if (!r.ok && backend.startsWith("vulkan") && looksLikeBackendFailure(r.message)) {
+                // Vulkan 失敗就一律換 CPU 再跑一次：慢慢跑總比直接失敗好，
+                // 引擎的錯誤字串常常看不出是後端問題（例如「prompt encoding failed」）。
+                // 只有使用者自己取消才不重試。
+                if (!r.ok && backend.startsWith("vulkan") && !"已取消".equals(r.message)) {
                     r = SdVideoEngine.generate(
                             modelDir(), out, prompt, negative,
                             width, height, frames, fps, steps, cfg, seed, "cpu", threads,

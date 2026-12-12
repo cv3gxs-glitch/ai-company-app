@@ -12,6 +12,8 @@
 
 #include <atomic>
 #include <cstring>
+#include <deque>
+#include <mutex>
 #include <string>
 
 #include "stable-diffusion.h"
@@ -21,6 +23,36 @@
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
 namespace {
+
+// 引擎自己的紀錄（模型辨識、載入、每一步的警告）。失敗時把最後幾行一起回給 App，
+// 否則畫面上永遠只有一句「prompt encoding failed」，看不出是哪個檔案出問題。
+std::mutex g_log_mutex;
+std::deque<std::string> g_log_lines;
+
+void sd_log_bridge(enum sd_log_level_t level, const char* text, void* /*data*/) {
+    if (text == nullptr) return;
+    __android_log_print(ANDROID_LOG_INFO, LOG_TAG, "%s", text);
+    if (level < SD_LOG_INFO) return;
+    std::lock_guard<std::mutex> lock(g_log_mutex);
+    g_log_lines.push_back(text);
+    while (g_log_lines.size() > 80) g_log_lines.pop_front();
+}
+
+void clear_log() {
+    std::lock_guard<std::mutex> lock(g_log_mutex);
+    g_log_lines.clear();
+}
+
+std::string recent_log_tail(size_t lines) {
+    std::lock_guard<std::mutex> lock(g_log_mutex);
+    std::string out;
+    const size_t start = g_log_lines.size() > lines ? g_log_lines.size() - lines : 0;
+    for (size_t i = start; i < g_log_lines.size(); ++i) {
+        out += g_log_lines[i];
+        out += '\n';
+    }
+    return out;
+}
 
 struct Session {
     sd_ctx_t* ctx = nullptr;
@@ -74,6 +106,8 @@ Session* from_handle(jlong handle) {
 void set_error(Session* s, const char* where) {
     const char* err = sd_get_last_error();
     s->lastError = std::string(where) + "：" + (err && err[0] ? err : "沒有回報原因");
+    const std::string tail = recent_log_tail(10);
+    if (!tail.empty()) s->lastError += "\n" + tail;
     LOGE("%s", s->lastError.c_str());
 }
 
@@ -93,6 +127,12 @@ Java_com_cubelv_aicompany_SdVideoEngine_nativeCreate(
         jstring diffusionPath, jstring t5Path, jstring vaePath,
         jstring backend, jint threads) {
     auto* s = new Session();
+
+    static bool log_registered = false;
+    if (!log_registered) {
+        sd_set_log_callback(sd_log_bridge, nullptr, false);
+        log_registered = true;
+    }
 
     sd_ctx_opt_t* opt = sd_ctx_opt_create();
     if (opt == nullptr) {
@@ -145,6 +185,7 @@ Java_com_cubelv_aicompany_SdVideoEngine_nativeGenerate(
         s->result = nullptr;
     }
     s->lastError.clear();
+    clear_log();
     s->cancelRequested.store(false);
     s->stage.store(0);
     s->step.store(0);
