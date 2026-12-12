@@ -194,6 +194,8 @@ public class LocalModelPlugin extends Plugin {
                 FASTH3_BASE + "weights/dit_fasth3_denoiser_weights_sha256_fa5a4654c76631b83c6cefcdfae58154bd13095ef839f90efefd3a9c9d7083dc.bin",
                 11582765504L));
         // 影片 VAE：文生影只需要解碼器（source-direct 那組），12 段共用同一份圖組
+        f.add(new FileDef("int8-source-direct-v1/prep.tflite",
+                FASTH3_VAE_BASE + "int8-source-direct-v1/prep.tflite", 102768L));
         String[] blocks = {"00-03", "03-06", "06-09", "09-12", "12-15", "15-18",
                 "18-21", "21-24", "24-27", "27-30", "30-33", "33-36"};
         for (String b : blocks) {
@@ -1988,7 +1990,7 @@ public class LocalModelPlugin extends Plugin {
                 }
                 JSObject ret = new JSObject();
                 ret.put("ok", true);
-                ret.put("path", path);
+                ret.put("path", sr.path);
                 ret.put("name", name);
                 call.resolve(ret);
             });
