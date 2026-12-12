@@ -105,6 +105,15 @@ export interface LocalModelPlugin {
   deleteModel(options: { id: string }): Promise<{ ok: boolean }>;
   storageInfo(): Promise<{ usedBytes: number; freeBytes: number }>;
   clearAllModels(): Promise<{ freed: number }>;
+  /** 清掉下載中斷留下的半成品，回傳釋放多少空間 */
+  cleanTemp(): Promise<{ freed: number }>;
+  /** 比對已下載檔案的大小，找出下載不完整的模型 */
+  verifyModels(): Promise<{
+    ok: boolean;
+    bad: { id: string; name: string; gotBytes: number; wantBytes: number }[];
+  }>;
+  /** 打開系統的「文字轉語音」設定（換聲音、裝語音包） */
+  openTtsSettings(): Promise<{ ok: boolean }>;
   removeBackground(options: { imageBase64: string }): Promise<{ imageBase64: string }>;
   upscale(options: { imageBase64: string; tile?: number }): Promise<{ imageBase64: string; width: number; height: number }>;
   bonsaiStatus(): Promise<{ ready: boolean; running: boolean }>;

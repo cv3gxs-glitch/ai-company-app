@@ -245,9 +245,7 @@ public class LocalModelPlugin extends Plugin {
                 "parakeet_tdt_0.6b_v3_5s_i8_stateful.litertlm",
                 // Bonsai 本機生圖這一版先收起來（使用者要求先拿掉、下次再放回來），
                 // 已經下載的 4 GB 順手刪掉，先把空間還給使用者。
-                "dit_int4b32.tflite",
-                "textenc_int4.tflite",
-                "vae_dec_fp32.tflite",
+                // Bonsai 本機生圖 0.15.0 起恢復；這三個檔不再自動刪，使用者重新下載就能用。
         };
         for (String name : retired) {
             File f = new File(modelDir(), name);
@@ -1334,6 +1332,89 @@ public class LocalModelPlugin extends Plugin {
         JSObject ret = new JSObject();
         ret.put("ok", ok);
         call.resolve(ret);
+    }
+
+    /** 清掉下載中斷留下的半成品（.part）與空資料夾，回傳釋放多少空間 */
+    @PluginMethod
+    public void cleanTemp(PluginCall call) {
+        long freed = cleanPartDeep(modelDir(), 0);
+        JSObject ret = new JSObject();
+        ret.put("freed", freed);
+        call.resolve(ret);
+    }
+
+    private long cleanPartDeep(File dir, int depth) {
+        if (dir == null || depth > 3 || !dir.isDirectory()) return 0;
+        long freed = 0;
+        File[] kids = dir.listFiles();
+        if (kids == null) return 0;
+        for (File k : kids) {
+            if (k.isDirectory()) {
+                freed += cleanPartDeep(k, depth + 1);
+            } else if (k.getName().endsWith(".part")) {
+                long n = k.length();
+                if (k.delete()) freed += n;
+            }
+        }
+        return freed;
+    }
+
+    /** 檢查已下載的檔案大小對不對：下載中斷最容易留下「看起來有、其實不完整」的檔 */
+    @PluginMethod
+    public void verifyModels(PluginCall call) {
+        JSArray bad = new JSArray();
+        for (BundleDef b : BUNDLES) {
+            boolean any = false;
+            boolean ok = true;
+            long got = 0;
+            for (FileDef f : b.files) {
+                File file = new File(modelDir(), f.name);
+                long len = file.exists() ? file.length() : 0;
+                if (len > 0) any = true;
+                if (len <= 0) ok = false;
+                else if (f.bytes > 0 && len != f.bytes) ok = false;
+                got += len;
+            }
+            if (any && !ok) {
+                JSObject o = new JSObject();
+                o.put("id", b.id);
+                o.put("name", b.name);
+                o.put("gotBytes", got);
+                o.put("wantBytes", b.totalBytes());
+                bad.put(o);
+            }
+        }
+        for (ModelDef m : MODELS) {
+            if (m.fileName.isEmpty()) continue;
+            File file = new File(modelDir(), m.fileName);
+            if (file.exists() && m.bytes > 0 && file.length() != m.bytes) {
+                JSObject o = new JSObject();
+                o.put("id", m.id);
+                o.put("name", m.name);
+                o.put("gotBytes", file.length());
+                o.put("wantBytes", m.bytes);
+                bad.put(o);
+            }
+        }
+        JSObject ret = new JSObject();
+        ret.put("ok", bad.length() == 0);
+        ret.put("bad", bad);
+        call.resolve(ret);
+    }
+
+    /** 直接打開系統的「文字轉語音」設定，讓使用者換聲音或裝語音包 */
+    @PluginMethod
+    public void openTtsSettings(PluginCall call) {
+        try {
+            android.content.Intent i = new android.content.Intent("com.android.settings.TTS_SETTINGS");
+            i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+            getContext().startActivity(i);
+            JSObject ret = new JSObject();
+            ret.put("ok", true);
+            call.resolve(ret);
+        } catch (Throwable e) {
+            call.reject("這台手機沒有獨立的語音設定頁，請到系統設定找「文字轉語音」");
+        }
     }
 
     /* ---------------------------------------------------------- 即時聽翻譯 */

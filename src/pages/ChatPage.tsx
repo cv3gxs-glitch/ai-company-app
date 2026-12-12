@@ -23,7 +23,6 @@ import { isNative, LocalModel, type LlmStateEvent, type LlmStatus } from '../lib
 import type { AppSettings, KeyEntry } from '../lib/store';
 import { checkAppUpdate, type AppRelease } from '../lib/updates';
 import { getModelNumber, getModelSetting } from '../lib/modelPrefs';
-import VoiceClonePanel from '../components/VoiceClonePanel';
 import { t, translateTarget, useLocale } from '../lib/i18n';
 
 interface Props {
@@ -62,7 +61,6 @@ export default function ChatPage({ keys, settings }: Props) {
   const [confirmClear, setConfirmClear] = useState(false);
   const [headOpen, setHeadOpen] = useState(false);
   const [toolsOpen, setToolsOpen] = useState(false);
-  const [cloneOpen, setCloneOpen] = useState(false);
   const [online, setOnline] = useState(typeof navigator === 'undefined' ? true : navigator.onLine !== false);
   const [llmMsg, setLlmMsg] = useState('');
   const [choice, setChoice] = useState('');
@@ -74,16 +72,6 @@ export default function ChatPage({ keys, settings }: Props) {
   const [speakingText, setSpeakingText] = useState('');
   /** 這一句在系統語音裡的編號：只認這一句的「唸完」，停止鍵才不會亂消失 */
   const speakingIdRef = useRef('');
-  /** 朗讀語速：對話頁上方直接切，不用跑到設定頁 */
-  const [speakRate, setSpeakRate] = useState(() => {
-    try {
-      // 0.14.4 以前的檔位是 1.5／2.5，舊值留下來會讓下拉選單空白，一律歸到新的四檔
-      const saved = localStorage.getItem('tts.rate') || '3';
-      return ['1', '2', '3', '4'].includes(saved) ? saved : '3';
-    } catch {
-      return '3';
-    }
-  });
   /** 朗讀階段：準備中（還在合成）／播放中，按鈕文字才說得清楚 */
   const [speakPhase, setSpeakPhase] = useState<'idle' | 'preparing' | 'playing'>('idle');
 
@@ -125,6 +113,28 @@ export default function ChatPage({ keys, settings }: Props) {
     });
     return () => {
       h?.remove();
+    };
+  }, []);
+
+  // 本機生圖（Bonsai）有沒有就緒：切回這一頁、下載完都會重新問一次
+  useEffect(() => {
+    if (!isNative()) return;
+    let alive = true;
+    const check = () => {
+      void LocalModel.bonsaiStatus()
+        .then((s) => {
+          if (alive) setLocalReady({ image: s.ready, video: false });
+        })
+        .catch(() => undefined);
+    };
+    check();
+    const onVis = () => {
+      if (document.visibilityState === 'visible') check();
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      alive = false;
+      document.removeEventListener('visibilitychange', onVis);
     };
   }, []);
 
@@ -448,9 +458,15 @@ export default function ChatPage({ keys, settings }: Props) {
     return 'en';
   }
 
-  /** 朗讀語速：預設 3（系統預設 1.0 的中文講起來偏慢，3 才是一般人講話的速度） */
+  /** 朗讀語速：在地端模型頁設定，每次唸都讀一次，改了馬上生效 */
   function speakRateOf(): number {
-    const v = Number(speakRate);
+    let raw = '3';
+    try {
+      raw = localStorage.getItem('tts.rate') || '3';
+    } catch {
+      /* 讀不到就用 3 */
+    }
+    const v = Number(raw);
     return Number.isFinite(v) && v >= 1 && v <= 4 ? v : 3;
   }
 
@@ -625,7 +641,32 @@ export default function ChatPage({ keys, settings }: Props) {
     }
     setToolErr('');
     setToolBusy('generate');
-    const useKey = settings.imageSource !== 'free' && imageKey;
+    // 生圖來源在地端模型頁設定：本機 Bonsai／平台免費／我的金鑰
+    const from = await getModelSetting('global', 'imageSource', settings.imageSource === 'free' ? 'free' : 'key');
+    if (from === 'local' && isNative()) {
+      setToolMsg(t('kit_local_image_working'));
+      try {
+        const st = await LocalModel.bonsaiStatus();
+        if (!st.ready) {
+          setToolErr(t('kit_local_image_missing'));
+          return;
+        }
+        const steps = await getModelNumber('bonsai', 'steps', 4);
+        const r = await LocalModel.bonsaiGenerate({ prompt: p, steps });
+        pushNote(
+          t('kit_local_image_done', { p, s: Math.round(r.ms / 1000), seed: r.seed }),
+          ['data:image/png;base64,' + r.imageBase64],
+        );
+        setInput('');
+        setToolMsg('');
+      } catch (e) {
+        setToolErr(t('kit_local_image_fail') + (e instanceof Error ? e.message : String(e)));
+      } finally {
+        setToolBusy('');
+      }
+      return;
+    }
+    const useKey = from !== 'free' && imageKey;
     setToolMsg(useKey ? t('gen_with', { n: imageKey.label }) : t('gen_free_wait'));
     try {
       const r = await generateImage(p, {
@@ -763,27 +804,6 @@ export default function ChatPage({ keys, settings }: Props) {
             ⌄
           </button>
         )}
-        {isNative() ? (
-          <select
-            style={{ width: 72, fontSize: 12, padding: '4px 2px' }}
-            title={t('speak_rate')}
-            aria-label={t('speak_rate')}
-            value={speakRate}
-            onChange={(e) => {
-              setSpeakRate(e.target.value);
-              try {
-                localStorage.setItem('tts.rate', e.target.value);
-              } catch {
-                /* 存不進去只影響這次 */
-              }
-            }}
-          >
-            <option value="1">🔊 1.0</option>
-            <option value="2">🔊 2.0</option>
-            <option value="3">🔊 3.0</option>
-            <option value="4">🔊 4.0</option>
-          </select>
-        ) : null}
         <span className="tps">{state.tps > 0 ? state.tps + ' tok/s' : ''}</span>
       </div>
 
@@ -962,14 +982,6 @@ export default function ChatPage({ keys, settings }: Props) {
           </div>
         ) : null}
 
-        {cloneOpen ? (
-          <VoiceClonePanel
-            onClose={() => setCloneOpen(false)}
-            onError={(m) => setToolErr(m)}
-            onDone={(_url, note) => pushNote(note, [], [], t('clone_via'))}
-          />
-        ) : null}
-
         {toolsOpen ? (
           <div className="tools" onTouchStart={onBarTouchStart} onTouchEnd={onBarTouchEnd}>
             <button className="tool" aria-label={t('attach_image')} title={t('attach_image')} onClick={() => fileRef.current?.click()}>
@@ -1004,7 +1016,7 @@ export default function ChatPage({ keys, settings }: Props) {
             <button
               className={'tool' + (toolBusy === 'generate' ? ' on' : '')}
               aria-label={t('gen_from_text')}
-              title={t('gen_from_text')}
+              title={t('gen_from_text') + ' · ' + (localReady.image ? t('eng_local') : t('eng_cloud'))}
               disabled={toolBusy !== ''}
               onClick={() => void runGenerate(input)}
             >
@@ -1013,7 +1025,7 @@ export default function ChatPage({ keys, settings }: Props) {
             <button
               className={'tool' + (toolBusy === 'video' ? ' on' : '')}
               aria-label={t('gen_video')}
-              title={t('gen_video')}
+              title={t('gen_video') + ' · ' + t('eng_cloud')}
               disabled={toolBusy !== ''}
               onClick={() => void runGenerateVideo(input)}
             >
@@ -1027,14 +1039,6 @@ export default function ChatPage({ keys, settings }: Props) {
               onClick={() => upRef.current?.click()}
             >
               🖼
-            </button>
-            <button
-              className={'tool' + (cloneOpen ? ' on' : '')}
-              aria-label={t('clone_tool')}
-              title={t('clone_tool')}
-              onClick={() => setCloneOpen((v) => !v)}
-            >
-              🎭
             </button>
             <button
               className={'tool' + (toolBusy === 'search' ? ' on' : '')}

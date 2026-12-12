@@ -45,14 +45,6 @@ export default function SettingsPage({ keys, onChange, settings, onSettings }: P
   const [versionText, setVersionText] = useState('');
   const [latest, setLatest] = useState<AppRelease | null>(null);
   const [checking, setChecking] = useState(false);
-  const [speakRate, setSpeakRate] = useState(() => {
-    try {
-      const saved = localStorage.getItem('tts.rate') || '3';
-      return ['1', '2', '3', '4'].includes(saved) ? saved : '3';
-    } catch {
-      return '1.15';
-    }
-  });
 
   useEffect(() => {
     if (!isNative()) return;
@@ -141,29 +133,6 @@ export default function SettingsPage({ keys, onChange, settings, onSettings }: P
         </select>
         <p className="muted" style={{ marginTop: 6 }}>
           {t('language_note')}
-        </p>
-      </div>
-
-      <div className="card">
-        <h3>{t('speak_rate')}</h3>
-        <select
-          value={speakRate}
-          onChange={(e) => {
-            setSpeakRate(e.target.value);
-            try {
-              localStorage.setItem('tts.rate', e.target.value);
-            } catch {
-              /* 存不進去就只影響這次 */
-            }
-          }}
-        >
-          <option value="1">1.0</option>
-          <option value="2">2.0</option>
-          <option value="3">3.0</option>
-          <option value="4">4.0</option>
-        </select>
-        <p className="muted" style={{ marginTop: 6 }}>
-          {t('speak_rate_note')}
         </p>
       </div>
 
@@ -308,31 +277,19 @@ export default function SettingsPage({ keys, onChange, settings, onSettings }: P
 
       <div className="card">
         <h3>{t('tools_title')}</h3>
-        <label>{t('img_source')}</label>
-        <select
-          value={settings.imageSource}
-          onChange={(e) => void patchSettings({ imageSource: e.target.value as AppSettings['imageSource'] })}
-        >
-          <option value="auto">{t('img_auto')}</option>
-          <option value="key">{t('img_key')}</option>
-          <option value="free">{t('img_free')}</option>
+        {/* 生圖要不要用金鑰、用本機或免費，統一在地端模型頁設定 */}
+        <label>{t('img_key_pick')}</label>
+        <select value={settings.imageKeyId} onChange={(e) => void patchSettings({ imageKeyId: e.target.value })}>
+          <option value="">{t('img_key_auto')}</option>
+          {keys.map((k) => (
+            <option key={k.id} value={k.id}>
+              {k.label} · {k.model}
+            </option>
+          ))}
         </select>
-        {settings.imageSource !== 'free' ? (
-          <>
-            <label style={{ marginTop: 8 }}>{t('img_key_pick')}</label>
-            <select value={settings.imageKeyId} onChange={(e) => void patchSettings({ imageKeyId: e.target.value })}>
-              <option value="">{t('img_key_auto')}</option>
-              {keys.map((k) => (
-                <option key={k.id} value={k.id}>
-                  {k.label} · {k.model}
-                </option>
-              ))}
-            </select>
-            <p className="muted" style={{ marginTop: 6 }}>
-              {t('img_key_note')}
-            </p>
-          </>
-        ) : null}
+        <p className="muted" style={{ marginTop: 6 }}>
+          {t('img_key_note')}
+        </p>
 
         <label style={{ marginTop: 12 }}>{t('search_source')}</label>
         <select

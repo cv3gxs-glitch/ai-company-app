@@ -203,6 +203,13 @@ label { font-size: 12px; color: var(--muted); display: block; margin-bottom: 4px
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .model-card > div { padding: 0 12px 12px; }
+/* 0.15.0：卡片前面多一個勾選框，標題列自己撐滿 */
+.model-card > .model-head-row { padding: 0; display: flex; align-items: flex-start; }
+.model-head-row .model-head { flex: 1; min-width: 0; }
+.sel-box { width: 20px; height: 20px; margin: 14px 0 0 10px; flex: none; accent-color: var(--primary); }
+.specs { font-variant-numeric: tabular-nums; }
+.model-group { display: flex; flex-direction: column; gap: 8px; }
+.group-title { margin: 12px 2px 0; font-size: 12px; font-weight: 600; color: var(--muted); letter-spacing: .04em; }
 
 /* 模型列展開、模型細項設定、工具列收起 */
 .head-open { margin: 8px 12px 0; }
