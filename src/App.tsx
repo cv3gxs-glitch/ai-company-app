@@ -116,7 +116,7 @@ export default function App() {
             onNeedPro={() => setTab('settings')}
           />
         ) : tab === 'local' ? (
-          <LocalModelsPage />
+          <LocalModelsPage pro={ent?.pro ?? true} onNeedPro={() => setTab('settings')} />
         ) : tab === 'browser' ? (
           <BrowserPage />
         ) : tab === 'records' ? (

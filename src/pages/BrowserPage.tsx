@@ -2,6 +2,8 @@ import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import { isNative } from '../lib/native';
 import { t, useLocale } from '../lib/i18n';
 import { copyText, saveImage } from '../lib/save';
+import { Markdown } from '../components/Markdown';
+import { useStickToBottom } from '../lib/useStickToBottom';
 import { isImageFile, readFileDataUrl, readImageDataUrl } from '../lib/image';
 import {
   SITES,
@@ -184,9 +186,24 @@ export default function BrowserPage() {
     };
   }, []);
 
-  useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
-  }, [rounds.length, site]);
+  // 答案長出來（或送出的站台變了）就往下跟；往上看舊對話時會停住
+  useStickToBottom(
+    bottomRef,
+    useMemo(
+      () =>
+        site +
+        '|' +
+        rounds
+          .map(
+            (r) =>
+              r.id +
+              ':' +
+              SITES.map((s) => (r.answers[s.id]?.state ?? '') + (r.answers[s.id]?.text.length ?? 0)).join(','),
+          )
+          .join(';'),
+      [rounds, site],
+    ),
+  );
 
   // 面板一打開就把畫面推到最底，不然對話滿的時候面板會藏在下面看不到
   useEffect(() => {
@@ -480,7 +497,9 @@ export default function BrowserPage() {
                   ) : null}
                   {/* 生圖的結果只給圖；網站自己加的那幾句說明不要 */}
                   {a.text && !(r.image && a.images && a.images.length > 0) ? (
-                    <div className="msg-text">{a.text}</div>
+                    <div className="msg-text md">
+                      <Markdown text={a.text} />
+                    </div>
                   ) : null}
                   {!a.text && (!a.images || a.images.length === 0) ? (
                     <div className="muted">{t('br_no_content')}</div>

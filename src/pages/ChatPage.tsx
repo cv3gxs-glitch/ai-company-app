@@ -25,6 +25,8 @@ import { keyImage, type AppSettings, type KeyEntry } from '../lib/store';
 import { checkAppUpdate, type AppRelease } from '../lib/updates';
 import { downloadAndInstallApk } from '../lib/apk';
 import { PaintToolIcon } from '../components/PaintToolIcon';
+import { Markdown } from '../components/Markdown';
+import { useStickToBottom } from '../lib/useStickToBottom';
 import { getModelNumber, getModelSetting } from '../lib/modelPrefs';
 import { localeName, t, translateTarget, useLocale } from '../lib/i18n';
 import { chat } from '../lib/llm';
@@ -104,9 +106,11 @@ export default function ChatPage({ keys, settings, pro }: Props) {
     [keys, settings.imageKeyId],
   );
 
-  useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
-  }, [state.messages.length, state.busy, confirmClear]);
+  // 訊息長出來、串流每個字進來都往下跟；往上看歷史時會停住，滑回底部再恢復
+  useStickToBottom(
+    bottomRef,
+    `${state.messages.length}:${state.streaming.length}:${state.busy ? 1 : 0}:${state.stage ?? ''}:${confirmClear ? 1 : 0}`,
+  );
 
   /** 正在翻的訊息，避免同一個語系重複送 */
   const translatingRef = useRef<Set<string>>(new Set());
@@ -1042,7 +1046,15 @@ export default function ChatPage({ keys, settings, pro }: Props) {
             ) : null}
 
             {m.via ? <div className="via">{m.via}</div> : null}
-            {shown ? <div className="msg-text">{shown}</div> : null}
+            {shown ? (
+              m.role === 'assistant' ? (
+                <div className="msg-text md">
+                  <Markdown text={shown} />
+                </div>
+              ) : (
+                <div className="msg-text">{shown}</div>
+              )
+            ) : null}
 
             {m.sources.length > 0 ? (
               <details className="sources">
@@ -1083,7 +1095,9 @@ export default function ChatPage({ keys, settings, pro }: Props) {
         {state.streaming ? (
           <div className="msg ai">
             <div className="via">{state.streamingVia}</div>
-            <div className="msg-text">{state.streaming}</div>
+            <div className="msg-text md">
+              <Markdown text={state.streaming} />
+            </div>
           </div>
         ) : state.busy ? (
           <div className="msg ai muted">{state.stage || t('processing')}</div>

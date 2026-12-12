@@ -7,7 +7,6 @@ import {
   type DownloadProgress,
   type ModelInfo,
 } from '../lib/native';
-import { disablePro, enableTrial, loadLicense, type License } from '../lib/pro';
 import { copyText } from '../lib/save';
 import { t, useLocale } from '../lib/i18n';
 import { loadModelPrefs, saveModelPrefs, type ModelPrefs } from '../lib/modelPrefs';
@@ -196,7 +195,15 @@ function readTtsRate(): string {
   }
 }
 
-export default function LocalModelsPage() {
+export default function LocalModelsPage({
+  pro,
+  onNeedPro,
+}: {
+  /** 三天試用內或已訂閱才有；到期後地端模型整頁鎖住 */
+  pro: boolean;
+  /** 按「去訂閱」帶去設定頁的訂閱卡 */
+  onNeedPro: () => void;
+}) {
   const locale = useLocale();
   void locale;
   const [models, setModels] = useState<ModelInfo[]>([]);
@@ -204,7 +211,6 @@ export default function LocalModelsPage() {
   const [progress, setProgress] = useState<Record<string, DownloadProgress>>({});
   const [busy, setBusy] = useState('');
   const [err, setErr] = useState('');
-  const [license, setLicense] = useState<License>({ pro: false, source: '', orderNo: '', paidAt: '' });
   const [openId, setOpenId] = useState<string>('');
   const [openSettings, setOpenSettings] = useState<string>('');
   const [modelSettings, setModelSettings] = useState<ModelPrefs>({});
@@ -241,7 +247,6 @@ export default function LocalModelsPage() {
   useEffect(() => {
     void refresh();
     void nativeDiagnose().then(setDiag);
-    void loadLicense().then(setLicense);
     void loadModelPrefs().then(setModelSettings);
     if (!isNative()) return;
     let handle: { remove: () => void } | null = null;
@@ -371,7 +376,7 @@ export default function LocalModelsPage() {
       setErr(t('sel_none'));
       return;
     }
-    if (!license.pro) {
+    if (!pro) {
       setErr(t('batch_need_unlock'));
       return;
     }
@@ -653,10 +658,10 @@ export default function LocalModelsPage() {
               {!m.downloaded ? (
                 <button
                   className="primary"
-                  disabled={busy === m.id || !m.hasSource || !license.pro || !ramOk(m.id)}
+                  disabled={busy === m.id || !m.hasSource || !pro || !ramOk(m.id)}
                   onClick={() => void batchRun([m.id])}
                 >
-                  {!license.pro
+                  {!pro
                     ? t('locked')
                     : !ramOk(m.id)
                       ? t('mem_low')
@@ -827,32 +832,17 @@ export default function LocalModelsPage() {
 
   return (
     <div className="page">
-      <div className="card">
-        <h3>{license.pro ? t('unlocked') : t('unlock_required')}</h3>
-        {license.pro ? (
-          <>
-            <p className="muted">
-              {t('unlock_source', { s: license.source === 'trial' ? t('unlock_trial') : t('unlock_paid') })}
-              {license.paidAt ? ' · ' + new Date(license.paidAt).toLocaleDateString() : ''}
-            </p>
-            <button className="ghost small" onClick={() => void disablePro().then(setLicense)}>
-              {t('unlock_cancel')}
+      {!pro ? (
+        <div className="card">
+          <h3>{t('unlock_required')}</h3>
+          <p className="muted">{t('unlock_body')}</p>
+          <div className="row" style={{ marginTop: 8 }}>
+            <button className="primary" onClick={onNeedPro}>
+              {t('go_subscribe')}
             </button>
-          </>
-        ) : (
-          <>
-            <p className="muted">{t('unlock_body')}</p>
-            <div className="row" style={{ marginTop: 8 }}>
-              <button className="primary" disabled>
-                {t('buy_block')}
-              </button>
-              <button className="ghost small" onClick={() => void enableTrial().then(setLicense)}>
-                {t('unlock_trial')}
-              </button>
-            </div>
-          </>
-        )}
-      </div>
+          </div>
+        </div>
+      ) : null}
 
       {/* 這一台：裝置規格、儲存、已安裝與可更新數量，以及全域的檢查動作 */}
       <div className="card">
