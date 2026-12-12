@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { Capacitor } from '@capacitor/core';
 import { Browser } from '@capacitor/browser';
 import { Share } from '@capacitor/share';
 import { readImageDataUrl } from '../lib/image';
 import { copyText, saveImage } from '../lib/save';
-import { generateImage, generateVideo, imageSearch, type ImageHit } from '../lib/web';
+import { generateImage, imageSearch, type ImageHit } from '../lib/web';
 import {
   clearChat,
   deleteMessage,
@@ -220,6 +221,29 @@ export default function ChatPage({ keys, settings, pro }: Props) {
     void LocalModel.addListener('imageProgress', (d) => {
       if (!alive) return;
       if (d?.message) setToolMsg('🖌 ' + d.message);
+    }).then((handle) => {
+      if (alive) h = handle;
+      else handle.remove();
+    });
+    return () => {
+      alive = false;
+      h?.remove();
+    };
+  }, []);
+
+  // 地端生影片的進度：一支要跑很久，把「讀模型／去噪第幾步／編碼第幾幀」寫在工具列那一行
+  useEffect(() => {
+    if (!isNative()) return;
+    let alive = true;
+    let h: { remove: () => void } | null = null;
+    void LocalModel.addListener('videoProgress', (d) => {
+      if (!alive) return;
+      let what: string;
+      if (d.stage === 1) what = t('video_stage_load');
+      else if (d.stage === 2) what = t('video_stage_denoise', { a: d.step, b: d.total });
+      else if (d.stage === 4) what = t('video_stage_encode', { a: d.step, b: d.total });
+      else what = t('video_stage_finish');
+      setToolMsg('🎬 ' + what + (d.percent > 0 ? ' · ' + d.percent + '%' : ''));
     }).then((handle) => {
       if (alive) h = handle;
       else handle.remove();
@@ -793,8 +817,8 @@ export default function ChatPage({ keys, settings, pro }: Props) {
       keys,
       // 0.15.1：本機生圖先收起，生圖一律走雲端金鑰
       localImageReady: false,
-      // 生影片走雲端的 Agnes 影片模型，有 Agnes 金鑰就能用
-      videoReady: keys.some((k) => k.provider === 'agnes' && k.apiKey),
+      // 生影片改成地端（Wan 2.1 1.3B），要跑幾分鐘以上，不讓對話中的模型自己叫
+      videoReady: false,
     });
   }
 
@@ -883,38 +907,57 @@ export default function ChatPage({ keys, settings, pro }: Props) {
     return runGenerateLocal(raw);
   }
 
-  /** 生影片：用 Agnes 的影片模型，送出任務後等它算完（約 1～3 分鐘） */
+  /**
+   * 生影片（地端）：Wan 2.1 T2V 1.3B，480p、5 秒。
+   * 一支要幾分鐘到幾十分鐘，進度由 videoProgress 事件推到工具列那一行。
+   */
   async function runGenerateVideo(raw: string) {
     const p = raw.trim();
     if (!p) {
       setToolErr(t('gen_need_text'));
       return;
     }
-    const key = keys.find((k) => k.provider === 'agnes' && k.apiKey);
-    if (!key) {
-      setToolErr(t('video_need_key'));
+    if (!isNative()) {
+      setToolErr(t('tool_native_only'));
       return;
     }
-    if (!online) {
-      setToolErr(t('offline_local'));
+    try {
+      const models = await LocalModel.listModels();
+      const m = models.models.find((x) => x.id === 'wan13b');
+      if (!m || !m.downloaded) {
+        setToolErr(t('video_need_model'));
+        return;
+      }
+    } catch {
+      setToolErr(t('video_need_model'));
       return;
     }
+    const steps = await getModelNumber('wan13b', 'steps', 30);
+    const height = await getModelNumber('wan13b', 'height', 480);
+    // 832×480 是這支模型的原生比例；降到 360 時維持同一個比例
+    const width = height >= 480 ? 832 : 624;
     setToolErr('');
     setToolBusy('video');
-    setToolMsg(t('video_working'));
+    setToolMsg(t('video_local_start'));
     try {
-      const r = await generateVideo(p, {
-        key: key.apiKey,
-        seconds: 5,
-        onStage: (s) => setToolMsg(s),
+      const r = await LocalModel.generateVideo({
+        prompt: p,
+        width,
+        height,
+        frames: 81,
+        fps: 16,
+        steps,
+        cfg: 6,
       });
-      pushNote(t('video_done', { p }), [], [], t('via_video') + ' · ' + r.via, [r.url]);
+      const src = Capacitor.convertFileSrc(r.path);
+      pushNote(t('video_done', { p }), [], [], t('via_video') + ' · ' + t('video_local'), [src]);
       setInput('');
       setToolMsg('');
     } catch (e) {
       setToolErr(t('video_fail') + (e instanceof Error ? e.message : String(e)));
     } finally {
       setToolBusy('');
+      setToolMsg('');
     }
   }
 
@@ -1271,7 +1314,7 @@ export default function ChatPage({ keys, settings, pro }: Props) {
             <button
               className={'tool' + (toolBusy === 'video' ? ' on' : '')}
               aria-label={t('gen_video')}
-              title={t('gen_video') + ' · ' + t('eng_cloud')}
+              title={t('gen_video') + ' · ' + t('eng_local')}
               disabled={toolBusy !== ''}
               onClick={() => void runGenerateVideo(input)}
             >

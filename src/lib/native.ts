@@ -312,16 +312,26 @@ export interface LocalModelPlugin {
   ttsSpeak(options: { text: string; lang?: string; rate?: number; id?: string }): Promise<{ ok: boolean; lang: boolean; id?: string }>;
   ttsStop(): Promise<{ ok: boolean }>;
   ttsSave(options: { text: string; lang?: string; rate?: number }): Promise<{ ok: boolean; path: string; name: string }>;
-  /** 地端影片模型自我測試：檔案、記憶體，再用 LiteRT 真的編譯一次（GPU 優先、退回 CPU） */
-  fastH3Probe(): Promise<{
-    ok: boolean;
-    message: string;
-    totalMemoryGB?: number;
-    backend?: string;
-    compileMs?: number;
-    availableAccelerators?: string[];
-    errors?: string[];
-  }>;
+  /**
+   * 地端生影片：Wan 2.1 T2V 1.3B（480p、5 秒、無聲）。
+   * 生成要幾分鐘到幾十分鐘，進度從 videoProgress 事件回來；先走 Vulkan，跑不動會自動換 CPU。
+   */
+  generateVideo(options: {
+    prompt: string;
+    negative?: string;
+    width?: number;
+    height?: number;
+    frames?: number;
+    fps?: number;
+    steps?: number;
+    cfg?: number;
+    seed?: number;
+    backend?: 'vulkan0' | 'cpu';
+  }): Promise<{ ok: boolean; path: string; name: string; seconds: number; message: string }>;
+  /** 停止正在跑的生成 */
+  cancelVideo(): Promise<{ ok: boolean }>;
+  /** 現在有沒有影片在生成 */
+  videoStatus(): Promise<{ busy: boolean }>;
   recordsList(): Promise<{ records: TranscriptRecord[] }>;
   recordsGet(options: { id: string }): Promise<{ json: string }>;
   recordsDelete(options: { id: string }): Promise<{ ok: boolean }>;
@@ -366,6 +376,14 @@ export interface LocalModelPlugin {
   addListener(
     eventName: 'imageProgress',
     listener: (data: { stage: string; message: string; percent: number }) => void,
+  ): Promise<PluginListenerHandle>;
+  /**
+   * 生成影片的進度。stage：1 讀模型、2 去噪、3 收尾、4 編碼；
+   * step / total 是步數或幀數，percent 已經換算好。
+   */
+  addListener(
+    eventName: 'videoProgress',
+    listener: (data: { stage: number; step: number; total: number; percent: number }) => void,
   ): Promise<PluginListenerHandle>;
   /** 朗讀狀態：start 開始唸、done 唸完或失敗 */
   addListener(

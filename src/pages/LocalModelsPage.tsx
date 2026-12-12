@@ -25,7 +25,7 @@ const SHORT_NAME: Record<string, string> = {
   ppocr: 'PP-OCRv5',
   'z-image': 'Z-Image Turbo',
   'ltx-video': 'LTX-Video',
-  fasth3: 'FastH3（MiniMax H3）',
+  wan13b: 'Wan 2.1 T2V',
 };
 
 const KIND_KEY: Record<string, string> = {
@@ -52,11 +52,11 @@ const FALLBACK: ModelInfo[] = [
   { id: 'bonsai', name: 'Bonsai 4B', kind: '生圖', bytes: 4264287292, hasSource: true, downloaded: false, downloadedBytes: 0 },
   { id: 'iris', name: 'iris-3b Turbo', kind: '生圖', bytes: 11308486792, hasSource: true, downloaded: false, downloadedBytes: 0 },
   { id: 'ppocr', name: 'PP-OCRv5', kind: '掃描文字', bytes: 21469411, hasSource: true, downloaded: false, downloadedBytes: 0 },
-  { id: 'fasth3', name: '地端影片 · FastH3（MiniMax H3 四步版）', kind: '生影片', bytes: 14274326751, hasSource: true, downloaded: false, downloadedBytes: 0 },
+  { id: 'wan13b', name: '地端影片 · Wan 2.1 T2V 1.3B（480p）', kind: '生影片', bytes: 4725021654, hasSource: true, downloaded: false, downloadedBytes: 0 },
 ];
 
 /** 這幾顆目前手機上有原生推論可用；其餘仍列在清單、推論還沒接上。 */
-const READY_IDS = ['modnet', 'sensevoice', 'zipvoice', 'gemma4e2b', 'ultrasharp', 'ppocr', 'embed', 'fasth3', 'bonsai', 'iris'];
+const READY_IDS = ['modnet', 'sensevoice', 'zipvoice', 'gemma4e2b', 'ultrasharp', 'ppocr', 'embed', 'wan13b', 'bonsai', 'iris'];
 
 /** 先收起來的模型：Bonsai 下載一直不穩，等 0.16.0 換 iris-3b；另外兩顆沒有可用模型檔 */
 const HIDDEN_IDS = ['bonsai', 'z-image', 'ltx-video'];
@@ -70,7 +70,7 @@ const PURPOSE_KEY: Record<string, string> = {
   zipvoice: 'purpose_zipvoice',
   ultrasharp: 'purpose_ultrasharp',
   ppocr: 'purpose_ppocr',
-  fasth3: 'purpose_fasth3',
+  wan13b: 'purpose_wan13b',
   bonsai: 'purpose_iris',
   iris: 'purpose_iris',
 };
@@ -86,12 +86,12 @@ const NEEDS: Record<string, { ramMb: number; note: string }> = {
   bonsai: { ramMb: 4096, note: 'note_bonsai' },
   iris: { ramMb: 4096, note: 'note_iris' },
   ppocr: { ramMb: 2048, note: 'note_ppocr' },
-  fasth3: { ramMb: 12288, note: 'note_fasth3' },
+  wan13b: { ramMb: 6144, note: 'note_wan13b' },
 };
 
 /** 分組順序；畫面照這個排，模型卡的內容格式全部一致 */
 const GROUPS: { key: string; title: string; ids: string[] }[] = [
-  { key: 'video', title: 'grp_video', ids: ['fasth3'] },
+  { key: 'video', title: 'grp_video', ids: ['wan13b'] },
   { key: 'image', title: 'grp_image', ids: ['iris', 'bonsai', 'z-image'] },
   { key: 'voice', title: 'grp_voice', ids: ['sensevoice', 'zipvoice', 'tts'] },
   { key: 'text', title: 'grp_text', ids: ['gemma4e2b', 'embed'] },
@@ -166,10 +166,9 @@ const SETTINGS_DEF: Record<string, FieldDef[]> = {
     },
   ],
   bonsai: [{ key: 'steps', label: '生成步數', type: 'select', options: ['4', '6', '8'], def: '4', hint: '4 步就成形；多加步數會慢，細部不一定更好' }],
-  fasth3: [
-    { key: 'seconds', label: '影片長度', type: 'select', options: ['5', '10'], def: '5', hint: '這版先支援 5 秒；10 秒等引擎與記憶體條件接上' },
-    { key: 'size', label: '解析度', type: 'select', options: ['256', '384'], def: '256', hint: '256 比較穩；384 更清楚、更慢' },
-    { key: 'ratio', label: '雲端影片比例', type: 'select', options: ['16:9', '9:16', '1:1'], def: '16:9', hint: '雲端生影片目前固定 5 秒；比例先記下偏好' },
+  wan13b: [
+    { key: 'steps', label: '生成步數', type: 'select', options: ['20', '30', '40'], def: '30', hint: '30 步是平衡點；20 步快一些，40 步細節多但慢很多' },
+    { key: 'height', label: '解析度', type: 'select', options: ['480', '360'], def: '480', hint: '480 是這支模型的原生尺寸（832×480）；360 快一些' },
   ],
 };
 
@@ -219,8 +218,6 @@ export default function LocalModelsPage({
   const [errLog, setErrLog] = useState('');
   const [updates, setUpdates] = useState<Record<string, boolean>>({});
   const [autoMsg, setAutoMsg] = useState('');
-  const [probe, setProbe] = useState<{ id: string; ok: boolean; message: string } | null>(null);
-  const [probing, setProbing] = useState('');
   const [sel, setSel] = useState<string[]>([]);
   const [queue, setQueue] = useState<{ ids: string[]; i: number } | null>(null);
   const [confirmDel, setConfirmDel] = useState<string[] | null>(null);
@@ -419,19 +416,6 @@ export default function LocalModelsPage({
       setAutoMsg(t('dl_stopped'));
     } catch {
       /* 停不下來就算了 */
-    }
-  }
-
-  async function runProbe(id: string) {
-    setProbing(id);
-    setProbe(null);
-    try {
-      const r = await LocalModel.fastH3Probe();
-      setProbe({ id, ok: r.ok, message: r.message });
-    } catch (e) {
-      setProbe({ id, ok: false, message: e instanceof Error ? e.message : t('probe_fail') });
-    } finally {
-      setProbing('');
     }
   }
 
@@ -683,12 +667,6 @@ export default function LocalModelsPage({
                   </button>
                 </>
               )}
-              {m.id === 'fasth3' && m.downloaded ? (
-                <button className="ghost small" disabled={probing === m.id} onClick={() => void runProbe(m.id)}>
-                  {probing === m.id ? t('probe_running') : t('probe_run')}
-                </button>
-              ) : null}
-
               {m.id === 'zipvoice' && m.downloaded ? (
                 <button
                   className="ghost small"
@@ -712,12 +690,6 @@ export default function LocalModelsPage({
                 </button>
               ) : null}
             </div>
-
-            {probe && probe.id === m.id ? (
-              <div className={probe.ok ? 'muted' : 'err'} style={{ marginTop: 6 }}>
-                {probe.message}
-              </div>
-            ) : null}
 
             {shop ? (
               <div className="model-settings">

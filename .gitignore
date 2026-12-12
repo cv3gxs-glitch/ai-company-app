@@ -34,3 +34,6 @@ keystore.properties
 .DS_Store
 *.iml
 .vscode/
+
+# 原生引擎的建置快取（NDK 每次產生，不進版控）
+android/app/.cxx/

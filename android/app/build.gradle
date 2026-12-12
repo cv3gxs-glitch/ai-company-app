@@ -8,12 +8,12 @@ android {
         applicationId "com.cubelv.aicompany"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 69
-        versionName "0.26.0"
+        versionCode 70
+        versionName "0.27.0"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
-        // 手機只裝 arm 版；x86 的函式庫是模擬器用，包進去安裝檔會多一倍
+        // 手機只裝 arm64 版：本機生影片的引擎與模型本來就排除 32 位元裝置
         ndk {
-            abiFilters 'arm64-v8a', 'armeabi-v7a'
+            abiFilters 'arm64-v8a'
         }
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
@@ -42,6 +42,14 @@ android {
     }
     kotlinOptions {
         jvmTarget = '21'
+    }
+    // 本機生影片的引擎（stable-diffusion.cpp）用 C++ 寫，經 NDK 編成 arm64 的函式庫
+    ndkVersion "27.0.12077973"
+    externalNativeBuild {
+        cmake {
+            path "src/main/cpp/CMakeLists.txt"
+            version "3.22.1"
+        }
     }
     packagingOptions {
         jniLibs {

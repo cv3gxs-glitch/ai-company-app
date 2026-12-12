@@ -21,6 +21,12 @@ jobs:
           distribution: temurin
           java-version: "21"
 
+      - name: 安裝原生建置工具
+        run: |
+          sudo apt-get update
+          # Vulkan 後端的著色器要在主機端編成 SPIR-V，NDK 沒有附這個編譯器
+          sudo apt-get install -y glslc || sudo apt-get install -y shaderc
+
       - name: 安裝依賴並打包網頁
         run: |
           npm ci

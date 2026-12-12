@@ -119,15 +119,20 @@ public class LocalModelPlugin extends Plugin {
 
     private static final String BONSAI_BASE = "https://huggingface.co/litert-community/Bonsai-Image-ternary-4B/resolve/main/";
     /**
-     * 地端影片：MiniMax H3 的四步蒸餾版（FastH3）＋影片 VAE。
-     * 去噪模型拆成四個 step 的圖、共用一份 11.58 GB 的外部權重；
-     * VAE 解碼器拆成 12 段，一段一段進記憶體，手機才吃得下。
-     * 這版先做到「下載完能在這台手機載入」；出片接線在下一版。
+     * 地端影片：Wan 2.1 T2V 1.3B（全部 4.72 GB）。
+     * 生成器 816 MB、文字編碼器 3.66 GB、VAE 254 MB，由編進 App 的 stable-diffusion.cpp
+     * 引擎（libsdvk.so）跑 Vulkan，失敗再退回 CPU。三個檔都放在 models/ 根目錄，
+     * 檔名就是引擎要找的名字，不能改。
      */
-    private static final String FASTH3_BASE =
-            "https://huggingface.co/ZawShiShawn/Gestura-FastH3-LiteRT/resolve/main/";
-    private static final String FASTH3_VAE_BASE =
-            "https://huggingface.co/ZawShiShawn/Gestura-MiniMax-H3-VAE-LiteRT/resolve/main/";
+    private static final String WAN_BASE =
+            "https://huggingface.co/off-grid-ai/Wan2.1-T2V-1.3B-GGUF/resolve/main/";
+    private static final String WAN_COMPANION_BASE =
+            "https://huggingface.co/off-grid-ai/Video-Companions-GGUF/resolve/main/";
+    /** 大檔在手機網路常斷；同一個檔的鏡像站，斷了會自己換過去 */
+    private static final String WAN_BASE_MIRROR =
+            "https://hf-mirror.com/off-grid-ai/Wan2.1-T2V-1.3B-GGUF/resolve/main/";
+    private static final String WAN_COMPANION_MIRROR =
+            "https://hf-mirror.com/off-grid-ai/Video-Companions-GGUF/resolve/main/";
     /** HuggingFace 在手機網路常斷在 2 GB 這種大檔；同一個檔的鏡像站，斷了會自己換過去 */
     private static final String BONSAI_MIRROR = "https://hf-mirror.com/litert-community/Bonsai-Image-ternary-4B/resolve/main/";
 
@@ -213,42 +218,23 @@ public class LocalModelPlugin extends Plugin {
                             "https://cdn.cubelv.com/uploads/6a46f1f3013d79e6f40868/6b1c0fa8e7f1b68cf3b50479.zip",
                             204152464L)
             }, true),
-            // 地端影片：FastH3（MiniMax H3 四步蒸餾）＋影片 VAE 解碼器。
-            // 檔案路徑照上游放，「weights/」「int8-source-direct-v1/」這些子目錄不能改，
-            // 圖檔裡的相對路徑就是照這個結構找權重。
-            new BundleDef("fasth3", "地端影片 · FastH3（MiniMax H3 四步版）", "生影片", buildFastH3Files())
+            // 地端影片：Wan 2.1 T2V 1.3B（480p、5 秒、無聲），由 sd.cpp 引擎跑。
+            new BundleDef("wan13b", "地端影片 · Wan 2.1 T2V 1.3B（480p）", "生影片", buildWanFiles())
     );
 
-    /** FastH3 的檔案清單：四個 step 圖、共用權重、影片 VAE 的 12 段解碼器。 */
-    private static FileDef[] buildFastH3Files() {
-        List<FileDef> f = new ArrayList<>();
-        f.add(new FileDef("fasth3_denoiser_variant0.tflite",
-                FASTH3_BASE + "fasth3_denoiser_variant0.tflite", 4655064L));
-        f.add(new FileDef("fasth3_denoiser_variant1.tflite",
-                FASTH3_BASE + "fasth3_denoiser_variant1.tflite", 82241520L));
-        f.add(new FileDef("fasth3_denoiser_variant2.tflite",
-                FASTH3_BASE + "fasth3_denoiser_variant2.tflite", 82241520L));
-        f.add(new FileDef("fasth3_denoiser_variant3.tflite",
-                FASTH3_BASE + "fasth3_denoiser_variant3.tflite", 82241520L));
-        f.add(new FileDef("package.json", FASTH3_BASE + "package.json", 1230356L));
-        f.add(new FileDef(
-                "weights/dit_fasth3_denoiser_weights_sha256_fa5a4654c76631b83c6cefcdfae58154bd13095ef839f90efefd3a9c9d7083dc.bin",
-                FASTH3_BASE + "weights/dit_fasth3_denoiser_weights_sha256_fa5a4654c76631b83c6cefcdfae58154bd13095ef839f90efefd3a9c9d7083dc.bin",
-                11582765504L));
-        // 影片 VAE：文生影只需要解碼器（source-direct 那組），12 段共用同一份圖組
-        f.add(new FileDef("int8-source-direct-v1/prep.tflite",
-                FASTH3_VAE_BASE + "int8-source-direct-v1/prep.tflite", 102768L));
-        String[] blocks = {"00-03", "03-06", "06-09", "09-12", "12-15", "15-18",
-                "18-21", "21-24", "24-27", "27-30", "30-33", "33-36"};
-        for (String b : blocks) {
-            f.add(new FileDef("int8-source-direct-v1/blocks-" + b + ".tflite",
-                    FASTH3_VAE_BASE + "int8-source-direct-v1/blocks-" + b + ".tflite", 202716680L));
-        }
-        f.add(new FileDef("int8-source-direct-v1/final.tflite",
-                FASTH3_VAE_BASE + "int8-source-direct-v1/final.tflite", 6348680L));
-        f.add(new FileDef("int8-source-direct-v1/manifest.json",
-                FASTH3_VAE_BASE + "int8-source-direct-v1/manifest.json", 2427L));
-        return f.toArray(new FileDef[0]);
+    /** Wan 的檔案清單：生成器、文字編碼器、VAE，三個都要。 */
+    private static FileDef[] buildWanFiles() {
+        return new FileDef[]{
+                new FileDef("Wan2.1-T2V-1.3B-calibrated-Q4_K_S.gguf",
+                        WAN_BASE + "Wan2.1-T2V-1.3B-calibrated-Q4_K_S.gguf", 816061024L,
+                        WAN_BASE_MIRROR + "Wan2.1-T2V-1.3B-calibrated-Q4_K_S.gguf"),
+                new FileDef("umt5-xxl-encoder-Q4_K_M.gguf",
+                        WAN_COMPANION_BASE + "umt5-xxl-encoder-Q4_K_M.gguf", 3655145312L,
+                        WAN_COMPANION_MIRROR + "umt5-xxl-encoder-Q4_K_M.gguf"),
+                new FileDef("wan_2.1_vae.safetensors",
+                        WAN_COMPANION_BASE + "wan_2.1_vae.safetensors", 253815318L,
+                        WAN_COMPANION_MIRROR + "wan_2.1_vae.safetensors"),
+        };
     }
 
     /** 目前清單上的模型。ready 代表這個版本已經接上推論。 */
@@ -290,11 +276,25 @@ public class LocalModelPlugin extends Plugin {
                 // Bonsai 本機生圖這一版先收起來（使用者要求先拿掉、下次再放回來），
                 // 已經下載的 4 GB 順手刪掉，先把空間還給使用者。
                 // Bonsai 本機生圖 0.15.0 起恢復；這三個檔不再自動刪，使用者重新下載就能用。
+                // 0.27.0：FastH3 拿掉，地端影片改用 Wan 2.1 1.3B（4.7 GB）；已經下載的 14.7 GB 直接清掉
+                "fasth3_denoiser_variant0.tflite",
+                "fasth3_denoiser_variant1.tflite",
+                "fasth3_denoiser_variant2.tflite",
+                "fasth3_denoiser_variant3.tflite",
         };
         for (String name : retired) {
             File f = new File(modelDir(), name);
             if (f.exists()) f.delete();
         }
+        // FastH3 的權重與影片 VAE 各是一整個目錄（weights/、int8-source-direct-v1/），
+        // 沒有別的模型用這兩個名字，整包清掉。
+        for (String dirName : new String[]{"weights", "int8-source-direct-v1"}) {
+            File d = new File(modelDir(), dirName);
+            if (d.exists()) deleteDir(d);
+        }
+        // 它那份 1.2 MB 的 package.json 用大小認，不會誤刪別的檔案
+        File pkg = new File(modelDir(), "package.json");
+        if (pkg.exists() && pkg.length() == 1230356L) pkg.delete();
     }
 
     private ModelDef find(String id) {
@@ -604,53 +604,129 @@ public class LocalModelPlugin extends Plugin {
         return null;
     }
 
+    /** 生成好的影片放這裡：App 私有檔案區的 videos/，可以直接播放或分享出去。 */
+    private File videoDir() {
+        File dir = new File(getContext().getFilesDir(), "videos");
+        if (!dir.exists()) dir.mkdirs();
+        return dir;
+    }
+
     /**
-     * FastH3 能不能在這台手機上跑：檔案齊全度、記憶體門檻、把第一步的圖載起來看簽章。
-     * 只載入、不生影片；11.6 GB 的權重用 mmap 接圖，不會整份載進記憶體。
+     * 用 Wan 2.1 T2V 1.3B 生一支影片。
+     *
+     * 生成要幾分鐘到幾十分鐘，這段時間有一支前景服務撐著，通知列看得到進度；
+     * 每 500 毫秒回一次 videoProgress 事件（階段、步數、百分比）。
+     * 先走 Vulkan，若引擎回報的錯誤跟後端有關，自動用 CPU 再試一次。
      */
     @PluginMethod
-    public void fastH3Probe(final PluginCall call) {
+    public void generateVideo(final PluginCall call) {
+        final String prompt = call.getString("prompt", "").trim();
+        if (prompt.isEmpty()) {
+            call.reject("請先輸入想生成的畫面");
+            return;
+        }
+        if (SdVideoEngine.isBusy) {
+            call.reject("已經有一支影片在生成了");
+            return;
+        }
+        final String negative = call.getString("negative", "");
+        final int width = call.getInt("width", 832);
+        final int height = call.getInt("height", 480);
+        final int frames = call.getInt("frames", 81);
+        final int fps = call.getInt("fps", 16);
+        final int steps = call.getInt("steps", 30);
+        Double cfgRaw = call.getDouble("cfg");
+        final float cfg = cfgRaw == null ? 6.0f : cfgRaw.floatValue();
+        Long seedRaw = call.getLong("seed");
+        final long seed = seedRaw == null ? -1L : seedRaw;
+        final String backend = call.getString("backend", "vulkan0");
+        final int threads = Math.max(2, Runtime.getRuntime().availableProcessors() / 2);
+        final File out = new File(videoDir(), "wan-" + System.currentTimeMillis() + ".mp4");
+
+        DownloadService.start(getContext(), "AI 影片");
+        call.setKeepAlive(true);
         new Thread(() -> {
-            JSObject ret = new JSObject();
             try {
-                File dir = modelDir();
-                File v1 = new File(dir, "fasth3_denoiser_variant1.tflite");
-                File w = new File(dir,
-                        "weights/dit_fasth3_denoiser_weights_sha256_fa5a4654c76631b83c6cefcdfae58154bd13095ef839f90efefd3a9c9d7083dc.bin");
-                File vae = new File(dir, "int8-source-direct-v1/blocks-00-03.tflite");
-                if (!v1.exists() || !w.exists() || !vae.exists()) {
-                    ret.put("ok", false);
-                    ret.put("message", "模型還沒下載完整：去噪圖、11.6 GB 權重、影片 VAE 解碼器都要在");
-                    call.resolve(ret);
+                final long[] lastPush = {0};
+                SdVideoEngine.Result r = SdVideoEngine.generate(
+                        modelDir(), out, prompt, negative,
+                        width, height, frames, fps, steps, cfg, seed, backend, threads,
+                        (stage, step, total) -> pushVideoProgress(lastPush, stage, step, total));
+
+                // Vulkan 這台不吃（少見的驅動問題）：換 CPU 再跑一次，慢但至少出得來。
+                // 取消或模型、提示詞本身的問題就不重試，重試也只會再失敗一次。
+                if (!r.ok && backend.startsWith("vulkan") && looksLikeBackendFailure(r.message)) {
+                    r = SdVideoEngine.generate(
+                            modelDir(), out, prompt, negative,
+                            width, height, frames, fps, steps, cfg, seed, "cpu", threads,
+                            (stage, step, total) -> pushVideoProgress(lastPush, stage, step, total));
+                }
+                if (!r.ok) {
+                    call.reject("生成失敗：" + r.message);
                     return;
                 }
-                ActivityManager am = (ActivityManager) getContext().getSystemService(Context.ACTIVITY_SERVICE);
-                ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
-                am.getMemoryInfo(mi);
-                long totalGB = mi.totalMem / (1024L * 1024L * 1024L);
-                ret.put("totalMemoryGB", totalGB);
-                if (totalGB < 12) {
-                    ret.put("ok", false);
-                    ret.put("message", "這台手機只有 " + totalGB
-                            + " GB 記憶體；FastH3 要 12 GB 以上，跑起來會直接被系統砍掉");
-                    call.resolve(ret);
-                    return;
-                }
-                // 用 LiteRT CompiledModel 真的編譯一次：先試 GPU、不行再退回 CPU，
-                // 順便回報讀完 11.6 GB 權重要幾毫秒（舊的 Interpreter 路徑根本沒綁權重）
-                org.json.JSONObject r = FastH3Probe.probe(getContext(), dir);
-                ret.put("ok", r.optBoolean("ok", false));
-                ret.put("backend", r.optString("backend", ""));
-                ret.put("compileMs", r.optLong("compileMs", 0));
-                ret.put("message", r.optString("message", ""));
+                JSObject ret = new JSObject();
+                ret.put("ok", true);
+                ret.put("path", out.getAbsolutePath());
+                ret.put("name", out.getName());
+                ret.put("seconds", r.seconds);
+                ret.put("message", r.message);
+                call.resolve(ret);
             } catch (Throwable e) {
-                ret.put("ok", false);
                 String msg = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
-                ret.put("message", "載入沒過：" + msg);
-                writeLiveError("fastH3Probe", e);
+                call.reject("生成失敗：" + msg);
+            } finally {
+                DownloadService.stop(getContext());
             }
-            call.resolve(ret);
-        }, "fasth3-probe").start();
+        }, "wan-video").start();
+    }
+
+    /** 生成進度：最多每 400 毫秒推一次，編碼階段每一幀都推（那時很快）。 */
+    private void pushVideoProgress(long[] lastPush, int stage, int step, int total) {
+        long now = System.currentTimeMillis();
+        if (now - lastPush[0] < 400 && stage != 4) return;
+        lastPush[0] = now;
+        int pct = total > 0 ? Math.min(100, (int) (step * 100L / total)) : 0;
+        JSObject p = new JSObject();
+        p.put("stage", stage);
+        p.put("step", step);
+        p.put("total", total);
+        p.put("percent", pct);
+        notifyListeners("videoProgress", p);
+        String text;
+        switch (stage) {
+            case 1: text = "讀取模型 " + pct + "%"; break;
+            case 2: text = "去噪 " + step + " / " + total + " 步"; break;
+            case 3: text = "收尾中"; break;
+            case 4: text = "編碼 " + step + " / " + total + " 幀"; break;
+            default: text = "準備中"; break;
+        }
+        DownloadService.update(getContext(), text, pct);
+    }
+
+    /** 這個錯誤是不是「這台 GPU 跑不動」那類，值得換 CPU 再試一次。 */
+    private static boolean looksLikeBackendFailure(String message) {
+        if (message == null) return false;
+        String m = message.toLowerCase();
+        return m.contains("vulkan") || m.contains("backend") || m.contains("device")
+                || m.contains("gpu") || m.contains("buffer");
+    }
+
+    /** 停止正在跑的生成：引擎在下一個檢查點收手，已算好的部分不會存檔。 */
+    @PluginMethod
+    public void cancelVideo(final PluginCall call) {
+        SdVideoEngine.cancel();
+        JSObject ret = new JSObject();
+        ret.put("ok", true);
+        call.resolve(ret);
+    }
+
+    /** 現在有沒有影片在生成（App 重開或切回來時對狀態用）。 */
+    @PluginMethod
+    public void videoStatus(final PluginCall call) {
+        JSObject ret = new JSObject();
+        ret.put("busy", SdVideoEngine.isBusy);
+        call.resolve(ret);
     }
 
     @PluginMethod

@@ -1,0 +1,289 @@
+// stable-diffusion.cpp 的手機橋接層。
+//
+// 只做一件事：把「載入模型 → 文字生影片 → 一幀一幀交出去」包成幾個 Java 呼叫。
+// 影片編碼、存檔、進度顯示都在 Kotlin 端；這裡不碰 Android 的媒體 API。
+//
+// 為什麼是一幀一幀給：一支 480p、81 幀的影片是 97 MB 的原始像素，
+// 整包塞回 Java 會讓記憶體瞬間多背一份，改成每幀 1.2 MB 分批取，
+// 邊取邊編碼，峰值只多一幀。
+
+#include <jni.h>
+#include <android/log.h>
+
+#include <atomic>
+#include <cstring>
+#include <string>
+
+#include "stable-diffusion.h"
+
+#define LOG_TAG "SdVk"
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
+
+namespace {
+
+struct Session {
+    sd_ctx_t* ctx = nullptr;
+    sd_result_t* result = nullptr;
+
+    // 0 閒置、1 載入模型、2 去噪、3 收尾、-1 失敗
+    std::atomic<int> stage{0};
+    std::atomic<int> step{0};
+    std::atomic<int> total{0};
+    std::atomic<bool> cancelRequested{false};
+
+    int fps = 16;
+    int width = 0;
+    int height = 0;
+    int frames = 0;
+    std::string lastError;
+};
+
+void progress_cb(const sd_generation_progress_t* p, void* userdata) {
+    auto* s = static_cast<Session*>(userdata);
+    if (s == nullptr || p == nullptr) return;
+
+    const char* stage = p->stage ? p->stage : "";
+    if (std::strcmp(stage, "sampling") == 0) {
+        s->stage.store(2);
+        s->step.store(static_cast<int>(p->completed));
+        s->total.store(static_cast<int>(p->total));
+    } else if (std::strcmp(stage, "loading") == 0) {
+        s->stage.store(1);
+        s->step.store(static_cast<int>(p->completed));
+        s->total.store(static_cast<int>(p->total));
+    } else if (stage[0] != '\0') {
+        // 解碼、存檔這類沒有步數的階段：只更新階段，不動步數，
+        // 畫面上的進度條就不會倒退。
+        s->stage.store(3);
+    }
+}
+
+std::string jstr(JNIEnv* env, jstring value) {
+    if (value == nullptr) return std::string();
+    const char* raw = env->GetStringUTFChars(value, nullptr);
+    std::string out(raw ? raw : "");
+    if (raw) env->ReleaseStringUTFChars(value, raw);
+    return out;
+}
+
+Session* from_handle(jlong handle) {
+    return reinterpret_cast<Session*>(static_cast<intptr_t>(handle));
+}
+
+void set_error(Session* s, const char* where) {
+    const char* err = sd_get_last_error();
+    s->lastError = std::string(where) + "：" + (err && err[0] ? err : "沒有回報原因");
+    LOGE("%s", s->lastError.c_str());
+}
+
+}  // namespace
+
+extern "C" {
+
+/**
+ * 建立一個生成工作階段。模型採延遲載入：這裡只記設定，第一次生成才真正讀權重，
+ * 所以載入失敗會發生在 nativeGenerate 的回傳碼，不在這裡。
+ *
+ * backend 例：vulkan0（GPU）、cpu。空字串交給引擎自己挑。
+ */
+JNIEXPORT jlong JNICALL
+Java_com_cubelv_aicompany_SdVideoEngine_nativeCreate(
+        JNIEnv* env, jobject /*thiz*/,
+        jstring diffusionPath, jstring t5Path, jstring vaePath,
+        jstring backend, jint threads) {
+    auto* s = new Session();
+
+    sd_ctx_opt_t* opt = sd_ctx_opt_create();
+    if (opt == nullptr) {
+        s->lastError = "建立參數失敗";
+        return reinterpret_cast<jlong>(s);
+    }
+
+    const std::string diff = jstr(env, diffusionPath);
+    const std::string t5 = jstr(env, t5Path);
+    const std::string vae = jstr(env, vaePath);
+    const std::string bk = jstr(env, backend);
+
+    sd_opt_set_string(opt, "diffusion_model_path", diff.c_str());
+    sd_opt_set_string(opt, "t5xxl_path", t5.c_str());
+    sd_opt_set_string(opt, "vae_path", vae.c_str());
+    sd_opt_set_int(opt, "n_threads", threads > 0 ? threads : 4);
+    if (!bk.empty()) {
+        sd_opt_set_string(opt, "backend", bk.c_str());
+    }
+    // 手機的記憶體就那麼多：flash attention 省的是中間張量，不是畫質。
+    sd_opt_set_bool(opt, "flash_attn", true);
+
+    sd_ctx_t* ctx = nullptr;
+    const sd_status_t st = sd_ctx_create(opt, &ctx);
+    sd_opt_free(opt);
+
+    if (st != SD_STATUS_OK || ctx == nullptr) {
+        set_error(s, "建立引擎");
+        return reinterpret_cast<jlong>(s);
+    }
+    s->ctx = ctx;
+    return reinterpret_cast<jlong>(s);
+}
+
+/**
+ * 生成一支影片。成功回 0，之後用 nativeFrameCount／nativeFrame 取幀。
+ * 這裡是同步呼叫，會跑幾分鐘到幾十分鐘，呼叫端要放在背景執行緒。
+ */
+JNIEXPORT jint JNICALL
+Java_com_cubelv_aicompany_SdVideoEngine_nativeGenerate(
+        JNIEnv* env, jobject /*thiz*/, jlong handle,
+        jstring prompt, jstring negative,
+        jint width, jint height, jint frames, jint fps,
+        jint steps, jfloat cfg, jlong seed) {
+    Session* s = from_handle(handle);
+    if (s == nullptr || s->ctx == nullptr) return -1;
+
+    if (s->result != nullptr) {
+        sd_result_free(s->result);
+        s->result = nullptr;
+    }
+    s->lastError.clear();
+    s->cancelRequested.store(false);
+    s->stage.store(0);
+    s->step.store(0);
+    s->total.store(0);
+
+    sd_ctx_set_progress_callback(s->ctx, progress_cb, s, nullptr);
+
+    sd_vid_gen_opt_t* opt = sd_vid_gen_opt_create();
+    if (opt == nullptr) {
+        s->lastError = "建立生成參數失敗";
+        return -2;
+    }
+
+    const std::string p = jstr(env, prompt);
+    const std::string n = jstr(env, negative);
+
+    sd_opt_set_string(opt, "prompt", p.c_str());
+    if (!n.empty()) sd_opt_set_string(opt, "negative_prompt", n.c_str());
+    sd_opt_set_int(opt, "width", width);
+    sd_opt_set_int(opt, "height", height);
+    sd_opt_set_int(opt, "video_frames", frames);
+    sd_opt_set_int(opt, "fps", fps);
+    sd_opt_set_int(opt, "sample.steps", steps);
+    sd_opt_set_float(opt, "sample.guidance.txt_cfg", cfg);
+    sd_opt_set_int(opt, "seed", seed);
+    // 分塊解碼：一次只把一小塊潛空間解成像素，峰值記憶體差好幾 GB。
+    sd_opt_set_bool(opt, "vae_tiling.enabled", true);
+    sd_opt_set_bool(opt, "vae_tiling.temporal_tiling", true);
+
+    sd_result_t* result = nullptr;
+    const sd_status_t st = sd_generate_video(s->ctx, opt, &result);
+    sd_opt_free(opt);
+
+    if (st != SD_STATUS_OK || result == nullptr) {
+        s->stage.store(-1);
+        if (st == SD_STATUS_CANCELLED) {
+            s->lastError = "已取消";
+            return -3;
+        }
+        set_error(s, "生成影片");
+        return -4;
+    }
+
+    s->result = result;
+    s->fps = sd_result_get_fps(result) > 0 ? sd_result_get_fps(result) : fps;
+    s->frames = static_cast<int>(sd_result_get_image_count(result));
+    s->stage.store(3);
+    return 0;
+}
+
+/** 目前這一輪影片的幀數。 */
+JNIEXPORT jint JNICALL
+Java_com_cubelv_aicompany_SdVideoEngine_nativeFrameCount(
+        JNIEnv* /*env*/, jobject /*thiz*/, jlong handle) {
+    Session* s = from_handle(handle);
+    if (s == nullptr || s->result == nullptr) return 0;
+    return s->frames;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_cubelv_aicompany_SdVideoEngine_nativeFps(
+        JNIEnv* /*env*/, jobject /*thiz*/, jlong handle) {
+    Session* s = from_handle(handle);
+    return s == nullptr ? 0 : s->fps;
+}
+
+/**
+ * 取第 index 幀，回傳交錯排列的 RGB（長度 = 寬 × 高 × 3）。
+ * 取單幀而不是整支影片，是為了讓編碼可以邊取邊做。
+ */
+JNIEXPORT jbyteArray JNICALL
+Java_com_cubelv_aicompany_SdVideoEngine_nativeFrame(
+        JNIEnv* env, jobject /*thiz*/, jlong handle, jint index) {
+    Session* s = from_handle(handle);
+    if (s == nullptr || s->result == nullptr) return nullptr;
+    if (index < 0 || index >= s->frames) return nullptr;
+
+    const sd_tensor_t* frame = sd_result_get_image(s->result, static_cast<size_t>(index));
+    if (frame == nullptr) return nullptr;
+
+    const size_t bytes = sd_tensor_byte_size(frame);
+    const void* data = sd_tensor_data(frame);
+    if (data == nullptr || bytes == 0) return nullptr;
+
+    jbyteArray out = env->NewByteArray(static_cast<jsize>(bytes));
+    if (out == nullptr) return nullptr;
+    env->SetByteArrayRegion(out, 0, static_cast<jsize>(bytes),
+                            reinterpret_cast<const jbyte*>(data));
+    return out;
+}
+
+/**
+ * 目前進度：[階段, 已完成, 總共, 是否要求取消]。
+ * 階段：0 閒置、1 載入模型、2 去噪、3 收尾、-1 失敗。
+ */
+JNIEXPORT jintArray JNICALL
+Java_com_cubelv_aicompany_SdVideoEngine_nativeProgress(
+        JNIEnv* env, jobject /*thiz*/, jlong handle) {
+    jint values[4] = {0, 0, 0, 0};
+    Session* s = from_handle(handle);
+    if (s != nullptr) {
+        values[0] = s->stage.load();
+        values[1] = s->step.load();
+        values[2] = s->total.load();
+        values[3] = s->cancelRequested.load() ? 1 : 0;
+    }
+    jintArray out = env->NewIntArray(4);
+    if (out != nullptr) env->SetIntArrayRegion(out, 0, 4, values);
+    return out;
+}
+
+/** 要求停止目前的生成：引擎在下一個檢查點收手。 */
+JNIEXPORT void JNICALL
+Java_com_cubelv_aicompany_SdVideoEngine_nativeCancel(
+        JNIEnv* /*env*/, jobject /*thiz*/, jlong handle) {
+    Session* s = from_handle(handle);
+    if (s == nullptr || s->ctx == nullptr) return;
+    s->cancelRequested.store(true);
+    sd_cancel_generation(s->ctx, SD_CANCEL_ALL);
+}
+
+/** 上一次失敗的原因（成功時是空字串）。 */
+JNIEXPORT jstring JNICALL
+Java_com_cubelv_aicompany_SdVideoEngine_nativeLastError(
+        JNIEnv* env, jobject /*thiz*/, jlong handle) {
+    Session* s = from_handle(handle);
+    const char* msg = (s == nullptr) ? "工作階段不存在" : s->lastError.c_str();
+    return env->NewStringUTF(msg);
+}
+
+/** 釋放引擎與結果。呼叫後 handle 不能再使用。 */
+JNIEXPORT void JNICALL
+Java_com_cubelv_aicompany_SdVideoEngine_nativeFree(
+        JNIEnv* /*env*/, jobject /*thiz*/, jlong handle) {
+    Session* s = from_handle(handle);
+    if (s == nullptr) return;
+    if (s->result != nullptr) sd_result_free(s->result);
+    if (s->ctx != nullptr) sd_ctx_free(s->ctx);
+    delete s;
+}
+
+}  // extern "C"

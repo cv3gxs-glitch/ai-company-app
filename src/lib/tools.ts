@@ -3,7 +3,7 @@
 
 import { keyImage, type AppSettings, type KeyEntry } from './store';
 import { isNative, LocalModel } from './native';
-import { enrichHits, generateImage, generateVideo, webSearch, type SearchHit } from './web';
+import { enrichHits, generateImage, webSearch, type SearchHit } from './web';
 import { t, translateTarget } from './i18n';
 
 export interface ToolSpec {
@@ -107,16 +107,8 @@ export function toolSpecs(opts: { localImage: boolean; video: boolean }): ToolSp
       ),
     );
   }
-  if (opts.video) {
-    list.push(
-      t(
-        'make_video',
-        '用文字描述生成一段 5 秒的短影片（有聲音）。使用者說要生影片、做一段影片、讓這張圖動起來時用；附圖時可以描述希望它怎麼動。',
-        { prompt: { type: 'string', description: '完整的中文或英文影片描述，包含畫面、動作與鏡頭' } },
-        ['prompt'],
-      ),
-    );
-  }
+  // 生影片改成地端（Wan 2.1 1.3B），一支要跑幾分鐘以上，不讓對話中的模型自己叫；
+  // 使用者按工具列的 🎬 才會開始。
   return list;
 }
 
@@ -146,7 +138,6 @@ export function toolPrompt(opts: { localImage: boolean; video: boolean }): strin
     '- generate_image：用文字生圖，參數 {"prompt":"…"}',
     '- start_live_translate：開始即時聽翻譯，參數 {"from":"auto","to":"zh"}',
     '- stop_live_translate：停止即時聽翻譯',
-    '- make_video：用文字生一段 5 秒影片（需要 Agnes 金鑰），參數 {"prompt":"…"}',
   ];
   if (opts.localImage) lines.push('- generate_image_local：離線本機生圖，參數 {"prompt":"…"}');
   lines.push(
@@ -296,31 +287,6 @@ export async function runTool(name: string, rawArgs: Record<string, unknown>, ct
       return { text: t('listening_started'), via: t('via_listen') };
     } catch (e) {
       return { text: t('listening_start_fail') + (e instanceof Error ? e.message : String(e)), via: t('via_listen') };
-    }
-  }
-  if (name === 'make_video') {
-    const prompt = String(args.prompt ?? '').trim();
-    if (!prompt) return { text: t('kit_no_prompt'), via: t('via_video') };
-    const key = ctx.keys.find((k) => k.provider === 'agnes' && k.apiKey);
-    if (!key) return { text: t('video_need_key'), via: t('via_video') };
-    if (!ctx.online) return { text: t('kit_web_off'), via: t('via_video') };
-    ctx.stage?.(t('video_working'));
-    try {
-      const r = await generateVideo(prompt, {
-        key: key.apiKey,
-        seconds: 5,
-        onStage: (s) => ctx.stage?.(s),
-      });
-      return {
-        text: t('video_done', { p: prompt }),
-        videos: [r.url],
-        via: t('via_video') + ' · ' + r.via,
-      };
-    } catch (e) {
-      return {
-        text: t('video_fail') + (e instanceof Error ? e.message : String(e)),
-        via: t('via_video'),
-      };
     }
   }
   return { text: t('kit_unknown') + name, via: 'tool' };
