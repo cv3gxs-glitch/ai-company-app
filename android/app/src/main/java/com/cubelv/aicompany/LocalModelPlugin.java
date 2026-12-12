@@ -638,12 +638,10 @@ public class LocalModelPlugin extends Plugin {
                 }
                 // 用 LiteRT CompiledModel 真的編譯一次：先試 GPU、不行再退回 CPU，
                 // 順便回報讀完 11.6 GB 權重要幾毫秒（舊的 Interpreter 路徑根本沒綁權重）
-                JSObject r = FastH3Probe.probe(getContext(), dir);
-                ret.put("ok", r.getBool("ok"));
+                org.json.JSONObject r = FastH3Probe.probe(getContext(), dir);
+                ret.put("ok", r.optBoolean("ok", false));
                 ret.put("backend", r.optString("backend", ""));
                 ret.put("compileMs", r.optLong("compileMs", 0));
-                ret.put("availableAccelerators", r.opt("availableAccelerators"));
-                ret.put("errors", r.opt("errors"));
                 ret.put("message", r.optString("message", ""));
             } catch (Throwable e) {
                 ret.put("ok", false);

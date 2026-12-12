@@ -68,7 +68,6 @@ object FastH3Probe {
                         (if (accel == Accelerator.GPU) "GPU " else "CPU ") + "可以編譯："
                             + ms + " 毫秒讀完 11.6 GB 權重並接上去噪圖",
                     )
-                    if (errors.length() > 0) out.put("fallbackErrors", errors)
                     return out
                 } catch (t: Throwable) {
                     val why = t.message ?: t.javaClass.simpleName
@@ -76,8 +75,7 @@ object FastH3Probe {
                 }
             }
             out.put("ok", false)
-            out.put("errors", errors)
-            out.put("message", "兩個後端都編譯不過：去噪圖接不上權重")
+            out.put("message", "兩個後端都編譯不過，去噪圖接不上權重：" + errors.toString())
         } finally {
             runCatching { env.close() }
         }
