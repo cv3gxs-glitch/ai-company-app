@@ -28,11 +28,22 @@ object SdVideoEngine {
         System.loadLibrary("sdvk")
     }
 
-    /** 生成結果。 */
-    data class Result(val ok: Boolean, val message: String, val path: String?, val seconds: Long)
+    /** 生成結果。欄位開放給 Java 直接讀（呼叫端 LocalModelPlugin 是 Java）。 */
+    data class Result(
+        @JvmField val ok: Boolean,
+        @JvmField val message: String,
+        @JvmField val path: String?,
+        @JvmField val seconds: Long,
+    )
+
+    /** 進度回呼。用介面而不是函式型別，Java 那邊才能直接寫 lambda。 */
+    fun interface ProgressListener {
+        fun onProgress(stage: Int, step: Int, total: Int)
+    }
 
     private val running = AtomicBoolean(false)
 
+    @get:JvmStatic
     val isBusy: Boolean get() = running.get()
 
     // ── 原生層 ─────────────────────────────────────────────
@@ -76,6 +87,7 @@ object SdVideoEngine {
      * @param backend "vulkan0" 或 "cpu"
      * @param onProgress 每 500 毫秒回一次（階段, 已完成步, 總步數）
      */
+    @JvmStatic
     fun generate(
         modelDir: File,
         outFile: File,
@@ -90,7 +102,7 @@ object SdVideoEngine {
         seed: Long,
         backend: String,
         threads: Int,
-        onProgress: (stage: Int, step: Int, total: Int) -> Unit,
+        onProgress: ProgressListener,
     ): Result {
         if (!running.compareAndSet(false, true)) {
             return Result(false, "已經有一支影片在生成了", null, 0)
@@ -136,7 +148,7 @@ object SdVideoEngine {
             for (i in 0 until count) {
                 val rgb = nativeFrame(handle, i) ?: continue
                 if (!encoder.writeFrame(rgb)) break
-                onProgress(4, i + 1, count)
+                onProgress.onProgress(4, i + 1, count)
             }
             encoder.finish()
 
@@ -152,6 +164,7 @@ object SdVideoEngine {
         }
     }
 
+    @JvmStatic
     fun cancel() {
         // 取消要打到正在跑的那個 session；這裡靠旗標，由 generate 的迴圈讀取
         cancelRequested.set(true)
@@ -162,7 +175,7 @@ object SdVideoEngine {
     /** 背景每 500 毫秒讀一次引擎的進度，順便看有沒有被要求取消。 */
     private fun startProgressWatcher(
         handle: Long,
-        onProgress: (Int, Int, Int) -> Unit,
+        onProgress: ProgressListener,
     ): Watcher {
         cancelRequested.set(false)
         val w = Watcher()
@@ -170,7 +183,7 @@ object SdVideoEngine {
             while (!w.stopped.get()) {
                 try {
                     val p = nativeProgress(handle)
-                    if (p != null && p.size >= 3) onProgress(p[0], p[1], p[2])
+                    if (p != null && p.size >= 3) onProgress.onProgress(p[0], p[1], p[2])
                     if (cancelRequested.get()) nativeCancel(handle)
                 } catch (t: Throwable) {
                     Log.w(TAG, "讀進度失敗", t)

@@ -625,7 +625,7 @@ public class LocalModelPlugin extends Plugin {
             call.reject("請先輸入想生成的畫面");
             return;
         }
-        if (SdVideoEngine.isBusy) {
+        if (SdVideoEngine.isBusy()) {
             call.reject("已經有一支影片在生成了");
             return;
         }
@@ -725,7 +725,7 @@ public class LocalModelPlugin extends Plugin {
     @PluginMethod
     public void videoStatus(final PluginCall call) {
         JSObject ret = new JSObject();
-        ret.put("busy", SdVideoEngine.isBusy);
+        ret.put("busy", SdVideoEngine.isBusy());
         call.resolve(ret);
     }
 
