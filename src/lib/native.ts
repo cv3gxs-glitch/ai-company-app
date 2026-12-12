@@ -153,9 +153,11 @@ export interface LocalModelPlugin {
   }>;
   ragClear(): Promise<{ ok: boolean }>;
   ttsStatus(): Promise<{ ready: boolean; error: string }>;
-  ttsSpeak(options: { text: string; lang?: string; rate?: number }): Promise<{ ok: boolean; lang: boolean; id?: string }>;
+  ttsSpeak(options: { text: string; lang?: string; rate?: number; id?: string }): Promise<{ ok: boolean; lang: boolean; id?: string }>;
   ttsStop(): Promise<{ ok: boolean }>;
   ttsSave(options: { text: string; lang?: string; rate?: number }): Promise<{ ok: boolean; path: string; name: string }>;
+  /** 地端影片模型自我測試：檔案、記憶體、圖與權重接不接得上 */
+  fastH3Probe(): Promise<{ ok: boolean; message: string; totalMemoryGB?: number; inputShape?: string }>;
   recordsList(): Promise<{ records: TranscriptRecord[] }>;
   recordsGet(options: { id: string }): Promise<{ json: string }>;
   recordsDelete(options: { id: string }): Promise<{ ok: boolean }>;

@@ -505,6 +505,11 @@ const D: Record<string, Row> = {
   ],
   note_zimage: ['6B 生圖，下載約 9.5 GB，中文文字較強，8 GB 機型可跑', '6B 生图，下载约 9.5 GB，中文文字较强，8 GB 机型可跑', '6B image model, ~9.5 GB download, stronger Chinese text; needs 8 GB', '6B 画像生成。約 9.5 GB、中国語の文字が得意。8 GB 端末で動作', '6B 이미지 생성. 약 9.5 GB, 중국어 글자 강점. 8 GB 기기 가능', 'โมเดลสร้างรูป 6B ดาวน์โหลดราว 9.5 GB ตัวอักษรจีนดีกว่า ต้องเครื่อง 8 GB', 'Mô hình ảnh 6B, tải ~9.5 GB, chữ Trung tốt hơn; máy 8 GB', 'Model gambar 6B, unduh ~9.5 GB, teks Mandarin lebih baik; butuh 8 GB'],
   note_ltx: ['影片生成，只支援驍龍 8 Gen 2 以上／天璣 9300 以上等機型', '视频生成，仅支持骁龙 8 Gen 2 以上／天玑 9300 以上等机型', 'Video generation; Snapdragon 8 Gen 2+ / Dimensity 9300+ only', '動画生成。Snapdragon 8 Gen 2 以降／Dimensity 9300 以降のみ', '동영상 생성. 스냅드래곤 8 Gen 2 이상/디멘시티 9300 이상만', 'สร้างวิดีโอ รองรับ Snapdragon 8 Gen 2 ขึ้นไป/ Dimensity 9300 ขึ้นไป', 'Tạo video; chỉ Snapdragon 8 Gen 2+ / Dimensity 9300+', 'Pembuatan video; hanya Snapdragon 8 Gen 2+ / Dimensity 9300+'],
+  note_fasth3: ['MiniMax H3 的四步蒸餾版，生 5 秒短片、帶聲音；要 12 GB 以上記憶體、14.3 GB 空間，一支約 7～10 分鐘', 'MiniMax H3 的四步蒸馏版，生成 5 秒短片、带声音；要 12 GB 以上内存、14.3 GB 空间，一支约 7～10 分钟', 'Four-step distilled MiniMax H3: 5-second clips with audio. Needs 12 GB+ RAM and 14.3 GB storage; about 7–10 min per clip', 'MiniMax H3 の 4 ステップ蒸留版。音声付き 5 秒動画、12 GB 以上のメモリと 14.3 GB の空き容量、1 本 7〜10 分', 'MiniMax H3 4단계 증류판. 소리 포함 5초 영상, 12 GB 이상 메모리와 14.3 GB 공간, 1편 7~10분', 'MiniMax H3 รุ่นกลั่น 4 ขั้น สร้างวิดีโอ 5 วินาทีมีเสียง ต้องใช้ RAM 12 GB ขึ้นไป พื้นที่ 14.3 GB ประมาณ 7-10 นาทีต่อคลิป', 'Bản chưng cất 4 bước của MiniMax H3: video 5 giây có tiếng, cần RAM 12 GB+, trống 14.3 GB, khoảng 7-10 phút mỗi clip', 'Versi distilasi 4 langkah MiniMax H3: video 5 detik dengan audio, butuh RAM 12 GB+ dan ruang 14.3 GB, sekitar 7-10 menit per klip'],
+  probe_run: ['測試這台能不能跑', '测试这台能不能跑', 'Test on this phone', 'この端末で動くかテスト', '이 기기에서 실행되는지 테스트', 'ทดสอบว่าเครื่องนี้รันได้ไหม', 'Kiểm tra máy này chạy được không', 'Uji apakah HP ini bisa'],
+  probe_running: ['測試中…（要載入 11.6 GB 權重，請稍等）', '测试中…（要加载 11.6 GB 权重，请稍等）', 'Testing… (loading 11.6 GB weights)', 'テスト中…（11.6 GB の重みを読み込み中）', '테스트 중… (11.6 GB 가중치 로딩)', 'กำลังทดสอบ… (กำลังโหลดน้ำหนัก 11.6 GB)', 'Đang kiểm tra… (đang nạp trọng số 11.6 GB)', 'Menguji… (memuat bobot 11.6 GB)'],
+  probe_fail: ['測試沒有完成，請看下方錯誤紀錄', '测试没有完成，请看下方错误记录', 'Test did not finish; see the error log below', 'テストが完了しませんでした。下のエラー記録を見てください', '테스트가 끝나지 않았습니다. 아래 오류 기록을 보세요', 'ทดสอบไม่สำเร็จ ดูบันทึกข้อผิดพลาดด้านล่าง', 'Kiểm tra chưa xong, xem nhật ký lỗi bên dưới', 'Uji tidak selesai; lihat log galat di bawah'],
+  not_enough_space: ['手機空間不夠，這個模型需要約 {x}，請先清出空間', '手机空间不够，这个模型需要约 {x}，请先清出空间', 'Not enough storage: this model needs about {x}', '空き容量が足りません。このモデルは約 {x} 必要です', '저장 공간이 부족합니다. 이 모델은 약 {x} 필요합니다', 'พื้นที่ไม่พอ โมเดลนี้ต้องใช้ประมาณ {x}', 'Không đủ dung lượng: mô hình cần khoảng {x}', 'Ruang tidak cukup: model ini butuh sekitar {x}'],
 
   // 設定頁
   keys_title: ['模型與金鑰', '模型与密钥', 'Models & keys', 'モデルとキー', '모델과 키', 'โมเดลและคีย์', 'Mô hình & khóa', 'Model & kunci'],
@@ -773,6 +778,7 @@ const D: Record<string, Row> = {
   kind_image: ['生圖', '生图', 'Image', '画像生成', '이미지 생성', 'สร้างรูป', 'Tạo ảnh', 'Buat gambar'],
   kind_ocr: ['掃描文字', '扫描文字', 'Text scan', '文字スキャン', '문자 스캔', 'สแกนข้อความ', 'Quét chữ', 'Pindai teks'],
   kind_video: ['圖片生影片', '图片生成视频', 'Image to video', '画像から動画', '이미지→동영상', 'รูปเป็นวิดีโอ', 'Ảnh thành video', 'Gambar ke video'],
+  kind_makevideo: ['生影片', '生成视频', 'Text to video', '動画生成', '동영상 생성', 'สร้างวิดีโอ', 'Tạo video', 'Buat video'],
   kit_local_image_offline:['本機生圖要手機 App 才能用。', '本地生图要手机 App 才能用。', 'On-device image generation needs the phone app.', 'オンデバイス画像生成はアプリが必要です。', '온디바이스 이미지 생성은 앱이 필요합니다.', 'สร้างรูปในเครื่องต้องใช้แอป', 'Tạo ảnh trên máy cần ứng dụng.', 'Pembuatan gambar lokal butuh aplikasi.'],
   kit_local_image_missing: [
     '本機生圖模型還沒下載。到「地端模型」找到「Bonsai 4B」按安裝，下載完就能離線生圖。',

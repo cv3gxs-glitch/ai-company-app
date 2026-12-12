@@ -166,10 +166,41 @@ final class TtsEngine implements TextToSpeech.OnInitListener {
         }, 250);
     }
 
-    /** 把一句話合成成 wav；回傳檔案路徑，失敗回 null */
-    String synthesize(String text, String lang, float rate, File out) {
+    /** 合成的結果：成功給路徑，失敗給「看得懂的原因」 */
+    static final class SynthResult {
+        final String path;
+        final String error;
+
+        SynthResult(String path, String error) {
+            this.path = path;
+            this.error = error;
+        }
+
+        boolean ok() {
+            return path != null;
+        }
+    }
+
+    /**
+     * 按了停止就讓還在等的那一句立刻收手。
+     * 合成的等待迴圈會看這個旗標，不會傻等到逾時。
+     */
+    private volatile boolean synthAbort = false;
+
+    void abortSynthesize() {
+        synthAbort = true;
+    }
+
+    /**
+     * 把一句話合成成 wav。
+     * 一次只合成一句（方法本身序列化）：兩句同時合成時，系統語音的進度監聽會被後一句蓋掉，
+     * 前一句就等不到「合成完成」，最後被誤判成失敗。排隊之後就不會再發生。
+     */
+    synchronized SynthResult synthesize(String text, String lang, float rate, File out) {
         TextToSpeech t = tts;
-        if (t == null || !ready || text == null || text.trim().isEmpty()) return null;
+        if (t == null || !ready) return new SynthResult(null, "系統語音還沒準備好");
+        if (text == null || text.trim().isEmpty()) return new SynthResult(null, "沒有文字可以唸");
+        synthAbort = false;
         final Object lock = new Object();
         final boolean[] done = {false};
         final boolean[] ok = {false};
@@ -202,16 +233,34 @@ final class TtsEngine implements TextToSpeech.OnInitListener {
             if (parent != null && !parent.exists()) parent.mkdirs();
             if (out.exists()) out.delete();
             int r = t.synthesizeToFile(text, new Bundle(), out, "tts-" + System.currentTimeMillis());
-            if (r != TextToSpeech.SUCCESS) return null;
+            if (r != TextToSpeech.SUCCESS) {
+                return new SynthResult(null, "系統語音不接受這段文字（錯誤碼 " + r + "）");
+            }
             synchronized (lock) {
-                long deadline = System.currentTimeMillis() + 30000;
-                while (!done[0] && System.currentTimeMillis() < deadline) {
-                    lock.wait(Math.max(50, deadline - System.currentTimeMillis()));
+                // 長句在慢一點的機器上要合成十幾秒，90 秒才判斷卡住
+                long deadline = System.currentTimeMillis() + 90000;
+                while (!done[0] && !synthAbort && System.currentTimeMillis() < deadline) {
+                    lock.wait(Math.max(50, Math.min(1000, deadline - System.currentTimeMillis())));
                 }
             }
-            return ok[0] && out.exists() && out.length() > 0 ? out.getAbsolutePath() : null;
+            if (synthAbort) {
+                if (out.exists()) out.delete();
+                return new SynthResult(null, "已停止");
+            }
+            if (!done[0]) {
+                if (out.exists()) out.delete();
+                return new SynthResult(null, "系統語音超過 90 秒沒有回應，可能卡住了");
+            }
+            if (!ok[0]) {
+                if (out.exists()) out.delete();
+                return new SynthResult(null, "系統語音合成失敗，請到系統設定確認已安裝中文語音");
+            }
+            if (!out.exists() || out.length() == 0) {
+                return new SynthResult(null, "系統語音沒有產生音檔");
+            }
+            return new SynthResult(out.getAbsolutePath(), "");
         } catch (Throwable e) {
-            return null;
+            return new SynthResult(null, "合成時出錯：" + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()));
         }
     }
 

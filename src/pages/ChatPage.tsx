@@ -77,9 +77,11 @@ export default function ChatPage({ keys, settings }: Props) {
   /** 朗讀語速：對話頁上方直接切，不用跑到設定頁 */
   const [speakRate, setSpeakRate] = useState(() => {
     try {
-      return localStorage.getItem('tts.rate') || '1.5';
+      // 0.14.4 以前的檔位是 1.5／2.5，舊值留下來會讓下拉選單空白，一律歸到新的四檔
+      const saved = localStorage.getItem('tts.rate') || '3';
+      return ['1', '2', '3', '4'].includes(saved) ? saved : '3';
     } catch {
-      return '1.5';
+      return '3';
     }
   });
   /** 朗讀階段：準備中（還在合成）／播放中，按鈕文字才說得清楚 */
@@ -446,10 +448,10 @@ export default function ChatPage({ keys, settings }: Props) {
     return 'en';
   }
 
-  /** 朗讀語速：預設 1.5（系統預設 1.0 的中文講起來偏慢） */
+  /** 朗讀語速：預設 3（系統預設 1.0 的中文講起來偏慢，3 才是一般人講話的速度） */
   function speakRateOf(): number {
     const v = Number(speakRate);
-    return Number.isFinite(v) && v >= 0.5 && v <= 3 ? v : 1.5;
+    return Number.isFinite(v) && v >= 1 && v <= 4 ? v : 3;
   }
 
   /** 把這則回覆唸出來；正在唸或正在準備的這一則再按一次就是停止 */
@@ -467,20 +469,34 @@ export default function ChatPage({ keys, settings }: Props) {
       await LocalModel.ttsStop().catch(() => undefined);
       return;
     }
-    // 先把上一句停掉，避免兩句疊在一起唸
+    // 先把上一句停掉，避免兩句疊在一起唸。
+    // 先放掉舊編號：上一句「唸完」事件晚到時，才不會把這一句的狀態清掉。
+    speakingIdRef.current = '';
     await LocalModel.ttsStop().catch(() => undefined);
+    // 自己產生這一句的編號，先記下來再送出去：
+    // 聲音一開始播，native 回報的事件就一定對得上，畫面不會停在「準備中」。
+    const id = 'manual-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
     try {
       setSpeakingText(text);
       setSpeakPhase('preparing');
       setToolMsg('');
-      const r = await LocalModel.ttsSpeak({ text, lang: speakLangOf(text), rate: speakRateOf() });
-      speakingIdRef.current = r.id || '';
+      speakingIdRef.current = id;
+      const r = await LocalModel.ttsSpeak({ text, lang: speakLangOf(text), rate: speakRateOf(), id });
+      if (speakingIdRef.current !== id) return;
+      if (r.id && r.id !== id) speakingIdRef.current = r.id;
       if (!r.lang) {
         speakingIdRef.current = '';
         setSpeakingText('');
         setSpeakPhase('idle');
         setToolErr(t('tts_missing_lang'));
+        return;
       }
+      // 保險：4 秒內沒收到「開始播放」也讓停止鍵出來，不會永遠停在準備中
+      setTimeout(() => {
+        if (speakingIdRef.current === (r.id || id)) {
+          setSpeakPhase((ph) => (ph === 'preparing' ? 'playing' : ph));
+        }
+      }, 4000);
     } catch (e) {
       speakingIdRef.current = '';
       setSpeakingText('');
@@ -763,10 +779,9 @@ export default function ChatPage({ keys, settings }: Props) {
             }}
           >
             <option value="1">🔊 1.0</option>
-            <option value="1.5">🔊 1.5</option>
             <option value="2">🔊 2.0</option>
-            <option value="2.5">🔊 2.5</option>
             <option value="3">🔊 3.0</option>
+            <option value="4">🔊 4.0</option>
           </select>
         ) : null}
         <span className="tps">{state.tps > 0 ? state.tps + ' tok/s' : ''}</span>

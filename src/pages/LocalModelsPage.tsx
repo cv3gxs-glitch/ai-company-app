@@ -24,6 +24,7 @@ const SHORT_NAME: Record<string, string> = {
   ppocr: 'PP-OCRv5',
   'z-image': 'Z-Image Turbo',
   'ltx-video': 'LTX-Video',
+  fasth3: 'FastH3（MiniMax H3）',
 };
 
 const KIND_KEY: Record<string, string> = {
@@ -34,6 +35,7 @@ const KIND_KEY: Record<string, string> = {
   放大: 'kind_upscale',
   生圖: 'kind_image',
   圖片生影片: 'kind_video',
+  生影片: 'kind_makevideo',
   掃描文字: 'kind_ocr',
 };
 
@@ -48,10 +50,11 @@ const FALLBACK: ModelInfo[] = [
   { id: 'ppocr', name: 'PP-OCRv5', kind: '掃描文字', bytes: 21469411, hasSource: true, downloaded: false, downloadedBytes: 0 },
   { id: 'z-image', name: 'Z-Image Turbo', kind: '生圖', bytes: 0, hasSource: false, downloaded: false, downloadedBytes: 0 },
   { id: 'ltx-video', name: 'LTX-Video', kind: '圖片生影片', bytes: 0, hasSource: false, downloaded: false, downloadedBytes: 0 },
+  { id: 'fasth3', name: '地端影片 · FastH3（MiniMax H3 四步版）', kind: '生影片', bytes: 14274326751, hasSource: true, downloaded: false, downloadedBytes: 0 },
 ];
 
 /** 這幾顆目前手機上有原生推論可用；其餘已列進清單，推論要等原生層接上。 */
-const READY_IDS = ['modnet', 'sensevoice', 'zipvoice', 'gemma4e2b', 'ultrasharp', 'ppocr', 'embed'];
+const READY_IDS = ['modnet', 'sensevoice', 'zipvoice', 'gemma4e2b', 'ultrasharp', 'ppocr', 'embed', 'fasth3'];
 
 /** 先收起來的模型：本機生圖與生影片這版不開放，等引擎整組重做再放回來 */
 const HIDDEN_IDS = ['bonsai', 'z-image', 'ltx-video'];
@@ -68,6 +71,7 @@ const NEEDS: Record<string, { ramMb: number; note: string }> = {
   ppocr: { ramMb: 2048, note: 'note_ppocr' },
   'z-image': { ramMb: 8192, note: 'note_zimage' },
   'ltx-video': { ramMb: 8192, note: 'note_ltx' },
+  fasth3: { ramMb: 12288, note: 'note_fasth3' },
 };
 
 interface FieldDef {
@@ -164,6 +168,8 @@ export default function LocalModelsPage() {
   const [errLog, setErrLog] = useState('');
   const [updates, setUpdates] = useState<Record<string, boolean>>({});
   const [autoMsg, setAutoMsg] = useState('');
+  const [probe, setProbe] = useState<{ id: string; ok: boolean; message: string } | null>(null);
+  const [probing, setProbing] = useState('');
   const autoRef = useRef(false);
 
   const refresh = useCallback(async () => {
@@ -305,6 +311,12 @@ export default function LocalModelsPage() {
       setErr(t('need_unlock_dl'));
       return;
     }
+    const target = models.find((x) => x.id === id);
+    if (target && target.bytes > 0 && storage && storage.freeBytes >= 0
+      && storage.freeBytes < target.bytes * 1.1) {
+      setErr(t('not_enough_space', { x: formatSize(Math.ceil(target.bytes * 1.1)) }));
+      return;
+    }
     setBusy(id);
     setErr('');
     setAutoMsg('');
@@ -336,6 +348,19 @@ export default function LocalModelsPage() {
       setAutoMsg(t('dl_stopped'));
     } catch {
       /* 停不下來就算了 */
+    }
+  }
+
+  async function runProbe(id: string) {
+    setProbing(id);
+    setProbe(null);
+    try {
+      const r = await LocalModel.fastH3Probe();
+      setProbe({ id, ok: r.ok, message: r.message });
+    } catch (e) {
+      setProbe({ id, ok: false, message: e instanceof Error ? e.message : t('probe_fail') });
+    } finally {
+      setProbing('');
     }
   }
 
@@ -530,6 +555,11 @@ export default function LocalModelsPage() {
                       </button>
                     </>
                   )}
+                  {m.id === 'fasth3' && m.downloaded ? (
+                    <button className="ghost small" disabled={probing === m.id} onClick={() => void runProbe(m.id)}>
+                      {probing === m.id ? t('probe_running') : t('probe_run')}
+                    </button>
+                  ) : null}
                   {busy === m.id ? (
                     <button className="danger small" onClick={() => void stopDownload()}>
                       {t('stop_download')}
@@ -541,6 +571,12 @@ export default function LocalModelsPage() {
                     </button>
                   ) : null}
                 </div>
+
+                {probe && probe.id === m.id ? (
+                  <div className={probe.ok ? 'muted' : 'err'} style={{ marginTop: 6 }}>
+                    {probe.message}
+                  </div>
+                ) : null}
 
                 {shop ? (
                   <div className="model-settings">

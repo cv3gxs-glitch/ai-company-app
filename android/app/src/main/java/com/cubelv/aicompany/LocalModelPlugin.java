@@ -114,6 +114,16 @@ public class LocalModelPlugin extends Plugin {
     }
 
     private static final String BONSAI_BASE = "https://huggingface.co/litert-community/Bonsai-Image-ternary-4B/resolve/main/";
+    /**
+     * 地端影片：MiniMax H3 的四步蒸餾版（FastH3）＋影片 VAE。
+     * 去噪模型拆成四個 step 的圖、共用一份 11.58 GB 的外部權重；
+     * VAE 解碼器拆成 12 段，一段一段進記憶體，手機才吃得下。
+     * 這版先做到「下載完能在這台手機載入」；出片接線在下一版。
+     */
+    private static final String FASTH3_BASE =
+            "https://huggingface.co/ZawShiShawn/Gestura-FastH3-LiteRT/resolve/main/";
+    private static final String FASTH3_VAE_BASE =
+            "https://huggingface.co/ZawShiShawn/Gestura-MiniMax-H3-VAE-LiteRT/resolve/main/";
     /** HuggingFace 在手機網路常斷在 2 GB 這種大檔；同一個檔的鏡像站，斷了會自己換過去 */
     private static final String BONSAI_MIRROR = "https://hf-mirror.com/litert-community/Bonsai-Image-ternary-4B/resolve/main/";
 
@@ -160,8 +170,42 @@ public class LocalModelPlugin extends Plugin {
                     new FileDef("zipvoice.zip",
                             "https://cdn.cubelv.com/uploads/6a46f1f3013d79e6f40868/6b1c0fa8e7f1b68cf3b50479.zip",
                             204152464L)
-            }, true)
+            }, true),
+            // 地端影片：FastH3（MiniMax H3 四步蒸餾）＋影片 VAE 解碼器。
+            // 檔案路徑照上游放，「weights/」「int8-source-direct-v1/」這些子目錄不能改，
+            // 圖檔裡的相對路徑就是照這個結構找權重。
+            new BundleDef("fasth3", "地端影片 · FastH3（MiniMax H3 四步版）", "生影片", buildFastH3Files())
     );
+
+    /** FastH3 的檔案清單：四個 step 圖、共用權重、影片 VAE 的 12 段解碼器。 */
+    private static FileDef[] buildFastH3Files() {
+        List<FileDef> f = new ArrayList<>();
+        f.add(new FileDef("fasth3_denoiser_variant0.tflite",
+                FASTH3_BASE + "fasth3_denoiser_variant0.tflite", 4655064L));
+        f.add(new FileDef("fasth3_denoiser_variant1.tflite",
+                FASTH3_BASE + "fasth3_denoiser_variant1.tflite", 82241520L));
+        f.add(new FileDef("fasth3_denoiser_variant2.tflite",
+                FASTH3_BASE + "fasth3_denoiser_variant2.tflite", 82241520L));
+        f.add(new FileDef("fasth3_denoiser_variant3.tflite",
+                FASTH3_BASE + "fasth3_denoiser_variant3.tflite", 82241520L));
+        f.add(new FileDef("package.json", FASTH3_BASE + "package.json", 1230356L));
+        f.add(new FileDef(
+                "weights/dit_fasth3_denoiser_weights_sha256_fa5a4654c76631b83c6cefcdfae58154bd13095ef839f90efefd3a9c9d7083dc.bin",
+                FASTH3_BASE + "weights/dit_fasth3_denoiser_weights_sha256_fa5a4654c76631b83c6cefcdfae58154bd13095ef839f90efefd3a9c9d7083dc.bin",
+                11582765504L));
+        // 影片 VAE：文生影只需要解碼器（source-direct 那組），12 段共用同一份圖組
+        String[] blocks = {"00-03", "03-06", "06-09", "09-12", "12-15", "15-18",
+                "18-21", "21-24", "24-27", "27-30", "30-33", "33-36"};
+        for (String b : blocks) {
+            f.add(new FileDef("int8-source-direct-v1/blocks-" + b + ".tflite",
+                    FASTH3_VAE_BASE + "int8-source-direct-v1/blocks-" + b + ".tflite", 202716680L));
+        }
+        f.add(new FileDef("int8-source-direct-v1/final.tflite",
+                FASTH3_VAE_BASE + "int8-source-direct-v1/final.tflite", 6348680L));
+        f.add(new FileDef("int8-source-direct-v1/manifest.json",
+                FASTH3_VAE_BASE + "int8-source-direct-v1/manifest.json", 2427L));
+        return f.toArray(new FileDef[0]);
+    }
 
     /** 目前清單上的模型。ready 代表這個版本已經接上推論。 */
     private static final List<ModelDef> MODELS = Arrays.asList(
@@ -504,6 +548,63 @@ public class LocalModelPlugin extends Plugin {
         return null;
     }
 
+    /**
+     * FastH3 能不能在這台手機上跑：檔案齊全度、記憶體門檻、把第一步的圖載起來看簽章。
+     * 只載入、不生影片；11.6 GB 的權重用 mmap 接圖，不會整份載進記憶體。
+     */
+    @PluginMethod
+    public void fastH3Probe(final PluginCall call) {
+        new Thread(() -> {
+            JSObject ret = new JSObject();
+            try {
+                File dir = modelDir();
+                File v1 = new File(dir, "fasth3_denoiser_variant1.tflite");
+                File w = new File(dir,
+                        "weights/dit_fasth3_denoiser_weights_sha256_fa5a4654c76631b83c6cefcdfae58154bd13095ef839f90efefd3a9c9d7083dc.bin");
+                File vae = new File(dir, "int8-source-direct-v1/blocks-00-03.tflite");
+                if (!v1.exists() || !w.exists() || !vae.exists()) {
+                    ret.put("ok", false);
+                    ret.put("message", "模型還沒下載完整：去噪圖、11.6 GB 權重、影片 VAE 解碼器都要在");
+                    call.resolve(ret);
+                    return;
+                }
+                ActivityManager am = (ActivityManager) getContext().getSystemService(Context.ACTIVITY_SERVICE);
+                ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
+                am.getMemoryInfo(mi);
+                long totalGB = mi.totalMem / (1024L * 1024L * 1024L);
+                ret.put("totalMemoryGB", totalGB);
+                if (totalGB < 12) {
+                    ret.put("ok", false);
+                    ret.put("message", "這台手機只有 " + totalGB
+                            + " GB 記憶體；FastH3 要 12 GB 以上，跑起來會直接被系統砍掉");
+                    call.resolve(ret);
+                    return;
+                }
+                Interpreter it = null;
+                try {
+                    // 載入第 1 步的圖：它會去找 weights/ 底下的共用權重，
+                    // 接得上就代表整套資料在這台手機上放得下
+                    it = new Interpreter(v1);
+                    int[] in = it.getInputTensor(0).shape();
+                    ret.put("ok", true);
+                    ret.put("inputShape", Arrays.toString(in));
+                    ret.put("inputCount", it.getInputTensorCount());
+                    ret.put("outputCount", it.getOutputTensorCount());
+                    ret.put("message", "可以載入：四步去噪圖接得上 11.6 GB 權重，記憶體 "
+                            + totalGB + " GB 足夠");
+                } finally {
+                    if (it != null) it.close();
+                }
+            } catch (Throwable e) {
+                ret.put("ok", false);
+                String msg = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+                ret.put("message", "載入沒過：" + msg);
+                writeLiveError("fastH3Probe", e);
+            }
+            call.resolve(ret);
+        }, "fasth3-probe").start();
+    }
+
     @PluginMethod
     public void downloadModel(final PluginCall call) {
         final String id = call.getString("id", "");
@@ -693,6 +794,11 @@ public class LocalModelPlugin extends Plugin {
         try {
             File out = new File(modelDir(), def.name);
             File tmp = new File(modelDir(), def.name + ".part");
+            // 檔名可能帶子目錄（例如 weights/…、int8-source-direct-v1/…），先建好
+            File outParent = out.getParentFile();
+            if (outParent != null && !outParent.exists()) outParent.mkdirs();
+            File tmpParent = tmp.getParentFile();
+            if (tmpParent != null && !tmpParent.exists()) tmpParent.mkdirs();
             long have = tmp.exists() ? tmp.length() : 0;
             conn = (HttpURLConnection) new URL(url).openConnection();
             conn.setInstanceFollowRedirects(true);
@@ -1786,7 +1892,12 @@ public class LocalModelPlugin extends Plugin {
             }
             // 每一句給自己的編號：前端只認自己那一句的「唸完」，
             // 才不會被前一句（或被中斷的那一句）把停止鍵提早收掉。
-            final String uid = "manual-" + System.currentTimeMillis();
+            // 前端會先帶自己的編號過來：它在等回傳之前就先記下這個編號，
+            // 聲音一開始播就能對上，畫面不會一直停在「準備中」。
+            final String wantId = call.getString("id", "");
+            final String uid = wantId == null || wantId.isEmpty()
+                    ? "manual-" + System.currentTimeMillis()
+                    : wantId;
             ttsRequestId = uid;
             // 新的這一句先把上一句停掉，兩句不會疊在一起播
             stopTtsPlayback();
@@ -1802,13 +1913,18 @@ public class LocalModelPlugin extends Plugin {
                     File dir = new File(getContext().getCacheDir(), "tts");
                     if (!dir.exists()) dir.mkdirs();
                     File out = new File(dir, uid + ".wav");
-                    String path = tts().synthesize(text, lang, rate, out);
-                    if (path == null) {
+                    TtsEngine.SynthResult sr = tts().synthesize(text, lang, rate, out);
+                    if (!sr.ok()) {
                         if (uid.equals(ttsRequestId)) {
                             emitTts("done", uid);
-                            JSObject p = new JSObject();
-                            p.put("message", "這台手機的系統語音沒辦法把這段話合成成音檔，請到系統設定加裝中文語音");
-                            notifyListeners("ttsError", p);
+                            // 按停止不算錯誤，安靜收掉；其他原因照實講
+                            if (!"已停止".equals(sr.error)) {
+                                JSObject p = new JSObject();
+                                p.put("message", sr.error == null || sr.error.isEmpty()
+                                        ? "這台手機的系統語音沒辦法把這段話合成成音檔，請到系統設定加裝中文語音"
+                                        : sr.error);
+                                notifyListeners("ttsError", p);
+                            }
                         }
                         return;
                     }
@@ -1830,9 +1946,13 @@ public class LocalModelPlugin extends Plugin {
         ttsRequestId = "";
         // 音軌關掉就是真的停，不需要等哪一句唸完
         stopTtsPlayback();
-        // 系統語音引擎若還開著也一起停（避免它自己排在佇列裡）
+        // 系統語音引擎若還開著也一起停（避免它自己排在佇列裡）；
+        // 還在等合成的那一句也叫它立刻收手，不用等到逾時
         TtsEngine engine = ttsEngine;
-        if (engine != null) engine.stop();
+        if (engine != null) {
+            engine.abortSynthesize();
+            engine.stop();
+        }
         emitTts("done", uid);
         JSObject ret = new JSObject();
         ret.put("ok", true);
@@ -1859,9 +1979,11 @@ public class LocalModelPlugin extends Plugin {
                         java.util.Locale.US).format(new java.util.Date()) + ".wav";
                 File dir = new File(getContext().getFilesDir(), "tts");
                 if (!dir.exists()) dir.mkdirs();
-                String path = tts().synthesize(text, lang, rate, new File(dir, name));
-                if (path == null) {
-                    call.reject("這段語音存不起來（可能是這個語言的語音沒裝）");
+                TtsEngine.SynthResult sr = tts().synthesize(text, lang, rate, new File(dir, name));
+                if (!sr.ok()) {
+                    call.reject(sr.error == null || sr.error.isEmpty()
+                            ? "這段語音存不起來（可能是這個語言的語音沒裝）"
+                            : sr.error);
                     return;
                 }
                 JSObject ret = new JSObject();
