@@ -11,7 +11,10 @@ find_package(Vulkan COMPONENTS glslc REQUIRED)
 if (DEFINED ENV{VULKAN_SDK})
     list(APPEND CMAKE_PREFIX_PATH "$ENV{VULKAN_SDK}")
 endif()
-find_package(SPIRV-Headers CONFIG REQUIRED)
+# 這份 Vulkan 子專案其實沒用到 SPIRV-Headers 的標頭（全檔只有這一行提到它），
+# 而交叉編譯時 find_package 只會看 NDK 的 sysroot，手機的建置環境也沒有這個套件。
+# 保留會讓設定階段直接失敗，因此在 App 內建版這裡略過。
+# find_package(SPIRV-Headers CONFIG REQUIRED)
 
 if (CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
     # Parallel build object files
