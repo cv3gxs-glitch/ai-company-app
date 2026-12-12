@@ -77,6 +77,17 @@ export const PROVIDER_PRESETS: Record<Exclude<ProviderId, 'custom'>, { name: str
 
 const KEYS_STORAGE = 'ai_company_keys_v1';
 const SETTINGS_STORAGE = 'ai_company_settings_v1';
+const FINMIND_STORAGE = 'ai_company_finmind_v1';
+
+/** FinMind 的 API token：股票題的行情、法人、估值、融資都靠它；沒填就退回 Yahoo。 */
+export async function loadFinmind(): Promise<string> {
+  const { value } = await Preferences.get({ key: FINMIND_STORAGE });
+  return value ?? '';
+}
+
+export async function saveFinmind(token: string): Promise<void> {
+  await Preferences.set({ key: FINMIND_STORAGE, value: token.trim() });
+}
 
 function makeId(prefix = 'k_'): string {
   return prefix + Math.random().toString(36).slice(2, 10) + Date.now().toString(36);

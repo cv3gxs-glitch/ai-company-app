@@ -494,3 +494,22 @@ button.source {
 }
 .rec-line { display: flex; gap: 8px; }
 .rec-time { font-size: 12px; opacity: 0.6; min-width: 40px; padding-top: 2px; }
+
+/* 圓桌 V2 */
+.rt-models { display: flex; flex-direction: column; gap: 6px; }
+.rt-model-row { display: flex; align-items: center; gap: 6px; font-size: 14px; }
+.mini { min-width: 36px; padding: 4px 8px; font-size: 14px; }
+.check { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
+.check input { width: 18px; height: 18px; }
+.rt-bar { height: 6px; border-radius: 3px; background: var(--border); overflow: hidden; }
+.rt-bar > div { height: 100%; background: var(--primary); transition: width .3s ease; }
+.rt-pre { white-space: pre-wrap; word-break: break-word; font-size: 14px; }
+.rt-facts { display: flex; flex-direction: column; gap: 6px; }
+.rt-fact { display: flex; gap: 8px; align-items: flex-start; font-size: 14px; padding: 6px 0; border-bottom: 1px solid var(--border); }
+.rt-fact:last-child { border-bottom: 0; }
+.rt-fact .muted { flex-shrink: 0; font-size: 12px; }
+.rt-history { display: flex; flex-direction: column; }
+.rt-history-row { display: flex; align-items: center; gap: 6px; border-bottom: 1px solid var(--border); }
+.rt-history-row:last-child { border-bottom: 0; }
+.rt-history-main { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 2px; background: transparent; border: 0; color: inherit; text-align: left; padding: 10px 0; }
+.rt-verdict { border: 1px solid var(--primary); }

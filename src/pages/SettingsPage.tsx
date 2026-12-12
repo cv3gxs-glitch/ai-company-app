@@ -6,7 +6,9 @@ import {
   PROVIDER_PRESETS,
   keyVision,
   keyImage,
+  loadFinmind,
   newKeyEntry,
+  saveFinmind,
   saveKeys,
   saveSettings,
   type AppSettings,
@@ -46,6 +48,9 @@ export default function SettingsPage({ keys, onChange, settings, onSettings }: P
   const [versionText, setVersionText] = useState('');
   const [latest, setLatest] = useState<AppRelease | null>(null);
   const [checking, setChecking] = useState(false);
+  const [finmind, setFinmind] = useState('');
+  const [finmindMsg, setFinmindMsg] = useState('');
+  const [finmindBusy, setFinmindBusy] = useState(false);
 
   useEffect(() => {
     if (!isNative()) return;
@@ -53,6 +58,28 @@ export default function SettingsPage({ keys, onChange, settings, onSettings }: P
       .then((v) => setVersionText(v.versionName || String(v.versionCode)))
       .catch(() => undefined);
   }, []);
+
+  useEffect(() => {
+    void loadFinmind().then((v) => setFinmind(v));
+  }, []);
+
+  async function testFinmind() {
+    setFinmindBusy(true);
+    setFinmindMsg('');
+    try {
+      await saveFinmind(finmind);
+      if (!isNative()) {
+        setFinmindMsg(t('set_finmind_ok'));
+        return;
+      }
+      const r = await LocalModel.finmindTest({ token: finmind });
+      setFinmindMsg(t('set_finmind_ok') + ' · ' + String(r.rows) + ' rows');
+    } catch (e) {
+      setFinmindMsg(t('set_finmind_bad', { m: e instanceof Error ? e.message : String(e) }));
+    } finally {
+      setFinmindBusy(false);
+    }
+  }
 
   async function checkUpdate() {
     if (!isNative()) return;
@@ -317,6 +344,33 @@ export default function SettingsPage({ keys, onChange, settings, onSettings }: P
             <input value={settings.googleCx} onChange={(e) => void patchSettings({ googleCx: e.target.value })} />
           </>
         ) : null}
+      </div>
+
+      <div className="card">
+        <h3>{t('set_finmind')}</h3>
+        <input
+          value={finmind}
+          onChange={(e) => {
+            setFinmind(e.target.value);
+            setFinmindMsg('');
+          }}
+          placeholder={t('set_finmind_ph')}
+          autoCapitalize="none"
+          autoCorrect="off"
+        />
+        <div className="row" style={{ marginTop: 8 }}>
+          <button onClick={() => void testFinmind()} disabled={finmindBusy || !finmind.trim()}>
+            {finmindBusy ? t('processing') : t('test')}
+          </button>
+        </div>
+        {finmindMsg ? (
+          <p className={finmindMsg.startsWith(t('set_finmind_ok')) ? 'muted' : 'err'} style={{ marginTop: 6 }}>
+            {finmindMsg}
+          </p>
+        ) : null}
+        <p className="muted" style={{ marginTop: 6 }}>
+          {t('set_finmind_note')}
+        </p>
       </div>
 
       <div className="card">

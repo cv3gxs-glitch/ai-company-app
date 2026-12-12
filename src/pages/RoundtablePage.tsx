@@ -1,91 +1,182 @@
-import { useState } from 'react';
-import { chat, type ChatMessage } from '../lib/llm';
-import type { KeyEntry } from '../lib/store';
-import { localeName, replyLanguagePrompt, t, useLocale } from '../lib/i18n';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  LocalModel,
+  isNative,
+  type RoundtableRow,
+  type RoundtableTask,
+  type RoundtableTurn,
+} from '../lib/native';
+import { loadFinmind, type KeyEntry } from '../lib/store';
+import { t } from '../lib/i18n';
 
 interface Props {
   keys: KeyEntry[];
 }
 
-interface Turn {
-  role: string;
-  text: string;
+function stageLabel(stage: string): string {
+  if (stage === 'independent') return t('rt_stage_independent');
+  if (stage === 'debate') return t('rt_stage_debate');
+  if (stage === 'reevaluate') return t('rt_stage_reevaluate');
+  if (stage === 'verdict') return t('rt_stage_verdict');
+  return t('rt_stage_research');
+}
+
+function stateLabel(state: string): string {
+  if (state === 'done') return t('rt_state_done');
+  if (state === 'failed') return t('rt_state_failed');
+  if (state === 'cancelled') return t('rt_state_cancelled');
+  return t('rt_state_running');
+}
+
+function fmtTime(ts?: number): string {
+  if (!ts) return '';
+  const d = new Date(ts);
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `${d.getMonth() + 1}/${d.getDate()} ${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
 export default function RoundtablePage({ keys }: Props) {
-  const locale = useLocale();
   const [topic, setTopic] = useState('');
-  const [turns, setTurns] = useState<Turn[]>([]);
+  const [mode, setMode] = useState<'full' | 'quick'>('full');
+  const [web, setWeb] = useState(true);
+  const [useLocal, setUseLocal] = useState(false);
+  const [finmind, setFinmind] = useState('');
+  const [order, setOrder] = useState<KeyEntry[]>([]);
+  const [task, setTask] = useState<RoundtableTask | null>(null);
+  const [history, setHistory] = useState<RoundtableRow[]>([]);
+  const [running, setRunning] = useState(false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
-  const [selected, setSelected] = useState('');
+  const [showHistory, setShowHistory] = useState(false);
+  const mounted = useRef(true);
 
-  const active = selected ? keys.find((k) => k.id === selected) : keys.find((k) => k.apiKey);
+  const usable = keys.filter((k) => k.apiKey && k.baseUrl && k.model);
 
-  const LENSES = [
-    {
-      id: 'basis',
-      name: t('lens_basis'),
-      prompt:
-        '你負責「依據」這個角度。只講事實、數據、來源與前提條件；沒有根據的地方直接說沒有根據，不要補故事。用 3 到 5 句講完。' +
-        ' ' +
-        replyLanguagePrompt(),
-    },
-    {
-      id: 'risk',
-      name: t('lens_risk'),
-      prompt:
-        '你負責「風險」這個角度。指出最可能出錯的地方、代價與不可逆的後果，並說清楚什麼情況下會變糟。用 3 到 5 句講完。' +
-        ' ' +
-        replyLanguagePrompt(),
-    },
-    {
-      id: 'action',
-      name: t('lens_action'),
-      prompt:
-        '你負責「落地」這個角度。給出可以真的執行的下一步，步驟要具體到明天就能做。用 3 到 5 句講完。' +
-        ' ' +
-        replyLanguagePrompt(),
-    },
-  ];
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
 
-  async function run() {
+  // 金鑰清單變了就重建排班；已存在於 order 的順序盡量保留
+  useEffect(() => {
+    setOrder((prev) => {
+      const keep = prev.filter((p) => usable.some((u) => u.id === p.id));
+      const add = usable.filter((u) => !keep.some((k) => k.id === u.id));
+      return [...keep, ...add];
+    });
+  }, [keys]);
+
+  const loadHistory = useCallback(async () => {
+    try {
+      const h = await LocalModel.roundtableHistory();
+      if (!mounted.current) return;
+      setHistory(h.items || []);
+      setRunning(!!h.running);
+      if (h.running && h.runningId) {
+        const st = await LocalModel.roundtableStatus({ id: h.runningId });
+        if (mounted.current) setTask(st);
+      }
+    } catch {
+      // 網頁環境沒有原生通道，維持空清單
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadFinmind().then((v) => setFinmind(v));
+    void loadHistory();
+  }, [loadHistory]);
+
+  useEffect(() => {
+    let handle: { remove: () => Promise<void> } | null = null;
+    void LocalModel.addListener('roundtableProgress', (d) => {
+      setTask((prev) => (prev && prev.id !== d.id ? prev : d));
+      setRunning(d.state !== 'done' && d.state !== 'failed' && d.state !== 'cancelled');
+    }).then((h) => {
+      handle = h;
+    });
+    return () => {
+      void handle?.remove();
+    };
+  }, []);
+
+  // 沒收到事件時（切回 App、別人開的任務）用輪詢補
+  useEffect(() => {
+    if (!task) return;
+    if (task.state === 'done' || task.state === 'failed' || task.state === 'cancelled') {
+      setRunning(false);
+      return;
+    }
+    const id = window.setInterval(() => {
+      void LocalModel.roundtableStatus({ id: task.id })
+        .then((next) => {
+          if (mounted.current) setTask(next);
+        })
+        .catch(() => undefined);
+    }, 4000);
+    return () => window.clearInterval(id);
+  }, [task?.id, task?.state]);
+
+  function move(i: number, dir: -1 | 1) {
+    setOrder((prev) => {
+      const next = [...prev];
+      const j = i + dir;
+      if (j < 0 || j >= next.length) return prev;
+      const tmp = next[i];
+      next[i] = next[j];
+      next[j] = tmp;
+      return next;
+    });
+  }
+
+  async function start() {
     const q = topic.trim();
     if (!q || busy) return;
-    if (!active) {
+    if (!isNative()) {
+      setErr(t('rt_only_app'));
+      return;
+    }
+    if (order.length === 0 && !useLocal) {
       setErr(t('rt_need_key'));
       return;
     }
     setBusy(true);
     setErr('');
-    setTurns([]);
-    const collected: Turn[] = [];
+    setTask(null);
     try {
-      for (const lens of LENSES) {
-        const messages: ChatMessage[] = [
-          { role: 'system', content: lens.prompt },
-          { role: 'user', content: q },
-        ];
-        const r = await chat(active, messages);
-        collected.push({ role: lens.name, text: r.text });
-        setTurns([...collected]);
+      const models: Array<{
+        id: string;
+        label: string;
+        provider?: string;
+        baseUrl?: string;
+        apiKey?: string;
+        model?: string;
+      }> = order.map((k) => ({
+        id: k.id,
+        label: k.label,
+        provider: k.provider,
+        baseUrl: k.baseUrl,
+        apiKey: k.apiKey,
+        model: k.model,
+      }));
+      if (useLocal) {
+        models.push({ id: 'local', label: t('rt_local_label'), provider: 'local', model: 'gemma-4-E2B-it' });
       }
-      collected.push({ role: t('chair'), text: t('processing') });
-      const summary = await chat(active, [
-        {
-          role: 'system',
-          content:
-            '你是主席。根據下面三個角度的發言給出結論：先一句明確答案，再列 3 點關鍵理由，最後寫「下一步」。不要重複每個人的話。 ' +
-            replyLanguagePrompt(),
-        },
-        {
-          role: 'user',
-          content: q + '\n\n' + collected.map((x) => '【' + x.role + '】' + x.text).join('\n\n'),
-        },
-      ]);
-      collected.pop();
-      collected.push({ role: t('chair'), text: summary.text });
-      setTurns([...collected]);
+      const r = await LocalModel.roundtableStart({
+        topic: q,
+        mode,
+        web,
+        useLocal,
+        maxRounds: 2,
+        finmind,
+        models,
+      });
+      const st = await LocalModel.roundtableStatus({ id: r.id });
+      setTask(st);
+      setRunning(true);
+      setShowHistory(false);
+      void loadHistory();
     } catch (e) {
       setErr(e instanceof Error ? e.message : t('rt_fail'));
     } finally {
@@ -93,30 +184,116 @@ export default function RoundtablePage({ keys }: Props) {
     }
   }
 
+  async function openTask(id: string) {
+    try {
+      const st = await LocalModel.roundtableStatus({ id });
+      setTask(st);
+      setShowHistory(false);
+      setErr('');
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : t('rt_fail'));
+    }
+  }
+
+  async function cancelTask() {
+    if (!task) return;
+    try {
+      await LocalModel.roundtableCancel({ id: task.id });
+    } catch {
+      // 取消失敗就等它跑完
+    }
+  }
+
+  async function deleteTask(id: string) {
+    try {
+      await LocalModel.roundtableDelete({ id });
+      if (task?.id === id) setTask(null);
+      void loadHistory();
+    } catch {
+      // 執行中的不能刪，後端會擋
+    }
+  }
+
+  const turns: RoundtableTurn[] = task?.turns ?? [];
+  const facts = task?.research?.facts ?? [];
+  const meta = task?.meta;
+  const live = task && (task.state === 'queued' || task.state === 'research' || task.state === 'independent'
+    || task.state === 'debate' || task.state === 'reevaluate' || task.state === 'verdict');
+
   return (
     <div className="page">
       <div className="card">
         <h3>{t('rt_title')}</h3>
         <p className="muted">{t('rt_body')}</p>
-        <div style={{ marginTop: 10 }}>
-          <label>{t('rt_model')}</label>
-          <select value={active?.id ?? ''} onChange={(e) => setSelected(e.target.value)}>
-            {keys.map((k) => (
-              <option key={k.id} value={k.id}>
-                {k.label} · {k.model || t('no_model')}
-              </option>
-            ))}
-          </select>
-        </div>
+
         <div style={{ marginTop: 10 }}>
           <label>{t('rt_topic')}</label>
           <textarea value={topic} onChange={(e) => setTopic(e.target.value)} placeholder={t('rt_topic_ph')} />
         </div>
-        <div className="row" style={{ marginTop: 10 }}>
-          <button className="primary" onClick={() => void run()} disabled={busy}>
-            {busy ? t('rt_running') : t('rt_start')}
+
+        <div style={{ marginTop: 10 }}>
+          <label>{t('rt_mode')}</label>
+          <div className="row">
+            <button className={mode === 'full' ? 'primary' : ''} onClick={() => setMode('full')}>
+              {t('rt_mode_full')}
+            </button>
+            <button className={mode === 'quick' ? 'primary' : ''} onClick={() => setMode('quick')}>
+              {t('rt_mode_quick')}
+            </button>
+          </div>
+          <div className="muted" style={{ marginTop: 4 }}>
+            {mode === 'full' ? t('rt_mode_full_note') : t('rt_mode_quick_note')}
+          </div>
+        </div>
+
+        <label className="check" style={{ marginTop: 10 }}>
+          <input type="checkbox" checked={web} onChange={(e) => setWeb(e.target.checked)} />
+          <span>{t('rt_web')}</span>
+        </label>
+        <label className="check">
+          <input type="checkbox" checked={useLocal} onChange={(e) => setUseLocal(e.target.checked)} />
+          <span>{t('rt_local_join')}</span>
+        </label>
+
+        <div style={{ marginTop: 10 }}>
+          <label>{t('rt_order')}</label>
+          {order.length === 0 ? (
+            <div className="muted">{t('rt_need_key')}</div>
+          ) : (
+            <div className="rt-models">
+              {order.map((k, i) => (
+                <div className="rt-model-row" key={k.id}>
+                  <span className="grow">
+                    {k.label} · {k.model}
+                  </span>
+                  <button className="mini" onClick={() => move(i, -1)} disabled={i === 0} aria-label={t('rt_up')}>
+                    ↑
+                  </button>
+                  <button
+                    className="mini"
+                    onClick={() => move(i, 1)}
+                    disabled={i === order.length - 1}
+                    aria-label={t('rt_down')}
+                  >
+                    ↓
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+          <div className="muted" style={{ marginTop: 4 }}>
+            {t('rt_rotate_note')}
+          </div>
+        </div>
+
+        <div className="row" style={{ marginTop: 12 }}>
+          <button className="primary" onClick={() => void start()} disabled={busy}>
+            {busy ? t('rt_starting') : t('rt_start_bg')}
           </button>
-          <span className="muted">{localeName(locale)}</span>
+          <button onClick={() => setShowHistory(!showHistory)}>
+            {t('rt_history_title')}
+            {running ? ' ●' : ''}
+          </button>
         </div>
         {err ? (
           <div className="err" style={{ marginTop: 8 }}>
@@ -125,14 +302,126 @@ export default function RoundtablePage({ keys }: Props) {
         ) : null}
       </div>
 
+      {showHistory ? (
+        <div className="card">
+          <h3>{t('rt_history_title')}</h3>
+          {history.length === 0 ? (
+            <div className="muted">{t('rt_empty')}</div>
+          ) : (
+            <div className="rt-history">
+              {history.map((h) => (
+                <div className="rt-history-row" key={h.id}>
+                  <button className="rt-history-main" onClick={() => void openTask(h.id)}>
+                    <span className="grow">{h.topic}</span>
+                    <span className="muted">
+                      {fmtTime(h.createdAt)} · {stateLabel(h.state)}
+                    </span>
+                  </button>
+                  {h.state !== 'queued' && h.state !== 'research' ? (
+                    <button className="mini" onClick={() => void deleteTask(h.id)} aria-label={t('delete')}>
+                      ×
+                    </button>
+                  ) : null}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      ) : null}
+
+      {task ? (
+        <div className="card">
+          <div className="row">
+            <h3 className="grow">{task.topic}</h3>
+            <span className="badge">{stateLabel(task.state)}</span>
+          </div>
+          <div className="rt-bar" style={{ marginTop: 8 }}>
+            <div style={{ width: `${Math.max(2, Math.min(100, task.progress || 0))}%` }} />
+          </div>
+          <div className="muted" style={{ marginTop: 6 }}>
+            {task.step}
+            {live ? ' · ' + t('rt_running_bg') : ''}
+          </div>
+          {task.error ? (
+            <div className="err" style={{ marginTop: 8 }}>
+              {task.error}
+            </div>
+          ) : null}
+          {live ? (
+            <div className="row" style={{ marginTop: 8 }}>
+              <button onClick={() => void cancelTask()}>{t('rt_cancel')}</button>
+            </div>
+          ) : null}
+          {task.meta?.specialist ? (
+            <div className="muted" style={{ marginTop: 6 }}>
+              {t('rt_specialist', { s: task.meta.specialist })}
+            </div>
+          ) : null}
+          {task.meta ? (
+            <div className="muted" style={{ marginTop: 4 }}>
+              {t('rt_meta_line', {
+                n: String(task.meta.sources ?? 0),
+                c: String(task.meta.calls ?? 0),
+                t: String(task.meta.elapsedSec ?? 0),
+              })}
+            </div>
+          ) : null}
+          {task.stopReason ? (
+            <div className="muted" style={{ marginTop: 4 }}>
+              {t('rt_stop_reason', { s: task.stopReason })}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
+      {task?.research ? (
+        <div className="card">
+          <h3>{t('rt_card_title')}</h3>
+          {task.research.text ? (
+            <div className="rt-pre">{task.research.text}</div>
+          ) : (
+            <div className="muted">{t('processing')}</div>
+          )}
+          {facts.length > 0 ? (
+            <>
+              <h4 style={{ marginTop: 12 }}>{t('rt_facts_title')}</h4>
+              <div className="rt-facts">
+                {facts.map((f) => (
+                  <div className="rt-fact" key={f.no + f.text.slice(0, 8)}>
+                    <span className="badge">[{f.no}]</span>
+                    <span className="grow">{f.text}</span>
+                    <span className="muted">
+                      {f.src} · {f.date}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </>
+          ) : null}
+        </div>
+      ) : null}
+
       {turns.map((x, i) => (
         <div className="card" key={i}>
-          <div className="badge">{x.role}</div>
-          <div style={{ marginTop: 8, whiteSpace: 'pre-wrap' }}>{x.text}</div>
+          <div className="row">
+            <span className="badge">{stageLabel(x.stage)}</span>
+            <strong className="grow">{x.role}</strong>
+            {x.model ? <span className="muted">{x.model}</span> : null}
+          </div>
+          <div className="rt-pre" style={{ marginTop: 8 }}>
+            {x.text}
+          </div>
         </div>
       ))}
 
-      {turns.length === 0 && !busy ? <div className="empty">{t('rt_empty')}</div> : null}
+      {task?.verdict ? (
+        <div className="card rt-verdict">
+          <h3>{t('rt_verdict_title')}</h3>
+          <div className="rt-pre">{task.verdict}</div>
+        </div>
+      ) : null}
+
+      {!task && !showHistory && !busy ? <div className="empty">{t('rt_empty')}</div> : null}
     </div>
   );
 }

@@ -23,6 +23,7 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 
 import androidx.core.app.ActivityCompat;
 
+import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 import org.tensorflow.lite.Interpreter;
@@ -2869,6 +2870,161 @@ public class LocalModelPlugin extends Plugin {
         JSObject ret = new JSObject();
         ret.put("ok", true);
         call.resolve(ret);
+    }
+
+    /* ------------------------------------------------- 圓桌 V2（背景執行） */
+
+    private static volatile LocalModelPlugin instance;
+
+    @Override
+    public void load() {
+        instance = this;
+    }
+
+    /** 圓桌引擎每完成一步會叫這支，把最新狀態推給還開著的前端。 */
+    static void emitRoundtable(JSONObject task) {
+        LocalModelPlugin p = instance;
+        if (p == null || task == null) return;
+        try {
+            p.notifyListeners("roundtableProgress", sanitizeTask(task));
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 回給前端前先把金鑰拿掉。 */
+    static JSObject sanitizeTask(JSONObject task) {
+        try {
+            JSONObject copy = new JSONObject(task.toString());
+            JSONArray models = copy.optJSONArray("models");
+            if (models != null) {
+                for (int i = 0; i < models.length(); i++) {
+                    JSONObject m = models.optJSONObject(i);
+                    if (m != null) m.remove("apiKey");
+                }
+            }
+            copy.remove("finmind");
+            return new JSObject(copy.toString());
+        } catch (Exception e) {
+            return new JSObject();
+        }
+    }
+
+    @PluginMethod
+    public void roundtableStart(final PluginCall call) {
+        String topic = call.getString("topic", "");
+        if (topic == null || topic.trim().isEmpty()) {
+            call.reject("先打一個題目");
+            return;
+        }
+        String mode = call.getString("mode", "full");
+        Boolean web = call.getBoolean("web", true);
+        Boolean useLocal = call.getBoolean("useLocal", false);
+        Integer rounds = call.getInt("maxRounds", 2);
+        String finmind = call.getString("finmind", "");
+        JSArray models = call.getArray("models");
+        RoundtableEngine engine = RoundtableEngine.get(getContext());
+        if (engine.isBusy()) {
+            call.reject("已經有一場圓桌在跑，等它跑完");
+            return;
+        }
+        try {
+            JSONArray list = models == null ? new JSONArray() : models;
+            if (list.length() == 0) {
+                call.reject("先到設定填至少一組模型金鑰");
+                return;
+            }
+            String id = engine.create(topic.trim(), mode,
+                    web == null || web, useLocal != null && useLocal,
+                    list, finmind == null ? "" : finmind,
+                    rounds == null ? 2 : rounds);
+            RoundtableService.start(getContext(), id, topic.trim());
+            JSObject ret = new JSObject();
+            ret.put("id", id);
+            call.resolve(ret);
+        } catch (Exception e) {
+            call.reject("建立討論失敗：" + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()));
+        }
+    }
+
+    @PluginMethod
+    public void roundtableStatus(final PluginCall call) {
+        final String id = call.getString("id", "");
+        if (id == null || id.isEmpty()) {
+            call.reject("沒有指定哪一場");
+            return;
+        }
+        // 任務檔可能好幾 MB，不要在畫面執行緒解析
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    JSONObject task = RoundtableEngine.get(getContext()).status(id);
+                    call.resolve(sanitizeTask(task));
+                } catch (Exception e) {
+                    call.reject("讀不到這場討論：" + (e.getMessage() == null ? "檔案不見了" : e.getMessage()));
+                }
+            }
+        }).start();
+    }
+
+    @PluginMethod
+    public void roundtableHistory(final PluginCall call) {
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                JSObject ret = new JSObject();
+                ret.put("items", RoundtableEngine.get(getContext()).history());
+                ret.put("running", RoundtableService.isRunning());
+                ret.put("runningId", RoundtableService.currentTaskId());
+                call.resolve(ret);
+            }
+        }).start();
+    }
+
+    @PluginMethod
+    public void roundtableCancel(PluginCall call) {
+        String id = call.getString("id", "");
+        if (id != null && !id.isEmpty()) RoundtableEngine.get(getContext()).cancel(id);
+        JSObject ret = new JSObject();
+        ret.put("ok", true);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void roundtableDelete(PluginCall call) {
+        String id = call.getString("id", "");
+        if (id != null && !id.isEmpty()) RoundtableEngine.get(getContext()).delete(id);
+        JSObject ret = new JSObject();
+        ret.put("ok", true);
+        call.resolve(ret);
+    }
+
+    /** 設定頁測 FinMind token：抓一檔台積電最近兩週的股價，有資料才算通。 */
+    @PluginMethod
+    public void finmindTest(final PluginCall call) {
+        final String token = call.getString("token", "");
+        if (token == null || token.trim().isEmpty()) {
+            call.reject("還沒填 FinMind token");
+            return;
+        }
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    java.util.Calendar cal = java.util.Calendar.getInstance();
+                    cal.add(java.util.Calendar.DAY_OF_YEAR, -14);
+                    String start = new java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.TAIWAN)
+                            .format(cal.getTime());
+                    JSONArray data = RoundtableData.finmind(token.trim(), "TaiwanStockPrice", "2330", start);
+                    JSObject ret = new JSObject();
+                    ret.put("ok", true);
+                    ret.put("rows", data.length());
+                    call.resolve(ret);
+                } catch (Exception e) {
+                    call.reject(e.getMessage() == null ? "連不上" : e.getMessage());
+                }
+            }
+        }).start();
     }
 
     private JSObject progress(String stage, String message, double percent) {

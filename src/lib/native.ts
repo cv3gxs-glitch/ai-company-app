@@ -36,6 +36,67 @@ export interface DownloadProgress {
   speed?: number;
 }
 
+export interface RoundtableFact {
+  no: string;
+  text: string;
+  src: string;
+  date: string;
+}
+
+export interface RoundtableTurn {
+  stage: string;
+  role: string;
+  text: string;
+  model?: string;
+  at?: number;
+}
+
+export interface RoundtableTask {
+  id: string;
+  topic: string;
+  mode: string;
+  state: string;
+  step: string;
+  progress: number;
+  web?: boolean;
+  turns?: RoundtableTurn[];
+  verdict?: string;
+  error?: string;
+  stopReason?: string;
+  evidence?: string;
+  research?: {
+    facts?: RoundtableFact[];
+    sources?: RoundtableFact[];
+    text?: string;
+    symbol?: string;
+    topicType?: string;
+    specialist?: string;
+  };
+  meta?: {
+    calls?: number;
+    swaps?: number;
+    sources?: number;
+    elapsedSec?: number;
+    topicType?: string;
+    specialist?: string;
+  };
+  createdAt?: number;
+  updatedAt?: number;
+  finishedAt?: number;
+}
+
+export interface RoundtableRow {
+  id: string;
+  topic: string;
+  mode: string;
+  state: string;
+  createdAt: number;
+  updatedAt: number;
+  turns: number;
+  calls: number;
+  sources: number;
+}
+
 export interface LiveStatus {
   modelReady: boolean;
   /** SenseVoice 模型檔在不在 */
@@ -130,6 +191,29 @@ export interface LocalModelPlugin {
     seed?: number;
   }): Promise<{ imageBase64: string; width: number; height: number; ms: number; seed: number }>;
   irisCancel(): Promise<{ ok: boolean }>;
+  /** 出一場圓桌：背景服務跑完，關掉畫面也照跑 */
+  roundtableStart(options: {
+    topic: string;
+    mode: 'full' | 'quick';
+    web?: boolean;
+    useLocal?: boolean;
+    maxRounds?: number;
+    finmind?: string;
+    models: Array<{
+      id: string;
+      label: string;
+      provider?: string;
+      baseUrl?: string;
+      apiKey?: string;
+      model?: string;
+    }>;
+  }): Promise<{ id: string }>;
+  roundtableStatus(options: { id: string }): Promise<RoundtableTask>;
+  roundtableHistory(): Promise<{ items: RoundtableRow[]; running: boolean; runningId: string }>;
+  roundtableCancel(options: { id: string }): Promise<{ ok: boolean }>;
+  roundtableDelete(options: { id: string }): Promise<{ ok: boolean }>;
+  /** 測 FinMind token 能不能用（抓台積電最近兩週股價） */
+  finmindTest(options: { token: string }): Promise<{ ok: boolean; rows: number }>;
   /** 跑大型地端模型前放掉其他引擎；keep 是這次要留下的（llm／iris／…） */
   freeOtherModels(options?: { keep?: string }): Promise<{
     beforeMb: number;
@@ -234,6 +318,11 @@ export interface LocalModelPlugin {
   addListener(
     eventName: 'ttsError',
     listener: (data: { message: string }) => void,
+  ): Promise<PluginListenerHandle>;
+  /** 圓桌每一步的進度（只在本機畫面開著時推送） */
+  addListener(
+    eventName: 'roundtableProgress',
+    listener: (data: RoundtableTask) => void,
   ): Promise<PluginListenerHandle>;
 }
 
