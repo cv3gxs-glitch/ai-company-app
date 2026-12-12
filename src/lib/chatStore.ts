@@ -316,21 +316,36 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
     set({ stage: t('stage_local_prep'), streamingVia: via });
 
     // 地端大腦也能查網路：先抓資料，塞進系統提示，回覆下面照樣列來源。
-    let sources: SearchHit[] = [];
+    let rich: SearchHit[] = [];
     if (opts.useWeb && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
       try {
         set({ stage: t('stage_web') });
         const hits = await webSearch(text, settings, 5);
         if (hits.length > 0) {
           set({ stage: t('stage_read') });
-          const rich = await enrichHits(hits, 900, 2);
-          // 地端只有 4K 記憶長度，太長的來源會把上下文塞爆
-          sources = rich.map((h) => ({ ...h, snippet: (h.snippet || '').slice(0, 600) }));
+          rich = await enrichHits(hits, 900, 2);
         }
       } catch {
-        sources = [];
+        rich = [];
       }
     }
+    const sources: SearchHit[] = rich.map((h) => ({ ...h, snippet: h.snippet || '' }));
+
+    /** 送出前才裁資料長度：8K 上下文給 900 字，退回 4K 時只給 600 字 */
+    const localSystem = (snip: number): string => {
+      const sys = buildSystem(
+        settings,
+        rich.map((h) => ({ ...h, snippet: (h.snippet || '').slice(0, snip) })),
+      );
+      const format =
+        rich.length > 0
+          ? '\n\n【回答格式】不要寫成一大段，照這個結構：\n' +
+            '## 結論\n先用 2～4 句講結論。\n' +
+            '## 依據\n列 3～6 點，每點 2～3 句，用到哪一筆就在句尾標（來源：[編號]）。\n' +
+            '## 總結\n一句話收尾。'
+          : '';
+      return sys + format + (opts.allowTools ? '\n\n' + toolPrompt({ localImage: !!opts.localImageReady, video: !!opts.videoReady }) : '');
+    };
 
     let handle: { remove: () => void } | null = null;
     try {
@@ -341,15 +356,21 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
       handle = null;
     }
     try {
-      const sys =
-        buildSystem(settings, sources) +
-        (opts.allowTools ? '\n\n' + toolPrompt({ localImage: !!opts.localImageReady, video: !!opts.videoReady }) : '');
-      const r = await LocalModel.localChat({
-        text,
-        system: sys,
-        maxNumTokens: 4096,
-        imageBase64: images.length > 0 ? stripDataUrl(images[0]) : '',
-      });
+      const ask = (snip: number, ctx: number) =>
+        LocalModel.localChat({
+          text,
+          system: localSystem(snip),
+          maxNumTokens: ctx,
+          imageBase64: images.length > 0 ? stripDataUrl(images[0]) : '',
+        });
+      // 先試 8K 上下文（資料每篇 900 字）；這台手機的引擎撐不住就自動退回原本的 4K／600 字
+      let r: Awaited<ReturnType<typeof LocalModel.localChat>>;
+      try {
+        r = await ask(900, 8192);
+      } catch {
+        set({ stage: t('stage_local_prep') });
+        r = await ask(600, 4096);
+      }
       const tps = r.ms > 0 && r.tokens > 0 ? Math.round((r.tokens / (r.ms / 1000)) * 10) / 10 : 0;
 
       // 地端大腦如果要做事，會回一段 <tools>…</tools>，這裡接手執行

@@ -1,4 +1,5 @@
 import { useMemo, type ReactNode } from 'react';
+import { beautifyPlain } from '../lib/plainLayout';
 
 /**
  * 把模型回覆當 Markdown 畫成有層次的版面：標題、清單、表格、程式碼、引用。
@@ -246,7 +247,8 @@ function ListBlock({ block }: { block: Extract<Block, { t: 'ul' | 'ol' }> }) {
 }
 
 export function Markdown({ text }: { text: string }) {
-  const blocks = useMemo(() => parse(text), [text]);
+  // 沒有格式的純文字（網站抓回來的、地端小模型寫的）先整理成段落與清單
+  const blocks = useMemo(() => parse(beautifyPlain(text)), [text]);
 
   return (
     <div className="md">
