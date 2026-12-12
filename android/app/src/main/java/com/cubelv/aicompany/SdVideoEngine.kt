@@ -239,7 +239,9 @@ object SdVideoEngine {
                 codec.queueInputBuffer(inIndex, 0, buf.capacity(), frameIndex * 1_000_000L / fps, 0)
             } else {
                 rgbToImage(rgb, width, height, image)
-                codec.queueInputBuffer(inIndex, 0, image.bufferSize(), frameIndex * 1_000_000L / fps, 0)
+                // Image 沒有「整張多大」的 API：三個平面剩下的位元組數加起來就是這格的資料量
+                val size = image.planes.sumOf { it.buffer.remaining() }
+                codec.queueInputBuffer(inIndex, 0, size, frameIndex * 1_000_000L / fps, 0)
             }
             frameIndex++
             drain(false)
