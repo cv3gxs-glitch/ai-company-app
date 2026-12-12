@@ -40,11 +40,6 @@ object FastH3Probe {
 
         val env = Environment.create(context)
         try {
-            runCatching {
-                val list = JSONArray()
-                env.availableAccelerators.forEach { list.put(it.toString()) }
-                out.put("availableAccelerators", list)
-            }
             out.put("weightsBytes", weights.length())
 
             val errors = JSONArray()
