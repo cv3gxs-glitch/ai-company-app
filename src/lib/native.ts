@@ -41,6 +41,8 @@ export interface RoundtableFact {
   text: string;
   src: string;
   date: string;
+  /** 原文網址；FinMind／Yahoo 這類沒有網址的來源不會有 */
+  url?: string;
 }
 
 export interface RoundtableTurn {
@@ -49,6 +51,14 @@ export interface RoundtableTurn {
   text: string;
   model?: string;
   at?: number;
+}
+
+/** 一場討論翻成某個語系後的內容（資料順序跟原文一致） */
+export interface RoundtableTranslation {
+  verdict?: string;
+  researchText?: string;
+  facts?: string[];
+  turns?: string[];
 }
 
 export interface RoundtableTask {
@@ -64,6 +74,12 @@ export interface RoundtableTask {
   error?: string;
   stopReason?: string;
   evidence?: string;
+  /** 產出時的介面語系（目前固定 zh-Hant） */
+  lang?: string;
+  /** 這次顯示用的語系與該語系的翻譯內容 */
+  viewLang?: string;
+  translation?: RoundtableTranslation;
+  translations?: Record<string, RoundtableTranslation>;
   research?: {
     facts?: RoundtableFact[];
     sources?: RoundtableFact[];
@@ -95,6 +111,17 @@ export interface RoundtableRow {
   turns: number;
   calls: number;
   sources: number;
+}
+
+export interface NeWebPayResult {
+  paid: boolean;
+  orderNo: string;
+  amt: number;
+  plan: 'month' | 'year' | string;
+  days: number;
+  tradeNo?: string;
+  payTime?: string;
+  message: string;
 }
 
 export interface LiveStatus {
@@ -209,11 +236,19 @@ export interface LocalModelPlugin {
     }>;
   }): Promise<{ id: string }>;
   roundtableStatus(options: { id: string }): Promise<RoundtableTask>;
+  /** 把一場討論翻成介面語系（翻過就存檔，第二次直接拿） */
+  roundtableTranslate(options: { id: string; lang: string }): Promise<RoundtableTask>;
   roundtableHistory(): Promise<{ items: RoundtableRow[]; running: boolean; runningId: string }>;
   roundtableCancel(options: { id: string }): Promise<{ ok: boolean }>;
   roundtableDelete(options: { id: string }): Promise<{ ok: boolean }>;
   /** 測 FinMind token 能不能用（抓台積電最近兩週股價） */
   finmindTest(options: { token: string }): Promise<{ ok: boolean; rows: number }>;
+  /** 藍新金流：商店金鑰有沒有設定好 */
+  newebpayConfigured(): Promise<{ configured: boolean }>;
+  /** 開藍新信用卡頁；回來後原生會再查一次，回 paid 才算付成功 */
+  newebpayPay(options: { plan: 'month' | 'year' }): Promise<NeWebPayResult>;
+  /** 用商店訂單編號向藍新查詢（換手機恢復購買） */
+  newebpayQuery(options: { orderNo: string; plan?: 'month' | 'year' }): Promise<NeWebPayResult>;
   /** 跑大型地端模型前放掉其他引擎；keep 是這次要留下的（llm／iris／…） */
   freeOtherModels(options?: { keep?: string }): Promise<{
     beforeMb: number;

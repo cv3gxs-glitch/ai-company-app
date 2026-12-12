@@ -1,16 +1,21 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { Browser } from '@capacitor/browser';
 import {
   LocalModel,
   isNative,
   type RoundtableRow,
   type RoundtableTask,
+  type RoundtableTranslation,
   type RoundtableTurn,
 } from '../lib/native';
 import { loadFinmind, type KeyEntry } from '../lib/store';
-import { t } from '../lib/i18n';
+import { t, useLocale } from '../lib/i18n';
 
 interface Props {
   keys: KeyEntry[];
+  /** 全功能；false 時完整版與地端模型鎖住，快速版照常 */
+  pro: boolean;
+  onNeedPro: () => void;
 }
 
 function stageLabel(stage: string): string {
@@ -35,7 +40,8 @@ function fmtTime(ts?: number): string {
   return `${d.getMonth() + 1}/${d.getDate()} ${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
-export default function RoundtablePage({ keys }: Props) {
+export default function RoundtablePage({ keys, pro, onNeedPro }: Props) {
+  const locale = useLocale();
   const [topic, setTopic] = useState('');
   const [mode, setMode] = useState<'full' | 'quick'>('full');
   const [web, setWeb] = useState(true);
@@ -48,6 +54,12 @@ export default function RoundtablePage({ keys }: Props) {
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
   const [showHistory, setShowHistory] = useState(false);
+  /** 討論模式的細節（說明、上網、地端、模型排序）：預設收起，只留完整版／快速版 */
+  const [modeOpen, setModeOpen] = useState(false);
+  /** 目前這場翻成介面語系的內容；沒翻或介面就是繁體中文時為 null */
+  const [trans, setTrans] = useState<RoundtableTranslation | null>(null);
+  const [translating, setTranslating] = useState(false);
+  const [transErr, setTransErr] = useState('');
   const mounted = useRef(true);
 
   const usable = keys.filter((k) => k.apiKey && k.baseUrl && k.model);
@@ -118,6 +130,44 @@ export default function RoundtablePage({ keys }: Props) {
     return () => window.clearInterval(id);
   }, [task?.id, task?.state]);
 
+  // 介面語系一換，就把這場討論翻成新語系；翻過的直接拿，不重翻
+  useEffect(() => {
+    if (!task || !isNative()) {
+      setTrans(null);
+      return;
+    }
+    const liveNow = task.state === 'queued' || task.state === 'research' || task.state === 'independent'
+      || task.state === 'debate' || task.state === 'reevaluate' || task.state === 'verdict';
+    const base = task.lang || 'zh-Hant';
+    if (liveNow || locale === base) {
+      setTrans(null);
+      return;
+    }
+    const cached = task.translations?.[locale] ?? (task.viewLang === locale ? task.translation : undefined);
+    if (cached) {
+      setTrans(cached);
+      return;
+    }
+    let alive = true;
+    setTranslating(true);
+    setTransErr('');
+    void LocalModel.roundtableTranslate({ id: task.id, lang: locale })
+      .then((next) => {
+        if (!alive) return;
+        setTask((prev) => (prev && prev.id === next.id ? next : prev));
+        setTrans(next.translation ?? next.translations?.[locale] ?? null);
+      })
+      .catch((e) => {
+        if (alive) setTransErr(e instanceof Error ? e.message : String(e));
+      })
+      .finally(() => {
+        if (alive) setTranslating(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [task?.id, task?.state, locale]);
+
   function move(i: number, dir: -1 | 1) {
     setOrder((prev) => {
       const next = [...prev];
@@ -135,6 +185,10 @@ export default function RoundtablePage({ keys }: Props) {
     if (!q || busy) return;
     if (!isNative()) {
       setErr(t('rt_only_app'));
+      return;
+    }
+    if (!pro && (mode === 'full' || useLocal)) {
+      setErr(t('pro_rt_locked'));
       return;
     }
     if (order.length === 0 && !useLocal) {
@@ -216,6 +270,8 @@ export default function RoundtablePage({ keys }: Props) {
 
   const turns: RoundtableTurn[] = task?.turns ?? [];
   const facts = task?.research?.facts ?? [];
+  /** 有原文網址的來源：集中放在參考資料最後，點一下就能開 */
+  const urlFacts = facts.filter((f) => !!f.url);
   const meta = task?.meta;
   const live = task && (task.state === 'queued' || task.state === 'research' || task.state === 'independent'
     || task.state === 'debate' || task.state === 'reevaluate' || task.state === 'verdict');
@@ -232,58 +288,86 @@ export default function RoundtablePage({ keys }: Props) {
         </div>
 
         <div style={{ marginTop: 10 }}>
-          <label>{t('rt_mode')}</label>
           <div className="row">
-            <button className={mode === 'full' ? 'primary' : ''} onClick={() => setMode('full')}>
+            <button
+              className={mode === 'full' ? 'primary' : ''}
+              disabled={!pro}
+              title={!pro ? t('pro_locked_hint') : ''}
+              onClick={() => setMode('full')}
+            >
               {t('rt_mode_full')}
+              {!pro ? ' 🔒' : ''}
             </button>
             <button className={mode === 'quick' ? 'primary' : ''} onClick={() => setMode('quick')}>
               {t('rt_mode_quick')}
             </button>
+            <button
+              className="ghost small"
+              onClick={() => setModeOpen((v) => !v)}
+              aria-label={modeOpen ? t('collapse') : t('expand')}
+              title={modeOpen ? t('collapse') : t('expand')}
+            >
+              {modeOpen ? '⌃' : '⌄'}
+            </button>
           </div>
-          <div className="muted" style={{ marginTop: 4 }}>
-            {mode === 'full' ? t('rt_mode_full_note') : t('rt_mode_quick_note')}
-          </div>
-        </div>
-
-        <label className="check" style={{ marginTop: 10 }}>
-          <input type="checkbox" checked={web} onChange={(e) => setWeb(e.target.checked)} />
-          <span>{t('rt_web')}</span>
-        </label>
-        <label className="check">
-          <input type="checkbox" checked={useLocal} onChange={(e) => setUseLocal(e.target.checked)} />
-          <span>{t('rt_local_join')}</span>
-        </label>
-
-        <div style={{ marginTop: 10 }}>
-          <label>{t('rt_order')}</label>
-          {order.length === 0 ? (
-            <div className="muted">{t('rt_need_key')}</div>
-          ) : (
-            <div className="rt-models">
-              {order.map((k, i) => (
-                <div className="rt-model-row" key={k.id}>
-                  <span className="grow">
-                    {k.label} · {k.model}
-                  </span>
-                  <button className="mini" onClick={() => move(i, -1)} disabled={i === 0} aria-label={t('rt_up')}>
-                    ↑
-                  </button>
-                  <button
-                    className="mini"
-                    onClick={() => move(i, 1)}
-                    disabled={i === order.length - 1}
-                    aria-label={t('rt_down')}
-                  >
-                    ↓
-                  </button>
-                </div>
-              ))}
+          {!pro ? (
+            <div className="row" style={{ marginTop: 6 }}>
+              <span className="muted grow">{t('pro_locked_hint')}</span>
+              <button className="ghost small" onClick={onNeedPro}>
+                {t('pro_subscribe')}
+              </button>
             </div>
-          )}
-          <div className="muted" style={{ marginTop: 4 }}>
-            {t('rt_rotate_note')}
-          </div>
+          ) : null}
+          {modeOpen ? (
+            <>
+              <div className="muted" style={{ marginTop: 4 }}>
+                {mode === 'full' ? t('rt_mode_full_note') : t('rt_mode_quick_note')}
+              </div>
+              <label className="check" style={{ marginTop: 10 }}>
+                <input type="checkbox" checked={web} onChange={(e) => setWeb(e.target.checked)} />
+                <span>{t('rt_web')}</span>
+              </label>
+              <label className="check">
+                <input
+                  type="checkbox"
+                  checked={useLocal}
+                  disabled={!pro}
+                  onChange={(e) => setUseLocal(e.target.checked)}
+                />
+                <span>{t('rt_local_join')}</span>
+              </label>
+              <div style={{ marginTop: 10 }}>
+                <label>{t('rt_order')}</label>
+                {order.length === 0 ? (
+                  <div className="muted">{t('rt_need_key')}</div>
+                ) : (
+                  <div className="rt-models">
+                    {order.map((k, i) => (
+                      <div className="rt-model-row" key={k.id}>
+                        <span className="grow">
+                          {k.label} · {k.model}
+                        </span>
+                        <button className="mini" onClick={() => move(i, -1)} disabled={i === 0} aria-label={t('rt_up')}>
+                          ↑
+                        </button>
+                        <button
+                          className="mini"
+                          onClick={() => move(i, 1)}
+                          disabled={i === order.length - 1}
+                          aria-label={t('rt_down')}
+                        >
+                          ↓
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                <div className="muted" style={{ marginTop: 4 }}>
+                  {t('rt_rotate_note')}
+                </div>
+              </div>
+            </>
+          ) : null}
         </div>
 
         <div className="row" style={{ marginTop: 12 }}>
@@ -374,11 +458,24 @@ export default function RoundtablePage({ keys }: Props) {
         </div>
       ) : null}
 
+      {translating ? <div className="muted center">{t('rt_translating')}</div> : null}
+      {transErr ? <div className="err">{transErr}</div> : null}
+
+      {task?.verdict ? (
+        <div className="card rt-verdict">
+          <h3>{t('rt_verdict_title')}</h3>
+          <div className="rt-pre">{trans?.verdict || task.verdict}</div>
+        </div>
+      ) : null}
+
       {task?.research ? (
-        <div className="card">
-          <h3>{t('rt_card_title')}</h3>
+        <details className="card rt-refs">
+          <summary>
+            <span className="grow">{t('rt_card_title')}</span>
+            <span className="muted">{t('rt_refs_hint')}</span>
+          </summary>
           {task.research.text ? (
-            <div className="rt-pre">{task.research.text}</div>
+            <div className="rt-pre">{trans?.researchText || task.research.text}</div>
           ) : (
             <div className="muted">{t('processing')}</div>
           )}
@@ -386,10 +483,10 @@ export default function RoundtablePage({ keys }: Props) {
             <>
               <h4 style={{ marginTop: 12 }}>{t('rt_facts_title')}</h4>
               <div className="rt-facts">
-                {facts.map((f) => (
+                {facts.map((f, i) => (
                   <div className="rt-fact" key={f.no + f.text.slice(0, 8)}>
                     <span className="badge">[{f.no}]</span>
-                    <span className="grow">{f.text}</span>
+                    <span className="grow">{trans?.facts?.[i] || f.text}</span>
                     <span className="muted">
                       {f.src} · {f.date}
                     </span>
@@ -398,7 +495,24 @@ export default function RoundtablePage({ keys }: Props) {
               </div>
             </>
           ) : null}
-        </div>
+          {urlFacts.length > 0 ? (
+            <>
+              <h4 style={{ marginTop: 12 }}>{t('rt_urls_title')}</h4>
+              <div className="rt-urls">
+                {urlFacts.map((f) => (
+                  <button
+                    key={'u' + f.no}
+                    className="source"
+                    onClick={() => void Browser.open({ url: f.url as string }).catch(() => undefined)}
+                  >
+                    [{f.no}] {f.src} · {f.date}
+                    <span className="src-host">{f.text.slice(0, 60)}</span>
+                  </button>
+                ))}
+              </div>
+            </>
+          ) : null}
+        </details>
       ) : null}
 
       {turns.map((x, i) => (
@@ -408,18 +522,9 @@ export default function RoundtablePage({ keys }: Props) {
             <strong className="grow">{x.role}</strong>
             {x.model ? <span className="muted">{x.model}</span> : null}
           </div>
-          <div className="rt-pre" style={{ marginTop: 8 }}>
-            {x.text}
-          </div>
+          <div className="rt-pre" style={{ marginTop: 8 }}>{trans?.turns?.[i] || x.text}</div>
         </div>
       ))}
-
-      {task?.verdict ? (
-        <div className="card rt-verdict">
-          <h3>{t('rt_verdict_title')}</h3>
-          <div className="rt-pre">{task.verdict}</div>
-        </div>
-      ) : null}
 
       {!task && !showHistory && !busy ? <div className="empty">{t('rt_empty')}</div> : null}
     </div>

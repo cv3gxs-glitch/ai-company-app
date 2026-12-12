@@ -38,11 +38,14 @@ public final class RoundtableData {
         public final String title;
         public final String source;
         public final String date;
+        /** 原文網址：報告最後的參考網址要能直接點開 */
+        public final String url;
 
-        Item(String title, String source, String date) {
+        Item(String title, String source, String date, String url) {
             this.title = title;
             this.source = source;
             this.date = date;
+            this.url = url == null ? "" : url;
         }
     }
 
@@ -82,7 +85,7 @@ public final class RoundtableData {
                 String snip = i < snippets.size() ? snippets.get(i) : "";
                 // 摘要接到標題後面一起當成一條事實，長度先砍到 120 字
                 String t = title + (snip.isEmpty() ? "" : "｜" + cut(snip, 120));
-                out.add(new Item(t, host, today()));
+                out.add(new Item(t, host, today(), href));
                 i++;
             }
         } catch (Exception ignored) {
@@ -104,13 +107,14 @@ public final class RoundtableData {
                 String title = tag(block, "title");
                 String source = tag(block, "source");
                 String pub = tag(block, "pubDate");
+                String link = tag(block, "link");
                 title = clean(title);
                 if (title.isEmpty()) continue;
                 // Google 新聞標題尾巴常是「 - 媒體名」
                 if (!source.isEmpty() && title.endsWith(" - " + source)) {
                     title = title.substring(0, title.length() - source.length() - 3);
                 }
-                out.add(new Item(title, source.isEmpty() ? "Google 新聞" : clean(source), dateOf(pub)));
+                out.add(new Item(title, source.isEmpty() ? "Google 新聞" : clean(source), dateOf(pub), link));
             }
         } catch (Exception ignored) {
         }

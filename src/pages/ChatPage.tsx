@@ -14,6 +14,7 @@ import {
   searchRecords,
   sendMessage,
   setLiveActive,
+  setMessageTranslation,
   stopChat,
   useChatState,
 } from '../lib/chatStore';
@@ -23,11 +24,14 @@ import { isNative, LocalModel, type LlmStateEvent, type LlmStatus } from '../lib
 import { keyImage, type AppSettings, type KeyEntry } from '../lib/store';
 import { checkAppUpdate, type AppRelease } from '../lib/updates';
 import { getModelNumber, getModelSetting } from '../lib/modelPrefs';
-import { t, translateTarget, useLocale } from '../lib/i18n';
+import { localeName, t, translateTarget, useLocale } from '../lib/i18n';
+import { chat } from '../lib/llm';
 
 interface Props {
   keys: KeyEntry[];
   settings: AppSettings;
+  /** 全功能（還在試用、付費中或已解鎖）；false 時不能叫地端模型 */
+  pro: boolean;
 }
 
 type GenProvider = 'agnes' | 'gemini' | 'other' | 'none';
@@ -47,7 +51,7 @@ const TOOL_VIA: Record<ToolName, string> = {
   genimage: 'via_genimage',
 };
 
-export default function ChatPage({ keys, settings }: Props) {
+export default function ChatPage({ keys, settings, pro }: Props) {
   const state = useChatState();
   const locale = useLocale();
   const [input, setInput] = useState('');
@@ -98,6 +102,44 @@ export default function ChatPage({ keys, settings }: Props) {
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
   }, [state.messages.length, state.busy, confirmClear]);
+
+  /** 正在翻的訊息，避免同一個語系重複送 */
+  const translatingRef = useRef<Set<string>>(new Set());
+  // 介面語系換了，就把最近 20 則訊息翻成新語系；翻過的存起來，切回來不用再翻
+  useEffect(() => {
+    if (locale === 'zh-Hant') return;
+    const entry = keys.find((k) => k.apiKey && k.baseUrl && k.model);
+    if (!entry) return;
+    const pending = state.messages.filter((m) => m.text && !m.tr?.[locale]).slice(-20);
+    if (pending.length === 0) return;
+    let alive = true;
+    void (async () => {
+      for (const m of pending) {
+        if (!alive) return;
+        const key = m.id + ':' + locale;
+        if (translatingRef.current.has(key)) continue;
+        translatingRef.current.add(key);
+        try {
+          const r = await chat(entry, [{ role: 'user', content: m.text }], {
+            systemPrompt:
+              'Translate the user text into ' +
+              localeName(locale) +
+              '. Keep numbers, names and [網1]-style source tags as they are. Output only the translation, no explanation.',
+            temperature: 0.2,
+            maxTokens: 1200,
+          });
+          if (alive && r.text.trim()) setMessageTranslation(m.id, locale, r.text.trim());
+        } catch {
+          // 這則翻不動就保留原文，不打斷其他則
+        } finally {
+          translatingRef.current.delete(key);
+        }
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [locale, state.messages.length]);
 
   useEffect(() => {
     const on = () => setOnline(true);
@@ -692,6 +734,10 @@ export default function ChatPage({ keys, settings }: Props) {
       pushNote(pick.reason, [], [], t('auto_pick_model'));
       return;
     }
+    if (pick.brain.kind === 'local' && !pro) {
+      pushNote(t('pro_local_locked'), [], [], t('local_gemma'));
+      return;
+    }
     if (pick.brain.kind === 'local' && isNative() && !localStat.ready) {
       pushNote(t('local_not_ready'), [], [], t('local_gemma'));
       return;
@@ -913,7 +959,9 @@ export default function ChatPage({ keys, settings }: Props) {
       <div className="thread">
         {state.messages.length === 0 ? <div className="empty">{t('chat_empty')}</div> : null}
 
-        {state.messages.map((m) => (
+        {state.messages.map((m) => {
+          const shown = m.tr?.[locale] || m.text;
+          return (
           <div key={m.id} className={'msg ' + (m.role === 'user' ? 'user' : 'ai')}>
             {m.images.length > 0 ? (
               <div className="msg-images">
@@ -948,7 +996,7 @@ export default function ChatPage({ keys, settings }: Props) {
             ) : null}
 
             {m.via ? <div className="via">{m.via}</div> : null}
-            {m.text ? <div className="msg-text">{m.text}</div> : null}
+            {shown ? <div className="msg-text">{shown}</div> : null}
 
             {m.sources.length > 0 ? (
               <details className="sources">
@@ -968,10 +1016,10 @@ export default function ChatPage({ keys, settings }: Props) {
 
             {m.role === 'assistant' ? (
               <div className="msg-actions">
-                <button onClick={() => void onCopy(m.text)}>{t('copy_msg')}</button>
-                {isNative() && m.text ? (
-                  <button onClick={() => void speak(m.text)}>
-                    {speakingText === m.text
+                <button onClick={() => void onCopy(shown)}>{t('copy_msg')}</button>
+                {isNative() && shown ? (
+                  <button onClick={() => void speak(shown)}>
+                    {speakingText === shown
                       ? speakPhase === 'playing'
                         ? `⏹ ${t('stop_speak')}`
                         : `⏳ ${t('tts_preparing')}`
@@ -982,7 +1030,8 @@ export default function ChatPage({ keys, settings }: Props) {
               </div>
             ) : null}
           </div>
-        ))}
+          );
+        })}
 
         {llmMsg ? <div className="muted center">{llmMsg}</div> : null}
         {state.streaming ? (
@@ -1179,6 +1228,28 @@ export default function ChatPage({ keys, settings }: Props) {
         ) : null}
         <div className="row">
           <textarea value={input} onChange={(e) => setInput(e.target.value)} placeholder={t('ask_placeholder')} rows={1} />
+          {isNative() ? (
+            <button
+              className={'ghost speak-btn' + (speakingText && speakingText === input.trim() ? ' on' : '')}
+              aria-label={t('speak_input')}
+              title={t('speak_input')}
+              onClick={() => {
+                const text = input.trim();
+                if (!text) {
+                  setToolErr(t('speak_need_text'));
+                  return;
+                }
+                setToolErr('');
+                void speak(text);
+              }}
+            >
+              {speakingText && speakingText === input.trim()
+                ? speakPhase === 'playing'
+                  ? '⏹'
+                  : '⏳'
+                : '🔊'}
+            </button>
+          ) : null}
           {state.busy ? (
             <button className="danger" onClick={stopChat}>
               {t('stop')}

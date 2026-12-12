@@ -3,6 +3,7 @@ package com.cubelv.aicompany;
 import android.Manifest;
 import android.app.ActivityManager;
 import android.content.Context;
+import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
@@ -19,8 +20,10 @@ import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
+import com.getcapacitor.annotation.ActivityCallback;
 import com.getcapacitor.annotation.CapacitorPlugin;
 
+import androidx.activity.result.ActivityResult;
 import androidx.core.app.ActivityCompat;
 
 import org.json.JSONArray;
@@ -2962,6 +2965,106 @@ public class LocalModelPlugin extends Plugin {
                     call.resolve(sanitizeTask(task));
                 } catch (Exception e) {
                     call.reject("讀不到這場討論：" + (e.getMessage() == null ? "檔案不見了" : e.getMessage()));
+                }
+            }
+        }).start();
+    }
+
+    /* ============================================================ 藍新金流 */
+
+    @PluginMethod
+    public void newebpayConfigured(final PluginCall call) {
+        JSObject ret = new JSObject();
+        ret.put("configured", NeWebPay.configured());
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void newebpayPay(final PluginCall call) {
+        final String plan = "year".equals(call.getString("plan", "month")) ? "year" : "month";
+        try {
+            JSONObject order = NeWebPay.createOrder(plan);
+            Intent intent = new Intent(getContext(), NeWebPayActivity.class);
+            intent.putExtra("gateway", NeWebPay.GATEWAY);
+            intent.putExtra("formBody", order.getString("formBody"));
+            intent.putExtra("orderNo", order.getString("orderNo"));
+            intent.putExtra("plan", plan);
+            startActivityForResult(call, intent, "newebpayResult");
+        } catch (Exception e) {
+            call.reject(e.getMessage() == null ? "建立付款單失敗" : e.getMessage());
+        }
+    }
+
+    /** 買家離開付款頁後，一律再向藍新查一次；查到已付款才算數。 */
+    @ActivityCallback
+    private void newebpayResult(final PluginCall call, ActivityResult result) {
+        if (call == null) return;
+        Intent data = result == null ? null : result.getData();
+        String orderNo = data == null ? "" : data.getStringExtra("orderNo");
+        final String plan = data == null || data.getStringExtra("plan") == null ? "month" : data.getStringExtra("plan");
+        if (orderNo == null || orderNo.isEmpty()) {
+            call.reject("沒有建立付款單");
+            return;
+        }
+        final String no = orderNo;
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    JSONObject q = NeWebPay.query(no, NeWebPay.amountOf(plan));
+                    q.put("plan", plan);
+                    q.put("days", NeWebPay.daysOf(plan));
+                    call.resolve(q);
+                } catch (Exception e) {
+                    call.reject("查詢付款結果失敗：" + (e.getMessage() == null ? "請稍後再試" : e.getMessage()));
+                }
+            }
+        }).start();
+    }
+
+    /** 換手機恢復購買：輸入商店訂單編號，向藍新查詢後回傳結果。 */
+    @PluginMethod
+    public void newebpayQuery(final PluginCall call) {
+        final String orderNo = call.getString("orderNo", "");
+        String planInput = call.getString("plan", "");
+        if (planInput == null || planInput.isEmpty()) planInput = NeWebPay.planOf(orderNo);
+        final String plan = "year".equals(planInput) ? "year" : "month";
+        if (orderNo == null || orderNo.isEmpty()) {
+            call.reject("請填商店訂單編號");
+            return;
+        }
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    JSONObject q = NeWebPay.query(orderNo.trim().toUpperCase(), NeWebPay.amountOf(plan));
+                    q.put("plan", plan);
+                    q.put("days", NeWebPay.daysOf(plan));
+                    call.resolve(q);
+                } catch (Exception e) {
+                    call.reject(e.getMessage() == null ? "查詢失敗" : e.getMessage());
+                }
+            }
+        }).start();
+    }
+
+    @PluginMethod
+    public void roundtableTranslate(final PluginCall call) {
+        final String id = call.getString("id", "");
+        final String lang = call.getString("lang", "");
+        if (id == null || id.isEmpty() || lang == null || lang.isEmpty()) {
+            call.reject("沒有指定要翻哪一場、翻成哪個語系");
+            return;
+        }
+        // 翻譯要打好幾次模型，全部放背景，畫面不會卡住
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    JSONObject task = RoundtableEngine.get(getContext()).translate(id, lang);
+                    call.resolve(sanitizeTask(task));
+                } catch (Exception e) {
+                    call.reject("翻譯失敗：" + (e.getMessage() == null ? "請稍後再試" : e.getMessage()));
                 }
             }
         }).start();

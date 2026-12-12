@@ -8,6 +8,7 @@ import SettingsPage from './pages/SettingsPage';
 import Onboarding, { onboardingDone } from './pages/Onboarding';
 import { hydrateChat } from './lib/chatStore';
 import { initLocale, t, useLocale } from './lib/i18n';
+import { loadEntitlement, toStatus, type Entitlement, type ProStatus } from './lib/entitle';
 import { loadKeys, loadSettings, saveKeys, saveSettings, type AppSettings, type KeyEntry } from './lib/store';
 
 type Tab = 'chat' | 'roundtable' | 'local' | 'browser' | 'records' | 'settings';
@@ -25,6 +26,7 @@ export default function App() {
   const [tab, setTab] = useState<Tab>('chat');
   const [keys, setKeys] = useState<KeyEntry[]>([]);
   const [settings, setSettings] = useState<AppSettings | null>(null);
+  const [ent, setEnt] = useState<ProStatus | null>(null);
   const [ready, setReady] = useState(false);
   const [onboard, setOnboard] = useState(false);
   const [barOpen, setBarOpen] = useState(true);
@@ -67,15 +69,25 @@ export default function App() {
   }, [canCollapse, armCollapse]);
 
   useEffect(() => {
-    void Promise.all([loadKeys(), loadSettings(), hydrateChat(), onboardingDone(), initLocale()]).then(
-      ([k, s, , done]) => {
-        setKeys(k);
-        setSettings(s);
-        setOnboard(!done);
-        setReady(true);
-      },
-    );
+    void Promise.all([
+      loadKeys(),
+      loadSettings(),
+      hydrateChat(),
+      onboardingDone(),
+      initLocale(),
+      loadEntitlement(),
+    ]).then(([k, s, , done, , e]) => {
+      setKeys(k);
+      setSettings(s);
+      setEnt(toStatus(e));
+      setOnboard(!done);
+      setReady(true);
+    });
   }, []);
+
+  function onEntitlement(e: Entitlement): void {
+    setEnt(toStatus(e));
+  }
 
   // 換語言時把 <html lang> 一起換掉，系統選字與斷行才會跟著
   useEffect(() => {
@@ -96,9 +108,13 @@ export default function App() {
     <div className={'app' + (canCollapse && !barOpen ? ' tb-hidden' : '')}>
       <div className="app-main">
         {!ready || !settings ? null : tab === 'chat' ? (
-          <ChatPage keys={keys} settings={settings} />
+          <ChatPage keys={keys} settings={settings} pro={ent?.pro ?? true} />
         ) : tab === 'roundtable' ? (
-          <RoundtablePage keys={keys} />
+          <RoundtablePage
+            keys={keys}
+            pro={ent?.pro ?? true}
+            onNeedPro={() => setTab('settings')}
+          />
         ) : tab === 'local' ? (
           <LocalModelsPage />
         ) : tab === 'browser' ? (
@@ -106,7 +122,14 @@ export default function App() {
         ) : tab === 'records' ? (
           <RecordsPage />
         ) : (
-          <SettingsPage keys={keys} onChange={onKeys} settings={settings} onSettings={onSettings} />
+          <SettingsPage
+            keys={keys}
+            onChange={onKeys}
+            settings={settings}
+            onSettings={onSettings}
+            ent={ent}
+            onEnt={onEntitlement}
+          />
         )}
       </div>
 

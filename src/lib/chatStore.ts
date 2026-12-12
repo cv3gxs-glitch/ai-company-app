@@ -21,6 +21,8 @@ export interface ChatMsg {
   failed?: boolean;
   /** 這則是用哪個能力跑的（例如「雲端 · Agnes」「地端 · 圖片分類」） */
   via?: string;
+  /** 切換介面語系時翻好的版本：語系代碼 → 譯文（翻過就留著） */
+  tr?: Record<string, string>;
 }
 
 export interface ChatState {
@@ -107,6 +109,15 @@ export async function hydrateChat(): Promise<void> {
 
 export function setSelectedKey(id: string): void {
   set({ selectedKeyId: id });
+}
+
+/** 記下某一則訊息翻成某個語系的結果；之後切回這個語系直接顯示。 */
+export function setMessageTranslation(id: string, lang: string, text: string): void {
+  const messages = state.messages.map((m) =>
+    m.id === id ? { ...m, tr: { ...(m.tr ?? {}), [lang]: text } } : m,
+  );
+  set({ messages });
+  void persist();
 }
 
 export function setLiveActive(on: boolean): void {

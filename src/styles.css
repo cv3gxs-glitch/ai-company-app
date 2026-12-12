@@ -513,3 +513,40 @@ button.source {
 .rt-history-row:last-child { border-bottom: 0; }
 .rt-history-main { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 2px; background: transparent; border: 0; color: inherit; text-align: left; padding: 10px 0; }
 .rt-verdict { border: 1px solid var(--primary); }
+
+/* 輸入列旁的「唸出來」：唸的就是輸入框裡的字 */
+.speak-btn {
+  flex: 0 0 auto;
+  font-size: 18px;
+  line-height: 1;
+  padding: 8px 10px;
+  border-radius: 10px;
+}
+.speak-btn.on {
+  background: var(--primary);
+  color: #fff;
+}
+/* 圓桌參考資料：預設收起，summary 一眼看出可以點 */
+.rt-refs summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  font-weight: 600;
+  font-size: 1.05em;
+}
+.rt-refs summary::-webkit-details-marker {
+  display: none;
+}
+.rt-refs summary::before {
+  content: '▸';
+  opacity: 0.7;
+}
+.rt-refs[open] summary::before {
+  content: '▾';
+}
+.rt-urls {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}

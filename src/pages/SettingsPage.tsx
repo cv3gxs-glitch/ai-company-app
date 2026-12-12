@@ -1,6 +1,13 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Browser } from '@capacitor/browser';
 import { isNative, LocalModel } from '../lib/native';
+import {
+  grantPaid,
+  loadEntitlement,
+  unlockDev,
+  type Entitlement,
+  type ProStatus,
+} from '../lib/entitle';
 import { checkAppUpdate, type AppRelease } from '../lib/updates';
 import {
   PROVIDER_PRESETS,
@@ -24,6 +31,9 @@ interface Props {
   onChange: (keys: KeyEntry[]) => void;
   settings: AppSettings;
   onSettings: (s: AppSettings) => void;
+  /** 使用權狀態（試用、付費、解鎖） */
+  ent: ProStatus | null;
+  onEnt: (e: Entitlement) => void;
 }
 
 const PROVIDERS: Array<{ id: ProviderId; label: string }> = [
@@ -40,8 +50,95 @@ const PROVIDERS: Array<{ id: ProviderId; label: string }> = [
   { id: 'custom', label: 'Custom' },
 ];
 
-export default function SettingsPage({ keys, onChange, settings, onSettings }: Props) {
+export default function SettingsPage({ keys, onChange, settings, onSettings, ent, onEnt }: Props) {
   const locale = useLocale();
+  const [buying, setBuying] = useState('');
+  const [subMsg, setSubMsg] = useState('');
+  const [restoreNo, setRestoreNo] = useState('');
+  const [unlockOpen, setUnlockOpen] = useState(false);
+  const [unlockCode, setUnlockCode] = useState('');
+  const [unlockMsg, setUnlockMsg] = useState('');
+  const versionTaps = useRef(0);
+  const versionTimer = useRef<number | null>(null);
+
+  /** 版本號連按七下才出現解鎖框（一般使用者不會誤觸） */
+  function tapVersion() {
+    versionTaps.current += 1;
+    if (versionTimer.current) window.clearTimeout(versionTimer.current);
+    versionTimer.current = window.setTimeout(() => {
+      versionTaps.current = 0;
+    }, 1200);
+    if (versionTaps.current >= 7) {
+      versionTaps.current = 0;
+      setUnlockOpen(true);
+      setUnlockMsg('');
+    }
+  }
+
+  async function doUnlock() {
+    try {
+      const ok = await unlockDev(unlockCode);
+      if (!ok) {
+        setUnlockMsg(t('dev_bad'));
+        return;
+      }
+      const e = await loadEntitlement();
+      onEnt(e);
+      setUnlockOpen(false);
+      setUnlockCode('');
+      setUnlockMsg(t('dev_ok'));
+    } catch {
+      setUnlockMsg(t('dev_bad'));
+    }
+  }
+
+  async function buy(plan: 'month' | 'year') {
+    if (!isNative()) {
+      setSubMsg(t('sub_app_only'));
+      return;
+    }
+    setBuying(plan);
+    setSubMsg('');
+    try {
+      const r = await LocalModel.newebpayPay({ plan });
+      if (!r.paid) {
+        setSubMsg(r.message || t('sub_not_paid'));
+        return;
+      }
+      const e = await grantPaid(r.plan || plan, r.days || (plan === 'year' ? 365 : 30), r.orderNo);
+      onEnt(e);
+      setSubMsg(t('sub_ok', { d: String(r.days || (plan === 'year' ? 365 : 30)) }) + ' · ' + (r.orderNo || ''));
+    } catch (e) {
+      setSubMsg(e instanceof Error ? e.message : t('sub_fail'));
+    } finally {
+      setBuying('');
+    }
+  }
+
+  async function restore() {
+    if (!isNative()) {
+      setSubMsg(t('sub_app_only'));
+      return;
+    }
+    const no = restoreNo.trim().toUpperCase();
+    if (!no) {
+      setSubMsg(t('sub_restore_ph'));
+      return;
+    }
+    setSubMsg('');
+    try {
+      const r = await LocalModel.newebpayQuery({ orderNo: no });
+      if (!r.paid) {
+        setSubMsg(r.message || t('sub_not_paid'));
+        return;
+      }
+      const e = await grantPaid(r.plan, r.days, r.orderNo);
+      onEnt(e);
+      setSubMsg(t('sub_restored'));
+    } catch (e) {
+      setSubMsg(e instanceof Error ? e.message : t('sub_fail'));
+    }
+  }
   const [editing, setEditing] = useState<string | null>(null);
   const [testing, setTesting] = useState('');
   const [testResult, setTestResult] = useState<Record<string, string>>({});
@@ -437,11 +534,83 @@ export default function SettingsPage({ keys, onChange, settings, onSettings }: P
       </div>
 
       <div className="card">
+        <h3>{t('sub_title')}</h3>
+        {ent?.dev ? (
+          <p className="muted">{t('sub_dev')}</p>
+        ) : (
+          <>
+            <p className="muted">
+              {ent?.inTrial
+                ? t('sub_trial', { d: String(ent.daysLeft) })
+                : ent?.pro
+                  ? t('sub_paid', { d: String(ent.daysLeft) })
+                  : t('sub_expired')}
+            </p>
+            <div className="row wrap" style={{ marginTop: 8 }}>
+              <button className="primary" disabled={!!buying} onClick={() => void buy('month')}>
+                {buying === 'month' ? t('processing') : t('sub_month')}
+              </button>
+              <button className="primary" disabled={!!buying} onClick={() => void buy('year')}>
+                {buying === 'year' ? t('processing') : t('sub_year')}
+              </button>
+            </div>
+            <div className="row" style={{ marginTop: 8 }}>
+              <input
+                className="grow"
+                value={restoreNo}
+                onChange={(e) => setRestoreNo(e.target.value)}
+                placeholder={t('sub_restore_ph')}
+                autoCapitalize="characters"
+                autoCorrect="off"
+              />
+              <button className="ghost small" onClick={() => void restore()}>
+                {t('sub_restore')}
+              </button>
+            </div>
+            <div className="muted" style={{ marginTop: 6 }}>
+              {t('sub_locked_note')}
+            </div>
+            {ent && ent.orders.length > 0 ? (
+              <div className="muted" style={{ marginTop: 6 }}>
+                {t('sub_orders', { s: ent.orders.map((o) => o.no).slice(0, 3).join('、') })}
+              </div>
+            ) : null}
+            {subMsg ? (
+              <div className="muted" style={{ marginTop: 6 }}>
+                {subMsg}
+              </div>
+            ) : null}
+          </>
+        )}
+      </div>
+
+      <div className="card">
         <h3>{t('app_version')}</h3>
-        <p className="muted">
+        <p className="muted" onClick={tapVersion} style={{ cursor: 'default' }}>
           {t('current_version', { v: versionText || (isNative() ? t('storage_reading') : t('web_preview')) })}
           {latest ? ' · ' + t('update_available', { v: latest.versionName }) : ''}
         </p>
+        {unlockOpen ? (
+          <div style={{ marginTop: 8 }}>
+            <input
+              type="password"
+              value={unlockCode}
+              onChange={(e) => setUnlockCode(e.target.value)}
+              placeholder={t('dev_code')}
+              autoCapitalize="none"
+              autoCorrect="off"
+            />
+            <div className="row" style={{ marginTop: 8 }}>
+              <button className="primary" onClick={() => void doUnlock()}>
+                {t('dev_unlock')}
+              </button>
+              <button className="ghost" onClick={() => setUnlockOpen(false)}>
+                {t('cancel')}
+              </button>
+            </div>
+          </div>
+        ) : null}
+        {unlockMsg ? <div className="muted" style={{ marginTop: 6 }}>{unlockMsg}</div> : null}
         {latest ? (
           <>
             {latest.notes ? <p className="muted">{latest.notes}</p> : null}

@@ -26,6 +26,12 @@
 
         </activity>
 
+        <!-- 藍新信用卡付款頁（App 內開 WebView） -->
+        <activity
+            android:name=".NeWebPayActivity"
+            android:exported="false"
+            android:theme="@style/AppTheme.NoActionBarLaunch" />
+
         <!-- 模型下載要在背景繼續跑（切 App、關螢幕都不中斷） -->
         <service
             android:name=".DownloadService"

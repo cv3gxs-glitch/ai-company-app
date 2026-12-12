@@ -345,6 +345,7 @@ public class RoundtableEngine {
                 f.put("text", it.title);
                 f.put("src", it.source);
                 f.put("date", it.date);
+                if (it.url != null && !it.url.isEmpty()) f.put("url", it.url);
                 r.facts.put(f);
                 r.sources.put(f);
                 n++;
@@ -769,6 +770,10 @@ public class RoundtableEngine {
     /* ============================================================ 模型呼叫（輪替＋自動換顆） */
 
     private String ask(JSONObject t, String sys, String user, String stage) throws Exception {
+        return ask(t, sys, user, stage, 1100);
+    }
+
+    private String ask(JSONObject t, String sys, String user, String stage, int maxTokens) throws Exception {
         JSONArray models = t.optJSONArray("models");
         if (models == null || models.length() == 0) throw new Exception("沒有可用的模型，先到設定填金鑰");
         int n = models.length();
@@ -791,7 +796,7 @@ public class RoundtableEngine {
                     out = localChat(sys, user);
                     label = "地端 " + m.optString("model", "Gemma");
                 } else {
-                    out = httpChat(m, sys, user);
+                    out = httpChat(m, sys, user, maxTokens);
                 }
                 if (out == null || out.trim().isEmpty()) throw new Exception("空回覆");
                 lastModel = label;
@@ -827,6 +832,10 @@ public class RoundtableEngine {
     }
 
     private String httpChat(JSONObject m, String sys, String user) throws Exception {
+        return httpChat(m, sys, user, 1100);
+    }
+
+    private String httpChat(JSONObject m, String sys, String user, int maxTokens) throws Exception {
         String base = m.optString("baseUrl", "").replaceAll("/+$", "");
         String apiKey = m.optString("apiKey", "");
         String model = m.optString("model", "");
@@ -847,7 +856,7 @@ public class RoundtableEngine {
         msgs.put(userMsg);
         body.put("messages", msgs);
         body.put("temperature", 0.6);
-        body.put("max_tokens", 1100);
+        body.put("max_tokens", maxTokens);
         String resp = RoundtableData.postJson(base + "/chat/completions", apiKey, body.toString());
         JSONObject o = new JSONObject(resp);
         JSONArray choices = o.optJSONArray("choices");
@@ -1105,6 +1114,95 @@ public class RoundtableEngine {
             {"点击", "點擊"}, {"按钮", "按鈕"}, {"窗口", "視窗"}, {"标签", "標籤"},
             {"文件夹", "資料夾"}, {"下载", "下載"}, {"上传", "上傳"}, {"应用", "應用"}
     };
+
+    /* ============================================================ 跟隨介面語系翻譯 */
+
+    private static String langName(String code) {
+        if ("zh-Hans".equals(code)) return "簡體中文";
+        if ("zh-HK".equals(code)) return "繁體中文（香港用語）";
+        if ("en".equals(code)) return "English";
+        if ("ja".equals(code)) return "日本語";
+        if ("ko".equals(code)) return "韓語";
+        if ("th".equals(code)) return "泰語";
+        if ("vi".equals(code)) return "越南語";
+        if ("id".equals(code)) return "印尼語";
+        return "繁體中文";
+    }
+
+    /**
+     * 把一場討論翻成指定語系。翻過就存進任務檔，之後切回同一個語系直接拿，不重翻。
+     * 討論一律以繁體中文產出（九項格式與守門都靠中文標題），顯示時才翻譯。
+     */
+    public JSONObject translate(String id, String lang) throws Exception {
+        JSONObject t = store.load(id);
+        if (t == null) throw new Exception("找不到這場討論");
+        String base = t.optString("lang", "zh-Hant");
+        JSONObject all = t.optJSONObject("translations");
+        if (all == null) all = new JSONObject();
+        JSONObject out = new JSONObject(t.toString());
+        if (lang == null || lang.isEmpty() || lang.equals(base)) {
+            out.put("viewLang", base);
+            return out;
+        }
+        if (busy) throw new Exception("討論還在進行中，結束後再切換語言");
+        JSONObject tr = all.optJSONObject(lang);
+        if (tr == null) {
+            tr = new JSONObject();
+            String name = langName(lang);
+            String verdict = t.optString("verdict", "");
+            if (!verdict.isEmpty()) tr.put("verdict", translateLong(t, verdict, name));
+            JSONObject research = t.optJSONObject("research");
+            if (research != null) {
+                String text = research.optString("text", "");
+                if (!text.isEmpty()) tr.put("researchText", translateLong(t, text, name));
+                JSONArray facts = research.optJSONArray("facts");
+                JSONArray tf = new JSONArray();
+                for (int i = 0; facts != null && i < facts.length(); i++) {
+                    JSONObject f = facts.optJSONObject(i);
+                    tf.put(f == null ? "" : translateChunk(t, f.optString("text", ""), name));
+                }
+                tr.put("facts", tf);
+            }
+            JSONArray turns = t.optJSONArray("turns");
+            JSONArray tt = new JSONArray();
+            for (int i = 0; turns != null && i < turns.length(); i++) {
+                JSONObject x = turns.optJSONObject(i);
+                tt.put(x == null ? "" : translateChunk(t, x.optString("text", ""), name));
+            }
+            tr.put("turns", tt);
+            all.put(lang, tr);
+            t.put("translations", all);
+            store.save(t);
+        }
+        out.put("translations", all);
+        out.put("translation", tr);
+        out.put("viewLang", lang);
+        return out;
+    }
+
+    private String translateChunk(JSONObject t, String text, String langName) throws Exception {
+        if (text == null || text.trim().isEmpty()) return "";
+        String sys = "你是專業翻譯。把使用者給的內容翻成" + langName
+                + "。保留原意、數字、專有名詞，以及 [網1]、[FM1] 這種來源編號；只輸出譯文，不要任何說明。";
+        return ask(t, sys, text, "translate", 1800);
+    }
+
+    /** 長段落依空行切開逐段翻，避免超過單次輸出上限。 */
+    private String translateLong(JSONObject t, String text, String langName) throws Exception {
+        String[] paras = text.split("\n\n");
+        StringBuilder out = new StringBuilder();
+        StringBuilder buf = new StringBuilder();
+        for (String p : paras) {
+            if (buf.length() > 0 && buf.length() + p.length() > 700) {
+                out.append(translateChunk(t, buf.toString(), langName)).append("\n\n");
+                buf.setLength(0);
+            }
+            if (buf.length() > 0) buf.append("\n\n");
+            buf.append(p);
+        }
+        if (buf.length() > 0) out.append(translateChunk(t, buf.toString(), langName));
+        return out.toString().trim();
+    }
 
     static {
         for (String[] p : PAIRS) S2T.put(p[0].charAt(0), p[1].charAt(0));
