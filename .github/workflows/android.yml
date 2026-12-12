@@ -24,7 +24,9 @@ jobs:
       - name: 安裝原生建置工具
         run: |
           sudo apt-get update
-          # Vulkan 後端的著色器要在主機端編成 SPIR-V，NDK 沒有附這個編譯器
+          # Vulkan 後端的著色器要在主機端編成 SPIR-V，NDK 沒有附這個編譯器。
+          # ggml 的 find_package(Vulkan) 會同時要 glslc 與 glslangValidator，兩個都要裝。
+          sudo apt-get install -y glslang-tools
           sudo apt-get install -y glslc || sudo apt-get install -y shaderc
           # Gradle 指定要 CMake 3.31.6（3.24 以後才認得 Vulkan 的 glslc 組件）。
           # 先試 Android SDK 的版本；SDK 沒有的話改裝官方 binary 並放進 PATH。
