@@ -73,6 +73,7 @@ export default function ChatPage({ keys, settings, pro }: Props) {
   const [llmMsg, setLlmMsg] = useState('');
   const [choice, setChoice] = useState('');
   const [localStat, setLocalStat] = useState<LlmStatus>({ ready: false, loaded: false, bytes: 0 });
+  const [e4bStat, setE4bStat] = useState<LlmStatus>({ ready: false, loaded: false, bytes: 0 });
   const [appUpdate, setAppUpdate] = useState<AppRelease | null>(null);
   const [apkBusy, setApkBusy] = useState(false);
   const [apkPct, setApkPct] = useState(-1);
@@ -315,6 +316,7 @@ export default function ChatPage({ keys, settings, pro }: Props) {
   useEffect(() => {
     if (!isNative()) return;
     void LocalModel.llmStatus().then(setLocalStat).catch(() => undefined);
+    void LocalModel.llmStatus({ modelId: 'gemma4e4b' }).then(setE4bStat).catch(() => undefined);
   }, [online, choice]);
 
   async function onPickFile(e: React.ChangeEvent<HTMLInputElement>) {
@@ -744,13 +746,14 @@ export default function ChatPage({ keys, settings, pro }: Props) {
     }
 
     // /離線 或下拉選單指定誰；其他照設定自動挑
-    let manualBrain = choice === '' ? 'auto' : choice === 'local' ? 'local' : 'key:' + choice;
+    const localChoice = choice === 'local' || choice === 'local:e4b';
+    let manualBrain = choice === '' ? 'auto' : localChoice ? choice : 'key:' + choice;
     if (r.prefer === 'local') manualBrain = 'local';
     if (r.prefer === 'cloud' && !online) {
       pushNote(t('web_offline_cloud'), [], [], t('auto_pick_model'));
       return;
     }
-    if (!online && choice !== '' && choice !== 'local') {
+    if (!online && choice !== '' && !localChoice) {
       const k = keys.find((x) => x.id === choice);
       pushNote((k?.label ?? '') + ' · ' + t('web_offline_cloud'), [], [], t('auto_pick_model'));
       return;
@@ -770,12 +773,23 @@ export default function ChatPage({ keys, settings, pro }: Props) {
       pushNote(t('pro_local_locked'), [], [], t('local_gemma'));
       return;
     }
-    if (pick.brain.kind === 'local' && isNative() && !localStat.ready) {
-      pushNote(t('local_not_ready'), [], [], t('local_gemma'));
-      return;
-    }
     if (pick.brain.kind === 'local' && isNative()) {
-      // 地端大腦 2.6 GB：先放掉其他地端引擎，手機記憶體留給它
+      // 選 E4B 看 E4B 有沒有下載，沒選就是 E2B
+      const mid = pick.brain.model ?? 'gemma4e2b';
+      const cached = mid === 'gemma4e4b' ? e4bStat : localStat;
+      const st = cached.modelId === mid || !cached.modelId
+        ? cached
+        : await LocalModel.llmStatus({ modelId: mid }).catch(() => cached);
+      if (!st.ready) {
+        pushNote(
+          mid === 'gemma4e4b' ? t('local_not_ready_e4b') : t('local_not_ready'),
+          [],
+          [],
+          mid === 'gemma4e4b' ? t('local_gemma_e4b') : t('local_gemma'),
+        );
+        return;
+      }
+      // 地端大腦 2.4～3.4 GB：先放掉其他地端引擎，手機記憶體留給它
       try {
         await LocalModel.freeOtherModels({ keep: 'llm' });
       } catch {
@@ -981,6 +995,10 @@ export default function ChatPage({ keys, settings, pro }: Props) {
                 {t('local_gemma')}
                 {localStat.ready ? '' : t('not_downloaded')}
               </option>
+              <option value="local:e4b">
+                {t('local_gemma_e4b')}
+                {e4bStat.ready ? '' : t('not_downloaded')}
+              </option>
               {keys.map((k) => (
                 <option key={k.id} value={k.id}>
                   {k.label} · {k.model || t('no_model')}
@@ -997,7 +1015,9 @@ export default function ChatPage({ keys, settings, pro }: Props) {
               ? t('auto')
               : choice === 'local'
                 ? t('local_gemma')
-                : keys.find((k) => k.id === choice)?.label ?? ''}{' '}
+                : choice === 'local:e4b'
+                  ? t('local_gemma_e4b')
+                  : keys.find((k) => k.id === choice)?.label ?? ''}{' '}
             ⌄
           </button>
         )}

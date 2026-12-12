@@ -312,7 +312,9 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
       await persist();
       return;
     }
-    const via = t('local_gemma') + (images.length > 0 ? ' 👁' : '');
+    const modelId = brain.model ?? 'gemma4e2b';
+    const modelName = modelId === 'gemma4e4b' ? t('local_gemma_e4b') : t('local_gemma');
+    const via = modelName + (images.length > 0 ? ' 👁' : '');
     set({ stage: t('stage_local_prep'), streamingVia: via });
 
     // 地端大腦也能查網路：先抓資料，塞進系統提示，回覆下面照樣列來源。
@@ -362,6 +364,7 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
           system: localSystem(snip),
           maxNumTokens: ctx,
           imageBase64: images.length > 0 ? stripDataUrl(images[0]) : '',
+          modelId,
         });
       // 先試 8K 上下文（資料每篇 900 字）；這台手機的引擎撐不住就自動退回原本的 4K／600 字
       let r: Awaited<ReturnType<typeof LocalModel.localChat>>;
@@ -401,6 +404,7 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
         at: Date.now(),
         via:
           via +
+          (r.backend ? ' · ' + r.backend : '') +
           (sources.length > 0 ? ' · web' : '') +
           ' · ' + (r.ms / 1000).toFixed(1) + 's' + (tps > 0 ? ' · ' + tps + ' tok/s' : ''),
       };

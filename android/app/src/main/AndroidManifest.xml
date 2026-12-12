@@ -1,6 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
+    <!-- 地端大腦跑 GPU 要用到手機系統提供的 OpenCL（沒有這台的宣告就用不到、會自動退回 CPU） -->
+    <uses-native-library
+        android:name="libOpenCL.so"
+        android:required="false" />
+    <uses-native-library
+        android:name="libvndksupport.so"
+        android:required="false" />
+
     <application
         android:allowBackup="true"
         android:extractNativeLibs="true"

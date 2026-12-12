@@ -170,7 +170,14 @@ export interface LlmStatus {
   ready: boolean;
   loaded: boolean;
   bytes: number;
+  /** 沒指定就是 gemma4e2b */
+  modelId?: LocalModelId;
+  /** 這台實際跑的後端（GPU 或 CPU） */
+  backend?: string;
 }
+
+/** 地端大腦兩顆：小的日常用、大的寫得深 */
+export type LocalModelId = 'gemma4e2b' | 'gemma4e4b';
 
 export interface LlmStateEvent {
   state: 'loading' | 'thinking';
@@ -312,13 +319,14 @@ export interface LocalModelPlugin {
   recordsDelete(options: { id: string }): Promise<{ ok: boolean }>;
   recordsExport(options: { id: string; format: 'txt' | 'srt' }): Promise<{ ok: boolean; path: string }>;
   translateText(options: { text: string; from: string; to: string }): Promise<{ text: string }>;
-  llmStatus(): Promise<LlmStatus>;
+  llmStatus(options?: { modelId?: LocalModelId }): Promise<LlmStatus>;
   localChat(options: {
     text: string;
     system?: string;
     maxNumTokens?: number;
     imageBase64?: string;
-  }): Promise<{ text: string; ms: number; tokens: number }>;
+    modelId?: LocalModelId;
+  }): Promise<{ text: string; ms: number; tokens: number; modelId?: LocalModelId; backend?: string }>;
   localChatReset(): Promise<{ ok: boolean }>;
   llmFree(): Promise<{ ok: boolean }>;
   micTest(): Promise<{ ok: boolean; peak: number; heard: boolean }>;

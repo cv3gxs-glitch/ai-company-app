@@ -1,7 +1,10 @@
 import { keyVision, type AppSettings, type KeyEntry } from './store';
+import type { LocalModelId } from './native';
 
 /** 這次要交給誰回答 */
-export type Brain = { kind: 'local' } | { kind: 'cloud'; key: KeyEntry };
+export type Brain =
+  | { kind: 'local'; model?: LocalModelId }
+  | { kind: 'cloud'; key: KeyEntry };
 
 export interface PickOptions {
   keys: KeyEntry[];
@@ -50,6 +53,9 @@ export function pickBrain(opts: PickOptions): PickResult {
   if (manual === 'local') {
     return { brain: { kind: 'local' }, reason: '你指定用地端大腦' };
   }
+  if (manual === 'local:e4b') {
+    return { brain: { kind: 'local', model: 'gemma4e4b' }, reason: '你指定用 Gemma 4 E4B' };
+  }
   if (manual.startsWith('key:')) {
     const key = keys.find((k) => k.id === manual.slice(4));
     if (key && usable(key)) {
@@ -87,5 +93,6 @@ export function brainList(keys: KeyEntry[], settings: AppSettings): Array<{ id: 
   return [
     ...ordered.map((k) => ({ id: k.id, label: '雲端 · ' + (k.label || k.model) })),
     { id: 'local', label: '地端 · Gemma 4 E2B' },
+    { id: 'local:e4b', label: '地端 · Gemma 4 E4B（深入）' },
   ];
 }

@@ -261,6 +261,10 @@ public class LocalModelPlugin extends Plugin {
                     "gemma-4-E2B-it.litertlm",
                     "https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/main/gemma-4-E2B-it.litertlm",
                     2588147712L),
+            new ModelDef("gemma4e4b", "Gemma 4 E4B（離線大腦・深入）", "離線聊天",
+                    "gemma-4-E4B-it.litertlm",
+                    "https://huggingface.co/litert-community/gemma-4-E4B-it-litert-lm/resolve/main/gemma-4-E4B-it.litertlm",
+                    3659530240L),
             new ModelDef("embed", "EmbeddingGemma 2（紀錄語意搜尋）", "語意搜尋",
                     "embeddinggemma-2-text-270m.litertlm",
                     "https://huggingface.co/litert-community/embeddinggemma-2-text-270m-litert-lm/resolve/main/embeddinggemma-2-text-270m.litertlm",
@@ -1238,22 +1242,38 @@ public class LocalModelPlugin extends Plugin {
 
     private final LocalLlm llm = new LocalLlm();
 
-    private File llmModel() {
-        return new File(modelDir(), "gemma-4-E2B-it.litertlm");
+    /** 沒指定就用小顆的 E2B；E4B 是使用者自己在對談頁選的「深入」 */
+    private static final String DEFAULT_LLM = "gemma4e2b";
+
+    private String llmId(String id) {
+        return "gemma4e4b".equals(id) ? "gemma4e4b" : DEFAULT_LLM;
     }
 
-    /** 512 MB 以上才當作抓完整了（真的檔案是 2.4 GB） */
-    private boolean llmReady() {
-        File f = llmModel();
-        return f.exists() && f.length() > 512L * 1024 * 1024;
+    private File llmModel(String id) {
+        ModelDef m = find(llmId(id));
+        String name = (m == null || m.fileName.isEmpty()) ? "gemma-4-E2B-it.litertlm" : m.fileName;
+        return new File(modelDir(), name);
+    }
+
+    /** 抓到檔案一半以上才當作抓完整了（E2B 約 2.4 GB、E4B 約 3.4 GB） */
+    private boolean llmReady(String id) {
+        File f = llmModel(id);
+        if (!f.exists()) return false;
+        ModelDef m = find(llmId(id));
+        long half = m == null || m.bytes <= 0 ? 512L * 1024 * 1024 : m.bytes / 2;
+        return f.length() > Math.max(512L * 1024 * 1024, half);
     }
 
     @PluginMethod
     public void llmStatus(PluginCall call) {
+        String id = llmId(call.getString("modelId", DEFAULT_LLM));
+        File f = llmModel(id);
         JSObject ret = new JSObject();
-        ret.put("ready", llmReady());
-        ret.put("loaded", llm.isLoaded());
-        ret.put("bytes", llmModel().exists() ? llmModel().length() : 0);
+        ret.put("modelId", id);
+        ret.put("ready", llmReady(id));
+        ret.put("loaded", llm.isLoadedFor(f.getAbsolutePath()));
+        ret.put("backend", llm.backendName());
+        ret.put("bytes", f.exists() ? f.length() : 0);
         call.resolve(ret);
     }
 
@@ -1263,14 +1283,16 @@ public class LocalModelPlugin extends Plugin {
         final String text = call.getString("text", "");
         final String system = call.getString("system", "");
         final String imageB64 = call.getString("imageBase64", "");
+        final String modelId = llmId(call.getString("modelId", DEFAULT_LLM));
         final Integer mt = call.getInt("maxNumTokens", 4096);
         final int maxTokens = mt == null ? 4096 : mt;
         if (text == null || text.trim().isEmpty()) {
             call.reject("沒有文字可以問");
             return;
         }
-        if (!llmReady()) {
-            call.reject("地端大腦還沒下載，先到「地端模型」下載 Gemma 4 E2B。");
+        if (!llmReady(modelId)) {
+            call.reject("地端大腦還沒下載，先到「地端模型」下載 "
+                    + ("gemma4e4b".equals(modelId) ? "Gemma 4 E4B。" : "Gemma 4 E2B。"));
             return;
         }
         new Thread(new Runnable() {
@@ -1281,11 +1303,12 @@ public class LocalModelPlugin extends Plugin {
                     if (imageB64 != null && !imageB64.isEmpty()) {
                         image = Base64.decode(imageB64, Base64.DEFAULT);
                     }
-                    boolean first = !llm.isLoaded();
+                    final File modelFile = llmModel(modelId);
+                    final boolean first = !llm.isLoadedFor(modelFile.getAbsolutePath());
                     if (first) notifyListeners("llmState", state("loading", "載入地端大腦…第一次約 10～30 秒"));
-                    // 地端大腦 2.6 GB：先放掉其他地端引擎，記憶體才夠、也不會互搶
+                    // 地端大腦 2.4～3.4 GB：先放掉其他地端引擎，記憶體才夠、也不會互搶
                     releaseOthers("llm");
-                    llm.prepare(llmModel().getAbsolutePath(), modelDir().getAbsolutePath(),
+                    llm.prepare(modelFile.getAbsolutePath(), modelDir().getAbsolutePath(),
                             system == null ? "" : system, maxTokens);
                     notifyListeners("llmState", state("thinking", "地端大腦思考中…"));
                     final long t0 = System.currentTimeMillis();
@@ -1316,6 +1339,8 @@ public class LocalModelPlugin extends Plugin {
                     ret.put("text", out.getText());
                     ret.put("ms", System.currentTimeMillis() - t0);
                     ret.put("tokens", out.getTokens() > 0 ? out.getTokens() : lastTokens[0]);
+                    ret.put("modelId", modelId);
+                    ret.put("backend", llm.backendName());
                     call.resolve(ret);
                 } catch (Throwable e) {
                     Log.e("LocalModel", "localChat failed", e);

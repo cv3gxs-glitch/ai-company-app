@@ -16,6 +16,7 @@ import VoiceClonePanel from '../components/VoiceClonePanel';
 const SHORT_NAME: Record<string, string> = {
   modnet: 'Selfie Multiclass',
   gemma4e2b: 'Gemma 4 E2B',
+  gemma4e4b: 'Gemma 4 E4B',
   sensevoice: 'SenseVoice',
   zipvoice: 'ZipVoice',
   embed: 'EmbeddingGemma',
@@ -45,6 +46,7 @@ const KIND_KEY: Record<string, string> = {
 const FALLBACK: ModelInfo[] = [
   { id: 'modnet', name: 'Selfie Multiclass', kind: '去背', bytes: 0, hasSource: true, downloaded: false, downloadedBytes: 0 },
   { id: 'gemma4e2b', name: 'Gemma 4 E2B', kind: '離線聊天', bytes: 2588147712, hasSource: true, downloaded: false, downloadedBytes: 0 },
+  { id: 'gemma4e4b', name: 'Gemma 4 E4B', kind: '離線聊天', bytes: 3659530240, hasSource: true, downloaded: false, downloadedBytes: 0 },
   { id: 'embed', name: 'EmbeddingGemma 2', kind: '語意搜尋', bytes: 164626432, hasSource: true, downloaded: false, downloadedBytes: 0 },
   { id: 'sensevoice', name: 'SenseVoice（中英日韓粵）', kind: '即時聽打（地端）', bytes: 239549735, hasSource: true, downloaded: false, downloadedBytes: 0 },
   { id: 'zipvoice', name: 'ZipVoice 聲音克隆（中英）', kind: '模仿聲音（地端）', bytes: 204152464, hasSource: true, downloaded: false, downloadedBytes: 0 },
@@ -56,7 +58,7 @@ const FALLBACK: ModelInfo[] = [
 ];
 
 /** 這幾顆目前手機上有原生推論可用；其餘仍列在清單、推論還沒接上。 */
-const READY_IDS = ['modnet', 'sensevoice', 'zipvoice', 'gemma4e2b', 'ultrasharp', 'ppocr', 'embed', 'fasth3', 'bonsai', 'iris'];
+const READY_IDS = ['modnet', 'sensevoice', 'zipvoice', 'gemma4e2b', 'gemma4e4b', 'ultrasharp', 'ppocr', 'embed', 'fasth3', 'bonsai', 'iris'];
 
 /** 先收起來的模型：Bonsai 下載一直不穩，等 0.16.0 換 iris-3b；另外兩顆沒有可用模型檔 */
 const HIDDEN_IDS = ['bonsai', 'z-image', 'ltx-video'];
@@ -65,6 +67,7 @@ const HIDDEN_IDS = ['bonsai', 'z-image', 'ltx-video'];
 const PURPOSE_KEY: Record<string, string> = {
   modnet: 'purpose_modnet',
   gemma4e2b: 'purpose_gemma',
+  gemma4e4b: 'purpose_gemma_e4b',
   embed: 'purpose_embed',
   sensevoice: 'purpose_sensevoice',
   zipvoice: 'purpose_zipvoice',
@@ -81,6 +84,7 @@ const NEEDS: Record<string, { ramMb: number; note: string }> = {
   ultrasharp: { ramMb: 2048, note: 'note_esrgan' },
   embed: { ramMb: 2048, note: 'note_embed' },
   gemma4e2b: { ramMb: 5120, note: 'note_gemma' },
+  gemma4e4b: { ramMb: 6144, note: 'note_gemma_e4b' },
   sensevoice: { ramMb: 2048, note: 'note_sensevoice' },
   zipvoice: { ramMb: 4096, note: 'note_zipvoice' },
   bonsai: { ramMb: 4096, note: 'note_bonsai' },
@@ -94,7 +98,7 @@ const GROUPS: { key: string; title: string; ids: string[] }[] = [
   { key: 'video', title: 'grp_video', ids: ['fasth3'] },
   { key: 'image', title: 'grp_image', ids: ['iris', 'bonsai', 'z-image'] },
   { key: 'voice', title: 'grp_voice', ids: ['sensevoice', 'zipvoice', 'tts'] },
-  { key: 'text', title: 'grp_text', ids: ['gemma4e2b', 'embed'] },
+  { key: 'text', title: 'grp_text', ids: ['gemma4e2b', 'gemma4e4b', 'embed'] },
   { key: 'tools', title: 'grp_tools', ids: ['modnet', 'ultrasharp', 'ppocr'] },
 ];
 
@@ -123,6 +127,7 @@ const SETTINGS_DEF: Record<string, FieldDef[]> = {
     },
   ],
   gemma4e2b: [{ key: 'maxtok', label: '最長回覆', type: 'select', options: ['256', '512', '1024', '2048'], def: '1024' }],
+  gemma4e4b: [{ key: 'maxtok', label: '最長回覆', type: 'select', options: ['256', '512', '1024', '2048'], def: '1024' }],
   sensevoice: [
     {
       key: 'silence',

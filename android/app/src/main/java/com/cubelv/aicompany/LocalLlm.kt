@@ -1,5 +1,6 @@
 package com.cubelv.aicompany
 
+import com.google.ai.edge.litertlm.Backend
 import com.google.ai.edge.litertlm.Content
 import com.google.ai.edge.litertlm.Contents
 import com.google.ai.edge.litertlm.Conversation
@@ -21,6 +22,7 @@ class LocalLlm {
     private var conversation: Conversation? = null
     private var path = ""
     private var system = ""
+    private var backend = ""
 
     /** 一次回話的結果 */
     class Out(val text: String, val tokens: Int)
@@ -28,8 +30,26 @@ class LocalLlm {
     @Synchronized
     fun isLoaded(): Boolean = engine != null
 
+    /** 是不是已經載著這個模型（換模型要重新載） */
     @Synchronized
-    fun prepare(modelPath: String, cacheDir: String, systemPrompt: String, maxNumTokens: Int) {
+    fun isLoadedFor(modelPath: String): Boolean = engine != null && path == modelPath
+
+    /** 這台機器實際跑在哪個後端：GPU 或 CPU */
+    @Synchronized
+    fun backendName(): String = backend
+
+    /**
+     * 載入模型。preferGpu 為真時先試 GPU（快很多、記憶體也省），
+     * 這台不支援或初始化失敗就自動退回 CPU，不讓使用者卡在「載不進來」。
+     */
+    @Synchronized
+    fun prepare(
+        modelPath: String,
+        cacheDir: String,
+        systemPrompt: String,
+        maxNumTokens: Int,
+        preferGpu: Boolean = true
+    ) {
         if (engine != null && path == modelPath) {
             if (system != systemPrompt) {
                 conversation?.close()
@@ -39,16 +59,35 @@ class LocalLlm {
             return
         }
         close()
+        val tokens = if (maxNumTokens > 0) maxNumTokens else 4096
+        if (preferGpu) {
+            try {
+                open(modelPath, cacheDir, tokens, Backend.GPU())
+                path = modelPath
+                system = systemPrompt
+                backend = "GPU"
+                return
+            } catch (t: Throwable) {
+                android.util.Log.w("LocalLlm", "GPU 後端不可用，改用 CPU：" + t.message)
+                close()
+            }
+        }
+        open(modelPath, cacheDir, tokens, Backend.CPU())
+        path = modelPath
+        system = systemPrompt
+        backend = "CPU"
+    }
+
+    private fun open(modelPath: String, cacheDir: String, tokens: Int, b: Backend) {
         val cfg = EngineConfig(
             modelPath = modelPath,
-            maxNumTokens = if (maxNumTokens > 0) maxNumTokens else 4096,
-            cacheDir = cacheDir
+            maxNumTokens = tokens,
+            cacheDir = cacheDir,
+            backend = b
         )
         val e = Engine(cfg)
         e.initialize()
         engine = e
-        path = modelPath
-        system = systemPrompt
     }
 
     /**
@@ -140,6 +179,7 @@ class LocalLlm {
         engine = null
         path = ""
         system = ""
+        backend = ""
     }
 
     private fun textOf(msg: Message): String {
