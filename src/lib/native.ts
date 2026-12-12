@@ -205,6 +205,11 @@ export interface LocalModelPlugin {
     eventName: 'ttsState',
     listener: (data: { state: 'start' | 'done'; id: string }) => void,
   ): Promise<PluginListenerHandle>;
+  /** 朗讀失敗（例如這台手機沒有可用的語音合成） */
+  addListener(
+    eventName: 'ttsError',
+    listener: (data: { message: string }) => void,
+  ): Promise<PluginListenerHandle>;
 }
 
 export const LocalModel = registerPlugin<LocalModelPlugin>('LocalModel');

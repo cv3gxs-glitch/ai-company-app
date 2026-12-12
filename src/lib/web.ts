@@ -389,3 +389,96 @@ export async function generateImage(
   if (!ok) throw new Error('免費生圖服務現在很忙，等一下再試，或到設定填 Agnes／Gemini 金鑰');
   return { url, via: '免費服務' };
 }
+
+// ---- 生影片 ----
+// Agnes 的影片模型是非同步的：先建立任務，再輪詢到完成，最後拿 mp4 網址。
+// 用使用者自己的 Agnes 金鑰，跟生圖同一組。
+
+export interface GeneratedVideo {
+  url: string;
+  via: string;
+  seconds: number;
+}
+
+const AGNES_VIDEO_CREATE = 'https://apihub.agnes-ai.com/v1/videos';
+const AGNES_VIDEO_POLL = 'https://apihub.agnes-ai.com/agnesapi';
+const AGNES_VIDEO_MODEL = 'agnes-video-2.5';
+
+export async function generateVideo(
+  prompt: string,
+  opts: { key: string; seconds?: number; size?: string; aspect?: string; onStage?: (s: string) => void },
+): Promise<GeneratedVideo> {
+  const key = (opts.key || '').trim();
+  if (!key) throw new Error('生影片要用 Agnes 金鑰，請先到設定填一組 Agnes 金鑰');
+  const seconds = Math.min(12, Math.max(4, Math.round(opts.seconds ?? 5)));
+  const body: Record<string, unknown> = {
+    model: AGNES_VIDEO_MODEL,
+    prompt,
+    mode: 'text',
+    seconds: String(seconds),
+    size: opts.size ?? '720P',
+    aspect_ratio: opts.aspect ?? '16:9',
+  };
+  opts.onStage?.('影片任務送出中…');
+  const { signal, done } = timeout(90000);
+  let videoId = '';
+  let lastUrl = '';
+  try {
+    const res = await fetch(AGNES_VIDEO_CREATE, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal,
+    });
+    if (!res.ok) {
+      const t = await res.text().catch(() => '');
+      throw new Error('影片任務建立失敗 ' + res.status + '：' + t.slice(0, 160));
+    }
+    const data = await res.json();
+    videoId = String(data?.video_id || data?.id || '');
+    lastUrl = String(data?.url || '');
+    if (data?.status === 'completed' && lastUrl) return { url: lastUrl, via: 'Agnes', seconds };
+    if (!videoId) throw new Error('影片任務沒有回編號，請再試一次');
+  } finally {
+    done();
+  }
+
+  // 輪詢：每 3 秒問一次，最多等 8 分鐘（長片與尖峰時段會久一點）
+  const deadline = Date.now() + 8 * 60 * 1000;
+  let tick = 0;
+  while (Date.now() < deadline) {
+    tick += 1;
+    opts.onStage?.(`影片生成中…（第 ${tick} 次確認，約 1～3 分鐘）`);
+    await new Promise((r) => setTimeout(r, 3000));
+    const ctl = timeout(20000);
+    try {
+      const q =
+        AGNES_VIDEO_POLL +
+        '?video_id=' + encodeURIComponent(videoId) +
+        '&model_name=' + encodeURIComponent(AGNES_VIDEO_MODEL);
+      const res = await fetch(q, {
+        headers: { Authorization: 'Bearer ' + key, Accept: 'application/json' },
+        signal: ctl.signal,
+      });
+      if (!res.ok) {
+        if (res.status === 429 || res.status >= 500) continue;
+        const t = await res.text().catch(() => '');
+        throw new Error('影片進度查詢失敗 ' + res.status + '：' + t.slice(0, 140));
+      }
+      const data = await res.json();
+      const status = String(data?.status || '');
+      const url = String(data?.url || '');
+      if (status === 'completed' && url) return { url, via: 'Agnes', seconds };
+      if (status === 'failed') {
+        throw new Error('影片生成失敗：' + String(data?.error || data?.message || '模型沒有回原因，請換個描述再試'));
+      }
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      if (/^影片(生成|進度)/.test(msg)) throw e;
+      // 網路暫時斷一下就繼續等
+    } finally {
+      ctl.done();
+    }
+  }
+  throw new Error('影片等超過 8 分鐘還沒好，請稍後再試一次');
+}

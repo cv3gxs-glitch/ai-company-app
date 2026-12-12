@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Browser } from '@capacitor/browser';
+import { Share } from '@capacitor/share';
 import { readImageDataUrl } from '../lib/image';
 import { copyText, saveImage } from '../lib/save';
-import { generateImage, imageSearch, type ImageHit } from '../lib/web';
+import { generateImage, generateVideo, imageSearch, type ImageHit } from '../lib/web';
 import {
   clearChat,
   deleteMessage,
@@ -76,11 +77,13 @@ export default function ChatPage({ keys, settings }: Props) {
   /** 朗讀語速：對話頁上方直接切，不用跑到設定頁 */
   const [speakRate, setSpeakRate] = useState(() => {
     try {
-      return localStorage.getItem('tts.rate') || '1.15';
+      return localStorage.getItem('tts.rate') || '1.5';
     } catch {
-      return '1.15';
+      return '1.5';
     }
   });
+  /** 朗讀階段：準備中（還在合成）／播放中，按鈕文字才說得清楚 */
+  const [speakPhase, setSpeakPhase] = useState<'idle' | 'preparing' | 'playing'>('idle');
 
   const fileRef = useRef<HTMLInputElement>(null);
   const ocrRef = useRef<HTMLInputElement>(null);
@@ -128,12 +131,27 @@ export default function ChatPage({ keys, settings }: Props) {
     if (!isNative()) return;
     let alive = true;
     let h: { remove: () => void } | null = null;
+    let errHandle: { remove: () => void } | null = null;
+    void LocalModel.addListener('ttsError', (d) => {
+      if (!alive) return;
+      speakingIdRef.current = '';
+      setSpeakingText('');
+      setSpeakPhase('idle');
+      if (d?.message) setToolErr(d.message);
+    }).then((handle) => {
+      if (alive) errHandle = handle;
+      else handle.remove();
+    });
     void LocalModel.addListener('ttsState', (d) => {
-      if (!alive || d.state !== 'done') return;
-      // 只處理自己送出那一句；其他句（含聽譯自動朗讀）唸完不要動這裡
-      if (d.id && d.id === speakingIdRef.current) {
+      if (!alive) return;
+      // 只處理自己送出那一句；其他句（含聽譯自動朗讀）不要動這裡
+      if (!d.id || d.id !== speakingIdRef.current) return;
+      if (d.state === 'start') {
+        setSpeakPhase('playing');
+      } else if (d.state === 'done') {
         speakingIdRef.current = '';
         setSpeakingText('');
+        setSpeakPhase('idle');
       }
     }).then((handle) => {
       if (alive) h = handle;
@@ -142,6 +160,7 @@ export default function ChatPage({ keys, settings }: Props) {
     return () => {
       alive = false;
       h?.remove();
+      errHandle?.remove();
     };
   }, []);
 
@@ -208,9 +227,10 @@ export default function ChatPage({ keys, settings }: Props) {
     if (!isNative()) return;
     void LocalModel.llmStatus().then(setLocalStat).catch(() => undefined);
     void LocalModel.listModels()
-      .then((r) => {
-        const ids = new Set(r.models.filter((m) => m.downloaded).map((m) => m.id));
-        setLocalReady({ image: ids.has('bonsai') || ids.has('z-image'), video: ids.has('ltx-video') });
+      .then(() => {
+        // 本機生圖（Bonsai）先收起來，等模型與引擎整組重做再開；
+        // 影片改用雲端的影片模型，跟地端模型下載無關。
+        setLocalReady({ image: false, video: false });
       })
       .catch(() => undefined);
   }, [online, choice]);
@@ -426,13 +446,13 @@ export default function ChatPage({ keys, settings }: Props) {
     return 'en';
   }
 
-  /** 朗讀語速：預設 1.15（系統預設 1.0 的中文講起來偏慢） */
+  /** 朗讀語速：預設 1.5（系統預設 1.0 的中文講起來偏慢） */
   function speakRateOf(): number {
     const v = Number(speakRate);
-    return Number.isFinite(v) && v >= 0.5 && v <= 2 ? v : 1.15;
+    return Number.isFinite(v) && v >= 0.5 && v <= 3 ? v : 1.5;
   }
 
-  /** 用系統語音把這則回覆唸出來；正在唸的這一則再按一次就是停止 */
+  /** 把這則回覆唸出來；正在唸或正在準備的這一則再按一次就是停止 */
   async function speak(text: string): Promise<void> {
     if (!isNative()) {
       setToolErr(t('tool_web_only'));
@@ -442,6 +462,7 @@ export default function ChatPage({ keys, settings }: Props) {
     if (speakingText === text) {
       speakingIdRef.current = '';
       setSpeakingText('');
+      setSpeakPhase('idle');
       setToolMsg('');
       await LocalModel.ttsStop().catch(() => undefined);
       return;
@@ -450,17 +471,20 @@ export default function ChatPage({ keys, settings }: Props) {
     await LocalModel.ttsStop().catch(() => undefined);
     try {
       setSpeakingText(text);
+      setSpeakPhase('preparing');
       setToolMsg('');
       const r = await LocalModel.ttsSpeak({ text, lang: speakLangOf(text), rate: speakRateOf() });
       speakingIdRef.current = r.id || '';
       if (!r.lang) {
         speakingIdRef.current = '';
         setSpeakingText('');
+        setSpeakPhase('idle');
         setToolErr(t('tts_missing_lang'));
       }
     } catch (e) {
       speakingIdRef.current = '';
       setSpeakingText('');
+      setSpeakPhase('idle');
       setToolErr(e instanceof Error ? e.message : t('processing'));
     }
   }
@@ -572,7 +596,8 @@ export default function ChatPage({ keys, settings }: Props) {
       allowTools: settings.autoRoute,
       keys,
       localImageReady: localReady.image,
-      videoReady: localReady.video,
+      // 生影片走雲端的 Agnes 影片模型，有 Agnes 金鑰就能用
+      videoReady: keys.some((k) => k.provider === 'agnes' && k.apiKey),
     });
   }
 
@@ -598,6 +623,55 @@ export default function ChatPage({ keys, settings }: Props) {
       setToolErr(e instanceof Error ? e.message : t('processing'));
     } finally {
       setToolBusy('');
+    }
+  }
+
+  /** 生影片：用 Agnes 的影片模型，送出任務後等它算完（約 1～3 分鐘） */
+  async function runGenerateVideo(raw: string) {
+    const p = raw.trim();
+    if (!p) {
+      setToolErr(t('gen_need_text'));
+      return;
+    }
+    const key = keys.find((k) => k.provider === 'agnes' && k.apiKey);
+    if (!key) {
+      setToolErr(t('video_need_key'));
+      return;
+    }
+    if (!online) {
+      setToolErr(t('offline_local'));
+      return;
+    }
+    setToolErr('');
+    setToolBusy('video');
+    setToolMsg(t('video_working'));
+    try {
+      const r = await generateVideo(p, {
+        key: key.apiKey,
+        seconds: 5,
+        onStage: (s) => setToolMsg(s),
+      });
+      pushNote(t('video_done', { p }), [], [], t('via_video') + ' · ' + r.via, [r.url]);
+      setInput('');
+      setToolMsg('');
+    } catch (e) {
+      setToolErr(t('video_fail') + (e instanceof Error ? e.message : String(e)));
+    } finally {
+      setToolBusy('');
+    }
+  }
+
+  /** 影片的「儲存／分享」：交給系統的分享面板，可以存到相簿或傳出去 */
+  async function onShareVideo(url: string) {
+    setToolErr('');
+    try {
+      await Share.share({ title: 'AI 影片', text: '', url, dialogTitle: t('download_video') });
+    } catch {
+      try {
+        await Browser.open({ url });
+      } catch {
+        setToolErr(t('save_failed'));
+      }
     }
   }
 
@@ -688,11 +762,11 @@ export default function ChatPage({ keys, settings }: Props) {
               }
             }}
           >
-            <option value="0.9">🔊 0.9</option>
             <option value="1">🔊 1.0</option>
-            <option value="1.15">🔊 1.15</option>
-            <option value="1.3">🔊 1.3</option>
             <option value="1.5">🔊 1.5</option>
+            <option value="2">🔊 2.0</option>
+            <option value="2.5">🔊 2.5</option>
+            <option value="3">🔊 3.0</option>
           </select>
         ) : null}
         <span className="tps">{state.tps > 0 ? state.tps + ' tok/s' : ''}</span>
@@ -710,6 +784,25 @@ export default function ChatPage({ keys, settings }: Props) {
                     <img src={src} alt="image" />
                     <button className="imgbtn" onClick={() => void onDownload(src)}>
                       {t('download_img')}
+                    </button>
+                  </div>
+                ))}
+              </div>
+            ) : null}
+
+            {(m.videos ?? []).length > 0 ? (
+              <div className="msg-images">
+                {(m.videos ?? []).map((src, i) => (
+                  <div className="msg-image" key={i} style={{ maxWidth: '100%', width: '100%' }}>
+                    <video
+                      src={src}
+                      controls
+                      playsInline
+                      preload="metadata"
+                      style={{ width: '100%', borderRadius: 8, background: '#000' }}
+                    />
+                    <button className="imgbtn" onClick={() => void onShareVideo(src)}>
+                      {t('download_video')}
                     </button>
                   </div>
                 ))}
@@ -740,7 +833,11 @@ export default function ChatPage({ keys, settings }: Props) {
                 <button onClick={() => void onCopy(m.text)}>{t('copy_msg')}</button>
                 {isNative() && m.text ? (
                   <button onClick={() => void speak(m.text)}>
-                    {speakingText === m.text ? `⏹ ${t('stop_speak')}` : t('speak_msg')}
+                    {speakingText === m.text
+                      ? speakPhase === 'playing'
+                        ? `⏹ ${t('stop_speak')}`
+                        : `⏳ ${t('tts_preparing')}`
+                      : t('speak_msg')}
                   </button>
                 ) : null}
                 <button onClick={() => deleteMessage(m.id)}>{t('delete_msg')}</button>
@@ -897,6 +994,15 @@ export default function ChatPage({ keys, settings }: Props) {
               onClick={() => void runGenerate(input)}
             >
               🎨
+            </button>
+            <button
+              className={'tool' + (toolBusy === 'video' ? ' on' : '')}
+              aria-label={t('gen_video')}
+              title={t('gen_video')}
+              disabled={toolBusy !== ''}
+              onClick={() => void runGenerateVideo(input)}
+            >
+              🎬
             </button>
             <button
               className={'tool' + (toolBusy === 'upscale' ? ' on' : '')}

@@ -3,7 +3,7 @@
 
 import type { AppSettings, KeyEntry } from './store';
 import { isNative, LocalModel } from './native';
-import { enrichHits, generateImage, webSearch, type SearchHit } from './web';
+import { enrichHits, generateImage, generateVideo, webSearch, type SearchHit } from './web';
 import { t, translateTarget } from './i18n';
 import { getModelNumber } from './modelPrefs';
 
@@ -24,6 +24,8 @@ export interface ToolCall {
 export interface ToolResult {
   text: string;
   images?: string[];
+  /** 生成的影片（mp4 網址） */
+  videos?: string[];
   sources?: SearchHit[];
   via: string;
 }
@@ -106,8 +108,8 @@ export function toolSpecs(opts: { localImage: boolean; video: boolean }): ToolSp
     list.push(
       t(
         'make_video',
-        '把使用者附上的圖片做成一段短影片。只有附了圖片時才能用。',
-        { prompt: { type: 'string', description: '希望影片怎麼動的描述' } },
+        '用文字描述生成一段 5 秒的短影片（有聲音）。使用者說要生影片、做一段影片、讓這張圖動起來時用；附圖時可以描述希望它怎麼動。',
+        { prompt: { type: 'string', description: '完整的中文或英文影片描述，包含畫面、動作與鏡頭' } },
         ['prompt'],
       ),
     );
@@ -141,9 +143,9 @@ export function toolPrompt(opts: { localImage: boolean; video: boolean }): strin
     '- generate_image：用文字生圖，參數 {"prompt":"…"}',
     '- start_live_translate：開始即時聽翻譯，參數 {"from":"auto","to":"zh"}',
     '- stop_live_translate：停止即時聽翻譯',
+    '- make_video：用文字生一段 5 秒影片（需要 Agnes 金鑰），參數 {"prompt":"…"}',
   ];
   if (opts.localImage) lines.push('- generate_image_local：離線本機生圖，參數 {"prompt":"…"}');
-  if (opts.video) lines.push('- make_video：把附圖做成短影片，參數 {"prompt":"…"}');
   lines.push(
     '要呼叫工具時，整則回覆只輸出這個格式，不要加其他文字：',
     '<tools>[{"name":"工具名稱","args":{…}}]</tools>',
@@ -268,7 +270,29 @@ export async function runTool(name: string, rawArgs: Record<string, unknown>, ct
     }
   }
   if (name === 'make_video') {
-    return { text: t('kit_video_soon'), via: 'LTX-Video' };
+    const prompt = String(args.prompt ?? '').trim();
+    if (!prompt) return { text: t('kit_no_prompt'), via: t('via_video') };
+    const key = ctx.keys.find((k) => k.provider === 'agnes' && k.apiKey);
+    if (!key) return { text: t('video_need_key'), via: t('via_video') };
+    if (!ctx.online) return { text: t('kit_web_off'), via: t('via_video') };
+    ctx.stage?.(t('video_working'));
+    try {
+      const r = await generateVideo(prompt, {
+        key: key.apiKey,
+        seconds: 5,
+        onStage: (s) => ctx.stage?.(s),
+      });
+      return {
+        text: t('video_done', { p: prompt }),
+        videos: [r.url],
+        via: t('via_video') + ' · ' + r.via,
+      };
+    } catch (e) {
+      return {
+        text: t('video_fail') + (e instanceof Error ? e.message : String(e)),
+        via: t('via_video'),
+      };
+    }
   }
   return { text: t('kit_unknown') + name, via: 'tool' };
 }

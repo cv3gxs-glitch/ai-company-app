@@ -51,7 +51,10 @@ const FALLBACK: ModelInfo[] = [
 ];
 
 /** 這幾顆目前手機上有原生推論可用；其餘已列進清單，推論要等原生層接上。 */
-const READY_IDS = ['modnet', 'sensevoice', 'zipvoice', 'gemma4e2b', 'ultrasharp', 'bonsai', 'ppocr', 'embed'];
+const READY_IDS = ['modnet', 'sensevoice', 'zipvoice', 'gemma4e2b', 'ultrasharp', 'ppocr', 'embed'];
+
+/** 先收起來的模型：本機生圖與生影片這版不開放，等引擎整組重做再放回來 */
+const HIDDEN_IDS = ['bonsai', 'z-image', 'ltx-video'];
 
 /** 每顆模型跑得動的記憶體門檻（MB）與一行說明 */
 const NEEDS: Record<string, { ramMb: number; note: string }> = {
@@ -165,12 +168,12 @@ export default function LocalModelsPage() {
 
   const refresh = useCallback(async () => {
     if (!isNative()) {
-      setModels(FALLBACK);
+      setModels(FALLBACK.filter((m) => !HIDDEN_IDS.includes(m.id)));
       return;
     }
     try {
       const r = await LocalModel.listModels();
-      setModels(r.models);
+      setModels(r.models.filter((m) => !HIDDEN_IDS.includes(m.id)));
     } catch (e) {
       setErr(e instanceof Error ? e.message : t('list_fail'));
     }

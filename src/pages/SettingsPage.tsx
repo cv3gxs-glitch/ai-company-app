@@ -47,7 +47,7 @@ export default function SettingsPage({ keys, onChange, settings, onSettings }: P
   const [checking, setChecking] = useState(false);
   const [speakRate, setSpeakRate] = useState(() => {
     try {
-      return localStorage.getItem('tts.rate') || '1.15';
+      return localStorage.getItem('tts.rate') || '1.5';
     } catch {
       return '1.15';
     }
@@ -156,10 +156,11 @@ export default function SettingsPage({ keys, onChange, settings, onSettings }: P
             }
           }}
         >
-          <option value="0.9">0.9</option>
           <option value="1">1.0</option>
-          <option value="1.15">1.15</option>
-          <option value="1.3">1.3</option>
+          <option value="1.5">1.5</option>
+          <option value="2">2.0</option>
+          <option value="2.5">2.5</option>
+          <option value="3">3.0</option>
         </select>
         <p className="muted" style={{ marginTop: 6 }}>
           {t('speak_rate_note')}

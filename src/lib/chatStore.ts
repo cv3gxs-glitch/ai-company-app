@@ -14,6 +14,8 @@ export interface ChatMsg {
   text: string;
   /** dataURL 或 https 網址；使用者附的圖與 AI 生的圖都放這裡 */
   images: string[];
+  /** 生成的影片網址（mp4）；舊訊息沒有這個欄位 */
+  videos?: string[];
   sources: SearchHit[];
   at: number;
   failed?: boolean;
@@ -89,7 +91,15 @@ export async function hydrateChat(): Promise<void> {
   if (!value) return;
   try {
     const parsed = JSON.parse(value);
-    if (Array.isArray(parsed)) set({ messages: parsed as ChatMsg[] });
+    if (Array.isArray(parsed)) {
+      // 舊版存的訊息沒有 videos 欄位，讀回來時補一個空陣列
+      set({
+        messages: parsed.map((m: Partial<ChatMsg>) => ({
+          ...m,
+          videos: Array.isArray(m.videos) ? m.videos : [],
+        })) as ChatMsg[],
+      });
+    }
   } catch {
     // 壞掉就當沒有
   }
@@ -171,6 +181,7 @@ export function pushUser(text: string, images: string[] = []): void {
     role: 'user',
     text,
     images,
+    videos: [],
     sources: [],
     at: Date.now(),
   };
@@ -179,18 +190,20 @@ export function pushUser(text: string, images: string[] = []): void {
   indexLine(text, 'chat');
 }
 
-/** 工具（生圖、搜圖）的結果也寫進對話串，讓它跟一般對話一起留下來。 */
+/** 工具（生圖、生影片、搜圖）的結果也寫進對話串，讓它跟一般對話一起留下來。 */
 export function pushNote(
   text: string,
   images: string[] = [],
   sources: SearchHit[] = [],
   via = '',
+  videos: string[] = [],
 ): void {
   const msg: ChatMsg = {
     id: makeId(),
     role: 'assistant',
     text,
     images,
+    videos,
     sources,
     at: Date.now(),
     via: via || undefined,
@@ -252,6 +265,7 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
     role: 'user',
     text,
     images,
+    videos: [],
     sources: [],
     at: Date.now(),
   };
@@ -340,7 +354,7 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
             stage: (s) => set({ stage: s }),
             setLive: (on) => set({ liveActive: on }),
           });
-          pushNote(res.text, res.images ?? [], res.sources ?? [], res.via);
+          pushNote(res.text, res.images ?? [], res.sources ?? [], res.via, res.videos ?? []);
           set({ busy: false, stage: '', streaming: '', tps });
           await persist();
           return;
@@ -417,7 +431,7 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
           for (const call of t.toolCalls.slice(0, 1)) {
             set({ stage: '執行 ' + call.name + '…' });
             const res = await runTool(call.name, call.args, ctx);
-            pushNote(res.text, res.images ?? [], res.sources ?? [], res.via);
+            pushNote(res.text, res.images ?? [], res.sources ?? [], res.via, res.videos ?? []);
           }
           set({ busy: false, stage: '', streaming: '', tps: 0 });
           await persist();
@@ -456,6 +470,7 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
       role: 'assistant',
       text: res.text,
       images: [],
+      videos: [],
       sources,
       at: Date.now(),
       via: (opts.via || entry.label || entry.model) + (res.tps ? ' (' + res.tps + ' tok/s)' : ''),

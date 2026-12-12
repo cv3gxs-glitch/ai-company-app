@@ -8,7 +8,8 @@ import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.media.AudioAttributes;
-import android.media.MediaPlayer;
+import android.media.AudioFormat;
+import android.media.AudioTrack;
 import android.os.Build;
 import android.util.Log;
 import android.util.Base64;
@@ -196,6 +197,11 @@ public class LocalModelPlugin extends Plugin {
                 "real_esrgan_x4plus.tflite",
                 "whisper_tiny_i8.tflite",
                 "parakeet_tdt_0.6b_v3_5s_i8_stateful.litertlm",
+                // Bonsai 本機生圖這一版先收起來（使用者要求先拿掉、下次再放回來），
+                // 已經下載的 4 GB 順手刪掉，先把空間還給使用者。
+                "dit_int4b32.tflite",
+                "textenc_int4.tflite",
+                "vae_dec_fp32.tflite",
         };
         for (String name : retired) {
             File f = new File(modelDir(), name);
@@ -1236,8 +1242,10 @@ public class LocalModelPlugin extends Plugin {
     private PluginCall pendingMicTest;
     private TranscriptStore transcripts;
     private TtsEngine ttsEngine;
-    /** 朗讀先把句子合成成音檔再播；播放器一關就真的停，不會像系統語音那樣把這句唸完 */
-    private MediaPlayer ttsPlayer;
+    /** 朗讀把句子合成成音檔後自己播；停止就關音軌，一定斷得掉，也不會再多出一個聲音 */
+    private volatile AudioTrack ttsTrack;
+    private volatile Thread ttsThread;
+    private volatile boolean ttsPlaying = false;
     /** 目前這一句的編號：按停止時清掉，合成完的那一句就不會接著播 */
     private volatile String ttsRequestId = "";
     private volatile String liveSessionId = "";
@@ -1328,63 +1336,150 @@ public class LocalModelPlugin extends Plugin {
         notifyListeners("ttsState", p);
     }
 
-    /** 關掉目前的朗讀播放器（在主執行緒呼叫） */
-    private void stopTtsPlayer() {
-        final MediaPlayer mp = ttsPlayer;
-        ttsPlayer = null;
-        if (mp != null) {
+    /** 停掉目前的朗讀：音軌直接關掉，不管在哪個執行緒呼叫都能斷 */
+    private void stopTtsPlayback() {
+        ttsPlaying = false;
+        final AudioTrack track = ttsTrack;
+        ttsTrack = null;
+        if (track != null) {
             try {
-                mp.stop();
+                track.pause();
             } catch (Throwable ignored) {
             }
             try {
-                mp.release();
+                track.flush();
+            } catch (Throwable ignored) {
+            }
+            try {
+                track.release();
             } catch (Throwable ignored) {
             }
         }
+        final Thread th = ttsThread;
+        ttsThread = null;
+        if (th != null) th.interrupt();
     }
 
-    /** 把合成好的 wav 播出來；按停止就不再播 */
+    private static int wav16(byte[] b, int o) {
+        return (b[o] & 0xff) | ((b[o + 1] & 0xff) << 8);
+    }
+
+    private static int wav32(byte[] b, int o) {
+        return (b[o] & 0xff) | ((b[o + 1] & 0xff) << 8) | ((b[o + 2] & 0xff) << 16) | ((b[o + 3] & 0xff) << 24);
+    }
+
+    /**
+     * 播合成好的 wav：自己開音軌把 PCM 寫進去。
+     * 不用系統播放器、也不再用系統語音唸，所以一次只會有一個聲音；
+     * 按停止就把音軌關掉，不會像系統語音那樣「只是排進佇列、這句照樣唸完」。
+     */
     private void playTtsFile(final File file, final String uid) {
         if (!uid.equals(ttsRequestId)) {
             file.delete();
             return;
         }
-        if (getActivity() == null) return;
-        getActivity().runOnUiThread(() -> {
-            if (!uid.equals(ttsRequestId)) {
-                file.delete();
-                return;
-            }
-            stopTtsPlayer();
+        stopTtsPlayback();
+        final Thread th = new Thread(() -> {
+            AudioTrack track = null;
+            java.io.FileInputStream in = null;
             try {
-                MediaPlayer mp = new MediaPlayer();
-                mp.setAudioAttributes(new AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                        .build());
-                mp.setDataSource(file.getAbsolutePath());
-                mp.setOnCompletionListener(m -> {
-                    emitTts("done", uid);
-                    stopTtsPlayer();
-                    file.delete();
-                });
-                mp.setOnErrorListener((m, what, extra) -> {
-                    emitTts("done", uid);
-                    stopTtsPlayer();
-                    file.delete();
-                    return true;
-                });
-                mp.prepare();
-                mp.start();
-                ttsPlayer = mp;
+                in = new java.io.FileInputStream(file);
+                byte[] head = new byte[16384];
+                int hn = in.read(head);
+                if (hn < 44) throw new Exception("音檔太小");
+                int sampleRate = 22050;
+                int channels = 1;
+                int bits = 16;
+                int dataOff = -1;
+                int dataLen = -1;
+                int p = 12;
+                while (p + 8 <= hn) {
+                    String cid = new String(head, p, 4, "US-ASCII");
+                    int size = wav32(head, p + 4);
+                    if ("fmt ".equals(cid) && p + 24 <= hn) {
+                        channels = wav16(head, p + 10);
+                        sampleRate = wav32(head, p + 12);
+                        bits = wav16(head, p + 22);
+                    } else if ("data".equals(cid)) {
+                        dataOff = p + 8;
+                        dataLen = size;
+                        break;
+                    }
+                    p += 8 + size + (size & 1);
+                }
+                if (dataOff < 0 || dataLen <= 0 || bits != 16) throw new Exception("音檔格式看不懂");
+                int chMask = channels >= 2 ? AudioFormat.CHANNEL_OUT_STEREO : AudioFormat.CHANNEL_OUT_MONO;
+                int minBuf = AudioTrack.getMinBufferSize(sampleRate, chMask, AudioFormat.ENCODING_PCM_16BIT);
+                if (minBuf <= 0) minBuf = 32768;
+                track = new AudioTrack.Builder()
+                        .setAudioAttributes(new AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_MEDIA)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                .build())
+                        .setAudioFormat(new AudioFormat.Builder()
+                                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                .setSampleRate(sampleRate)
+                                .setChannelMask(chMask)
+                                .build())
+                        .setBufferSizeInBytes(minBuf * 2)
+                        .setTransferMode(AudioTrack.MODE_STREAM)
+                        .build();
+                ttsTrack = track;
+                ttsPlaying = true;
+                track.play();
                 emitTts("start", uid);
+
+                int chunk = Math.min(dataLen, Math.max(0, hn - dataOff));
+                int off = 0;
+                while (off < chunk && ttsPlaying && uid.equals(ttsRequestId)) {
+                    int w = track.write(head, dataOff + off, chunk - off);
+                    if (w <= 0) break;
+                    off += w;
+                }
+                long left = dataLen - chunk;
+                byte[] buf = new byte[8192];
+                while (left > 0 && ttsPlaying && uid.equals(ttsRequestId)) {
+                    int n = in.read(buf);
+                    if (n <= 0) break;
+                    int o = 0;
+                    while (o < n && ttsPlaying && uid.equals(ttsRequestId)) {
+                        int w = track.write(buf, o, n - o);
+                        if (w <= 0) break;
+                        o += w;
+                    }
+                    left -= n;
+                }
+                if (ttsPlaying && uid.equals(ttsRequestId)) emitTts("done", uid);
             } catch (Throwable e) {
-                emitTts("done", uid);
-                writeLiveError("ttsPlay", e);
+                if (uid.equals(ttsRequestId)) {
+                    emitTts("done", uid);
+                    writeLiveError("ttsPlay", e);
+                }
+            } finally {
+                if (in != null) {
+                    try {
+                        in.close();
+                    } catch (Throwable ignored) {
+                    }
+                }
+                if (track != null) {
+                    try {
+                        track.stop();
+                    } catch (Throwable ignored) {
+                    }
+                    try {
+                        track.release();
+                    } catch (Throwable ignored) {
+                    }
+                }
+                if (ttsTrack == track) ttsTrack = null;
+                if (ttsThread == Thread.currentThread()) ttsThread = null;
                 file.delete();
+                if (uid.equals(ttsRequestId)) ttsRequestId = "";
             }
-        });
+        }, "tts-play");
+        ttsThread = th;
+        th.start();
     }
 
     private synchronized SenseVoiceEngine senseVoiceEngine() throws Exception {
@@ -1693,13 +1788,15 @@ public class LocalModelPlugin extends Plugin {
             // 才不會被前一句（或被中斷的那一句）把停止鍵提早收掉。
             final String uid = "manual-" + System.currentTimeMillis();
             ttsRequestId = uid;
+            // 新的這一句先把上一句停掉，兩句不會疊在一起播
+            stopTtsPlayback();
             JSObject ret = new JSObject();
             ret.put("ok", true);
             ret.put("lang", tts().hasLanguage(lang));
             ret.put("id", uid);
             call.resolve(ret);
-            // 先合成成音檔再播：系統語音的 stop() 在有些引擎上不會真的斷，
-            // 播放器一關就是真的停。
+            // 只走「合成成音檔再自己播」這一條路：不再退回系統語音直接唸，
+            // 播放來源只有一個，就不會出現同一句被唸兩次。
             new Thread(() -> {
                 try {
                     File dir = new File(getContext().getCacheDir(), "tts");
@@ -1707,29 +1804,35 @@ public class LocalModelPlugin extends Plugin {
                     File out = new File(dir, uid + ".wav");
                     String path = tts().synthesize(text, lang, rate, out);
                     if (path == null) {
-                        // 合成不了就退回直接唸（至少聽得到），停止仍會呼叫 tts.stop()
-                        tts().speak(text, lang, rate, uid);
+                        if (uid.equals(ttsRequestId)) {
+                            emitTts("done", uid);
+                            JSObject p = new JSObject();
+                            p.put("message", "這台手機的系統語音沒辦法把這段話合成成音檔，請到系統設定加裝中文語音");
+                            notifyListeners("ttsError", p);
+                        }
                         return;
                     }
                     playTtsFile(out, uid);
                 } catch (Throwable e) {
-                    emitTts("done", uid);
-                    writeLiveError("ttsSpeak", e);
+                    if (uid.equals(ttsRequestId)) {
+                        emitTts("done", uid);
+                        writeLiveError("ttsSpeak", e);
+                    }
                 }
-            }).start();
+            }, "tts-synth").start();
         });
     }
 
     @PluginMethod
     public void ttsStop(PluginCall call) {
         final String uid = ttsRequestId;
+        // 先把編號清掉：還在合成的那一句合成完也不會接著播
         ttsRequestId = "";
-        if (getActivity() != null) {
-            getActivity().runOnUiThread(this::stopTtsPlayer);
-        } else {
-            stopTtsPlayer();
-        }
-        tts().stop();
+        // 音軌關掉就是真的停，不需要等哪一句唸完
+        stopTtsPlayback();
+        // 系統語音引擎若還開著也一起停（避免它自己排在佇列裡）
+        TtsEngine engine = ttsEngine;
+        if (engine != null) engine.stop();
         emitTts("done", uid);
         JSObject ret = new JSObject();
         ret.put("ok", true);
