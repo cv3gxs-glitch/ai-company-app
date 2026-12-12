@@ -1,0 +1,74 @@
+name: 診斷 Wan 生影片
+
+# 手機上出現「prompt encoding failed」，先在這台電腦（純 CPU）用同一份引擎跑一次，
+# 分辨是「模型檔格式」還是「手機 GPU」。結果會上傳成 artifact，裡面有完整日誌與轉好的模型。
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - tools/probe_wan.cpp
+      - .github/workflows/probe-wan.yml
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 建引擎（純 CPU）
+        run: |
+          SRC=android/app/src/main/cpp/third_party/stable-diffusion.cpp
+          cmake -S "$SRC" -B /tmp/sd -DCMAKE_BUILD_TYPE=Release \
+            -DSD_VULKAN=OFF -DSD_BUILD_EXAMPLES=OFF -DSD_BUILD_SHARED_LIBS=OFF \
+            -DSD_BUILD_PCH=OFF -DSD_WEBP=OFF -DSD_WEBM=OFF -DSD_OPENSSL=OFF \
+            -DGGML_OPENMP=OFF -DGGML_NATIVE=OFF
+          cmake --build /tmp/sd -j3
+
+      - name: 編診斷工具
+        run: |
+          SRC=android/app/src/main/cpp/third_party/stable-diffusion.cpp
+          LIBS=$(find /tmp/sd -name '*.a' | tr '\n' ' ')
+          echo "連結的程式庫：$LIBS"
+          g++ -O2 -std=c++17 -I"$SRC/include" tools/probe_wan.cpp \
+            -Wl,--start-group $LIBS -Wl,--end-group -lpthread -ldl -lm -o /tmp/probe
+
+      - name: 下載模型
+        run: |
+          mkdir -p /tmp/models
+          curl -fL --retry 3 -o /tmp/models/t5.gguf "https://huggingface.co/city96/umt5-xxl-encoder-gguf/resolve/main/umt5-xxl-encoder-Q4_K_M.gguf"
+          curl -fL --retry 3 -o /tmp/models/vae.safetensors "https://huggingface.co/off-grid-ai/Video-Companions-GGUF/resolve/main/wan_2.1_vae.safetensors"
+          curl -fL --retry 3 -o /tmp/models/wan_offgrid_q4k.gguf "https://huggingface.co/off-grid-ai/Wan2.1-T2V-1.3B-GGUF/resolve/main/Wan2.1-T2V-1.3B-calibrated-Q4_K_S.gguf"
+          curl -fL --retry 3 -o /tmp/models/wan_official_fp16.safetensors "https://huggingface.co/Comfy-Org/Wan-2.1/resolve/main/split_files/diffusion_models/wan2.1_t2v_1.3B_fp16.safetensors"
+          ls -lh /tmp/models
+
+      - name: 診斷
+        run: |
+          set +e
+          echo '### 1. 現用 GGUF（App 內那顆）'
+          /tmp/probe info /tmp/models/wan_offgrid_q4k.gguf /tmp/models/t5.gguf /tmp/models/vae.safetensors 2>&1 | tee -a /tmp/probe.log
+          echo '### 2. 官方 safetensors'
+          /tmp/probe info /tmp/models/wan_official_fp16.safetensors /tmp/models/t5.gguf /tmp/models/vae.safetensors 2>&1 | tee -a /tmp/probe.log
+          echo '### 3. 轉成引擎格式的 GGUF'
+          /tmp/probe convert /tmp/models/wan_official_fp16.safetensors /tmp/models/wan21_t2v_1.3B_q4k_sd.gguf 2>&1 | tee -a /tmp/probe.log
+          echo '### 4. 轉出來的 GGUF 認不認得'
+          /tmp/probe info /tmp/models/wan21_t2v_1.3B_q4k_sd.gguf /tmp/models/t5.gguf /tmp/models/vae.safetensors 2>&1 | tee -a /tmp/probe.log
+          echo '### 5. 真的出片（1 步、416x240）'
+          /tmp/probe gen /tmp/models/wan21_t2v_1.3B_q4k_sd.gguf /tmp/models/t5.gguf /tmp/models/vae.safetensors "a small dog running on grass" 2>&1 | tee -a /tmp/probe.log
+
+      - name: 收結果
+        if: always()
+        run: |
+          mkdir -p out
+          cp /tmp/probe.log out/ 2>/dev/null || true
+          cp /tmp/models/wan21_t2v_1.3B_q4k_sd.gguf out/ 2>/dev/null || true
+          ls -lh out
+
+      - name: 上傳結果
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: probe-result
+          path: out/
+          if-no-files-found: warn
