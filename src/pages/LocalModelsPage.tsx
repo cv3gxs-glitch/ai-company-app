@@ -11,7 +11,6 @@ import { disablePro, enableTrial, loadLicense, type License } from '../lib/pro';
 import { copyText } from '../lib/save';
 import { t, useLocale } from '../lib/i18n';
 import { loadModelPrefs, saveModelPrefs, type ModelPrefs } from '../lib/modelPrefs';
-import { loadSettings, saveSettings, type AppSettings } from '../lib/store';
 import VoiceClonePanel from '../components/VoiceClonePanel';
 
 /** 畫面上顯示的短名字（規格名稱不翻譯） */
@@ -58,8 +57,22 @@ const FALLBACK: ModelInfo[] = [
 /** 這幾顆目前手機上有原生推論可用；其餘仍列在清單、推論還沒接上。 */
 const READY_IDS = ['modnet', 'sensevoice', 'zipvoice', 'gemma4e2b', 'ultrasharp', 'ppocr', 'embed', 'fasth3', 'bonsai'];
 
-/** 先收起來的模型：沒有模型檔與推論引擎，等整組做好再放回來 */
-const HIDDEN_IDS = ['z-image', 'ltx-video'];
+/** 先收起來的模型：Bonsai 下載一直不穩，等 0.16.0 換 iris-3b；另外兩顆沒有可用模型檔 */
+const HIDDEN_IDS = ['bonsai', 'z-image', 'ltx-video'];
+
+/** 每張卡「用途」那一行的對應字串（統一格式：用途一句，不混記憶體資訊） */
+const PURPOSE_KEY: Record<string, string> = {
+  modnet: 'purpose_modnet',
+  gemma4e2b: 'purpose_gemma',
+  embed: 'purpose_embed',
+  sensevoice: 'purpose_sensevoice',
+  zipvoice: 'purpose_zipvoice',
+  ultrasharp: 'purpose_ultrasharp',
+  ppocr: 'purpose_ppocr',
+  fasth3: 'purpose_fasth3',
+  bonsai: 'purpose_iris',
+  iris: 'purpose_iris',
+};
 
 /** 每顆模型跑得動的記憶體門檻（MB）與一行說明 */
 const NEEDS: Record<string, { ramMb: number; note: string }> = {
@@ -144,6 +157,7 @@ const SETTINGS_DEF: Record<string, FieldDef[]> = {
   fasth3: [
     { key: 'seconds', label: '影片長度', type: 'select', options: ['5', '10'], def: '5', hint: '這版先支援 5 秒；10 秒等引擎與記憶體條件接上' },
     { key: 'size', label: '解析度', type: 'select', options: ['256', '384'], def: '256', hint: '256 比較穩；384 更清楚、更慢' },
+    { key: 'ratio', label: '雲端影片比例', type: 'select', options: ['16:9', '9:16', '1:1'], def: '16:9', hint: '雲端生影片目前固定 5 秒；比例先記下偏好' },
   ],
 };
 
@@ -217,16 +231,7 @@ export default function LocalModelsPage() {
     void refresh();
     void nativeDiagnose().then(setDiag);
     void loadLicense().then(setLicense);
-    // 第一次進來：生圖來源沿用設定頁舊的那個值，之後就只認這一頁的設定
-    void loadModelPrefs().then(async (p) => {
-      setModelSettings(p);
-      if (p.global?.imageSource) return;
-      const s = await loadSettings();
-      const v = s.imageSource === 'free' ? 'free' : 'key';
-      const next: ModelPrefs = { ...p, global: { ...(p.global ?? {}), imageSource: v } };
-      setModelSettings(next);
-      await saveModelPrefs(next);
-    });
+    void loadModelPrefs().then(setModelSettings);
     if (!isNative()) return;
     let handle: { remove: () => void } | null = null;
     void LocalModel.addListener('modelProgress', (p) => {
@@ -300,23 +305,6 @@ export default function LocalModelsPage() {
     const next: ModelPrefs = { ...modelSettings, [id]: { ...(modelSettings[id] ?? {}), [key]: value } };
     setModelSettings(next);
     await saveModelPrefs(next);
-  }
-
-  function gs(key: string, def: string): string {
-    return modelSettings.global?.[key] ?? def;
-  }
-
-  /** 生圖來源：存一份在模型設定（對談頁每次現讀），也同步回舊設定 */
-  async function setImageSource(v: string) {
-    await saveModelSetting('global', 'imageSource', v);
-    try {
-      const s = await loadSettings();
-      if (s.imageSource !== v) {
-        await saveSettings({ ...s, imageSource: v as AppSettings['imageSource'] });
-      }
-    } catch {
-      /* 舊設定寫不進去不影響；對談頁讀的是模型設定 */
-    }
   }
 
   function setTtsRateAndSave(v: string) {
@@ -533,7 +521,9 @@ export default function LocalModelsPage() {
   function memHave(id: string): number | null {
     const need = NEEDS[id]?.ramMb ?? 1024;
     if (!diag) return null;
-    return need >= 8192 ? diag.totalMemMb : diag.availMemMb;
+    // 4 GB 以上的模型用「手機總記憶體」判斷：16 GB 手機平常可用只有 5～7 GB，
+    // 拿當下可用去擋會把明明跑得動的機器關在門外。小模型才看當下可用。
+    return need >= 4096 ? diag.totalMemMb : diag.availMemMb;
   }
 
   function ramOk(id: string): boolean {
@@ -628,7 +618,7 @@ export default function LocalModelsPage() {
               {need ? <span className={badge.cls}>{t(badge.key)}</span> : null}
             </div>
             <div className="model-line2">
-              {t('spec_purpose')}：{need ? t(need.note) : KIND_KEY[m.kind] ? t(KIND_KEY[m.kind]) : m.kind}
+              {PURPOSE_KEY[m.id] ? t(PURPOSE_KEY[m.id]) : KIND_KEY[m.kind] ? t(KIND_KEY[m.kind]) : m.kind}
             </div>
             <div className="model-line2 specs">{specs}</div>
           </button>
@@ -636,6 +626,7 @@ export default function LocalModelsPage() {
 
         {open ? (
           <div style={{ marginTop: 8 }}>
+            {need ? <div className="muted">{t(need.note)}</div> : null}
             {!ready ? <div className="muted">{t('not_uploaded')}</div> : null}
 
             {p ? (
@@ -763,39 +754,71 @@ export default function LocalModelsPage() {
     );
   }
 
-  /** 系統朗讀：不是模型，但語速與存檔格式也在這一頁管 */
+  /** 語音朗讀：不是模型，但引擎、語速與存檔格式都在這張卡裡管；可點標題收起 */
   function renderTtsCard() {
+    const engine = modelSettings[TTS_ID]?.engine ?? 'system';
+    const open = openId === TTS_ID;
     return (
       <div className="card model-card" key={TTS_ID}>
         <div className="model-head-row">
           <span className="sel-box" />
-          <div className="model-head grow">
+          <button className="model-head grow" onClick={() => setOpenId(open ? '' : TTS_ID)}>
             <div className="model-line1">
-              <span className="model-name">{t('tts_card')}</span>
-              <span className="badge ok">{t('available')}</span>
+              <span className="model-name">{t('voice_read')}</span>
+              <span className="badge ok">{engine === 'clone' ? t('voice_clone') : t('voice_sys')}</span>
             </div>
-            <div className="model-line2">
-              {t('spec_purpose')}：{t('tts_card_note')}
-            </div>
+            <div className="model-line2">{t(PURPOSE_KEY[TTS_ID] ?? 'purpose_tts')}</div>
             <div className="model-line2 specs">
               {t('speak_rate')} {ttsRate} · {t('tts_format_val')}
             </div>
-          </div>
-        </div>
-        <div className="row wrap" style={{ marginTop: 10 }}>
-          <select value={ttsRate} onChange={(e) => setTtsRateAndSave(e.target.value)} title={t('speak_rate')}>
-            <option value="1">🔊 1.0</option>
-            <option value="2">🔊 2.0</option>
-            <option value="3">🔊 3.0</option>
-            <option value="4">🔊 4.0</option>
-          </select>
-          <button className="ghost small" onClick={() => void openTtsSettings()}>
-            {t('tts_open')}
           </button>
         </div>
-        <div className="muted" style={{ marginTop: 6 }}>
-          {t('speak_rate_note')}
-        </div>
+        {open ? (
+          <div style={{ marginTop: 8 }}>
+            <div className="model-settings">
+              <div>
+                <label>{t('voice_engine')}</label>
+                <select
+                  value={engine}
+                  onChange={(e) => void saveModelSetting(TTS_ID, 'engine', e.target.value)}
+                >
+                  <option value="system">{t('voice_sys')}</option>
+                  <option value="clone">{t('voice_clone')}</option>
+                </select>
+              </div>
+              {engine === 'clone' ? (
+                <>
+                  <div className="muted">{t('voice_clone_need')}</div>
+                  <div>
+                    <button className="ghost small" onClick={() => setCloneOpen(!cloneOpen)}>
+                      {t('clone_tool')}
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <div>
+                  <label>{t('speak_rate')}</label>
+                  <select value={ttsRate} onChange={(e) => setTtsRateAndSave(e.target.value)}>
+                    <option value="1">1.0</option>
+                    <option value="2">2.0</option>
+                    <option value="3">3.0</option>
+                    <option value="4">4.0</option>
+                  </select>
+                  <div className="muted">{t('speak_rate_note')}</div>
+                  <div className="row" style={{ marginTop: 8 }}>
+                    <button className="ghost small" onClick={() => void openTtsSettings()}>
+                      {t('tts_open')}
+                    </button>
+                  </div>
+                </div>
+              )}
+              <div>
+                <label>{t('tts_format')}</label>
+                <div className="muted">{t('tts_format_val')}</div>
+              </div>
+            </div>
+          </div>
+        ) : null}
       </div>
     );
   }
@@ -912,76 +935,6 @@ export default function LocalModelsPage() {
             </div>
           </div>
         ) : null}
-      </div>
-
-      {/* 生成與聲音設定：以前散在對談頁與設定頁的，全部集中在這一張 */}
-      <div className="card">
-        <h3>{t('grp_global')}</h3>
-        <div className="model-settings">
-          <div>
-            <label>{t('set_image_from')}</label>
-            <select
-              value={gs('imageSource', 'free')}
-              onChange={(e) => void setImageSource(e.target.value)}
-            >
-              <option value="local">{t('set_image_local')}</option>
-              <option value="free">{t('set_image_free')}</option>
-              <option value="key">{t('set_image_key')}</option>
-            </select>
-            {gs('imageSource', 'free') === 'local' && !bonsai?.downloaded ? (
-              <div className="muted">{t('kit_local_image_missing')}</div>
-            ) : null}
-          </div>
-          <div>
-            <label>{t('set_image_ratio')}</label>
-            <select
-              value={gs('imageRatio', '1:1')}
-              onChange={(e) => void saveModelSetting('global', 'imageRatio', e.target.value)}
-            >
-              <option value="1:1">1:1</option>
-              <option value="3:4">3:4</option>
-              <option value="4:3">4:3</option>
-              <option value="9:16">9:16</option>
-              <option value="16:9">16:9</option>
-            </select>
-          </div>
-          <div>
-            <label>{t('set_video_sec')}</label>
-            <select
-              value={gs('videoSeconds', '5')}
-              onChange={(e) => void saveModelSetting('global', 'videoSeconds', e.target.value)}
-            >
-              <option value="5">5s</option>
-              <option value="10">10s</option>
-            </select>
-          </div>
-          <div>
-            <label>{t('set_video_ratio')}</label>
-            <select
-              value={gs('videoRatio', '16:9')}
-              onChange={(e) => void saveModelSetting('global', 'videoRatio', e.target.value)}
-            >
-              <option value="16:9">16:9</option>
-              <option value="9:16">9:16</option>
-              <option value="1:1">1:1</option>
-            </select>
-          </div>
-          <div>
-            <label>{t('speak_rate')}</label>
-            <select value={ttsRate} onChange={(e) => setTtsRateAndSave(e.target.value)}>
-              <option value="1">1.0</option>
-              <option value="2">2.0</option>
-              <option value="3">3.0</option>
-              <option value="4">4.0</option>
-            </select>
-            <div className="muted">{t('speak_rate_note')}</div>
-          </div>
-          <div>
-            <label>{t('tts_format')}</label>
-            <div className="muted">{t('tts_format_val')}</div>
-          </div>
-          <div className="muted">{t('set_video_note')}</div>
-        </div>
       </div>
 
       {/* 批次操作列：勾選後一次下載或更新 */}

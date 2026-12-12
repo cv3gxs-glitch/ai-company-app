@@ -347,30 +347,9 @@ async function geminiImage(key: string, prompt: string, ratio?: string): Promise
   }
 }
 
-/** 免金鑰生圖：Pollinations，直接吃網址。 */
-export function freeImageUrl(prompt: string, size = 1024): string {
-  const seed = Math.floor(Math.random() * 1_000_000);
-  return (
-    'https://image.pollinations.ai/prompt/' + encodeURIComponent(prompt) +
-    '?width=' + size + '&height=' + size + '&nologo=true&seed=' + seed
-  );
-}
-
-export async function checkFreeImage(url: string): Promise<boolean> {
-  const { signal, done } = timeout(45000);
-  try {
-    const res = await fetch(url, { signal });
-    return res.ok;
-  } catch {
-    return false;
-  } finally {
-    done();
-  }
-}
-
 /**
- * 生圖：Agnes（使用者金鑰）→ Gemini（使用者金鑰）→ Pollinations（免費）。
- * 使用者選「用我的金鑰」時失敗會直接報錯，不會偷偷換掉畫質。
+ * 生圖：只用使用者自己的金鑰（Agnes／Gemini）。
+ * 0.15.1 起拿掉平台免費服務：沒有金鑰就明確講清楚，不偷偷換一條路畫。
  */
 export async function generateImage(
   prompt: string,
@@ -384,10 +363,7 @@ export async function generateImage(
     throw new Error('這組金鑰沒有生圖端點，請改用 Agnes 或 Gemini');
   }
 
-  const url = freeImageUrl(prompt);
-  const ok = await checkFreeImage(url);
-  if (!ok) throw new Error('免費生圖服務現在很忙，等一下再試，或到設定填 Agnes／Gemini 金鑰');
-  return { url, via: '免費服務' };
+  throw new Error('生圖要先有一組金鑰：到「設定」加 Agnes 或 Gemini 的金鑰，或下載本機生圖模型');
 }
 
 // ---- 生影片 ----

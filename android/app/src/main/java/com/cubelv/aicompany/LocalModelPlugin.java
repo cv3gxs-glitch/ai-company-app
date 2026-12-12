@@ -322,17 +322,29 @@ public class LocalModelPlugin extends Plugin {
                 org.json.JSONArray arr = m.optJSONArray("files");
                 if (arr != null && arr.length() > 0) {
                     List<FileDef> files = new ArrayList<>();
+                    ModelDef builtin = find(id);
+                    BundleDef builtinBundle = findBundle(id);
                     for (int i = 0; i < arr.length(); i++) {
                         JSONObject f = arr.optJSONObject(i);
                         if (f == null) continue;
                         String name = f.optString("name", "");
                         String url = f.optString("url", "");
                         if (name.isEmpty() || url.isEmpty()) continue;
-                        files.add(new FileDef(name, url, f.optLong("bytes", 0)));
+                        // 遠端清單只給主站網址；內建清單如果有同名的備援網址要帶上，
+                        // 不然大檔斷線時沒有鏡像可換。
+                        String alt = null;
+                        if (builtinBundle != null) {
+                            for (FileDef bf : builtinBundle.files) {
+                                if (bf.name.equals(name)) {
+                                    alt = bf.altUrl;
+                                    break;
+                                }
+                            }
+                        }
+                        files.add(new FileDef(name, url, f.optLong("bytes", 0), alt));
                     }
                     if (!files.isEmpty()) {
-                        ModelDef builtin = find(id);
-                        BundleDef builtinBundle = findBundle(id);
+
                         String name = m.optString("name", builtin != null ? builtin.name : (builtinBundle != null ? builtinBundle.name : id));
                         String kind = m.optString("kind", builtin != null ? builtin.kind : (builtinBundle != null ? builtinBundle.kind : ""));
                         // 遠端清單只換檔案網址；「下載完要解開」這種本質設定照內建的走，
@@ -728,15 +740,22 @@ public class LocalModelPlugin extends Plugin {
     /** 同一個檔一直重試到下載完成或使用者按停止；每次重試都從斷點接續。 */
     private long downloadFileWithRetry(PluginCall call, String id, FileDef def, long baseDone, long grandTotal) {
         final int maxAttempts = 100;
+        // 沒特別寫鏡像的 Hugging Face 檔案，自動用同路徑的鏡像站接手。
+        // 大檔在手機網路上很容易斷，多一條路就多一次機會。
+        String alt = def.altUrl;
+        if ((alt == null || alt.isEmpty()) && def.url.contains("https://huggingface.co/")) {
+            alt = def.url.replace("https://huggingface.co/", "https://hf-mirror.com/");
+        }
+        final String altUrl = alt;
         int attempt = 0;
         while (true) {
             if (cancelDownload) {
                 call.reject("已停止下載");
                 return -1;
             }
-            // 前兩次走主站；之後主站、鏡像交替，哪邊順就從哪邊接續
-            boolean useMirror = attempt >= 2 && def.altUrl != null && !def.altUrl.isEmpty() && attempt % 2 == 0;
-            String url = useMirror ? def.altUrl : def.url;
+            // 第一次走主站，之後每次重試都換另一邊，哪邊順就從斷點接續
+            boolean useMirror = attempt >= 1 && altUrl != null && !altUrl.isEmpty() && attempt % 2 == 1;
+            String url = useMirror ? altUrl : def.url;
             long got;
             try {
                 got = downloadOne(call, id, def, baseDone, grandTotal, url);

@@ -65,7 +65,6 @@ export default function ChatPage({ keys, settings }: Props) {
   const [llmMsg, setLlmMsg] = useState('');
   const [choice, setChoice] = useState('');
   const [localStat, setLocalStat] = useState<LlmStatus>({ ready: false, loaded: false, bytes: 0 });
-  const [localReady, setLocalReady] = useState({ image: false, video: false });
   const [appUpdate, setAppUpdate] = useState<AppRelease | null>(null);
   const [liveSpeak, setLiveSpeak] = useState(false);
   /** 正在朗讀的那一則文字；空字串＝沒在唸 */
@@ -74,6 +73,8 @@ export default function ChatPage({ keys, settings }: Props) {
   const speakingIdRef = useRef('');
   /** 朗讀階段：準備中（還在合成）／播放中，按鈕文字才說得清楚 */
   const [speakPhase, setSpeakPhase] = useState<'idle' | 'preparing' | 'playing'>('idle');
+  /** ZipVoice 唸出來的 wav 用到的播放器，換句或按停止時要停掉 */
+  const cloneAudioRef = useRef<HTMLAudioElement | null>(null);
 
   const fileRef = useRef<HTMLInputElement>(null);
   const ocrRef = useRef<HTMLInputElement>(null);
@@ -113,28 +114,6 @@ export default function ChatPage({ keys, settings }: Props) {
     });
     return () => {
       h?.remove();
-    };
-  }, []);
-
-  // 本機生圖（Bonsai）有沒有就緒：切回這一頁、下載完都會重新問一次
-  useEffect(() => {
-    if (!isNative()) return;
-    let alive = true;
-    const check = () => {
-      void LocalModel.bonsaiStatus()
-        .then((s) => {
-          if (alive) setLocalReady({ image: s.ready, video: false });
-        })
-        .catch(() => undefined);
-    };
-    check();
-    const onVis = () => {
-      if (document.visibilityState === 'visible') check();
-    };
-    document.addEventListener('visibilitychange', onVis);
-    return () => {
-      alive = false;
-      document.removeEventListener('visibilitychange', onVis);
     };
   }, []);
 
@@ -238,13 +217,6 @@ export default function ChatPage({ keys, settings }: Props) {
   useEffect(() => {
     if (!isNative()) return;
     void LocalModel.llmStatus().then(setLocalStat).catch(() => undefined);
-    void LocalModel.listModels()
-      .then(() => {
-        // 本機生圖（Bonsai）先收起來，等模型與引擎整組重做再開；
-        // 影片改用雲端的影片模型，跟地端模型下載無關。
-        setLocalReady({ image: false, video: false });
-      })
-      .catch(() => undefined);
   }, [online, choice]);
 
   async function onPickFile(e: React.ChangeEvent<HTMLInputElement>) {
@@ -470,6 +442,75 @@ export default function ChatPage({ keys, settings }: Props) {
     return Number.isFinite(v) && v >= 1 && v <= 4 ? v : 3;
   }
 
+  /** 停掉 ZipVoice 那條播放器（系統語音由 native 自己停） */
+  function stopCloneAudio(): void {
+    const a = cloneAudioRef.current;
+    cloneAudioRef.current = null;
+    if (a) {
+      try {
+        a.pause();
+      } catch {
+        /* 已經停了就算了 */
+      }
+    }
+  }
+
+  /** 用設好的聲音念（ZipVoice）；還沒設定聲音或模型沒下載就講清楚 */
+  async function speakClone(text: string): Promise<void> {
+    let ref: { pcm: string; refText: string } | null = null;
+    try {
+      const raw = localStorage.getItem('voiceclone.ref.v1');
+      if (raw) ref = JSON.parse(raw) as { pcm: string; refText: string };
+    } catch {
+      ref = null;
+    }
+    if (!ref || !ref.pcm || !ref.refText) {
+      setSpeakingText('');
+      setSpeakPhase('idle');
+      setToolErr(t('voice_clone_need'));
+      return;
+    }
+    const token = 'clone-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6);
+    speakingIdRef.current = token;
+    setSpeakingText(text);
+    setSpeakPhase('preparing');
+    try {
+      const steps = await getModelNumber('zipvoice', 'steps', 8);
+      setToolMsg(t('clone_first_run'));
+      const r = await LocalModel.voiceClone({
+        text,
+        refText: ref.refText,
+        refPcm: ref.pcm,
+        refRate: 16000,
+        steps,
+      });
+      // 合成途中按了停止或換了句子，就不要突然播出來
+      if (speakingIdRef.current !== token) return;
+      const audio = new Audio('data:audio/wav;base64,' + r.audioBase64);
+      cloneAudioRef.current = audio;
+      audio.onended = () => {
+        if (cloneAudioRef.current === audio) {
+          cloneAudioRef.current = null;
+          speakingIdRef.current = '';
+          setSpeakingText('');
+          setSpeakPhase('idle');
+        }
+      };
+      setToolMsg('');
+      await audio.play();
+      setSpeakPhase('playing');
+    } catch (e) {
+      if (speakingIdRef.current === token) {
+        stopCloneAudio();
+        speakingIdRef.current = '';
+        setSpeakingText('');
+        setSpeakPhase('idle');
+        setToolMsg('');
+        setToolErr(t('clone_fail') + (e instanceof Error ? e.message : String(e)));
+      }
+    }
+  }
+
   /** 把這則回覆唸出來；正在唸或正在準備的這一則再按一次就是停止 */
   async function speak(text: string): Promise<void> {
     if (!isNative()) {
@@ -482,13 +523,21 @@ export default function ChatPage({ keys, settings }: Props) {
       setSpeakingText('');
       setSpeakPhase('idle');
       setToolMsg('');
+      stopCloneAudio();
       await LocalModel.ttsStop().catch(() => undefined);
       return;
     }
     // 先把上一句停掉，避免兩句疊在一起唸。
     // 先放掉舊編號：上一句「唸完」事件晚到時，才不會把這一句的狀態清掉。
     speakingIdRef.current = '';
+    stopCloneAudio();
     await LocalModel.ttsStop().catch(() => undefined);
+    // 朗讀引擎在地端模型頁的「語音朗讀」卡選：系統語音或 ZipVoice
+    const engine = await getModelSetting('tts', 'engine', 'system');
+    if (engine === 'clone') {
+      await speakClone(text);
+      return;
+    }
     // 自己產生這一句的編號，先記下來再送出去：
     // 聲音一開始播，native 回報的事件就一定對得上，畫面不會停在「準備中」。
     const id = 'manual-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
@@ -627,7 +676,8 @@ export default function ChatPage({ keys, settings }: Props) {
       useWeb,
       allowTools: settings.autoRoute,
       keys,
-      localImageReady: localReady.image,
+      // 0.15.1：本機生圖先收起，生圖一律走雲端金鑰
+      localImageReady: false,
       // 生影片走雲端的 Agnes 影片模型，有 Agnes 金鑰就能用
       videoReady: keys.some((k) => k.provider === 'agnes' && k.apiKey),
     });
@@ -640,38 +690,18 @@ export default function ChatPage({ keys, settings }: Props) {
       return;
     }
     setToolErr('');
-    setToolBusy('generate');
-    // 生圖來源在地端模型頁設定：本機 Bonsai／平台免費／我的金鑰
-    const from = await getModelSetting('global', 'imageSource', settings.imageSource === 'free' ? 'free' : 'key');
-    if (from === 'local' && isNative()) {
-      setToolMsg(t('kit_local_image_working'));
-      try {
-        const st = await LocalModel.bonsaiStatus();
-        if (!st.ready) {
-          setToolErr(t('kit_local_image_missing'));
-          return;
-        }
-        const steps = await getModelNumber('bonsai', 'steps', 4);
-        const r = await LocalModel.bonsaiGenerate({ prompt: p, steps });
-        pushNote(
-          t('kit_local_image_done', { p, s: Math.round(r.ms / 1000), seed: r.seed }),
-          ['data:image/png;base64,' + r.imageBase64],
-        );
-        setInput('');
-        setToolMsg('');
-      } catch (e) {
-        setToolErr(t('kit_local_image_fail') + (e instanceof Error ? e.message : String(e)));
-      } finally {
-        setToolBusy('');
-      }
+    // 0.15.1：Bonsai 先收起來，生圖統一走自己的金鑰；0.16.0 接上 iris-3b 再加本機分支
+    const useKey = imageKey;
+    if (!useKey || !useKey.apiKey) {
+      setToolErr(t('need_image_key'));
       return;
     }
-    const useKey = from !== 'free' && imageKey;
-    setToolMsg(useKey ? t('gen_with', { n: imageKey.label }) : t('gen_free_wait'));
+    setToolBusy('generate');
+    setToolMsg(t('gen_with', { n: useKey.label }));
     try {
       const r = await generateImage(p, {
-        provider: useKey ? providerOf(imageKey) : 'none',
-        key: useKey ? imageKey.apiKey : '',
+        provider: providerOf(useKey),
+        key: useKey.apiKey,
       });
       pushNote(t('via_genimage') + '：' + p, [r.url]);
       setInput('');
@@ -1016,7 +1046,7 @@ export default function ChatPage({ keys, settings }: Props) {
             <button
               className={'tool' + (toolBusy === 'generate' ? ' on' : '')}
               aria-label={t('gen_from_text')}
-              title={t('gen_from_text') + ' · ' + (localReady.image ? t('eng_local') : t('eng_cloud'))}
+              title={t('gen_from_text') + ' · ' + t('eng_cloud')}
               disabled={toolBusy !== ''}
               onClick={() => void runGenerate(input)}
             >

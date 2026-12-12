@@ -277,7 +277,7 @@ export default function SettingsPage({ keys, onChange, settings, onSettings }: P
 
       <div className="card">
         <h3>{t('tools_title')}</h3>
-        {/* 生圖要不要用金鑰、用本機或免費，統一在地端模型頁設定 */}
+        {/* 生圖一律用金鑰；本機生圖模型在下載後於「地端模型」頁挑 */}
         <label>{t('img_key_pick')}</label>
         <select value={settings.imageKeyId} onChange={(e) => void patchSettings({ imageKeyId: e.target.value })}>
           <option value="">{t('img_key_auto')}</option>

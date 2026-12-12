@@ -237,11 +237,12 @@ export async function runTool(name: string, rawArgs: Record<string, unknown>, ct
         handle?.remove();
       }
     }
+    // 0.15.1：沒有平台免費生圖了，只走自己的金鑰
     const key = imageKeyOf(ctx);
-    const useKey = ctx.settings.imageSource !== 'free' && key;
+    if (!key || !key.apiKey) return { text: t('need_image_key'), via: t('via_genimage') };
     const r = await generateImage(prompt, {
-      provider: useKey ? (key!.provider === 'agnes' ? 'agnes' : key!.provider === 'gemini' ? 'gemini' : 'other') : 'none',
-      key: useKey ? key!.apiKey : '',
+      provider: key.provider === 'agnes' ? 'agnes' : key.provider === 'gemini' ? 'gemini' : 'other',
+      key: key.apiKey,
       ratio: '1:1',
     });
     return { text: t('kit_image_done', { p: prompt, via: r.via }), images: [r.url], via: t('via_genimage') + ' · ' + r.via };
