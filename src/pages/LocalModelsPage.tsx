@@ -381,17 +381,31 @@ export default function LocalModelsPage() {
     }
   }
 
-  function ramOk(id: string): boolean {
+  /**
+   * 記憶體夠不夠。
+   * 8 GB 以上的大模型看的是「手機總記憶體」：16 GB 的手機平常可用只有 5～7 GB，
+   * 拿當下可用去比 12 GB 永遠不會過，會把明明跑得動的機器擋在門外。
+   * 小模型照舊看當下可用記憶體，那個數字才有意義。
+   */
+  function memHave(id: string): number | null {
     const need = NEEDS[id]?.ramMb ?? 1024;
-    if (!diag) return true;
-    return diag.availMemMb >= need;
+    if (!diag) return null;
+    return need >= 8192 ? diag.totalMemMb : diag.availMemMb;
   }
 
-  /** 預估跑起來順不順：可用記憶體 ÷ 需要記憶體 */
+  function ramOk(id: string): boolean {
+    const need = NEEDS[id]?.ramMb ?? 1024;
+    const have = memHave(id);
+    if (have === null) return true;
+    return have >= need;
+  }
+
+  /** 預估跑起來順不順：記憶體 ÷ 需要記憶體 */
   function speedOf(id: string): { key: string; cls: string } {
     const need = NEEDS[id]?.ramMb ?? 1024;
-    if (!diag) return { key: 'sp_ok', cls: 'badge' };
-    const ratio = diag.availMemMb / need;
+    const have = memHave(id);
+    if (have === null) return { key: 'sp_ok', cls: 'badge' };
+    const ratio = have / need;
     if (ratio < 1) return { key: 'sp_slow', cls: 'badge bad' };
     if (ratio < 1.5) return { key: 'sp_ok', cls: 'badge' };
     return { key: 'sp_fast', cls: 'badge ok' };
