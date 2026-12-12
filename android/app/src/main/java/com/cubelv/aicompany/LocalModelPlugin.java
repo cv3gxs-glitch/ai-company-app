@@ -3014,7 +3014,7 @@ public class LocalModelPlugin extends Plugin {
                     JSONObject q = NeWebPay.query(no, NeWebPay.amountOf(plan));
                     q.put("plan", plan);
                     q.put("days", NeWebPay.daysOf(plan));
-                    call.resolve(q);
+                    call.resolve(JSObject.fromJSONObject(q));
                 } catch (Exception e) {
                     call.reject("查詢付款結果失敗：" + (e.getMessage() == null ? "請稍後再試" : e.getMessage()));
                 }
@@ -3040,7 +3040,7 @@ public class LocalModelPlugin extends Plugin {
                     JSONObject q = NeWebPay.query(orderNo.trim().toUpperCase(), NeWebPay.amountOf(plan));
                     q.put("plan", plan);
                     q.put("days", NeWebPay.daysOf(plan));
-                    call.resolve(q);
+                    call.resolve(JSObject.fromJSONObject(q));
                 } catch (Exception e) {
                     call.reject(e.getMessage() == null ? "查詢失敗" : e.getMessage());
                 }

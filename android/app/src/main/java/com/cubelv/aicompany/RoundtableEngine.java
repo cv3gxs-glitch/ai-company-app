@@ -1180,9 +1180,9 @@ public class RoundtableEngine {
         return out;
     }
 
-    private String translateChunk(JSONObject t, String text, String langName) throws Exception {
+    private String translateChunk(JSONObject t, String text, String target) throws Exception {
         if (text == null || text.trim().isEmpty()) return "";
-        String sys = "你是專業翻譯。把使用者給的內容翻成" + langName
+        String sys = "你是專業翻譯。把使用者給的內容翻成" + target
                 + "。保留原意、數字、專有名詞，以及 [網1]、[FM1] 這種來源編號；只輸出譯文，不要任何說明。";
         return ask(t, sys, text, "translate", 1800);
     }
