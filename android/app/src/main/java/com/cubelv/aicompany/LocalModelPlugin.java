@@ -7,6 +7,8 @@ import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.media.AudioAttributes;
+import android.media.MediaPlayer;
 import android.os.Build;
 import android.util.Log;
 import android.util.Base64;
@@ -618,7 +620,7 @@ public class LocalModelPlugin extends Plugin {
 
     /** 同一個檔一直重試到下載完成或使用者按停止；每次重試都從斷點接續。 */
     private long downloadFileWithRetry(PluginCall call, String id, FileDef def, long baseDone, long grandTotal) {
-        final int maxAttempts = 30;
+        final int maxAttempts = 100;
         int attempt = 0;
         while (true) {
             if (cancelDownload) {
@@ -645,7 +647,7 @@ public class LocalModelPlugin extends Plugin {
                 call.reject("下載一直中斷（已重試 " + attempt + " 次）。請先改用 Wi-Fi，或晚一點再試。");
                 return -1;
             }
-            long backoff = Math.min(60000L, 2000L * (1L << Math.min(attempt - 1, 5)));
+            long backoff = Math.min(30000L, 2000L * (1L << Math.min(attempt - 1, 4)));
             String note = useMirror ? "主站中斷，改從鏡像站接手" : "連線中斷";
             JSObject p = new JSObject();
             p.put("id", id);
@@ -689,8 +691,8 @@ public class LocalModelPlugin extends Plugin {
             conn = (HttpURLConnection) new URL(url).openConnection();
             conn.setInstanceFollowRedirects(true);
             conn.setConnectTimeout(30000);
-            // 手機連 CDN 常是「連上了但幾乎不給資料」，等太久畫面會像卡死；30 秒沒動就重來
-            conn.setReadTimeout(30000);
+            // 大檔在手機網路上常常慢到幾十 KB/s；等久一點，不要一直把慢連線踢掉
+            conn.setReadTimeout(90000);
             if (have > 0) conn.setRequestProperty("Range", "bytes=" + have + "-");
             conn.connect();
             int code = conn.getResponseCode();
@@ -719,6 +721,8 @@ public class LocalModelPlugin extends Plugin {
             long lastPush = 0;
             long watchAt = System.currentTimeMillis();
             long watchDone = done;
+            long speedDone = done;
+            long speedAt = System.currentTimeMillis();
             while ((n = in.read(buf)) > 0) {
                 if (cancelDownload) {
                     return -3;
@@ -727,9 +731,9 @@ public class LocalModelPlugin extends Plugin {
                 done += n;
                 int pct = grandTotal > 0 ? (int) ((baseDone + done) * 100 / grandTotal) : -1;
                 long now = System.currentTimeMillis();
-                // 20 秒內幾乎沒進展就當這條線路卡住，斷掉重連；不然 4 GB 的檔會一直停在原地
-                if (now - watchAt > 20000) {
-                    if (done - watchDone < 200L * 1024) {
+                // 只有真的完全沒資料（90 秒不到 10 KB）才算卡住；慢速下載就讓它慢慢跑完
+                if (now - watchAt > 90000) {
+                    if (done - watchDone < 10L * 1024) {
                         fos.flush();
                         throw new java.io.IOException("下載停滯");
                     }
@@ -738,6 +742,10 @@ public class LocalModelPlugin extends Plugin {
                 }
                 // 大檔每 1% 要好幾 MB，光看百分比會以為卡住；至少每 1.5 秒推一次
                 if (pct != lastPct || now - lastPush > 1500) {
+                    long speed = 0;
+                    if (now > speedAt) speed = (done - speedDone) * 1000 / (now - speedAt) / 1024;
+                    speedDone = done;
+                    speedAt = now;
                     lastPct = pct;
                     lastPush = now;
                     JSObject p = new JSObject();
@@ -747,6 +755,7 @@ public class LocalModelPlugin extends Plugin {
                     p.put("doneBytes", baseDone + done);
                     p.put("totalBytes", grandTotal);
                     p.put("retry", 0);
+                    p.put("speed", speed);
                     notifyListeners("modelProgress", p);
                     DownloadService.update(getContext(), def.name, pct);
                 }
@@ -1227,6 +1236,10 @@ public class LocalModelPlugin extends Plugin {
     private PluginCall pendingMicTest;
     private TranscriptStore transcripts;
     private TtsEngine ttsEngine;
+    /** 朗讀先把句子合成成音檔再播；播放器一關就真的停，不會像系統語音那樣把這句唸完 */
+    private MediaPlayer ttsPlayer;
+    /** 目前這一句的編號：按停止時清掉，合成完的那一句就不會接著播 */
+    private volatile String ttsRequestId = "";
     private volatile String liveSessionId = "";
     private volatile String liveTarget = "zh";
 
@@ -1303,14 +1316,75 @@ public class LocalModelPlugin extends Plugin {
         if (ttsEngine == null) {
             ttsEngine = new TtsEngine(getContext());
             // 開始唸／唸完都告訴畫面，訊息旁的按鈕才知道什麼時候換成「停止」
-            ttsEngine.setProgress((state, id) -> {
-                JSObject p = new JSObject();
-                p.put("state", state);
-                p.put("id", id == null ? "" : id);
-                notifyListeners("ttsState", p);
-            });
+            ttsEngine.setProgress((state, id) -> emitTts(state, id));
         }
         return ttsEngine;
+    }
+
+    private void emitTts(String state, String id) {
+        JSObject p = new JSObject();
+        p.put("state", state);
+        p.put("id", id == null ? "" : id);
+        notifyListeners("ttsState", p);
+    }
+
+    /** 關掉目前的朗讀播放器（在主執行緒呼叫） */
+    private void stopTtsPlayer() {
+        final MediaPlayer mp = ttsPlayer;
+        ttsPlayer = null;
+        if (mp != null) {
+            try {
+                mp.stop();
+            } catch (Throwable ignored) {
+            }
+            try {
+                mp.release();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    /** 把合成好的 wav 播出來；按停止就不再播 */
+    private void playTtsFile(final File file, final String uid) {
+        if (!uid.equals(ttsRequestId)) {
+            file.delete();
+            return;
+        }
+        if (getActivity() == null) return;
+        getActivity().runOnUiThread(() -> {
+            if (!uid.equals(ttsRequestId)) {
+                file.delete();
+                return;
+            }
+            stopTtsPlayer();
+            try {
+                MediaPlayer mp = new MediaPlayer();
+                mp.setAudioAttributes(new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build());
+                mp.setDataSource(file.getAbsolutePath());
+                mp.setOnCompletionListener(m -> {
+                    emitTts("done", uid);
+                    stopTtsPlayer();
+                    file.delete();
+                });
+                mp.setOnErrorListener((m, what, extra) -> {
+                    emitTts("done", uid);
+                    stopTtsPlayer();
+                    file.delete();
+                    return true;
+                });
+                mp.prepare();
+                mp.start();
+                ttsPlayer = mp;
+                emitTts("start", uid);
+            } catch (Throwable e) {
+                emitTts("done", uid);
+                writeLiveError("ttsPlay", e);
+                file.delete();
+            }
+        });
     }
 
     private synchronized SenseVoiceEngine senseVoiceEngine() throws Exception {
@@ -1618,18 +1692,45 @@ public class LocalModelPlugin extends Plugin {
             // 每一句給自己的編號：前端只認自己那一句的「唸完」，
             // 才不會被前一句（或被中斷的那一句）把停止鍵提早收掉。
             final String uid = "manual-" + System.currentTimeMillis();
-            tts().speak(text, lang, rate, uid);
+            ttsRequestId = uid;
             JSObject ret = new JSObject();
             ret.put("ok", true);
             ret.put("lang", tts().hasLanguage(lang));
             ret.put("id", uid);
             call.resolve(ret);
+            // 先合成成音檔再播：系統語音的 stop() 在有些引擎上不會真的斷，
+            // 播放器一關就是真的停。
+            new Thread(() -> {
+                try {
+                    File dir = new File(getContext().getCacheDir(), "tts");
+                    if (!dir.exists()) dir.mkdirs();
+                    File out = new File(dir, uid + ".wav");
+                    String path = tts().synthesize(text, lang, rate, out);
+                    if (path == null) {
+                        // 合成不了就退回直接唸（至少聽得到），停止仍會呼叫 tts.stop()
+                        tts().speak(text, lang, rate, uid);
+                        return;
+                    }
+                    playTtsFile(out, uid);
+                } catch (Throwable e) {
+                    emitTts("done", uid);
+                    writeLiveError("ttsSpeak", e);
+                }
+            }).start();
         });
     }
 
     @PluginMethod
     public void ttsStop(PluginCall call) {
+        final String uid = ttsRequestId;
+        ttsRequestId = "";
+        if (getActivity() != null) {
+            getActivity().runOnUiThread(this::stopTtsPlayer);
+        } else {
+            stopTtsPlayer();
+        }
         tts().stop();
+        emitTts("done", uid);
         JSObject ret = new JSObject();
         ret.put("ok", true);
         call.resolve(ret);
@@ -1721,6 +1822,8 @@ public class LocalModelPlugin extends Plugin {
         final String pcmB64 = call.getString("refPcm", "");
         final Integer srObj = call.getInt("refRate", 16000);
         final int refRate = srObj == null ? 16000 : srObj;
+        final Integer stObj = call.getInt("steps", 8);
+        final int steps = Math.max(4, Math.min(24, stObj == null ? 8 : stObj));
         if (text == null || text.trim().isEmpty()) {
             call.reject("沒有要念的文字");
             return;
@@ -1745,10 +1848,39 @@ public class LocalModelPlugin extends Plugin {
                     VoiceCloneEngine eng = voiceCloneEngine();
                     int outSr = eng.sampleRate();
                     if (outSr <= 0) outSr = 24000;
+                    final String refT = refText == null ? "" : refText.trim();
+                    List<String> sentences = splitSentences(text.trim());
+                    if (sentences.isEmpty()) {
+                        call.reject("沒有可以念的句子");
+                        return;
+                    }
+                    if (sentences.size() > 40) sentences = sentences.subList(0, 40);
+                    // 一句一句產生再串起來：長句子一次生成時，句尾常被吃掉一兩個字
+                    List<float[]> chunks = new ArrayList<>();
+                    int total = 0;
+                    for (String sentence : sentences) {
+                        float[] a = eng.generateSamples(sentence, ref, refRate, refT, steps, 1.0f);
+                        if (a != null && a.length > 0) {
+                            chunks.add(a);
+                            total += a.length;
+                        }
+                    }
+                    if (total <= 0) {
+                        call.reject("沒有產出語音，換一段參考錄音再試");
+                        return;
+                    }
+                    int gap = (int) (outSr * 0.12f);
+                    float[] merged = new float[total + gap * Math.max(0, chunks.size() - 1)];
+                    int at = 0;
+                    for (int i = 0; i < chunks.size(); i++) {
+                        float[] a = chunks.get(i);
+                        System.arraycopy(a, 0, merged, at, a.length);
+                        at += a.length;
+                        if (i < chunks.size() - 1) at += gap;
+                    }
                     File tmp = new File(getContext().getCacheDir(), "clone.wav");
-                    int n = eng.generate(text.trim(), ref, refRate,
-                            refText == null ? "" : refText.trim(), tmp);
-                    if (n <= 0 || !tmp.exists()) {
+                    eng.writeWav(merged, tmp);
+                    if (!tmp.exists() || tmp.length() <= 44) {
                         call.reject("沒有產出語音，換一段參考錄音再試");
                         return;
                     }
@@ -1766,6 +1898,30 @@ public class LocalModelPlugin extends Plugin {
                 }
             }
         }).start();
+    }
+
+    /** 把一段文字切成一句一句（太長的句子再從逗號切），逐句生成比較不會吞字 */
+    private static List<String> splitSentences(String text) {
+        List<String> out = new ArrayList<>();
+        String[] parts = text.split("(?<=[。！？!?；;\\n])");
+        for (String part : parts) {
+            String s = part.trim();
+            while (s.length() > 60) {
+                int cut = -1;
+                for (int i = Math.min(59, s.length() - 1); i > 20; i--) {
+                    char c = s.charAt(i);
+                    if (c == '，' || c == ',' || c == '、' || c == '：' || c == ':') {
+                        cut = i;
+                        break;
+                    }
+                }
+                if (cut < 0) cut = 59;
+                out.add(s.substring(0, cut + 1).trim());
+                s = s.substring(cut + 1).trim();
+            }
+            if (!s.isEmpty()) out.add(s);
+        }
+        return out;
     }
 
     /* --------------------------------------------------------------- 聽譯紀錄 */

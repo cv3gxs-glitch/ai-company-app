@@ -32,6 +32,8 @@ export interface DownloadProgress {
   totalBytes: number;
   retry?: number;
   message?: string;
+  /** 目前下載速度（KB/s） */
+  speed?: number;
 }
 
 export interface LiveStatus {
@@ -132,6 +134,8 @@ export interface LocalModelPlugin {
     /** 16-bit 單聲道 PCM 的 base64 */
     refPcm: string;
     refRate?: number;
+    /** 品質：4 快、8 標準、16 高 */
+    steps?: number;
   }): Promise<{ audioBase64: string; sampleRate: number; ms: number }>;
   liveStop(): Promise<{ ok: boolean; sessionId?: string }>;
   liveSession(): Promise<{ sessionId: string }>;

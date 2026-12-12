@@ -73,6 +73,14 @@ export default function ChatPage({ keys, settings }: Props) {
   const [speakingText, setSpeakingText] = useState('');
   /** 這一句在系統語音裡的編號：只認這一句的「唸完」，停止鍵才不會亂消失 */
   const speakingIdRef = useRef('');
+  /** 朗讀語速：對話頁上方直接切，不用跑到設定頁 */
+  const [speakRate, setSpeakRate] = useState(() => {
+    try {
+      return localStorage.getItem('tts.rate') || '1.15';
+    } catch {
+      return '1.15';
+    }
+  });
 
   const fileRef = useRef<HTMLInputElement>(null);
   const ocrRef = useRef<HTMLInputElement>(null);
@@ -153,7 +161,12 @@ export default function ChatPage({ keys, settings }: Props) {
     });
     void LocalModel.addListener('liveState', (d) => {
       if (!alive) return;
-      if (d.state === 'idle' || d.state === 'error') {
+      if (d.state === 'idle') {
+        // 自己按停止只是把狀態收回來，不要因此多一則「已停止」的對話
+        setLiveActive(false);
+        return;
+      }
+      if (d.state === 'error') {
         setLiveActive(false);
         if (d.message) pushNote(d.message, [], [], t('via_listen'));
       }
@@ -413,14 +426,10 @@ export default function ChatPage({ keys, settings }: Props) {
     return 'en';
   }
 
-  /** 朗讀語速：預設 1.15（系統預設 1.0 的中文講起來偏慢），設定頁可調 */
+  /** 朗讀語速：預設 1.15（系統預設 1.0 的中文講起來偏慢） */
   function speakRateOf(): number {
-    try {
-      const v = Number(localStorage.getItem('tts.rate') || '1.15');
-      return Number.isFinite(v) && v >= 0.5 && v <= 2 ? v : 1.15;
-    } catch {
-      return 1.15;
-    }
+    const v = Number(speakRate);
+    return Number.isFinite(v) && v >= 0.5 && v <= 2 ? v : 1.15;
   }
 
   /** 用系統語音把這則回覆唸出來；正在唸的這一則再按一次就是停止 */
@@ -664,6 +673,28 @@ export default function ChatPage({ keys, settings }: Props) {
             ⌄
           </button>
         )}
+        {isNative() ? (
+          <select
+            style={{ width: 72, fontSize: 12, padding: '4px 2px' }}
+            title={t('speak_rate')}
+            aria-label={t('speak_rate')}
+            value={speakRate}
+            onChange={(e) => {
+              setSpeakRate(e.target.value);
+              try {
+                localStorage.setItem('tts.rate', e.target.value);
+              } catch {
+                /* 存不進去只影響這次 */
+              }
+            }}
+          >
+            <option value="0.9">🔊 0.9</option>
+            <option value="1">🔊 1.0</option>
+            <option value="1.15">🔊 1.15</option>
+            <option value="1.3">🔊 1.3</option>
+            <option value="1.5">🔊 1.5</option>
+          </select>
+        ) : null}
         <span className="tps">{state.tps > 0 ? state.tps + ' tok/s' : ''}</span>
       </div>
 

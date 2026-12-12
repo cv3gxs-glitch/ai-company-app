@@ -479,11 +479,11 @@ export default function LocalModelsPage() {
                 {p ? (
                   <div style={{ marginTop: 8 }}>
                     <div className="muted">
-                      {p.message
+                      {(p.message
                         ? p.message
                         : t('dl_progress', {
                             p: (p.percent >= 0 ? p.percent + '%' : formatSize(p.doneBytes)) + (p.file ? '（' + p.file + '）' : ''),
-                          })}
+                          })) + (p.speed ? ' · ' + p.speed + ' KB/s' : '')}
                     </div>
                     <div style={{ height: 6, background: 'var(--border)', borderRadius: 3, marginTop: 4 }}>
                       <div

@@ -39,24 +39,55 @@ internal class VoiceCloneEngine(dir: File) {
     fun sampleRate(): Int = tts.sampleRate()
 
     /**
-     * 用參考音的聲音念出 text，寫成 wav。
+     * 用參考音的聲音念出 text，回傳產生的樣本（-1～1）。
+     * 一句一句產生再串起來，長句結尾比較不會被吃掉。
      *
      * @param ref     參考音（單聲道浮點樣本，-1～1）
      * @param refRate 參考音的取樣率
      * @param refText 參考音實際講的文字（要逐字一致，模型靠它對齊聲音）
-     * @return 產生的樣本數
+     * @param steps   品質：4 最快、8 標準、16 最好
      */
-    fun generate(text: String, ref: FloatArray, refRate: Int, refText: String, out: File): Int {
+    fun generateSamples(
+        text: String,
+        ref: FloatArray,
+        refRate: Int,
+        refText: String,
+        steps: Int,
+        speed: Float,
+    ): FloatArray {
         val gen = GenerationConfig(
-            speed = 1.0f,
+            speed = speed,
             referenceAudio = ref,
             referenceSampleRate = refRate,
             referenceText = refText,
-            numSteps = 4,
+            numSteps = steps,
         )
-        val audio = tts.generateWithConfig(text, gen)
-        audio.save(out.absolutePath)
-        return audio.samples.size
+        return tts.generateWithConfig(text, gen).samples
+    }
+
+    /** 把樣本寫成 16-bit 單聲道 wav */
+    fun writeWav(samples: FloatArray, out: File) {
+        val sr = sampleRate()
+        val dataSize = samples.size * 2
+        val buf = java.nio.ByteBuffer.allocate(44 + dataSize).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        buf.put("RIFF".toByteArray())
+        buf.putInt(36 + dataSize)
+        buf.put("WAVE".toByteArray())
+        buf.put("fmt ".toByteArray())
+        buf.putInt(16)
+        buf.putShort(1)
+        buf.putShort(1)
+        buf.putInt(sr)
+        buf.putInt(sr * 2)
+        buf.putShort(2)
+        buf.putShort(16)
+        buf.put("data".toByteArray())
+        buf.putInt(dataSize)
+        for (s in samples) {
+            val v = (s.coerceIn(-1f, 1f) * 32767f).toInt()
+            buf.putShort(v.toShort())
+        }
+        out.writeBytes(buf.array())
     }
 
     fun close() {

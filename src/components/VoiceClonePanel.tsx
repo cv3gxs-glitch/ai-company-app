@@ -91,6 +91,14 @@ export default function VoiceClonePanel({ onClose, onError, onDone }: Props) {
   const [needModel, setNeedModel] = useState(false);
   const [resultUrl, setResultUrl] = useState('');
   const [playing, setPlaying] = useState(false);
+  /** 品質：步數越多越穩、越慢 */
+  const [steps, setSteps] = useState(() => {
+    try {
+      return localStorage.getItem('voiceclone.steps') || '8';
+    } catch {
+      return '8';
+    }
+  });
 
   const recRef = useRef<MediaRecorder | null>(null);
   const chunks = useRef<Blob[]>([]);
@@ -161,8 +169,8 @@ export default function VoiceClonePanel({ onClose, onError, onDone }: Props) {
       recRef.current = rec;
       rec.start();
       setRecording(true);
-      setRecLeft(8);
-      let left = 8;
+      setRecLeft(15);
+      let left = 15;
       timer.current = window.setInterval(() => {
         left -= 1;
         setRecLeft(left);
@@ -231,6 +239,7 @@ export default function VoiceClonePanel({ onClose, onError, onDone }: Props) {
         refText: saved.refText,
         refPcm: saved.pcm,
         refRate: 16000,
+        steps: Number(steps) || 8,
       });
       const url = 'data:audio/wav;base64,' + r.audioBase64;
       setResultUrl(url);
@@ -351,10 +360,27 @@ export default function VoiceClonePanel({ onClose, onError, onDone }: Props) {
             onChange={(e) => setText(e.target.value)}
           />
 
-          <div className="row" style={{ marginTop: 8 }}>
+          <div className="row" style={{ marginTop: 8, flexWrap: 'wrap' }}>
             <button className={'primary' + (busy ? ' on' : '')} disabled={busy} onClick={() => void generate()}>
               {busy ? t('clone_generating') : t('clone_generate')}
             </button>
+            <select
+              value={steps}
+              title={t('clone_quality')}
+              aria-label={t('clone_quality')}
+              onChange={(e) => {
+                setSteps(e.target.value);
+                try {
+                  localStorage.setItem('voiceclone.steps', e.target.value);
+                } catch {
+                  /* 存不進去只影響這次 */
+                }
+              }}
+            >
+              <option value="4">{t('clone_q_fast')}</option>
+              <option value="8">{t('clone_q_std')}</option>
+              <option value="16">{t('clone_q_high')}</option>
+            </select>
           </div>
           {busy ? <div className="hint" style={{ marginTop: 6 }}>{t('clone_first_run')}</div> : null}
 

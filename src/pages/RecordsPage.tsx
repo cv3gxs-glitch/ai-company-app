@@ -11,6 +11,10 @@ export default function RecordsPage() {
   const [err, setErr] = useState('');
   const [confirmId, setConfirmId] = useState('');
   const [busy, setBusy] = useState(false);
+  /** 多選：勾一勾再一次刪 */
+  const [selectMode, setSelectMode] = useState(false);
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [confirmBulk, setConfirmBulk] = useState(false);
 
   const load = useCallback(async () => {
     if (!isNative()) return;
@@ -63,9 +67,49 @@ export default function RecordsPage() {
     try {
       await LocalModel.recordsDelete({ id });
       if (openId === id) setOpenId('');
+      setSelected((prev) => {
+        const next = new Set(prev);
+        next.delete(id);
+        return next;
+      });
       await load();
     } catch {
       setErr(t('records_export_fail'));
+    }
+  }
+
+  function toggleSelect(id: string): void {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
+  const allSelected = list.length > 0 && list.every((r) => selected.has(r.id));
+
+  function toggleAll(): void {
+    setSelected(allSelected ? new Set() : new Set(list.map((r) => r.id)));
+  }
+
+  async function removeSelected(): Promise<void> {
+    setConfirmBulk(false);
+    const ids = list.filter((r) => selected.has(r.id)).map((r) => r.id);
+    if (ids.length === 0) return;
+    setBusy(true);
+    try {
+      for (const id of ids) {
+        await LocalModel.recordsDelete({ id });
+      }
+      setOpenId('');
+      setSelected(new Set());
+      setSelectMode(false);
+      await load();
+    } catch {
+      setErr(t('records_export_fail'));
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -97,10 +141,49 @@ export default function RecordsPage() {
         <h3 className="grow" style={{ margin: 0 }}>
           {t('records_title')}
         </h3>
+        <button
+          className={'ghost small' + (selectMode ? ' on' : '')}
+          disabled={list.length === 0}
+          onClick={() => {
+            setSelectMode((v) => !v);
+            setSelected(new Set());
+          }}
+        >
+          {selectMode ? t('cancel') : t('records_select')}
+        </button>
         <button className="ghost small" onClick={() => void load()}>
           ↻
         </button>
       </div>
+
+      {selectMode ? (
+        <div className="row" style={{ marginBottom: 8, flexWrap: 'wrap' }}>
+          <button className="ghost small" onClick={toggleAll}>
+            {allSelected ? t('records_unselect_all') : t('records_select_all')}
+          </button>
+          <button
+            className="danger small"
+            disabled={selected.size === 0 || busy}
+            onClick={() => setConfirmBulk(true)}
+          >
+            {t('records_delete_selected', { n: selected.size })}
+          </button>
+        </div>
+      ) : null}
+
+      {confirmBulk ? (
+        <div className="card confirm">
+          <div>{t('records_bulk_confirm', { n: selected.size })}</div>
+          <div className="row" style={{ marginTop: 8 }}>
+            <button className="danger" disabled={busy} onClick={() => void removeSelected()}>
+              {t('records_delete_selected', { n: selected.size })}
+            </button>
+            <button className="ghost" onClick={() => setConfirmBulk(false)}>
+              {t('cancel')}
+            </button>
+          </div>
+        </div>
+      ) : null}
 
       {err ? <div className="err">{err}</div> : null}
       {msg ? <div className="muted center">{msg}</div> : null}
@@ -109,7 +192,20 @@ export default function RecordsPage() {
 
       {list.map((r) => (
         <div className="card" key={r.id}>
-          <button className="rec-head" onClick={() => void open(r.id)}>
+          <div className="row" style={{ alignItems: 'flex-start' }}>
+          {selectMode ? (
+            <input
+              type="checkbox"
+              checked={selected.has(r.id)}
+              onChange={() => toggleSelect(r.id)}
+              style={{ marginTop: 12 }}
+              aria-label={t('records_select')}
+            />
+          ) : null}
+          <button
+            className="rec-head grow"
+            onClick={() => (selectMode ? toggleSelect(r.id) : void open(r.id))}
+          >
             <div className="grow">
               <div className="rec-title">{when(r.startedAt)}</div>
               <div className="muted rec-sub">
@@ -123,6 +219,7 @@ export default function RecordsPage() {
             </div>
             <span className="rec-arrow">{openId === r.id ? '▾' : '▸'}</span>
           </button>
+          </div>
 
           {openId === r.id ? (
             <div className="rec-body">
