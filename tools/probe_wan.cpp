@@ -49,8 +49,8 @@ static int do_gen(const char* diff, const char* t5, const char* vae, const char*
     sd_ctx_t* ctx = open_ctx(diff, t5, vae);
     if (!ctx) return 1;
 
-    int frames = sd_ctx_get_video_frame_count(ctx, nullptr, 1);
-    if (frames <= 0) frames = 1;
+    int frames = sd_ctx_get_video_frame_count(ctx, nullptr, 5);
+    if (frames <= 0) frames = 5;
 
     sd_vid_gen_opt_t* v = sd_vid_gen_opt_create();
     sd_opt_set_string(v, "prompt", prompt);

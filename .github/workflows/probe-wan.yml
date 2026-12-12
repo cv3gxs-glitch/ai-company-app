@@ -50,12 +50,8 @@ jobs:
           /tmp/probe info /tmp/models/wan_offgrid_q4k.gguf /tmp/models/t5.gguf /tmp/models/vae.safetensors 2>&1 | tee -a /tmp/probe.log
           echo '### 2. 官方 safetensors'
           /tmp/probe info /tmp/models/wan_official_fp16.safetensors /tmp/models/t5.gguf /tmp/models/vae.safetensors 2>&1 | tee -a /tmp/probe.log
-          echo '### 3. 轉成引擎格式的 GGUF'
-          /tmp/probe convert /tmp/models/wan_official_fp16.safetensors /tmp/models/wan21_t2v_1.3B_q4k_sd.gguf 2>&1 | tee -a /tmp/probe.log
-          echo '### 4. 轉出來的 GGUF 認不認得'
-          /tmp/probe info /tmp/models/wan21_t2v_1.3B_q4k_sd.gguf /tmp/models/t5.gguf /tmp/models/vae.safetensors 2>&1 | tee -a /tmp/probe.log
-          echo '### 5. 真的出片（1 步、416x240）'
-          /tmp/probe gen /tmp/models/wan21_t2v_1.3B_q4k_sd.gguf /tmp/models/t5.gguf /tmp/models/vae.safetensors "a small dog running on grass" 2>&1 | tee -a /tmp/probe.log
+          echo '### 3. 用 App 內那顆 GGUF 真的出片（純 CPU、1 步、416x240、5 幀）'
+          /tmp/probe gen /tmp/models/wan_offgrid_q4k.gguf /tmp/models/t5.gguf /tmp/models/vae.safetensors "a small dog running on grass" 2>&1 | tee -a /tmp/probe.log
 
       - name: 收結果
         if: always()
