@@ -639,7 +639,10 @@ public class LocalModelPlugin extends Plugin {
         final float cfg = cfgRaw == null ? 6.0f : cfgRaw.floatValue();
         Long seedRaw = call.getLong("seed");
         final long seed = seedRaw == null ? -1L : seedRaw;
-        final String backend = call.getString("backend", "vulkan0");
+        // 文字編碼器（T5）留在 CPU、去噪與解碼走 GPU。
+        // 手機的 Vulkan 驅動在 T5 那一關常算出空結果（錯誤就長成「prompt encoding failed」），
+        // 而 T5 只跑一次、放 CPU 慢不了多少；影片的絕大多數時間在去噪，那裡才需要 GPU。
+        final String backend = call.getString("backend", "vulkan0,te=cpu");
         final int threads = Math.max(2, Runtime.getRuntime().availableProcessors() / 2);
         final File out = new File(videoDir(), "wan-" + System.currentTimeMillis() + ".mp4");
 
@@ -656,7 +659,9 @@ public class LocalModelPlugin extends Plugin {
                 // Vulkan 失敗就一律換 CPU 再跑一次：慢慢跑總比直接失敗好，
                 // 引擎的錯誤字串常常看不出是後端問題（例如「prompt encoding failed」）。
                 // 只有使用者自己取消才不重試。
+                boolean usedCpu = false;
                 if (!r.ok && backend.startsWith("vulkan") && !"已取消".equals(r.message)) {
+                    usedCpu = true;
                     r = SdVideoEngine.generate(
                             modelDir(), out, prompt, negative,
                             width, height, frames, fps, steps, cfg, seed, "cpu", threads,
@@ -671,7 +676,8 @@ public class LocalModelPlugin extends Plugin {
                 ret.put("path", out.getAbsolutePath());
                 ret.put("name", out.getName());
                 ret.put("seconds", r.seconds);
-                ret.put("message", r.message);
+                ret.put("cpuFallback", usedCpu);
+                ret.put("message", usedCpu ? "手機 GPU 跑不動這顆模型，已改用 CPU 完成" : r.message);
                 call.resolve(ret);
             } catch (Throwable e) {
                 String msg = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
