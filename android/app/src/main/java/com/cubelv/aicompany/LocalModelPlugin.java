@@ -127,6 +127,43 @@ public class LocalModelPlugin extends Plugin {
     /** HuggingFace 在手機網路常斷在 2 GB 這種大檔；同一個檔的鏡像站，斷了會自己換過去 */
     private static final String BONSAI_MIRROR = "https://hf-mirror.com/litert-community/Bonsai-Image-ternary-4B/resolve/main/";
 
+    /**
+     * 本機生圖 iris-3b Turbo（3B、768×768、4 步）：文字編碼器 12 段、DiT 7 張圖、
+     * 主機端張量與 tokenizer。DiT 用 int8 權重，文字編碼器與解碼器維持官方的 fp16 權重、
+     * fp32 運算（官方實測 fp16 運算會讓某些提示詞走鐘）。
+     */
+    private static final String IRIS_BASE =
+            "https://huggingface.co/litert-community/iris-3b-Turbo-LiteRT/resolve/main/model/";
+    private static final String IRIS_MIRROR =
+            "https://hf-mirror.com/litert-community/iris-3b-Turbo-LiteRT/resolve/main/model/";
+
+    private static FileDef irisFile(String name, long bytes) {
+        return new FileDef(name, IRIS_BASE + name, bytes, IRIS_MIRROR + name);
+    }
+
+    /** int8 版需要的 24 個檔（大小照 HF 上的檔案清單）。 */
+    private static FileDef[] irisFiles() {
+        List<FileDef> f = new ArrayList<>();
+        f.add(irisFile("iris3b_config_dit_int8_fp16.json", 19044L));
+        f.add(irisFile("iris_tokenizer.json", 6649288L));
+        f.add(irisFile("iris_embed_bf16.f32", 777912320L));
+        f.add(irisFile("iris_host.f32", 58658832L));
+        long[] teBytes = {403776672L, 605663872L, 605663872L, 605663872L, 605663872L, 605663872L,
+                605663872L, 605663872L, 605663872L, 605663872L, 605663872L, 605663872L};
+        for (int i = 0; i < 12; i++) {
+            f.add(irisFile(String.format("iris_te_c%02d_f16w.tflite", i), teBytes[i]));
+        }
+        f.add(irisFile("iris_dit_adapter_f16w_dit.tflite", 500935504L));
+        f.add(irisFile("iris_dit_dual0_i8w_dit.tflite", 456478400L));
+        f.add(irisFile("iris_dit_dual1_i8w_dit.tflite", 454470624L));
+        f.add(irisFile("iris_dit_dual2_i8w_dit.tflite", 302981888L));
+        f.add(irisFile("iris_dit_single0_i8w_dit.tflite", 454493456L));
+        f.add(irisFile("iris_dit_single1_i8w_dit.tflite", 454493456L));
+        f.add(irisFile("iris_dit_single2_i8w_dit.tflite", 302996704L));
+        f.add(irisFile("iris_dit_pixel_f16w_dit.tflite", 472337056L));
+        return f.toArray(new FileDef[0]);
+    }
+
     /** App 與模型的版本清單（公開 gist，只放版號與檔案網址）。 */
     private static final String MODELS_JSON_URL =
             "https://gist.githubusercontent.com/cv3gxs-glitch/84f29c8e3da960aee503ecee97790806/raw/models.json";
@@ -138,6 +175,7 @@ public class LocalModelPlugin extends Plugin {
 
     /** 本機生圖：Bonsai Image 4B（FLUX.2 klein 架構、三張圖、512×512）。 */
     private static final List<BundleDef> BUNDLES = Arrays.asList(
+            new BundleDef("iris", "本機生圖 · iris-3b Turbo（768×768）", "生圖", irisFiles()),
             new BundleDef("bonsai", "本機生圖 · Bonsai 4B（FLUX 架構）", "生圖", new FileDef[]{
                     new FileDef("dit_int4b32.tflite", BONSAI_BASE + "dit_int4b32.tflite", 2267355872L,
                             BONSAI_MIRROR + "dit_int4b32.tflite"),
@@ -2670,6 +2708,87 @@ public class LocalModelPlugin extends Plugin {
                 }
             }
         }).start();
+    }
+
+    /* ------------------------------------------------- 本機生圖 iris-3b */
+
+    private volatile boolean irisRunning = false;
+
+    /** 生圖模型齊不齊、是不是正在生。 */
+    @PluginMethod
+    public void irisStatus(PluginCall call) {
+        JSObject ret = new JSObject();
+        List<String> missing = IrisBridge.INSTANCE.missing(modelDir());
+        ret.put("ready", missing.isEmpty());
+        ret.put("running", irisRunning);
+        JSArray arr = new JSArray();
+        for (String name : missing) arr.put(name);
+        ret.put("missing", arr);
+        call.resolve(ret);
+    }
+
+    /** 真的生一張 768×768；一張要幾分鐘，一定在背景執行緒跑。 */
+    @PluginMethod
+    public void irisGenerate(final PluginCall call) {
+        final String prompt = call.getString("prompt", "");
+        final Long sd = call.getLong("seed", -1L);
+        final long seed = sd == null || sd < 0 ? System.nanoTime() : sd;
+        if (prompt == null || prompt.trim().isEmpty()) {
+            call.reject("要先打一句生圖描述");
+            return;
+        }
+        List<String> missing = IrisBridge.INSTANCE.missing(modelDir());
+        if (!missing.isEmpty()) {
+            call.reject("本機生圖模型還沒下載完（還缺 " + missing.size() + " 個檔）");
+            return;
+        }
+        if (irisRunning) {
+            call.reject("已經在生圖了，等這張跑完");
+            return;
+        }
+        irisRunning = true;
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    notifyListeners("imageProgress", progress("loading", "準備生圖模型…", -1));
+                    final long t0 = System.currentTimeMillis();
+                    Bitmap bmp = IrisBridge.INSTANCE.generate(
+                            getContext(), modelDir(), prompt, seed,
+                            new IrisBridge.Listener() {
+                                @Override
+                                public void onProgress(String stage, double percent) {
+                                    notifyListeners("imageProgress", progress("run", stage, percent));
+                                }
+                            });
+                    ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                    bmp.compress(Bitmap.CompressFormat.PNG, 100, bos);
+                    JSObject ret = new JSObject();
+                    ret.put("imageBase64", Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP));
+                    ret.put("width", bmp.getWidth());
+                    ret.put("height", bmp.getHeight());
+                    ret.put("ms", System.currentTimeMillis() - t0);
+                    ret.put("seed", seed);
+                    call.resolve(ret);
+                } catch (Throwable e) {
+                    Log.e("LocalModel", "irisGenerate failed", e);
+                    writeLiveError("irisGenerate", e);
+                    String m = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+                    call.reject("生圖失敗：" + m);
+                } finally {
+                    irisRunning = false;
+                }
+            }
+        }).start();
+    }
+
+    /** 按「停止」：下一個圖前停下來（一張圖中間停不了）。 */
+    @PluginMethod
+    public void irisCancel(PluginCall call) {
+        IrisBridge.INSTANCE.cancel();
+        JSObject ret = new JSObject();
+        ret.put("ok", true);
+        call.resolve(ret);
     }
 
     private JSObject progress(String stage, String message, double percent) {

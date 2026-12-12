@@ -123,6 +123,13 @@ export interface LocalModelPlugin {
     seed?: number;
   }): Promise<{ imageBase64: string; width: number; height: number; ms: number; seed: number }>;
   bonsaiCancel(): Promise<{ ok: boolean }>;
+  /** 本機生圖 iris-3b（768×768、四步）：ready 代表 24 個模型檔都齊了 */
+  irisStatus(): Promise<{ ready: boolean; running: boolean; missing: string[] }>;
+  irisGenerate(options: {
+    prompt: string;
+    seed?: number;
+  }): Promise<{ imageBase64: string; width: number; height: number; ms: number; seed: number }>;
+  irisCancel(): Promise<{ ok: boolean }>;
   liveStatus(): Promise<LiveStatus>;
   liveStart(options: {
     from: string;

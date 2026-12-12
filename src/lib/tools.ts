@@ -5,7 +5,7 @@ import type { AppSettings, KeyEntry } from './store';
 import { isNative, LocalModel } from './native';
 import { enrichHits, generateImage, generateVideo, webSearch, type SearchHit } from './web';
 import { t, translateTarget } from './i18n';
-import { getModelNumber } from './modelPrefs';
+import { getModelNumber, getModelSetting } from './modelPrefs';
 
 export interface ToolSpec {
   type: 'function';
@@ -237,8 +237,25 @@ export async function runTool(name: string, rawArgs: Record<string, unknown>, ct
         handle?.remove();
       }
     }
-    // 0.15.1：沒有平台免費生圖了，只走自己的金鑰
+    // 生圖：本機 iris-3b 下載好了就照「本機優先／雲端優先」的設定走，其餘用金鑰
     const key = imageKeyOf(ctx);
+    if (isNative()) {
+      try {
+        const st = await LocalModel.irisStatus();
+        const prefer = await getModelSetting('iris', 'prefer', '本機優先');
+        if (st.ready && (prefer === '本機優先' || !key)) {
+          ctx.stage?.(t('iris_local_start'));
+          const r = await LocalModel.irisGenerate({ prompt });
+          return {
+            text: t('kit_local_image_done', { p: prompt, s: Math.round(r.ms / 1000), seed: r.seed }),
+            images: ['data:image/png;base64,' + r.imageBase64],
+            via: t('via_localimage'),
+          };
+        }
+      } catch {
+        /* 本機這條不行就照金鑰走 */
+      }
+    }
     if (!key || !key.apiKey) return { text: t('need_image_key'), via: t('via_genimage') };
     const r = await generateImage(prompt, {
       provider: key.provider === 'agnes' ? 'agnes' : key.provider === 'gemini' ? 'gemini' : 'other',

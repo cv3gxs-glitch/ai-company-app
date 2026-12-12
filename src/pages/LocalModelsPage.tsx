@@ -22,6 +22,7 @@ const SHORT_NAME: Record<string, string> = {
   embed: 'EmbeddingGemma',
   ultrasharp: '4x-UltraSharp',
   bonsai: 'Bonsai 4B',
+  iris: 'iris-3b Turbo',
   ppocr: 'PP-OCRv5',
   'z-image': 'Z-Image Turbo',
   'ltx-video': 'LTX-Video',
@@ -50,12 +51,13 @@ const FALLBACK: ModelInfo[] = [
   { id: 'zipvoice', name: 'ZipVoice 聲音克隆（中英）', kind: '模仿聲音（地端）', bytes: 204152464, hasSource: true, downloaded: false, downloadedBytes: 0 },
   { id: 'ultrasharp', name: '4x-UltraSharp', kind: '放大', bytes: 67002795, hasSource: true, downloaded: false, downloadedBytes: 0 },
   { id: 'bonsai', name: 'Bonsai 4B', kind: '生圖', bytes: 4264287292, hasSource: true, downloaded: false, downloadedBytes: 0 },
+  { id: 'iris', name: 'iris-3b Turbo', kind: '生圖', bytes: 11308486792, hasSource: true, downloaded: false, downloadedBytes: 0 },
   { id: 'ppocr', name: 'PP-OCRv5', kind: '掃描文字', bytes: 21469411, hasSource: true, downloaded: false, downloadedBytes: 0 },
   { id: 'fasth3', name: '地端影片 · FastH3（MiniMax H3 四步版）', kind: '生影片', bytes: 14274326751, hasSource: true, downloaded: false, downloadedBytes: 0 },
 ];
 
 /** 這幾顆目前手機上有原生推論可用；其餘仍列在清單、推論還沒接上。 */
-const READY_IDS = ['modnet', 'sensevoice', 'zipvoice', 'gemma4e2b', 'ultrasharp', 'ppocr', 'embed', 'fasth3', 'bonsai'];
+const READY_IDS = ['modnet', 'sensevoice', 'zipvoice', 'gemma4e2b', 'ultrasharp', 'ppocr', 'embed', 'fasth3', 'bonsai', 'iris'];
 
 /** 先收起來的模型：Bonsai 下載一直不穩，等 0.16.0 換 iris-3b；另外兩顆沒有可用模型檔 */
 const HIDDEN_IDS = ['bonsai', 'z-image', 'ltx-video'];
@@ -83,6 +85,7 @@ const NEEDS: Record<string, { ramMb: number; note: string }> = {
   sensevoice: { ramMb: 2048, note: 'note_sensevoice' },
   zipvoice: { ramMb: 4096, note: 'note_zipvoice' },
   bonsai: { ramMb: 4096, note: 'note_bonsai' },
+  iris: { ramMb: 4096, note: 'note_iris' },
   ppocr: { ramMb: 2048, note: 'note_ppocr' },
   fasth3: { ramMb: 12288, note: 'note_fasth3' },
 };
@@ -90,7 +93,7 @@ const NEEDS: Record<string, { ramMb: number; note: string }> = {
 /** 分組順序；畫面照這個排，模型卡的內容格式全部一致 */
 const GROUPS: { key: string; title: string; ids: string[] }[] = [
   { key: 'video', title: 'grp_video', ids: ['fasth3'] },
-  { key: 'image', title: 'grp_image', ids: ['bonsai', 'z-image'] },
+  { key: 'image', title: 'grp_image', ids: ['iris', 'bonsai', 'z-image'] },
   { key: 'voice', title: 'grp_voice', ids: ['sensevoice', 'zipvoice', 'tts'] },
   { key: 'text', title: 'grp_text', ids: ['gemma4e2b', 'embed'] },
   { key: 'tools', title: 'grp_tools', ids: ['modnet', 'ultrasharp', 'ppocr'] },
@@ -153,6 +156,24 @@ const SETTINGS_DEF: Record<string, FieldDef[]> = {
     },
   ],
   embed: [{ key: 'topk', label: '找幾段紀錄', type: 'select', options: ['3', '5', '8', '10'], def: '5' }],
+  iris: [
+    {
+      key: 'prefer',
+      label: '生圖走哪邊',
+      type: 'select',
+      options: ['本機優先', '雲端優先'],
+      def: '本機優先',
+      hint: '本機＝下載好的 iris-3b 在手機畫，離線、不扣點但要幾分鐘；雲端＝用你的 Agnes／Gemini 金鑰',
+    },
+    {
+      key: 'ratio',
+      label: '雲端生圖比例',
+      type: 'select',
+      options: ['1:1', '4:3', '3:4', '16:9', '9:16'],
+      def: '1:1',
+      hint: '雲端會照這個比例；本機固定 768×768 正方形',
+    },
+  ],
   bonsai: [{ key: 'steps', label: '生成步數', type: 'select', options: ['4', '6', '8'], def: '4', hint: '4 步就成形；多加步數會慢，細部不一定更好' }],
   fasth3: [
     { key: 'seconds', label: '影片長度', type: 'select', options: ['5', '10'], def: '5', hint: '這版先支援 5 秒；10 秒等引擎與記憶體條件接上' },
@@ -419,11 +440,17 @@ export default function LocalModelsPage() {
     }
   }
 
-  async function runDraw() {
+  async function runDraw(id: string) {
     setDrawing(true);
     setErr('');
     try {
-      const r = await LocalModel.bonsaiGenerate({ prompt: 'a cozy coffee shop at dusk, warm light', steps: Number(modelSettings.bonsai?.steps ?? 4) });
+      const r =
+        id === 'iris'
+          ? await LocalModel.irisGenerate({ prompt: 'a cozy coffee shop at dusk, warm light' })
+          : await LocalModel.bonsaiGenerate({
+              prompt: 'a cozy coffee shop at dusk, warm light',
+              steps: Number(modelSettings.bonsai?.steps ?? 4),
+            });
       setDraw({ url: 'data:image/png;base64,' + r.imageBase64, ms: r.ms });
     } catch (e) {
       setErr(t('try_draw_fail', { m: e instanceof Error ? e.message : t('processing') }));
@@ -685,8 +712,8 @@ export default function LocalModelsPage() {
                   {probing === m.id ? t('probe_running') : t('probe_run')}
                 </button>
               ) : null}
-              {m.id === 'bonsai' && m.downloaded ? (
-                <button className="ghost small" disabled={drawing} onClick={() => void runDraw()}>
+              {(m.id === 'iris' || m.id === 'bonsai') && m.downloaded ? (
+                <button className="ghost small" disabled={drawing} onClick={() => void runDraw(m.id)}>
                   {drawing ? t('try_drawing') : t('try_draw')}
                 </button>
               ) : null}

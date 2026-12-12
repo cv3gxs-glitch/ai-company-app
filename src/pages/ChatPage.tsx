@@ -155,6 +155,24 @@ export default function ChatPage({ keys, settings }: Props) {
     };
   }, []);
 
+  // 本機生圖（iris-3b）的進度：一張要幾分鐘，把「現在跑到哪」寫在工具列那一行
+  useEffect(() => {
+    if (!isNative()) return;
+    let alive = true;
+    let h: { remove: () => void } | null = null;
+    void LocalModel.addListener('imageProgress', (d) => {
+      if (!alive) return;
+      if (d?.message) setToolMsg('🖌 ' + d.message);
+    }).then((handle) => {
+      if (alive) h = handle;
+      else handle.remove();
+    });
+    return () => {
+      alive = false;
+      h?.remove();
+    };
+  }, []);
+
   // 即時聽譯：整頁只掛一次監聽。之前跟著 liveActive 重掛，
   // 開關幾次就會殘留好幾個監聽，同一句被推好幾次。
   useEffect(() => {
@@ -690,7 +708,35 @@ export default function ChatPage({ keys, settings }: Props) {
       return;
     }
     setToolErr('');
-    // 0.15.1：Bonsai 先收起來，生圖統一走自己的金鑰；0.16.0 接上 iris-3b 再加本機分支
+    // 生圖走哪邊在地端模型頁的 iris 卡設定：本機優先、雲端優先；沒下載本機就照金鑰
+    const prefer = await getModelSetting('iris', 'prefer', '本機優先');
+    const ratio = await getModelSetting('iris', 'ratio', '1:1');
+    let localReady = false;
+    if (isNative()) {
+      try {
+        localReady = (await LocalModel.irisStatus()).ready;
+      } catch {
+        localReady = false;
+      }
+    }
+    if (localReady && (prefer === '本機優先' || !imageKey)) {
+      setToolBusy('generate');
+      setToolMsg('🖌 ' + t('iris_local_start'));
+      try {
+        const r = await LocalModel.irisGenerate({ prompt: p });
+        pushNote(
+          t('kit_local_image_done', { p, s: Math.round(r.ms / 1000), seed: r.seed }),
+          ['data:image/png;base64,' + r.imageBase64],
+        );
+        setInput('');
+        setToolMsg('');
+      } catch (e) {
+        setToolErr(t('kit_local_image_fail') + (e instanceof Error ? e.message : String(e)));
+      } finally {
+        setToolBusy('');
+      }
+      return;
+    }
     const useKey = imageKey;
     if (!useKey || !useKey.apiKey) {
       setToolErr(t('need_image_key'));
@@ -702,6 +748,7 @@ export default function ChatPage({ keys, settings }: Props) {
       const r = await generateImage(p, {
         provider: providerOf(useKey),
         key: useKey.apiKey,
+        ratio,
       });
       pushNote(t('via_genimage') + '：' + p, [r.url]);
       setInput('');
@@ -1046,7 +1093,7 @@ export default function ChatPage({ keys, settings }: Props) {
             <button
               className={'tool' + (toolBusy === 'generate' ? ' on' : '')}
               aria-label={t('gen_from_text')}
-              title={t('gen_from_text') + ' · ' + t('eng_cloud')}
+              title={t('gen_from_text')}
               disabled={toolBusy !== ''}
               onClick={() => void runGenerate(input)}
             >

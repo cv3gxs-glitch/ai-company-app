@@ -8,8 +8,8 @@ android {
         applicationId "com.cubelv.aicompany"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 57
-        versionName "0.15.1"
+        versionCode 58
+        versionName "0.16.0"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         // 手機只裝 arm 版；x86 的函式庫是模擬器用，包進去安裝檔會多一倍
         ndk {
@@ -67,7 +67,8 @@ dependencies {
     androidTestImplementation "androidx.test.ext:junit:$androidxJunitVersion"
     androidTestImplementation "androidx.test.espresso:espresso-core:$androidxEspressoCoreVersion"
     implementation project(':capacitor-cordova-android-plugins')
-    implementation "com.google.ai.edge.litert:litert:1.0.1"
+    // 2.2.0：iris-3b 的 CompiledModel 需要這個版本（1.0.1 沒有 Environment／CompiledModel API）
+    implementation "com.google.ai.edge.litert:litert:2.2.0"
     implementation "com.google.mlkit:translate:17.0.3"
     // 掃描文字：ML Kit 中文辨識（含繁體）
     implementation "com.google.mlkit:text-recognition-chinese:16.0.1"
