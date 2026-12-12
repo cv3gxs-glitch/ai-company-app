@@ -190,6 +190,13 @@ export interface LocalModelPlugin {
     updates: { id: string; name: string; from: number; to: number }[];
   }>;
   appVersion(): Promise<{ versionCode: number; versionName: string }>;
+  /** 下載新版 APK 並跳出系統安裝；needPermission 代表要先允許安裝未知應用 */
+  downloadApk(options: { url: string; versionName?: string }): Promise<{
+    ok: boolean;
+    needPermission?: boolean;
+    path?: string;
+    error?: string;
+  }>;
   deleteModel(options: { id: string }): Promise<{ ok: boolean }>;
   storageInfo(): Promise<{ usedBytes: number; freeBytes: number }>;
   clearAllModels(): Promise<{ freed: number }>;
@@ -358,6 +365,11 @@ export interface LocalModelPlugin {
   addListener(
     eventName: 'roundtableProgress',
     listener: (data: RoundtableTask) => void,
+  ): Promise<PluginListenerHandle>;
+  /** 新版 APK 下載進度；percent 是 -1 代表還不知道檔案多大 */
+  addListener(
+    eventName: 'apkProgress',
+    listener: (data: { received: number; total: number; percent: number }) => void,
   ): Promise<PluginListenerHandle>;
 }
 

@@ -1,0 +1,24 @@
+// 新版 APK 下載與安裝：原生負責下載到 App 專屬資料夾，下載完直接開系統安裝畫面。
+import { isNative, LocalModel } from './native';
+
+export interface ApkInstallResult {
+  ok: boolean;
+  needPermission?: boolean;
+  error?: string;
+}
+
+/** 下載並安裝新版；onPct 收到 0～100，-1 代表還不知道總大小 */
+export async function downloadAndInstallApk(
+  url: string,
+  onPct?: (pct: number) => void,
+): Promise<ApkInstallResult> {
+  if (!isNative()) return { ok: false, error: 'web' };
+  const handle = await LocalModel.addListener('apkProgress', (d: { percent?: number }) => {
+    onPct?.(typeof d.percent === 'number' ? d.percent : -1);
+  });
+  try {
+    return await LocalModel.downloadApk({ url });
+  } finally {
+    await handle.remove().catch(() => undefined);
+  }
+}

@@ -1351,6 +1351,105 @@ public class LocalModelPlugin extends Plugin {
         call.resolve(ret);
     }
 
+    /**
+     * 下載新版 APK，下載完直接開系統安裝畫面。
+     * 側載的 App 不能無聲安裝，最後一定要使用者按一次「安裝」。
+     */
+    @PluginMethod
+    public void downloadApk(final PluginCall call) {
+        final String url = call.getString("url", "");
+        if (url == null || !url.startsWith("https://")) {
+            call.reject("安裝檔網址不對");
+            return;
+        }
+        final Context ctx = getContext();
+        if (Build.VERSION.SDK_INT >= 26 && !ctx.getPackageManager().canRequestPackageInstalls()) {
+            JSObject ret = new JSObject();
+            ret.put("ok", false);
+            ret.put("needPermission", true);
+            call.resolve(ret);
+            try {
+                Intent i = new Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        android.net.Uri.parse("package:" + ctx.getPackageName()));
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                ctx.startActivity(i);
+            } catch (Exception ignored) {
+                // 有些機型沒有這個設定頁，就讓使用者自己到設定開
+            }
+            return;
+        }
+        new Thread(() -> {
+            HttpURLConnection conn = null;
+            File out = null;
+            try {
+                File base = ctx.getExternalFilesDir(null);
+                if (base == null) base = ctx.getCacheDir();
+                File dir = new File(base, "updates");
+                if (!dir.exists() && !dir.mkdirs()) throw new Exception("無法建立下載資料夾");
+                out = new File(dir, "ai-company-app.apk");
+                conn = (HttpURLConnection) new URL(url).openConnection();
+                conn.setConnectTimeout(20000);
+                conn.setReadTimeout(120000);
+                conn.setInstanceFollowRedirects(true);
+                conn.setRequestProperty("User-Agent", "AICollegeApp");
+                conn.connect();
+                int code = conn.getResponseCode();
+                if (code < 200 || code >= 300) throw new Exception("HTTP " + code);
+                long total = conn.getContentLengthLong();
+                InputStream in = conn.getInputStream();
+                FileOutputStream fos = new FileOutputStream(out);
+                byte[] buf = new byte[64 * 1024];
+                long got = 0;
+                int n;
+                long lastAt = 0;
+                while ((n = in.read(buf)) > 0) {
+                    fos.write(buf, 0, n);
+                    got += n;
+                    long now = System.currentTimeMillis();
+                    if (now - lastAt >= 250) {
+                        lastAt = now;
+                        JSObject p = new JSObject();
+                        p.put("received", (double) got);
+                        p.put("total", (double) total);
+                        p.put("percent", total > 0 ? (int) (got * 100 / total) : -1);
+                        notifyListeners("apkProgress", p);
+                    }
+                }
+                fos.flush();
+                fos.close();
+                in.close();
+                JSObject ret = new JSObject();
+                ret.put("ok", true);
+                ret.put("path", out.getAbsolutePath());
+                call.resolve(ret);
+                final File apk = out;
+                getActivity().runOnUiThread(() -> installApk(ctx, apk));
+            } catch (Exception e) {
+                if (out != null && out.exists()) out.delete();
+                JSObject ret = new JSObject();
+                ret.put("ok", false);
+                ret.put("error", e.getMessage() == null ? e.toString() : e.getMessage());
+                call.resolve(ret);
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        }).start();
+    }
+
+    /** 用 FileProvider 把下載好的 APK 交給系統安裝程式 */
+    private void installApk(Context ctx, File apk) {
+        try {
+            android.net.Uri uri = androidx.core.content.FileProvider.getUriForFile(
+                    ctx, ctx.getPackageName() + ".fileprovider", apk);
+            Intent i = new Intent(Intent.ACTION_VIEW);
+            i.setDataAndType(uri, "application/vnd.android.package-archive");
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            ctx.startActivity(i);
+        } catch (Exception e) {
+            Log.w("AIC", "install apk failed", e);
+        }
+    }
+
     @PluginMethod
     public void deleteModel(PluginCall call) {
         String id = call.getString("id", "");

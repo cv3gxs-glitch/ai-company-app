@@ -190,6 +190,8 @@ export interface AppSettings extends WebToolSettings {
   imageLocalFallback: boolean;
   /** 即時聽譯的來源語言：auto 自動偵測，其餘指定語言 */
   liveFrom: 'auto' | 'en' | 'zh' | 'ja' | 'ko';
+  /** 每次開啟 App 自動查有沒有新版本 */
+  autoUpdateCheck: boolean;
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -201,6 +203,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   brainOrder: [],
   imageLocalFallback: true,
   liveFrom: 'auto',
+  autoUpdateCheck: true,
 };
 
 export async function loadSettings(): Promise<AppSettings> {

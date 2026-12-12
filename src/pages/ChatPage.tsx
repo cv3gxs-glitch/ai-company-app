@@ -23,6 +23,7 @@ import { route, type ToolName } from '../lib/router';
 import { isNative, LocalModel, type LlmStateEvent, type LlmStatus } from '../lib/native';
 import { keyImage, type AppSettings, type KeyEntry } from '../lib/store';
 import { checkAppUpdate, type AppRelease } from '../lib/updates';
+import { downloadAndInstallApk } from '../lib/apk';
 import { getModelNumber, getModelSetting } from '../lib/modelPrefs';
 import { localeName, t, translateTarget, useLocale } from '../lib/i18n';
 import { chat } from '../lib/llm';
@@ -70,6 +71,9 @@ export default function ChatPage({ keys, settings, pro }: Props) {
   const [choice, setChoice] = useState('');
   const [localStat, setLocalStat] = useState<LlmStatus>({ ready: false, loaded: false, bytes: 0 });
   const [appUpdate, setAppUpdate] = useState<AppRelease | null>(null);
+  const [apkBusy, setApkBusy] = useState(false);
+  const [apkPct, setApkPct] = useState(-1);
+  const [apkMsg, setApkMsg] = useState('');
   const [liveSpeak, setLiveSpeak] = useState(false);
   /** 正在朗讀的那一則文字；空字串＝沒在唸 */
   const [speakingText, setSpeakingText] = useState('');
@@ -257,9 +261,9 @@ export default function ChatPage({ keys, settings, pro }: Props) {
     };
   }, []);
 
-  // App 版本檢查：有新版本就顯示一條提示
+  // App 版本檢查：有新版本就顯示一條提示（設定裡可以關掉自動檢查）
   useEffect(() => {
-    if (!isNative()) return;
+    if (!isNative() || settings.autoUpdateCheck === false) return;
     let alive = true;
     void (async () => {
       try {
@@ -274,7 +278,30 @@ export default function ChatPage({ keys, settings, pro }: Props) {
     return () => {
       alive = false;
     };
-  }, []);
+  }, [settings.autoUpdateCheck]);
+
+  async function installUpdate() {
+    if (!appUpdate || apkBusy) return;
+    if (!isNative()) {
+      void Browser.open({ url: appUpdate.apkUrl });
+      return;
+    }
+    setApkBusy(true);
+    setApkPct(-1);
+    setApkMsg('');
+    try {
+      const r = await downloadAndInstallApk(appUpdate.apkUrl, setApkPct);
+      if (r.needPermission) {
+        setApkMsg(t('update_need_permission'));
+        return;
+      }
+      if (!r.ok) setApkMsg(t('update_failed', { m: r.error || '' }));
+    } catch (e) {
+      setApkMsg(t('update_failed', { m: e instanceof Error ? e.message : String(e) }));
+    } finally {
+      setApkBusy(false);
+    }
+  }
 
   useEffect(() => {
     if (!state.busy) setLlmMsg('');
@@ -1065,13 +1092,15 @@ export default function ChatPage({ keys, settings, pro }: Props) {
             <div className="row">
               <div className="grow">
                 <div style={{ fontWeight: 600 }}>{t('update_available', { v: appUpdate.versionName })}</div>
-                {appUpdate.notes ? <div className="muted">{appUpdate.notes}</div> : null}
+                {apkMsg ? <div className="muted">{apkMsg}</div> : null}
               </div>
-              <button className="ghost small" onClick={() => setAppUpdate(null)}>
+              <button className="ghost small" disabled={apkBusy} onClick={() => setAppUpdate(null)}>
                 {t('later')}
               </button>
-              <button className="primary" onClick={() => void Browser.open({ url: appUpdate.apkUrl })}>
-                {t('download_new')}
+              <button className="primary" disabled={apkBusy} onClick={() => void installUpdate()}>
+                {apkBusy
+                  ? t('update_downloading', { p: String(apkPct >= 0 ? apkPct : 0) })
+                  : t('update_now')}
               </button>
             </div>
           </div>
@@ -1146,6 +1175,26 @@ export default function ChatPage({ keys, settings, pro }: Props) {
               onClick={() => (state.liveActive ? stopListening() : void startListening())}
             >
               🎙
+            </button>
+            <button
+              className={'tool' + (speakingText && speakingText === input.trim() ? ' on' : '')}
+              aria-label={t('speak_input')}
+              title={t('speak_input')}
+              onClick={() => {
+                const text = input.trim();
+                if (!text) {
+                  setToolErr(t('speak_need_text'));
+                  return;
+                }
+                setToolErr('');
+                void speak(text);
+              }}
+            >
+              {speakingText && speakingText === input.trim()
+                ? speakPhase === 'playing'
+                  ? '⏹'
+                  : '⏳'
+                : '🔊'}
             </button>
             <button
               className={'tool' + (ocrBusy ? ' on' : '')}
@@ -1228,28 +1277,6 @@ export default function ChatPage({ keys, settings, pro }: Props) {
         ) : null}
         <div className="row">
           <textarea value={input} onChange={(e) => setInput(e.target.value)} placeholder={t('ask_placeholder')} rows={1} />
-          {isNative() ? (
-            <button
-              className={'ghost speak-btn' + (speakingText && speakingText === input.trim() ? ' on' : '')}
-              aria-label={t('speak_input')}
-              title={t('speak_input')}
-              onClick={() => {
-                const text = input.trim();
-                if (!text) {
-                  setToolErr(t('speak_need_text'));
-                  return;
-                }
-                setToolErr('');
-                void speak(text);
-              }}
-            >
-              {speakingText && speakingText === input.trim()
-                ? speakPhase === 'playing'
-                  ? '⏹'
-                  : '⏳'
-                : '🔊'}
-            </button>
-          ) : null}
           {state.busy ? (
             <button className="danger" onClick={stopChat}>
               {t('stop')}

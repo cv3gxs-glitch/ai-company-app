@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Browser } from '@capacitor/browser';
 import { isNative, LocalModel } from '../lib/native';
+import { downloadAndInstallApk } from '../lib/apk';
 import {
   grantPaid,
   loadEntitlement,
@@ -145,6 +146,9 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
   const [versionText, setVersionText] = useState('');
   const [latest, setLatest] = useState<AppRelease | null>(null);
   const [checking, setChecking] = useState(false);
+  const [apkBusy, setApkBusy] = useState(false);
+  const [apkPct, setApkPct] = useState(-1);
+  const [apkMsg, setApkMsg] = useState('');
   const [finmind, setFinmind] = useState('');
   const [finmindMsg, setFinmindMsg] = useState('');
   const [finmindBusy, setFinmindBusy] = useState(false);
@@ -190,6 +194,31 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
       /* 檢查不到就算了 */
     } finally {
       setChecking(false);
+    }
+  }
+
+  async function installUpdate() {
+    if (!latest || apkBusy) return;
+    if (!isNative()) {
+      void Browser.open({ url: latest.apkUrl });
+      return;
+    }
+    setApkBusy(true);
+    setApkPct(-1);
+    setApkMsg('');
+    try {
+      const r = await downloadAndInstallApk(latest.apkUrl, setApkPct);
+      if (r.needPermission) {
+        setApkMsg(t('update_need_permission'));
+        return;
+      }
+      if (!r.ok) {
+        setApkMsg(t('update_failed', { m: r.error || '' }));
+      }
+    } catch (e) {
+      setApkMsg(t('update_failed', { m: e instanceof Error ? e.message : String(e) }));
+    } finally {
+      setApkBusy(false);
     }
   }
 
@@ -614,15 +643,34 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
         {latest ? (
           <>
             {latest.notes ? <p className="muted">{latest.notes}</p> : null}
-            <button className="primary" onClick={() => void Browser.open({ url: latest.apkUrl })}>
-              {t('download_version', { v: latest.versionName })}
+            <button className="primary" disabled={apkBusy} onClick={() => void installUpdate()}>
+              {apkBusy
+                ? t('update_downloading', { p: String(apkPct >= 0 ? apkPct : 0) })
+                : t('update_now')}
             </button>
+            {apkMsg ? (
+              <div className="muted" style={{ marginTop: 6 }}>
+                {apkMsg}
+              </div>
+            ) : null}
           </>
         ) : (
           <button className="ghost small" disabled={!isNative() || checking} onClick={() => void checkUpdate()}>
             {checking ? t('checking') : t('check_update')}
           </button>
         )}
+        <label className="check" style={{ marginTop: 12 }}>
+          <input
+            type="checkbox"
+            checked={settings.autoUpdateCheck !== false}
+            onChange={(e) => void patchSettings({ autoUpdateCheck: e.target.checked })}
+          />
+          <span>{t('auto_check_update')}</span>
+        </label>
+        <h4 style={{ marginTop: 12 }}>{t('app_features_title')}</h4>
+        <div className="muted" style={{ whiteSpace: 'pre-line' }}>{t('app_features')}</div>
+        <h4 style={{ marginTop: 12 }}>{t('app_highlights_title')}</h4>
+        <div className="muted" style={{ whiteSpace: 'pre-line' }}>{t('app_highlights')}</div>
       </div>
 
       <div className="card">

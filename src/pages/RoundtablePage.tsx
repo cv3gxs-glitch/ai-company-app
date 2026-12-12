@@ -10,6 +10,7 @@ import {
 } from '../lib/native';
 import { loadFinmind, type KeyEntry } from '../lib/store';
 import { t, useLocale } from '../lib/i18n';
+import { copyText } from '../lib/save';
 
 interface Props {
   keys: KeyEntry[];
@@ -60,6 +61,8 @@ export default function RoundtablePage({ keys, pro, onNeedPro }: Props) {
   const [trans, setTrans] = useState<RoundtableTranslation | null>(null);
   const [translating, setTranslating] = useState(false);
   const [transErr, setTransErr] = useState('');
+  /** 最終報告剛複製完，按鈕文字先改成「已複製」 */
+  const [copied, setCopied] = useState(false);
   const mounted = useRef(true);
 
   const usable = keys.filter((k) => k.apiKey && k.baseUrl && k.model);
@@ -255,6 +258,17 @@ export default function RoundtablePage({ keys, pro, onNeedPro }: Props) {
       await LocalModel.roundtableCancel({ id: task.id });
     } catch {
       // 取消失敗就等它跑完
+    }
+  }
+
+  async function copyVerdict() {
+    if (!task?.verdict) return;
+    try {
+      await copyText(trans?.verdict || task.verdict);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1600);
+    } catch {
+      // 複製失敗就算了
     }
   }
 
@@ -463,7 +477,12 @@ export default function RoundtablePage({ keys, pro, onNeedPro }: Props) {
 
       {task?.verdict ? (
         <div className="card rt-verdict">
-          <h3>{t('rt_verdict_title')}</h3>
+          <div className="row">
+            <h3 className="grow">{t('rt_verdict_title')}</h3>
+            <button className="ghost small" onClick={() => void copyVerdict()}>
+              {copied ? t('copied') : t('copy')}
+            </button>
+          </div>
           <div className="rt-pre">{trans?.verdict || task.verdict}</div>
         </div>
       ) : null}
@@ -487,9 +506,6 @@ export default function RoundtablePage({ keys, pro, onNeedPro }: Props) {
                   <div className="rt-fact" key={f.no + f.text.slice(0, 8)}>
                     <span className="badge">[{f.no}]</span>
                     <span className="grow">{trans?.facts?.[i] || f.text}</span>
-                    <span className="muted">
-                      {f.src} · {f.date}
-                    </span>
                   </div>
                 ))}
               </div>
