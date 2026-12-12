@@ -42,6 +42,7 @@ class LocalLlm {
      * 載入模型。preferGpu 為真時先試 GPU（快很多、記憶體也省），
      * 這台不支援或初始化失敗就自動退回 CPU，不讓使用者卡在「載不進來」。
      */
+    @JvmOverloads
     @Synchronized
     fun prepare(
         modelPath: String,
