@@ -689,7 +689,8 @@ public class LocalModelPlugin extends Plugin {
             conn = (HttpURLConnection) new URL(url).openConnection();
             conn.setInstanceFollowRedirects(true);
             conn.setConnectTimeout(30000);
-            conn.setReadTimeout(60000);
+            // 手機連 CDN 常是「連上了但幾乎不給資料」，等太久畫面會像卡死；30 秒沒動就重來
+            conn.setReadTimeout(30000);
             if (have > 0) conn.setRequestProperty("Range", "bytes=" + have + "-");
             conn.connect();
             int code = conn.getResponseCode();
@@ -716,6 +717,8 @@ public class LocalModelPlugin extends Plugin {
             int n;
             int lastPct = -1;
             long lastPush = 0;
+            long watchAt = System.currentTimeMillis();
+            long watchDone = done;
             while ((n = in.read(buf)) > 0) {
                 if (cancelDownload) {
                     return -3;
@@ -724,6 +727,15 @@ public class LocalModelPlugin extends Plugin {
                 done += n;
                 int pct = grandTotal > 0 ? (int) ((baseDone + done) * 100 / grandTotal) : -1;
                 long now = System.currentTimeMillis();
+                // 20 秒內幾乎沒進展就當這條線路卡住，斷掉重連；不然 4 GB 的檔會一直停在原地
+                if (now - watchAt > 20000) {
+                    if (done - watchDone < 200L * 1024) {
+                        fos.flush();
+                        throw new java.io.IOException("下載停滯");
+                    }
+                    watchAt = now;
+                    watchDone = done;
+                }
                 // 大檔每 1% 要好幾 MB，光看百分比會以為卡住；至少每 1.5 秒推一次
                 if (pct != lastPct || now - lastPush > 1500) {
                     lastPct = pct;
