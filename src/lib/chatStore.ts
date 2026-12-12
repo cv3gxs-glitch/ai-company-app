@@ -312,8 +312,9 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
       await persist();
       return;
     }
-    const modelId = brain.model ?? 'gemma4e2b';
-    const modelName = modelId === 'gemma4e4b' ? t('local_gemma_e4b') : t('local_gemma');
+    // 地端大腦只剩 E2B（E4B 在 0.26.0 拿掉了）；舊對話存下來的 model 也照 E2B 走
+    const modelId = 'gemma4e2b';
+    const modelName = t('local_gemma');
     const via = modelName + (images.length > 0 ? ' 👁' : '');
     set({ stage: t('stage_local_prep'), streamingVia: via });
 

@@ -176,8 +176,8 @@ export interface LlmStatus {
   backend?: string;
 }
 
-/** 地端大腦兩顆：小的日常用、大的寫得深 */
-export type LocalModelId = 'gemma4e2b' | 'gemma4e4b';
+/** 地端大腦只剩 E2B 一顆 */
+export type LocalModelId = 'gemma4e2b';
 
 export interface LlmStateEvent {
   state: 'loading' | 'thinking';
@@ -312,8 +312,16 @@ export interface LocalModelPlugin {
   ttsSpeak(options: { text: string; lang?: string; rate?: number; id?: string }): Promise<{ ok: boolean; lang: boolean; id?: string }>;
   ttsStop(): Promise<{ ok: boolean }>;
   ttsSave(options: { text: string; lang?: string; rate?: number }): Promise<{ ok: boolean; path: string; name: string }>;
-  /** 地端影片模型自我測試：檔案、記憶體、圖與權重接不接得上 */
-  fastH3Probe(): Promise<{ ok: boolean; message: string; totalMemoryGB?: number; inputShape?: string }>;
+  /** 地端影片模型自我測試：檔案、記憶體，再用 LiteRT 真的編譯一次（GPU 優先、退回 CPU） */
+  fastH3Probe(): Promise<{
+    ok: boolean;
+    message: string;
+    totalMemoryGB?: number;
+    backend?: string;
+    compileMs?: number;
+    availableAccelerators?: string[];
+    errors?: string[];
+  }>;
   recordsList(): Promise<{ records: TranscriptRecord[] }>;
   recordsGet(options: { id: string }): Promise<{ json: string }>;
   recordsDelete(options: { id: string }): Promise<{ ok: boolean }>;

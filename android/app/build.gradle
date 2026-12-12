@@ -8,8 +8,8 @@ android {
         applicationId "com.cubelv.aicompany"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 68
-        versionName "0.25.0"
+        versionCode 69
+        versionName "0.26.0"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         // 手機只裝 arm 版；x86 的函式庫是模擬器用，包進去安裝檔會多一倍
         ndk {

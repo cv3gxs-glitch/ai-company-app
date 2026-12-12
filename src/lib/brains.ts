@@ -53,9 +53,6 @@ export function pickBrain(opts: PickOptions): PickResult {
   if (manual === 'local') {
     return { brain: { kind: 'local' }, reason: '你指定用地端大腦' };
   }
-  if (manual === 'local:e4b') {
-    return { brain: { kind: 'local', model: 'gemma4e4b' }, reason: '你指定用 Gemma 4 E4B' };
-  }
   if (manual.startsWith('key:')) {
     const key = keys.find((k) => k.id === manual.slice(4));
     if (key && usable(key)) {
@@ -93,6 +90,5 @@ export function brainList(keys: KeyEntry[], settings: AppSettings): Array<{ id: 
   return [
     ...ordered.map((k) => ({ id: k.id, label: '雲端 · ' + (k.label || k.model) })),
     { id: 'local', label: '地端 · Gemma 4 E2B' },
-    { id: 'local:e4b', label: '地端 · Gemma 4 E4B（深入）' },
   ];
 }

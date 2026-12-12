@@ -261,10 +261,6 @@ public class LocalModelPlugin extends Plugin {
                     "gemma-4-E2B-it.litertlm",
                     "https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/main/gemma-4-E2B-it.litertlm",
                     2588147712L),
-            new ModelDef("gemma4e4b", "Gemma 4 E4B（離線大腦・深入）", "離線聊天",
-                    "gemma-4-E4B-it.litertlm",
-                    "https://huggingface.co/litert-community/gemma-4-E4B-it-litert-lm/resolve/main/gemma-4-E4B-it.litertlm",
-                    3659530240L),
             new ModelDef("embed", "EmbeddingGemma 2（紀錄語意搜尋）", "語意搜尋",
                     "embeddinggemma-2-text-270m.litertlm",
                     "https://huggingface.co/litert-community/embeddinggemma-2-text-270m-litert-lm/resolve/main/embeddinggemma-2-text-270m.litertlm",
@@ -289,6 +285,8 @@ public class LocalModelPlugin extends Plugin {
                 "real_esrgan_x4plus.tflite",
                 "whisper_tiny_i8.tflite",
                 "parakeet_tdt_0.6b_v3_5s_i8_stateful.litertlm",
+                // 0.26.0：E4B 拿掉（離線大腦只留 E2B），已經下載的 3.4 GB 直接清掉
+                "gemma-4-E4B-it.litertlm",
                 // Bonsai 本機生圖這一版先收起來（使用者要求先拿掉、下次再放回來），
                 // 已經下載的 4 GB 順手刪掉，先把空間還給使用者。
                 // Bonsai 本機生圖 0.15.0 起恢復；這三個檔不再自動刪，使用者重新下載就能用。
@@ -638,21 +636,15 @@ public class LocalModelPlugin extends Plugin {
                     call.resolve(ret);
                     return;
                 }
-                Interpreter it = null;
-                try {
-                    // 載入第 1 步的圖：它會去找 weights/ 底下的共用權重，
-                    // 接得上就代表整套資料在這台手機上放得下
-                    it = new Interpreter(v1);
-                    int[] in = it.getInputTensor(0).shape();
-                    ret.put("ok", true);
-                    ret.put("inputShape", Arrays.toString(in));
-                    ret.put("inputCount", it.getInputTensorCount());
-                    ret.put("outputCount", it.getOutputTensorCount());
-                    ret.put("message", "可以載入：四步去噪圖接得上 11.6 GB 權重，記憶體 "
-                            + totalGB + " GB 足夠");
-                } finally {
-                    if (it != null) it.close();
-                }
+                // 用 LiteRT CompiledModel 真的編譯一次：先試 GPU、不行再退回 CPU，
+                // 順便回報讀完 11.6 GB 權重要幾毫秒（舊的 Interpreter 路徑根本沒綁權重）
+                JSObject r = FastH3Probe.probe(getContext(), dir);
+                ret.put("ok", r.getBool("ok"));
+                ret.put("backend", r.optString("backend", ""));
+                ret.put("compileMs", r.optLong("compileMs", 0));
+                ret.put("availableAccelerators", r.opt("availableAccelerators"));
+                ret.put("errors", r.opt("errors"));
+                ret.put("message", r.optString("message", ""));
             } catch (Throwable e) {
                 ret.put("ok", false);
                 String msg = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
@@ -1242,11 +1234,11 @@ public class LocalModelPlugin extends Plugin {
 
     private final LocalLlm llm = new LocalLlm();
 
-    /** 沒指定就用小顆的 E2B；E4B 是使用者自己在對談頁選的「深入」 */
+    /** 離線大腦只剩 E2B 一顆；舊版存下來的 E4B 選擇也一律走這裡 */
     private static final String DEFAULT_LLM = "gemma4e2b";
 
     private String llmId(String id) {
-        return "gemma4e4b".equals(id) ? "gemma4e4b" : DEFAULT_LLM;
+        return DEFAULT_LLM;
     }
 
     private File llmModel(String id) {
@@ -1255,7 +1247,7 @@ public class LocalModelPlugin extends Plugin {
         return new File(modelDir(), name);
     }
 
-    /** 抓到檔案一半以上才當作抓完整了（E2B 約 2.4 GB、E4B 約 3.4 GB） */
+    /** 抓到檔案一半以上才當作抓完整了（E2B 約 2.4 GB） */
     private boolean llmReady(String id) {
         File f = llmModel(id);
         if (!f.exists()) return false;
@@ -1292,7 +1284,7 @@ public class LocalModelPlugin extends Plugin {
         }
         if (!llmReady(modelId)) {
             call.reject("地端大腦還沒下載，先到「地端模型」下載 "
-                    + ("gemma4e4b".equals(modelId) ? "Gemma 4 E4B。" : "Gemma 4 E2B。"));
+                    + "Gemma 4 E2B。");
             return;
         }
         new Thread(new Runnable() {
