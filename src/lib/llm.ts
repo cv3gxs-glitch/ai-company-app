@@ -61,8 +61,166 @@ function withImages(messages: ChatMessage[], images: string[]): ChatMessage[] {
   return out;
 }
 
+/** 把 data URL 轉成 Gemini 原生 API 的 inline_data。 */
+function geminiImages(images: string[]): unknown[] {
+  const out: unknown[] = [];
+  for (const url of images) {
+    const m = /^data:([^;]+);base64,(.+)$/.exec(url);
+    if (m) out.push({ inline_data: { mime_type: m[1], data: m[2] } });
+  }
+  return out;
+}
+
+/**
+ * Gemini 直連原生 API（跟插件同一條路）。
+ * OpenAI 相容端點對 AI Studio 的 key 偶爾會 400／404，原生這條最穩；
+ * 模型先用使用者填的，打不到就退 flash-lite 的 latest 別名。
+ */
+async function geminiNative(
+  entry: KeyEntry,
+  messages: ChatMessage[],
+  opts: ChatOptions,
+): Promise<ChatResult> {
+  const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  const elapsed = () => ((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0) / 1000;
+  const sys = [
+    opts.systemPrompt ?? '',
+    ...messages.filter((m) => m.role === 'system').map((m) => (typeof m.content === 'string' ? m.content : '')),
+  ]
+    .filter((s) => s.trim())
+    .join('\n\n');
+  const rest = messages.filter((m) => m.role !== 'system');
+  const contents = rest.map((m, idx) => {
+    const parts: unknown[] = [];
+    const text = typeof m.content === 'string' ? m.content : '';
+    if (text) parts.push({ text });
+    if (idx === rest.length - 1 && m.role === 'user' && opts.images?.length) {
+      parts.push(...geminiImages(opts.images));
+    }
+    return { role: m.role === 'assistant' ? 'model' : 'user', parts };
+  });
+  const body: Record<string, unknown> = {
+    contents,
+    generationConfig: {
+      temperature: opts.temperature ?? 0.7,
+      maxOutputTokens: opts.maxTokens ?? 2048,
+    },
+  };
+  if (sys) body.systemInstruction = { parts: [{ text: sys }] };
+
+  const streaming = !!opts.onDelta;
+  const models = Array.from(
+    new Set([entry.model || 'gemini-flash-lite-latest', 'gemini-flash-lite-latest', 'gemini-2.5-flash']),
+  );
+  let lastErr: unknown = null;
+  for (let i = 0; i < models.length; i++) {
+    const model = models[i];
+    const action = streaming ? 'streamGenerateContent' : 'generateContent';
+    const url =
+      'https://generativelanguage.googleapis.com/v1beta/models/' +
+      encodeURIComponent(model) +
+      ':' +
+      action +
+      (streaming ? '?alt=sse&key=' : '?key=') +
+      encodeURIComponent(entry.apiKey);
+    let res: Response;
+    try {
+      res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        signal: opts.signal,
+      });
+    } catch (e) {
+      lastErr = e;
+      continue;
+    }
+    if (!res.ok) {
+      const errBody = await res.text().catch(() => '');
+      lastErr = new Error(entry.label + ' 回應 ' + res.status + '：' + errBody.slice(0, 160));
+      // 模型不存在才換下一個別名；其他錯誤（金鑰、額度）直接回報
+      if (res.status === 404 && i < models.length - 1) continue;
+      throw lastErr;
+    }
+
+    if (streaming && res.body) {
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let text = '';
+      let chunks = 0;
+      let usage = 0;
+      let done = false;
+      while (!done) {
+        const { value, done: end } = await reader.read();
+        if (end) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() ?? '';
+        for (const raw of lines) {
+          const line = raw.trim();
+          if (!line.startsWith('data:')) continue;
+          const payload = line.slice(5).trim();
+          if (!payload || payload === '[DONE]') {
+            if (payload === '[DONE]') done = true;
+            continue;
+          }
+          try {
+            const json = JSON.parse(payload);
+            const parts = json?.candidates?.[0]?.content?.parts ?? [];
+            for (const p of parts) {
+              if (p?.thought) continue;
+              if (typeof p?.text === 'string' && p.text) {
+                text += p.text;
+                chunks += 1;
+              }
+            }
+            if (json?.usageMetadata?.candidatesTokenCount) {
+              usage = Number(json.usageMetadata.candidatesTokenCount);
+            }
+            if (text) {
+              const sec = elapsed();
+              opts.onDelta?.(text, sec > 0 ? Math.round((chunks / sec) * 10) / 10 : 0);
+            }
+          } catch {
+            // 不完整的一段先跳過
+          }
+        }
+      }
+      if (!text.trim()) throw new Error(entry.label + ' 沒有回傳內容');
+      const sec = elapsed();
+      const tokens = usage || chunks;
+      return {
+        text,
+        model,
+        tokens,
+        seconds: Math.round(sec * 10) / 10,
+        tps: sec > 0 ? Math.round((tokens / sec) * 10) / 10 : 0,
+      };
+    }
+
+    const data = await res.json();
+    const parts = data?.candidates?.[0]?.content?.parts ?? [];
+    const text = parts
+      .filter((p: { thought?: boolean }) => !p?.thought)
+      .map((p: { text?: string }) => p?.text ?? '')
+      .join('');
+    if (!text.trim()) throw new Error(entry.label + ' 沒有回傳內容');
+    const sec = elapsed();
+    const tokens = Number(data?.usageMetadata?.candidatesTokenCount) || 0;
+    return {
+      text,
+      model,
+      tokens: tokens || undefined,
+      seconds: Math.round(sec * 10) / 10,
+      tps: tokens > 0 && sec > 0 ? Math.round((tokens / sec) * 10) / 10 : undefined,
+    };
+  }
+  throw lastErr instanceof Error ? lastErr : new Error(entry.label + ' 沒有回傳內容');
+}
+
 /** 全部走 OpenAI 相容格式，各家與自訂都能用同一條路。 */
-export async function chat(
+async function chatCompat(
   entry: KeyEntry,
   messages: ChatMessage[],
   opts: ChatOptions = {},
@@ -181,6 +339,34 @@ export async function chat(
     tps: tokens > 0 && sec > 0 ? Math.round((tokens / sec) * 10) / 10 : undefined,
     toolCalls: toolCalls.length ? toolCalls : undefined,
   };
+}
+
+/**
+ * 對外入口：Gemini 先走原生 API（跟插件同一條路），其他家走 OpenAI 相容格式。
+ * 原生不通時再退回相容端點試一次，兩條都不通才把原生的錯誤丟出來。
+ */
+export async function chat(
+  entry: KeyEntry,
+  messages: ChatMessage[],
+  opts: ChatOptions = {},
+): Promise<ChatResult> {
+  const hasTools = Array.isArray(opts.tools) && opts.tools.length > 0;
+  const useGeminiNative =
+    entry.provider === 'gemini' &&
+    entry.baseUrl.includes('generativelanguage.googleapis.com') &&
+    !hasTools;
+  if (useGeminiNative) {
+    try {
+      return await geminiNative(entry, messages, opts);
+    } catch (nativeErr) {
+      try {
+        return await chatCompat(entry, messages, opts);
+      } catch {
+        throw nativeErr;
+      }
+    }
+  }
+  return chatCompat(entry, messages, opts);
 }
 
 export async function testKey(entry: KeyEntry): Promise<string> {

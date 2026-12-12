@@ -694,6 +694,7 @@ const D: Record<string, Row> = {
   rt_empty: ['還沒有討論紀錄。', '还没有讨论记录。', 'No discussion yet.', 'まだ記録がありません。', '아직 논의 기록이 없습니다.', 'ยังไม่มีบันทึก', 'Chưa có phiên bàn nào.', 'Belum ada diskusi.'],
   rt_need_key: ['先到「設定」加一組模型與金鑰。', '先到「设置」加一组模型与密钥。', 'Add a model and key in Settings first.', '先に設定でモデルとキーを追加してください。', '먼저 설정에서 모델과 키를 추가하세요.', 'เพิ่มโมเดลและคีย์ในตั้งค่าก่อน', 'Thêm mô hình và khóa trong Cài đặt trước.', 'Tambahkan model dan kunci di Pengaturan dulu.'],
   rt_fail: ['討論中斷', '讨论中断', 'Discussion interrupted', '討論が中断しました', '토론 중단', 'การ讨论หยุดกลางคัน', 'Phiên bàn bị gián đoạn', 'Diskusi terhenti'],
+  apply_preset: ["套用建議值", "套用建议值", "Use suggested", "推奨値を使う", "권장값 사용", "ใช้ค่าที่แนะนำ", "Dùng giá trị gợi ý", "Pakai saran"],
   test: ["測試", "测试", "Test", "テスト", "테스트", "ทดสอบ", "Kiểm tra", "Uji"],
   rt_mode: ["討論模式", "讨论模式", "Mode", "モード", "모드", "โหมด", "Chế độ", "Mode"],
   rt_mode_full: ["完整版", "完整版", "Full", "完全版", "전체", "แบบเต็ม", "Bản đầy đủ", "Lengkap"],

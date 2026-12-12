@@ -2,7 +2,14 @@
 
 把「AI智能公司」的架構做成一支手機 App（Android、iPhone 共用同一份網頁程式，再用 Capacitor 包成原生殼）。
 
-目前的版本：**0.18.0**
+目前的版本：**0.18.1**
+
+## 0.18.1 改了什麼
+
+- **修好「只有 Cohere、FinMind 能用」**：App 內建的端點與模型名稱是舊的，跟插件現在用的不一致。Agnes 的 API 改回 `apihub.agnes-ai.com`，Gemini 換成 `gemini-flash-lite-latest`，Groq 換成 `openai/gpt-oss-120b`，NVIDIA 換成 `nvidia/nemotron-3.5-lightning-30b-a3b`，Cohere 換成 `command-a-plus-05-2026`。
+- **舊值自動升級**：你已經填好的金鑰，開 App 時端點與模型會自動換成新的，金鑰本身不用重打；個別自己改過的值不會被動到。
+- **「套用建議」按鈕**：設定頁每一組金鑰的「測試」旁邊多一顆，按下去把端點與模型套回這家目前的建議值，金鑰保留。
+- **Gemini 走原生 API**：Gemini 先打 Google 原生的 `generateContent`（跟插件同一條路），失敗才退回相容端點，兩個模型別名都會試，大幅降低 400／404。
 
 ## 0.18.0 改了什麼
 

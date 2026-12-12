@@ -250,6 +250,18 @@ export default function SettingsPage({ keys, onChange, settings, onSettings }: P
                   <button className="ghost small" disabled={testing === entry.id} onClick={() => void runTest(entry)}>
                     {testing === entry.id ? t('testing') : t('test_btn')}
                   </button>
+                  {entry.provider !== 'custom' ? (
+                    <button
+                      className="ghost small"
+                      onClick={() => {
+                        if (entry.provider === 'custom') return;
+                        const p = PROVIDER_PRESETS[entry.provider];
+                        if (p) void updateKey(entry.id, { baseUrl: p.baseUrl, model: p.model });
+                      }}
+                    >
+                      {t('apply_preset')}
+                    </button>
+                  ) : null}
                   <button className="danger small" onClick={() => void removeKey(entry.id)}>
                     {t('delete_group')}
                   </button>

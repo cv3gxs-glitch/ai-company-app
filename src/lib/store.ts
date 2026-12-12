@@ -59,15 +59,21 @@ export const DEFAULT_VISION: Record<ProviderId, boolean> = {
 };
 
 export const PROVIDER_PRESETS: Record<Exclude<ProviderId, 'custom'>, { name: string; baseUrl: string; model: string }> = {
-  agnes: { name: 'Agnes', baseUrl: 'https://api.agnes.ai/v1', model: 'agnes-3.0-flash' },
+  // Agnes 的 API 在 apihub.agnes-ai.com；舊版寫的 api.agnes.ai 打不通（2026-12-12 修）
+  agnes: { name: 'Agnes', baseUrl: 'https://apihub.agnes-ai.com/v1', model: 'agnes-3.0-flash' },
   gemini: {
     name: 'Gemini',
+    // latest 別名跟著 Google 目前的 flash-lite 走，不會因為版次改名失效
     baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
-    model: 'gemini-2.5-flash',
+    model: 'gemini-flash-lite-latest',
   },
-  groq: { name: 'Groq', baseUrl: 'https://api.groq.com/openai/v1', model: 'llama-3.3-70b-versatile' },
-  nvidia: { name: 'NVIDIA', baseUrl: 'https://integrate.api.nvidia.com/v1', model: 'nvidia/nemotron-3.5-lightning' },
-  cohere: { name: 'Cohere', baseUrl: 'https://api.cohere.ai/compatibility/v1', model: 'command-a-03-2025' },
+  groq: { name: 'Groq', baseUrl: 'https://api.groq.com/openai/v1', model: 'openai/gpt-oss-120b' },
+  nvidia: {
+    name: 'NVIDIA',
+    baseUrl: 'https://integrate.api.nvidia.com/v1',
+    model: 'nvidia/nemotron-3.5-lightning-30b-a3b',
+  },
+  cohere: { name: 'Cohere', baseUrl: 'https://api.cohere.ai/compatibility/v1', model: 'command-a-plus-05-2026' },
   openai: { name: 'OpenAI', baseUrl: 'https://api.openai.com/v1', model: 'gpt-5.1-mini' },
   anthropic: { name: 'Claude', baseUrl: 'https://api.anthropic.com/v1', model: 'claude-sonnet-5-5' },
   deepseek: { name: 'DeepSeek', baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
@@ -93,12 +99,45 @@ function makeId(prefix = 'k_'): string {
   return prefix + Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
 }
 
+/** 舊版帶過的預設值：載入時自動換成新的，使用者不用重新輸入金鑰 */
+const LEGACY_PRESETS: Partial<Record<ProviderId, { baseUrl?: string[]; model?: string[] }>> = {
+  agnes: { baseUrl: ['https://api.agnes.ai/v1'] },
+  gemini: { model: ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-1.5-flash'] },
+  groq: { model: ['llama-3.3-70b-versatile', 'llama-3.1-70b-versatile'] },
+  nvidia: { model: ['nvidia/nemotron-3.5-lightning'] },
+  cohere: { model: ['command-a-03-2025'] },
+};
+
+function migrateKeys(list: KeyEntry[]): { list: KeyEntry[]; changed: boolean } {
+  let changed = false;
+  const out = list.map((k) => {
+    if (!k || !k.provider || k.provider === 'custom') return k;
+    const p = PROVIDER_PRESETS[k.provider];
+    if (!p) return k;
+    const legacy = LEGACY_PRESETS[k.provider];
+    let next = k;
+    if (legacy?.baseUrl && legacy.baseUrl.includes(k.baseUrl) && k.baseUrl !== p.baseUrl) {
+      next = { ...next, baseUrl: p.baseUrl };
+      changed = true;
+    }
+    if (legacy?.model && legacy.model.includes(k.model) && k.model !== p.model) {
+      next = { ...next, model: p.model };
+      changed = true;
+    }
+    return next;
+  });
+  return { list: out, changed };
+}
+
 export async function loadKeys(): Promise<KeyEntry[]> {
   const { value } = await Preferences.get({ key: KEYS_STORAGE });
   if (!value) return [];
   try {
     const parsed = JSON.parse(value);
-    return Array.isArray(parsed) ? (parsed as KeyEntry[]) : [];
+    if (!Array.isArray(parsed)) return [];
+    const { list, changed } = migrateKeys(parsed as KeyEntry[]);
+    if (changed) await saveKeys(list);
+    return list;
   } catch {
     return [];
   }
