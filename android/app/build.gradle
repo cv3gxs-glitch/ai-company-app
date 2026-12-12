@@ -48,7 +48,8 @@ android {
     externalNativeBuild {
         cmake {
             path "src/main/cpp/CMakeLists.txt"
-            version "3.22.1"
+            // 3.24 以後才認得 Vulkan 的 glslc 組件（引擎要用它編著色器）
+            version "3.31.6"
         }
     }
     packagingOptions {
