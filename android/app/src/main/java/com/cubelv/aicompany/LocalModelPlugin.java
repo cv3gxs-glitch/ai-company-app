@@ -38,7 +38,9 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
-@CapacitorPlugin(name = "LocalModel")
+// requestCodes 一定要列出來：Capacitor 收到系統的權限結果時靠它找到這個外掛，
+// 少了這一行，按「允許」之後回呼不會回來，聽寫會一直卡在等權限。
+@CapacitorPlugin(name = "LocalModel", requestCodes = {9101})
 public class LocalModelPlugin extends Plugin {
 
     /** 一份模型定義：要抓哪個檔、多大、做什麼。 */
@@ -65,11 +67,18 @@ public class LocalModelPlugin extends Plugin {
         final String name;
         final String url;
         final long bytes;
+        /** 備援網址：主站一直斷線時改從這裡抓（同一個檔案） */
+        final String altUrl;
 
         FileDef(String name, String url, long bytes) {
+            this(name, url, bytes, null);
+        }
+
+        FileDef(String name, String url, long bytes, String altUrl) {
             this.name = name;
             this.url = url;
             this.bytes = bytes;
+            this.altUrl = altUrl;
         }
     }
 
@@ -102,6 +111,8 @@ public class LocalModelPlugin extends Plugin {
     }
 
     private static final String BONSAI_BASE = "https://huggingface.co/litert-community/Bonsai-Image-ternary-4B/resolve/main/";
+    /** HuggingFace 在手機網路常斷在 2 GB 這種大檔；同一個檔的鏡像站，斷了會自己換過去 */
+    private static final String BONSAI_MIRROR = "https://hf-mirror.com/litert-community/Bonsai-Image-ternary-4B/resolve/main/";
 
     /** App 與模型的版本清單（公開 gist，只放版號與檔案網址）。 */
     private static final String MODELS_JSON_URL =
@@ -115,9 +126,12 @@ public class LocalModelPlugin extends Plugin {
     /** 本機生圖：Bonsai Image 4B（FLUX.2 klein 架構、三張圖、512×512）。 */
     private static final List<BundleDef> BUNDLES = Arrays.asList(
             new BundleDef("bonsai", "本機生圖 · Bonsai 4B（FLUX 架構）", "生圖", new FileDef[]{
-                    new FileDef("dit_int4b32.tflite", BONSAI_BASE + "dit_int4b32.tflite", 2267355872L),
-                    new FileDef("textenc_int4.tflite", BONSAI_BASE + "textenc_int4.tflite", 1798100240L),
-                    new FileDef("vae_dec_fp32.tflite", BONSAI_BASE + "vae_dec_fp32.tflite", 198831180L)
+                    new FileDef("dit_int4b32.tflite", BONSAI_BASE + "dit_int4b32.tflite", 2267355872L,
+                            BONSAI_MIRROR + "dit_int4b32.tflite"),
+                    new FileDef("textenc_int4.tflite", BONSAI_BASE + "textenc_int4.tflite", 1798100240L,
+                            BONSAI_MIRROR + "textenc_int4.tflite"),
+                    new FileDef("vae_dec_fp32.tflite", BONSAI_BASE + "vae_dec_fp32.tflite", 198831180L,
+                            BONSAI_MIRROR + "vae_dec_fp32.tflite")
             }),
             new BundleDef("ppocr", "PP-OCRv5（高精度掃描文字）", "掃描文字", new FileDef[]{
                     new FileDef("ppocrv5_det.onnx",
@@ -604,15 +618,19 @@ public class LocalModelPlugin extends Plugin {
 
     /** 同一個檔一直重試到下載完成或使用者按停止；每次重試都從斷點接續。 */
     private long downloadFileWithRetry(PluginCall call, String id, FileDef def, long baseDone, long grandTotal) {
+        final int maxAttempts = 30;
         int attempt = 0;
         while (true) {
             if (cancelDownload) {
                 call.reject("已停止下載");
                 return -1;
             }
+            // 前兩次走主站；之後主站、鏡像交替，哪邊順就從哪邊接續
+            boolean useMirror = attempt >= 2 && def.altUrl != null && !def.altUrl.isEmpty() && attempt % 2 == 0;
+            String url = useMirror ? def.altUrl : def.url;
             long got;
             try {
-                got = downloadOne(call, id, def, baseDone, grandTotal);
+                got = downloadOne(call, id, def, baseDone, grandTotal, url);
             } catch (Throwable t) {
                 got = -1;
             }
@@ -623,7 +641,12 @@ public class LocalModelPlugin extends Plugin {
                 return -1;
             }
             attempt++;
+            if (attempt >= maxAttempts) {
+                call.reject("下載一直中斷（已重試 " + attempt + " 次）。請先改用 Wi-Fi，或晚一點再試。");
+                return -1;
+            }
             long backoff = Math.min(60000L, 2000L * (1L << Math.min(attempt - 1, 5)));
+            String note = useMirror ? "主站中斷，改從鏡像站接手" : "連線中斷";
             JSObject p = new JSObject();
             p.put("id", id);
             p.put("file", def.name);
@@ -631,9 +654,9 @@ public class LocalModelPlugin extends Plugin {
             p.put("doneBytes", baseDone);
             p.put("totalBytes", grandTotal);
             p.put("retry", attempt);
-            p.put("message", "連線中斷，第 " + attempt + " 次重試（" + (backoff / 1000) + " 秒後）");
+            p.put("message", note + "，第 " + attempt + " 次重試（" + (backoff / 1000) + " 秒後）");
             notifyListeners("modelProgress", p);
-            DownloadService.update(getContext(), "連線中斷，第 " + attempt + " 次重試", grandTotal > 0 ? (int) (baseDone * 100 / grandTotal) : -1);
+            DownloadService.update(getContext(), note + "，第 " + attempt + " 次重試", grandTotal > 0 ? (int) (baseDone * 100 / grandTotal) : -1);
             try {
                 Thread.sleep(backoff);
             } catch (InterruptedException e) {
@@ -654,7 +677,8 @@ public class LocalModelPlugin extends Plugin {
      * 抓一個檔；回傳這次抓到的位元組數。
      * -1＝可以重試（斷線、逾時、5xx）、-2＝重試也沒用（檔案不存在）、-3＝使用者按了停止。
      */
-    private long downloadOne(PluginCall call, String id, FileDef def, long baseDone, long grandTotal) throws Exception {
+    private long downloadOne(PluginCall call, String id, FileDef def, long baseDone, long grandTotal,
+                             String url) throws Exception {
         HttpURLConnection conn = null;
         FileOutputStream fos = null;
         InputStream in = null;
@@ -662,7 +686,7 @@ public class LocalModelPlugin extends Plugin {
             File out = new File(modelDir(), def.name);
             File tmp = new File(modelDir(), def.name + ".part");
             long have = tmp.exists() ? tmp.length() : 0;
-            conn = (HttpURLConnection) new URL(def.url).openConnection();
+            conn = (HttpURLConnection) new URL(url).openConnection();
             conn.setInstanceFollowRedirects(true);
             conn.setConnectTimeout(30000);
             conn.setReadTimeout(60000);
@@ -691,6 +715,7 @@ public class LocalModelPlugin extends Plugin {
             long done = have;
             int n;
             int lastPct = -1;
+            long lastPush = 0;
             while ((n = in.read(buf)) > 0) {
                 if (cancelDownload) {
                     return -3;
@@ -698,8 +723,11 @@ public class LocalModelPlugin extends Plugin {
                 fos.write(buf, 0, n);
                 done += n;
                 int pct = grandTotal > 0 ? (int) ((baseDone + done) * 100 / grandTotal) : -1;
-                if (pct != lastPct) {
+                long now = System.currentTimeMillis();
+                // 大檔每 1% 要好幾 MB，光看百分比會以為卡住；至少每 1.5 秒推一次
+                if (pct != lastPct || now - lastPush > 1500) {
                     lastPct = pct;
+                    lastPush = now;
                     JSObject p = new JSObject();
                     p.put("id", id);
                     p.put("file", def.name);
@@ -717,6 +745,12 @@ public class LocalModelPlugin extends Plugin {
             in = null;
             if (total > 0 && done < total) {
                 // 還差一點：保留 .part，交給重試迴圈從斷點接續
+                return -1;
+            }
+            // 伺服器沒給長度、或給了錯的長度時，用宣告大小再確認一次；
+            // 抓到半個檔也算失敗，寧可重抓也不要留下開不起來的模型。
+            if (def.bytes > 0 && tmp.length() != def.bytes) {
+                tmp.delete();
                 return -1;
             }
             if (out.exists()) out.delete();
@@ -1369,9 +1403,9 @@ public class LocalModelPlugin extends Plugin {
                     Log.e("LocalModel", "liveStart failed at " + stage, e);
                     writeLiveError("liveStart:" + stage, e);
                     live = null;
-                    emitState("error", "聽寫引擎開不起來（" + stage + "）："
-                            + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()));
-                    call.reject(e.getMessage() == null ? "聽寫引擎開不起來，錯誤已記錄" : e.getMessage());
+                    String why = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+                    emitState("error", "聽寫引擎開不起來（" + stage + "）：" + why);
+                    call.reject("聽寫引擎開不起來（" + stage + "）：" + why);
                 }
             }
         }).start();
@@ -1569,10 +1603,14 @@ public class LocalModelPlugin extends Plugin {
                 call.reject(err == null || err.isEmpty() ? "系統語音開不起來" : err);
                 return;
             }
-            tts().speak(text, lang, rate, "manual");
+            // 每一句給自己的編號：前端只認自己那一句的「唸完」，
+            // 才不會被前一句（或被中斷的那一句）把停止鍵提早收掉。
+            final String uid = "manual-" + System.currentTimeMillis();
+            tts().speak(text, lang, rate, uid);
             JSObject ret = new JSObject();
             ret.put("ok", true);
             ret.put("lang", tts().hasLanguage(lang));
+            ret.put("id", uid);
             call.resolve(ret);
         });
     }

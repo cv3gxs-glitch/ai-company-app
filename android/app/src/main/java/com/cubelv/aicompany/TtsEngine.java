@@ -145,10 +145,25 @@ final class TtsEngine implements TextToSpeech.OnInitListener {
     }
 
     void stop() {
+        final TextToSpeech t = tts;
+        if (t == null) return;
         try {
-            if (tts != null) tts.stop();
+            t.stop();
         } catch (Throwable ignored) {
         }
+        // 有些系統語音（尤其 Google TTS）第一下 stop 只是排進佇列、目前這句還會唸完，
+        // 再補一下才會真的斷掉。
+        new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    t.stop();
+                } catch (Throwable ignored) {
+                }
+                Progress p = progress;
+                if (p != null) p.onEvent("done", "");
+            }
+        }, 250);
     }
 
     /** 把一句話合成成 wav；回傳檔案路徑，失敗回 null */

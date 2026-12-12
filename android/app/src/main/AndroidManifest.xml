@@ -50,8 +50,10 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
-    <!-- 即時聽翻譯要收音 -->
+    <!-- 即時聽翻譯、聲音克隆錄音要收音 -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- 網頁裡的麥克風（getUserMedia）會連同這個權限一起檢查，少它會被直接拒絕 -->
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <!-- 舊版 Android 存到「下載」資料夾要這個；Android 10 以後不用 -->
     <uses-permission
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"

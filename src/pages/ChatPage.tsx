@@ -71,6 +71,8 @@ export default function ChatPage({ keys, settings }: Props) {
   const [liveSpeak, setLiveSpeak] = useState(false);
   /** 正在朗讀的那一則文字；空字串＝沒在唸 */
   const [speakingText, setSpeakingText] = useState('');
+  /** 這一句在系統語音裡的編號：只認這一句的「唸完」，停止鍵才不會亂消失 */
+  const speakingIdRef = useRef('');
 
   const fileRef = useRef<HTMLInputElement>(null);
   const ocrRef = useRef<HTMLInputElement>(null);
@@ -119,7 +121,12 @@ export default function ChatPage({ keys, settings }: Props) {
     let alive = true;
     let h: { remove: () => void } | null = null;
     void LocalModel.addListener('ttsState', (d) => {
-      if (alive && d.state === 'done') setSpeakingText('');
+      if (!alive || d.state !== 'done') return;
+      // 只處理自己送出那一句；其他句（含聽譯自動朗讀）唸完不要動這裡
+      if (d.id && d.id === speakingIdRef.current) {
+        speakingIdRef.current = '';
+        setSpeakingText('');
+      }
     }).then((handle) => {
       if (alive) h = handle;
       else handle.remove();
@@ -396,6 +403,26 @@ export default function ChatPage({ keys, settings }: Props) {
     }
   }
 
+  /** 依回覆實際使用的文字挑語音，不拿介面語言硬唸（英文回覆用中文語音會又慢又怪） */
+  function speakLangOf(text: string): string {
+    if (/[぀-ヿ]/.test(text)) return 'ja';
+    if (/[가-힯]/.test(text)) return 'ko';
+    if (/[一-鿿]/.test(text)) return 'zh';
+    if (/[฀-๿]/.test(text)) return 'th';
+    if (/[ăâđêôơưĂÂĐÊÔƠƯ]/.test(text)) return 'vi';
+    return 'en';
+  }
+
+  /** 朗讀語速：預設 1.15（系統預設 1.0 的中文講起來偏慢），設定頁可調 */
+  function speakRateOf(): number {
+    try {
+      const v = Number(localStorage.getItem('tts.rate') || '1.15');
+      return Number.isFinite(v) && v >= 0.5 && v <= 2 ? v : 1.15;
+    } catch {
+      return 1.15;
+    }
+  }
+
   /** 用系統語音把這則回覆唸出來；正在唸的這一則再按一次就是停止 */
   async function speak(text: string): Promise<void> {
     if (!isNative()) {
@@ -404,19 +431,26 @@ export default function ChatPage({ keys, settings }: Props) {
     }
     setToolErr('');
     if (speakingText === text) {
+      speakingIdRef.current = '';
       setSpeakingText('');
       setToolMsg('');
       await LocalModel.ttsStop().catch(() => undefined);
       return;
     }
+    // 先把上一句停掉，避免兩句疊在一起唸
+    await LocalModel.ttsStop().catch(() => undefined);
     try {
       setSpeakingText(text);
-      const r = await LocalModel.ttsSpeak({ text, lang: translateTarget(locale) });
+      setToolMsg('');
+      const r = await LocalModel.ttsSpeak({ text, lang: speakLangOf(text), rate: speakRateOf() });
+      speakingIdRef.current = r.id || '';
       if (!r.lang) {
+        speakingIdRef.current = '';
         setSpeakingText('');
         setToolErr(t('tts_missing_lang'));
-      } else setToolMsg(t('speak_done'));
+      }
     } catch (e) {
+      speakingIdRef.current = '';
       setSpeakingText('');
       setToolErr(e instanceof Error ? e.message : t('processing'));
     }

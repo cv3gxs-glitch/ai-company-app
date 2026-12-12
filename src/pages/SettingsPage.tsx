@@ -45,6 +45,13 @@ export default function SettingsPage({ keys, onChange, settings, onSettings }: P
   const [versionText, setVersionText] = useState('');
   const [latest, setLatest] = useState<AppRelease | null>(null);
   const [checking, setChecking] = useState(false);
+  const [speakRate, setSpeakRate] = useState(() => {
+    try {
+      return localStorage.getItem('tts.rate') || '1.15';
+    } catch {
+      return '1.15';
+    }
+  });
 
   useEffect(() => {
     if (!isNative()) return;
@@ -133,6 +140,29 @@ export default function SettingsPage({ keys, onChange, settings, onSettings }: P
         </select>
         <p className="muted" style={{ marginTop: 6 }}>
           {t('language_note')}
+        </p>
+      </div>
+
+      <div className="card">
+        <h3>{t('speak_rate')}</h3>
+        <select
+          value={speakRate}
+          onChange={(e) => {
+            setSpeakRate(e.target.value);
+            try {
+              localStorage.setItem('tts.rate', e.target.value);
+            } catch {
+              /* 存不進去就只影響這次 */
+            }
+          }}
+        >
+          <option value="0.9">0.9</option>
+          <option value="1">1.0</option>
+          <option value="1.15">1.15</option>
+          <option value="1.3">1.3</option>
+        </select>
+        <p className="muted" style={{ marginTop: 6 }}>
+          {t('speak_rate_note')}
         </p>
       </div>
 

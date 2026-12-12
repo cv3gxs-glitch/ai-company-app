@@ -8,8 +8,8 @@ android {
         applicationId "com.cubelv.aicompany"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 50
-        versionName "0.14.1"
+        versionCode 51
+        versionName "0.14.2"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         // 手機只裝 arm 版；x86 的函式庫是模擬器用，包進去安裝檔會多一倍
         ndk {
@@ -71,11 +71,11 @@ dependencies {
     implementation "com.google.mlkit:translate:17.0.3"
     // 掃描文字：ML Kit 中文辨識（含繁體）
     implementation "com.google.mlkit:text-recognition-chinese:16.0.1"
-    // ONNX Runtime：掃描文字（PP-OCRv5）與即時聽譯（SenseVoice，經 sherpa-onnx）共用同一份。
-    // 一定要跟 sherpa 建置時用的版本同一個小版（1.28.x）：新版雖然檔名一樣，
-    // 但聽譯的套件在手機上載入時會找不到它要的函式（OrtGetApiBase）。
-    implementation "com.microsoft.onnxruntime:onnxruntime-android:1.28.0"
-    // 即時聽譯：sherpa-onnx 官方 AAR（已移除它內建的 libonnxruntime.so，避免和上面那份重複）
+    // ONNX Runtime：掃描文字（PP-OCRv5）與即時聽譯（SenseVoice，經 sherpa-onnx）共用同一份引擎。
+    // 這份是官方 1.28.0 的 AAR 拿掉 libonnxruntime.so、只留 Java 類與 4j 橋接，
+    // 引擎本體改用下面 sherpa 原廠那一份（1.28.2），兩邊才不會各載一份互搶。
+    implementation(name: 'onnxruntime-android-1.28.0', ext: 'aar')
+    // 即時聽譯：sherpa-onnx 官方 AAR，內含它建置時使用的原廠 libonnxruntime.so（1.28.2）
     implementation(name: 'sherpa-onnx-2.0.4', ext: 'aar')
     // 0.20.1 是 Java 25 位元碼，這套編譯工具還吃不動；0.19.1 的 API 一樣
     implementation "com.google.ai.edge.litertlm:litertlm-android:0.19.1"

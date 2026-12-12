@@ -149,7 +149,7 @@ export interface LocalModelPlugin {
   }>;
   ragClear(): Promise<{ ok: boolean }>;
   ttsStatus(): Promise<{ ready: boolean; error: string }>;
-  ttsSpeak(options: { text: string; lang?: string; rate?: number }): Promise<{ ok: boolean; lang: boolean }>;
+  ttsSpeak(options: { text: string; lang?: string; rate?: number }): Promise<{ ok: boolean; lang: boolean; id?: string }>;
   ttsStop(): Promise<{ ok: boolean }>;
   ttsSave(options: { text: string; lang?: string; rate?: number }): Promise<{ ok: boolean; path: string; name: string }>;
   recordsList(): Promise<{ records: TranscriptRecord[] }>;

@@ -5,7 +5,7 @@ import { t } from '../lib/i18n';
 interface Props {
   onClose: () => void;
   onError: (msg: string) => void;
-  /** 生成完成：把一句說明放進對話，音訊留在這個面板播 */
+  /** 生成完成：把一句說明放進對話 */
   onDone: (url: string, note: string) => void;
 }
 
@@ -43,22 +43,60 @@ async function toPcm16(blob: Blob): Promise<{ b64: string; seconds: number }> {
   return { b64: btoa(bin), seconds: decoded.duration };
 }
 
+/** 設定好的聲音存在手機裡，之後打開只要打字就能念，不用每次重錄 */
+interface VoiceRef {
+  pcm: string;
+  refText: string;
+  seconds: number;
+}
+
+const STORE = 'voiceclone.ref.v1';
+
+function loadRef(): VoiceRef | null {
+  try {
+    const raw = localStorage.getItem(STORE);
+    if (!raw) return null;
+    const r = JSON.parse(raw) as VoiceRef;
+    return r && r.pcm && r.refText ? r : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveRef(r: VoiceRef): void {
+  try {
+    localStorage.setItem(STORE, JSON.stringify(r));
+  } catch {
+    /* 空間不夠就只留在這次 */
+  }
+}
+
 export default function VoiceClonePanel({ onClose, onError, onDone }: Props) {
+  const [saved, setSaved] = useState<VoiceRef | null>(() => loadRef());
+  const [editing, setEditing] = useState(() => !loadRef());
+
+  // 設定階段
   const [recording, setRecording] = useState(false);
   const [recLeft, setRecLeft] = useState(0);
   const [refUrl, setRefUrl] = useState('');
-  const [pcm, setPcm] = useState('');
   const [refText, setRefText] = useState('');
+  const [pcm, setPcm] = useState('');
+  const [seconds, setSeconds] = useState(0);
+
+  // 使用階段
   const [text, setText] = useState('');
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState('');
+  const [err, setErr] = useState('');
   const [needModel, setNeedModel] = useState(false);
   const [resultUrl, setResultUrl] = useState('');
+  const [playing, setPlaying] = useState(false);
 
   const recRef = useRef<MediaRecorder | null>(null);
   const chunks = useRef<Blob[]>([]);
   const timer = useRef<number | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
+  const audioRef = useRef<HTMLAudioElement>(null);
 
   useEffect(() => {
     if (!isNative()) return;
@@ -71,33 +109,40 @@ export default function VoiceClonePanel({ onClose, onError, onDone }: Props) {
     };
   }, []);
 
+  function showErr(m: string): void {
+    setErr(m);
+    onError(m);
+  }
+
   async function takeBlob(blob: Blob): Promise<void> {
+    setErr('');
     setMsg(t('clone_decoding'));
     try {
-      const { b64, seconds } = await toPcm16(blob);
-      if (seconds < 3) {
-        onError(t('clone_too_short'));
+      const r = await toPcm16(blob);
+      if (r.seconds < 3) {
+        showErr(t('clone_too_short'));
         setMsg('');
         return;
       }
-      if (seconds > 15) {
-        onError(t('clone_too_long'));
+      if (r.seconds > 15) {
+        showErr(t('clone_too_long'));
         setMsg('');
         return;
       }
-      setPcm(b64);
+      setPcm(r.b64);
+      setSeconds(r.seconds);
       setRefUrl(URL.createObjectURL(blob));
-      setMsg(t('clone_ref_ok', { s: String(Math.round(seconds)) }));
+      setMsg(t('clone_ref_ok', { s: String(Math.round(r.seconds)) }));
     } catch (e) {
-      onError(t('clone_decode_fail') + (e instanceof Error ? e.message : String(e)));
+      showErr(t('clone_decode_fail') + (e instanceof Error ? e.message : String(e)));
       setMsg('');
     }
   }
 
   async function startRecording(): Promise<void> {
-    onError('');
+    setErr('');
     if (!navigator.mediaDevices?.getUserMedia) {
-      onError(t('clone_no_mic'));
+      showErr(t('clone_no_mic') + '這個 WebView 不支援錄音');
       return;
     }
     try {
@@ -127,7 +172,7 @@ export default function VoiceClonePanel({ onClose, onError, onDone }: Props) {
         }
       }, 1000);
     } catch (e) {
-      onError(t('clone_no_mic') + (e instanceof Error ? e.message : String(e)));
+      showErr(t('clone_no_mic') + (e instanceof Error ? e.message : String(e)));
     }
   }
 
@@ -136,28 +181,55 @@ export default function VoiceClonePanel({ onClose, onError, onDone }: Props) {
     if (recRef.current && recRef.current.state !== 'inactive') recRef.current.stop();
   }
 
-  async function generate(): Promise<void> {
-    onError('');
-    setMsg('');
+  function finishSetup(): void {
+    setErr('');
     if (!pcm) {
-      onError(t('clone_need_ref'));
+      showErr(t('clone_need_ref'));
       return;
     }
     if (!refText.trim()) {
-      onError(t('clone_need_ref_text'));
+      showErr(t('clone_need_ref_text'));
+      return;
+    }
+    const r: VoiceRef = { pcm, refText: refText.trim(), seconds };
+    saveRef(r);
+    setSaved(r);
+    setEditing(false);
+    setMsg('');
+  }
+
+  function resetSetup(): void {
+    if (saved) {
+      setRefText(saved.refText);
+      setSeconds(saved.seconds);
+      setPcm(saved.pcm);
+      setRefUrl('');
+    }
+    setEditing(true);
+    setMsg('');
+    setErr('');
+  }
+
+  async function generate(): Promise<void> {
+    setErr('');
+    setMsg('');
+    if (!saved) {
+      showErr(t('clone_need_setup'));
+      setEditing(true);
       return;
     }
     if (!text.trim()) {
-      onError(t('clone_need_text'));
+      showErr(t('clone_need_text'));
       return;
     }
     setBusy(true);
     setMsg(t('clone_working'));
+    setResultUrl('');
     try {
       const r = await LocalModel.voiceClone({
         text: text.trim(),
-        refText: refText.trim(),
-        refPcm: pcm,
+        refText: saved.refText,
+        refPcm: saved.pcm,
         refRate: 16000,
       });
       const url = 'data:audio/wav;base64,' + r.audioBase64;
@@ -165,10 +237,22 @@ export default function VoiceClonePanel({ onClose, onError, onDone }: Props) {
       onDone(url, t('clone_done', { s: String(Math.max(1, Math.round(r.ms / 1000))) }));
       setMsg('');
     } catch (e) {
-      onError(t('clone_fail') + (e instanceof Error ? e.message : String(e)));
+      showErr(t('clone_fail') + (e instanceof Error ? e.message : String(e)));
       setMsg('');
     } finally {
       setBusy(false);
+    }
+  }
+
+  function togglePlay(): void {
+    const a = audioRef.current;
+    if (!a) return;
+    if (a.paused) {
+      void a.play().then(() => setPlaying(true)).catch(() => setPlaying(false));
+    } else {
+      a.pause();
+      a.currentTime = 0;
+      setPlaying(false);
     }
   }
 
@@ -189,68 +273,116 @@ export default function VoiceClonePanel({ onClose, onError, onDone }: Props) {
         </div>
       ) : null}
 
-      <div className="hint" style={{ marginTop: 6 }}>
-        {t('clone_step1')}
-      </div>
-      <div className="row" style={{ flexWrap: 'wrap', gap: 6 }}>
-        <button className={'ghost small' + (recording ? ' on' : '')} onClick={recording ? stopRecording : () => void startRecording()}>
-          {recording ? `⏹ ${t('clone_recording', { s: String(Math.max(0, recLeft)) })}` : `🎤 ${t('clone_record')}`}
-        </button>
-        <button className="ghost small" onClick={() => fileRef.current?.click()}>
-          {t('clone_pick')}
-        </button>
-        <input
-          ref={fileRef}
-          type="file"
-          accept="audio/*"
-          style={{ display: 'none' }}
-          onChange={(e) => {
-            const f = e.target.files?.[0];
-            if (f) void takeBlob(f);
-            e.target.value = '';
-          }}
-        />
-      </div>
-      {refUrl ? <audio src={refUrl} controls style={{ width: '100%', marginTop: 6 }} /> : null}
-
-      <div className="hint" style={{ marginTop: 8 }}>
-        {t('clone_step2')}
-      </div>
-      <input
-        className="grow"
-        style={{ width: '100%' }}
-        placeholder={t('clone_ref_text_ph')}
-        value={refText}
-        onChange={(e) => setRefText(e.target.value)}
-      />
-
-      <div className="hint" style={{ marginTop: 8 }}>
-        {t('clone_step3')}
-      </div>
-      <textarea
-        style={{ width: '100%', minHeight: 64 }}
-        placeholder={t('clone_text_ph')}
-        value={text}
-        onChange={(e) => setText(e.target.value)}
-      />
-
-      <div className="row" style={{ marginTop: 8 }}>
-        <button className={'primary' + (busy ? ' on' : '')} disabled={busy} onClick={() => void generate()}>
-          {busy ? t('clone_generating') : t('clone_generate')}
-        </button>
-      </div>
-      {resultUrl ? (
-        <div style={{ marginTop: 8 }}>
-          <audio src={resultUrl} controls autoPlay style={{ width: '100%' }} />
-          <div className="row" style={{ marginTop: 6 }}>
-            <a className="ghost small" href={resultUrl} download="我的聲音.wav">
-              {t('clone_download')}
-            </a>
-          </div>
+      {err ? (
+        <div className="err" style={{ marginTop: 6, whiteSpace: 'pre-wrap' }}>
+          {err}
         </div>
       ) : null}
-      {msg ? <div className="hint" style={{ marginTop: 6 }}>{msg}</div> : null}
-      <div className="hint" style={{ marginTop: 6 }}>
+
+      {editing ? (
+        <>
+          <div className="hint" style={{ marginTop: 8, fontWeight: 600 }}>
+            {t('clone_setup_title')}
+          </div>
+          <div className="hint" style={{ marginTop: 4 }}>
+            {t('clone_step1')}
+          </div>
+          <div className="row" style={{ flexWrap: 'wrap', gap: 6 }}>
+            <button className={'ghost small' + (recording ? ' on' : '')} onClick={recording ? stopRecording : () => void startRecording()}>
+              {recording ? `⏹ ${t('clone_recording', { s: String(Math.max(0, recLeft)) })}` : `🎤 ${t('clone_record')}`}
+            </button>
+            <button className="ghost small" onClick={() => fileRef.current?.click()}>
+              {t('clone_pick')}
+            </button>
+            <input
+              ref={fileRef}
+              type="file"
+              accept="audio/*"
+              style={{ display: 'none' }}
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                if (f) void takeBlob(f);
+                e.target.value = '';
+              }}
+            />
+          </div>
+          {refUrl ? <audio src={refUrl} controls style={{ width: '100%', marginTop: 6 }} /> : null}
+
+          <div className="hint" style={{ marginTop: 8 }}>
+            {t('clone_step2')}
+          </div>
+          <input
+            style={{ width: '100%' }}
+            placeholder={t('clone_ref_text_ph')}
+            value={refText}
+            onChange={(e) => setRefText(e.target.value)}
+          />
+
+          <div className="row" style={{ marginTop: 8 }}>
+            <button className="primary" disabled={!pcm || !refText.trim()} onClick={finishSetup}>
+              {t('clone_setup_done')}
+            </button>
+            {saved ? (
+              <button className="ghost small" onClick={() => setEditing(false)}>
+                {t('collapse')}
+              </button>
+            ) : null}
+          </div>
+          {msg ? <div className="hint" style={{ marginTop: 6 }}>{msg}</div> : null}
+        </>
+      ) : (
+        <>
+          <div className="hint" style={{ marginTop: 8 }}>
+            {t('clone_voice_card', { s: String(Math.round(saved?.seconds || 0)) })}
+          </div>
+          <div className="row" style={{ marginTop: 4 }}>
+            <button className="ghost small" onClick={resetSetup}>
+              {t('clone_reset')}
+            </button>
+          </div>
+
+          <div className="hint" style={{ marginTop: 8, fontWeight: 600 }}>
+            {t('clone_step3')}
+          </div>
+          <textarea
+            style={{ width: '100%', minHeight: 64 }}
+            placeholder={t('clone_text_ph')}
+            value={text}
+            onChange={(e) => setText(e.target.value)}
+          />
+
+          <div className="row" style={{ marginTop: 8 }}>
+            <button className={'primary' + (busy ? ' on' : '')} disabled={busy} onClick={() => void generate()}>
+              {busy ? t('clone_generating') : t('clone_generate')}
+            </button>
+          </div>
+          {busy ? <div className="hint" style={{ marginTop: 6 }}>{t('clone_first_run')}</div> : null}
+
+          {resultUrl ? (
+            <div style={{ marginTop: 8 }}>
+              <audio
+                ref={audioRef}
+                src={resultUrl}
+                onPlay={() => setPlaying(true)}
+                onPause={() => setPlaying(false)}
+                onEnded={() => setPlaying(false)}
+                style={{ display: 'none' }}
+              />
+              <div className="row" style={{ gap: 6 }}>
+                <button className="ghost small" onClick={togglePlay}>
+                  {playing ? `⏹ ${t('clone_stop')}` : `▶ ${t('clone_play')}`}
+                </button>
+                <a className="ghost small" href={resultUrl} download="我的聲音.wav">
+                  {t('clone_download')}
+                </a>
+              </div>
+            </div>
+          ) : null}
+          {msg ? <div className="hint" style={{ marginTop: 6 }}>{msg}</div> : null}
+        </>
+      )}
+
+      <div className="hint" style={{ marginTop: 8 }}>
         {t('clone_consent')}
       </div>
     </div>
