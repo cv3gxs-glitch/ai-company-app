@@ -17,6 +17,8 @@ set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
 # NDK 只帶 C 版的 vulkan.h；引擎用的是 C++ 版的 vulkan.hpp，NDK 沒有。
 # third_party/vulkan 放的是與 NDK 同版本（1.3.275）的 C++ 標頭，C 標頭照舊用 NDK 的。
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/third_party/vulkan/include)
+# 引擎的 Vulkan 後端另外用到 SPIR-V 的 C++ 定義（spirv/unified1/spirv.hpp），Android 環境沒有這包。
+include_directories(${CMAKE_CURRENT_SOURCE_DIR}/third_party/spirv/include)
 
 # 關掉手機用不到的部分：範例程式、預編譯標頭、圖片的 WebP/WebM 進出口。
 # WebM 那條在桌機可以輸出影片檔，但手機走 MediaCodec 編 mp4，不需要它。
