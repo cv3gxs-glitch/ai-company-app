@@ -22,6 +22,7 @@
 #include <string>
 #include <unistd.h>
 #include <unwind.h>
+#include <vector>
 
 #include "stable-diffusion.h"
 
@@ -191,10 +192,17 @@ struct Session {
     sd_ctx_t* ctx = nullptr;
     sd_result_t* result = nullptr;
 
+    // 圖片動畫用：起始圖（U8 [3,W,H]）與動作強度。沒有起始圖就是純文字生影片。
+    sd_tensor_t* initImage = nullptr;
+    float vaceStrength = 1.0f;
+
     // 0 閒置、1 載入模型、2 去噪、3 收尾、-1 失敗
     std::atomic<int> stage{0};
     // 上一次寫進紀錄的階段：階段一換就留一行，崩潰時看得出停在哪
     std::atomic<int> loggedStage{-1};
+    // 引擎自己回報的階段名（切詞、文字編碼、去噪、解碼…）：名字一換就留一行，
+    // 比上面的粗階段細，崩潰時看得出是管線的哪一段。
+    std::string loggedStageName;
     std::atomic<int> step{0};
     std::atomic<int> total{0};
     std::atomic<bool> cancelRequested{false};
@@ -233,6 +241,14 @@ void progress_cb(const sd_generation_progress_t* p, void* userdata) {
         const int n = snprintf(line, sizeof(line), "-- stage %d (%.48s) --", now, stage);
         if (n > 0) append_log_file(line);
     }
+    // 引擎的階段名一換也留一行（切詞、文字編碼、去噪、解碼、存檔…），
+    // 光看粗階段分不出是「文字編碼」還是「VAE 解碼」出的錯。
+    if (stage[0] != '\0' && s->loggedStageName != stage) {
+        s->loggedStageName = stage;
+        char line[128];
+        const int n = snprintf(line, sizeof(line), "-- engine stage: %.64s --", stage);
+        if (n > 0) append_log_file(line);
+    }
 }
 
 std::string jstr(JNIEnv* env, jstring value) {
@@ -266,6 +282,38 @@ Java_com_cubelv_aicompany_SdVideoEngine_nativeSetLogDir(
     set_log_dir(jstr(env, dir));
 }
 
+/** 從 App 端補一行進引擎紀錄（裝置資訊、管線標記），崩潰時一起帶出來。 */
+JNIEXPORT void JNICALL
+Java_com_cubelv_aicompany_SdVideoEngine_nativeLogLine(
+        JNIEnv* env, jobject /*thiz*/, jstring line) {
+    const std::string text = jstr(env, line);
+    if (!text.empty()) append_log_file(text.c_str());
+}
+
+/**
+ * 圖片動畫：指定第一幀（U8 [3,W,H]，平面排列的 RGB）與動作強度。
+ * 沒有指定就照原本的文字生影片。
+ */
+JNIEXPORT jint JNICALL
+Java_com_cubelv_aicompany_SdVideoEngine_nativeSetInitImage(
+        JNIEnv* env, jobject /*thiz*/, jlong handle,
+        jbyteArray rgb, jint width, jint height, jfloat strength) {
+    Session* s = from_handle(handle);
+    if (s == nullptr || rgb == nullptr || width <= 0 || height <= 0) return -1;
+    const jsize n = env->GetArrayLength(rgb);
+    const size_t want = static_cast<size_t>(3) * static_cast<size_t>(width) * static_cast<size_t>(height);
+    if (static_cast<size_t>(n) != want) return -2;
+    std::vector<uint8_t> buf(want);
+    env->GetByteArrayRegion(rgb, 0, n, reinterpret_cast<jbyte*>(buf.data()));
+    int64_t shape[3] = {3, width, height};
+    sd_tensor_t* t = sd_tensor_create(SD_TENSOR_U8, 3, shape, buf.data(), want);
+    if (t == nullptr) return -3;
+    if (s->initImage != nullptr) sd_tensor_free(s->initImage);
+    s->initImage = t;
+    s->vaceStrength = strength > 0 ? strength : 1.0f;
+    return 0;
+}
+
 /** 讀出上次崩潰的紀錄（讀完就刪，避免下次重複顯示）。 */
 JNIEXPORT jstring JNICALL
 Java_com_cubelv_aicompany_SdVideoEngine_nativeReadCrashLog(
@@ -295,7 +343,7 @@ JNIEXPORT jlong JNICALL
 Java_com_cubelv_aicompany_SdVideoEngine_nativeCreate(
         JNIEnv* env, jobject /*thiz*/,
         jstring diffusionPath, jstring t5Path, jstring vaePath,
-        jstring backend, jint threads) {
+        jstring backend, jstring flashAttnMode, jint threads) {
     auto* s = new Session();
 
     static bool log_registered = false;
@@ -314,6 +362,7 @@ Java_com_cubelv_aicompany_SdVideoEngine_nativeCreate(
     const std::string t5 = jstr(env, t5Path);
     const std::string vae = jstr(env, vaePath);
     const std::string bk = jstr(env, backend);
+    const std::string attn = jstr(env, flashAttnMode);
 
     sd_opt_set_string(opt, "diffusion_model_path", diff.c_str());
     sd_opt_set_string(opt, "t5xxl_path", t5.c_str());
@@ -323,7 +372,13 @@ Java_com_cubelv_aicompany_SdVideoEngine_nativeCreate(
         sd_opt_set_string(opt, "backend", bk.c_str());
     }
     // 手機的記憶體就那麼多：flash attention 省的是中間張量，不是畫質。
-    sd_opt_set_bool(opt, "flash_attn", true);
+    // 有指定模組時（例如 "auto,te=off"）就照那個走，給 NPU 相容性測試用。
+    if (!attn.empty()) {
+        sd_opt_set_string(opt, "flash_attn_mode", attn.c_str());
+        sd_opt_set_bool(opt, "flash_attn", false);
+    } else {
+        sd_opt_set_bool(opt, "flash_attn", true);
+    }
 
     sd_ctx_t* ctx = nullptr;
     const sd_status_t st = sd_ctx_create(opt, &ctx);
@@ -334,6 +389,7 @@ Java_com_cubelv_aicompany_SdVideoEngine_nativeCreate(
         return reinterpret_cast<jlong>(s);
     }
     s->ctx = ctx;
+    append_log_file("-- pipeline: engine context ready --");
     return reinterpret_cast<jlong>(s);
 }
 
@@ -360,6 +416,7 @@ Java_com_cubelv_aicompany_SdVideoEngine_nativeGenerate(
     s->cancelRequested.store(false);
     s->stage.store(0);
     s->loggedStage.store(-1);
+    s->loggedStageName.clear();
     s->step.store(0);
     s->total.store(0);
 
@@ -383,13 +440,24 @@ Java_com_cubelv_aicompany_SdVideoEngine_nativeGenerate(
     sd_opt_set_int(opt, "sample.steps", steps);
     sd_opt_set_float(opt, "sample.guidance.txt_cfg", cfg);
     sd_opt_set_int(opt, "seed", seed);
+    // 圖片動畫：把封面當第一幀交給 VACE，動作強度控制它偏離原圖的程度。
+    if (s->initImage != nullptr) {
+        sd_opt_set_tensor(opt, "init_image", s->initImage);
+        sd_opt_set_float(opt, "vace_strength", s->vaceStrength);
+    }
     // 分塊解碼：一次只把一小塊潛空間解成像素，峰值記憶體差好幾 GB。
     sd_opt_set_bool(opt, "vae_tiling.enabled", true);
     sd_opt_set_bool(opt, "vae_tiling.temporal_tiling", true);
 
     sd_result_t* result = nullptr;
+    append_log_file("-- pipeline: generate call --");
     const sd_status_t st = sd_generate_video(s->ctx, opt, &result);
     sd_opt_free(opt);
+    {
+        char done[64];
+        const int n = snprintf(done, sizeof(done), "-- pipeline: generate return %d --", (int) st);
+        if (n > 0) append_log_file(done);
+    }
 
     if (st != SD_STATUS_OK || result == nullptr) {
         s->stage.store(-1);
@@ -497,6 +565,7 @@ Java_com_cubelv_aicompany_SdVideoEngine_nativeFree(
     Session* s = from_handle(handle);
     if (s == nullptr) return;
     if (s->result != nullptr) sd_result_free(s->result);
+    if (s->initImage != nullptr) sd_tensor_free(s->initImage);
     if (s->ctx != nullptr) sd_ctx_free(s->ctx);
     delete s;
 }

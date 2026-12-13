@@ -53,6 +53,7 @@ object SdVideoEngine {
         t5Path: String,
         vaePath: String,
         backend: String,
+        flashAttnMode: String,
         threads: Int,
     ): Long
 
@@ -78,11 +79,25 @@ object SdVideoEngine {
     private external fun nativeFree(handle: Long)
     private external fun nativeSetLogDir(dir: String)
     private external fun nativeReadCrashLog(dir: String): String?
+    private external fun nativeLogLine(line: String)
+    private external fun nativeSetInitImage(
+        handle: Long,
+        rgb: ByteArray,
+        width: Int,
+        height: Int,
+        strength: Float,
+    ): Int
 
     /** 引擎紀錄與崩潰紀錄要寫進 App 的資料夾；每次生成前呼叫一次。 */
     @JvmStatic
     fun setLogDir(dir: String) {
         runCatching { nativeSetLogDir(dir) }
+    }
+
+    /** 從 App 端補一行進引擎紀錄（裝置資訊、管線標記）。 */
+    @JvmStatic
+    fun logLine(line: String) {
+        runCatching { nativeLogLine(line) }
     }
 
     /** 讀出上次崩潰的紀錄（讀完就刪）；沒有就回 null。 */
@@ -100,6 +115,7 @@ object SdVideoEngine {
      * @param onProgress 每 500 毫秒回一次（階段, 已完成步, 總步數）
      */
     @JvmStatic
+    @JvmOverloads
     fun generate(
         modelDir: File,
         outFile: File,
@@ -113,14 +129,25 @@ object SdVideoEngine {
         cfg: Float,
         seed: Long,
         backend: String,
+        attnMode: String,
         threads: Int,
         onProgress: ProgressListener,
+        // 生成器檔名；圖片動畫用 VACE 那一顆，其餘用預設的 T2V。
+        diffusionFile: String = DIFFUSION_FILE,
+        // 圖片動畫的第一幀（平面排列的 RGB，長度 3×寬×高）；null 就是純文字生影片。
+        initImage: ByteArray? = null,
+        initWidth: Int = 0,
+        initHeight: Int = 0,
+        // VACE 動作強度：越大越偏離原圖，封面動畫建議 0.75～1.0。
+        vaceStrength: Float = 1.0f,
+        // 首尾交叉淡化：接成可以循環播放的短片（圖片動畫用）。
+        loopBlend: Boolean = false,
     ): Result {
         if (!running.compareAndSet(false, true)) {
             return Result(false, "已經有一支影片在生成了", null, 0)
         }
         val started = System.currentTimeMillis()
-        val diffusion = File(modelDir, DIFFUSION_FILE)
+        val diffusion = File(modelDir, diffusionFile)
         val t5 = File(modelDir, T5_FILE)
         val vae = File(modelDir, VAE_FILE)
         for (f in listOf(diffusion, t5, vae)) {
@@ -133,17 +160,29 @@ object SdVideoEngine {
         var handle = 0L
         var encoder: VideoEncoder? = null
         try {
-            handle = nativeCreate(diffusion.absolutePath, t5.absolutePath, vae.absolutePath, backend, threads)
+            logLine("-- pipeline: create engine --")
+            handle = nativeCreate(
+                diffusion.absolutePath, t5.absolutePath, vae.absolutePath,
+                backend, attnMode, threads,
+            )
             if (handle == 0L) {
+                logLine("-- pipeline: create engine failed --")
                 return Result(false, "引擎建立失敗", null, 0)
             }
 
+            if (initImage != null && initWidth > 0 && initHeight > 0) {
+                val rc = nativeSetInitImage(handle, initImage, initWidth, initHeight, vaceStrength)
+                logLine("-- pipeline: init image ${initWidth}x${initHeight} rc=$rc --")
+            }
+
             val watch = startProgressWatcher(handle, onProgress)
+            logLine("-- pipeline: generate --")
             val rc = try {
                 nativeGenerate(handle, prompt, negative, width, height, frames, fps, steps, cfg, seed)
             } finally {
                 watch.stop()
             }
+            logLine("-- pipeline: generate rc=$rc --")
             if (rc != 0) {
                 val why = if (rc == -3) "已取消" else nativeLastError(handle)
                 return Result(false, why.ifBlank { "生成失敗（代碼 $rc）" }, null, 0)
@@ -156,14 +195,42 @@ object SdVideoEngine {
             }
 
             outFile.parentFile?.mkdirs()
+            logLine("-- pipeline: encode mp4 ($count frames) --")
             encoder = VideoEncoder(outFile, width, height, realFps)
-            for (i in 0 until count) {
-                val rgb = nativeFrame(handle, i) ?: continue
-                if (!encoder.writeFrame(rgb)) break
-                onProgress.onProgress(4, i + 1, count)
+            // 循環版：首尾各取幾幀交叉淡化。幀要全部留在記憶體裡，
+            // 太大（例如 832×480 的長片）就自動放棄，照原樣輸出。
+            val bytesPerFrame = width.toLong() * height * 3
+            val blend = if (loopBlend && bytesPerFrame * count <= 120L * 1024 * 1024) {
+                minOf(8, count / 8)
+            } else {
+                0
+            }
+            if (blend > 0) {
+                logLine("-- pipeline: loop blend $blend frames --")
+                val frames = ArrayList<ByteArray>(count)
+                for (i in 0 until count) frames.add(nativeFrame(handle, i) ?: ByteArray(0))
+                val outCount = count - blend
+                for (i in 0 until outCount) {
+                    val f = if (i < blend) {
+                        blendFrames(frames[i], frames[count - blend + i], (i + 1).toFloat() / (blend + 1))
+                    } else {
+                        frames[i]
+                    }
+                    if (f.isEmpty()) continue
+                    if (!encoder.writeFrame(f)) break
+                    onProgress.onProgress(4, i + 1, outCount)
+                }
+                frames.clear()
+            } else {
+                for (i in 0 until count) {
+                    val rgb = nativeFrame(handle, i) ?: continue
+                    if (!encoder.writeFrame(rgb)) break
+                    onProgress.onProgress(4, i + 1, count)
+                }
             }
             encoder.finish()
 
+            logLine("-- pipeline: done ${System.currentTimeMillis() - started} ms --")
             val secs = (System.currentTimeMillis() - started) / 1000
             return Result(true, "$count 幀、${realFps} fps", outFile.absolutePath, secs)
         } catch (t: Throwable) {
@@ -214,11 +281,26 @@ object SdVideoEngine {
         fun stop() { stopped.set(true) }
     }
 
+    /** 兩幀依 alpha 混合（alpha 1 = 全部用 a），給首尾循環的交叉淡化用。 */
+    private fun blendFrames(a: ByteArray, b: ByteArray, alpha: Float): ByteArray {
+        if (a.size != b.size) return a
+        val out = ByteArray(a.size)
+        val ia = (alpha.coerceIn(0f, 1f) * 256).toInt()
+        val ib = 256 - ia
+        for (i in a.indices) {
+            out[i] = (((a[i].toInt() and 0xFF) * ia + (b[i].toInt() and 0xFF) * ib) shr 8).toByte()
+        }
+        return out
+    }
+
     // ── 檔案名稱（跟模型包的下載清單一致） ────────────────
 
     const val DIFFUSION_FILE = "Wan2.1-T2V-1.3B-calibrated-Q4_K_S.gguf"
     const val T5_FILE = "umt5-xxl-encoder-Q4_K_M.gguf"
     const val VAE_FILE = "wan_2.1_vae.safetensors"
+
+    /** 圖片動畫（拿一張圖當第一幀）用的生成器。 */
+    const val VACE_FILE = "wan2-1-vace-Q4_K_M.gguf"
 
     /**
      * 把一批 RGB 幀壓成 H.264 的 mp4。

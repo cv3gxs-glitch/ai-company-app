@@ -593,3 +593,22 @@ button.source {
   flex-direction: column;
   gap: 6px;
 }
+
+/* 圖片動畫：選好封面後出現在工具列上方的設定列 */
+.anim-panel {
+  display: flex; gap: 10px; align-items: flex-start;
+  padding: 8px 10px; margin-bottom: 6px;
+  background: var(--card); border: 1px solid var(--border); border-radius: 12px;
+}
+.anim-thumb { width: 64px; height: 64px; object-fit: cover; border-radius: 8px; flex: 0 0 auto; }
+.anim-body { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+.anim-row { display: flex; gap: 6px; flex-wrap: nowrap; overflow-x: auto; }
+.anim-row::-webkit-scrollbar { height: 0; }
+.chip {
+  flex: 0 0 auto; height: 30px; padding: 0 10px;
+  background: var(--card); color: var(--fg);
+  border: 1px solid var(--border); border-radius: 999px;
+  font-family: inherit; font-size: 12px; line-height: 1;
+}
+.chip.on, .chip.go { background: var(--primary); color: var(--primary-fg); border-color: var(--primary); }
+.chip:disabled { opacity: 0.5; }

@@ -133,6 +133,11 @@ public class LocalModelPlugin extends Plugin {
             "https://hf-mirror.com/off-grid-ai/Wan2.1-T2V-1.3B-GGUF/resolve/main/";
     private static final String WAN_COMPANION_MIRROR =
             "https://hf-mirror.com/off-grid-ai/Video-Companions-GGUF/resolve/main/";
+    /** 圖片動畫：Wan2.1 VACE 1.3B（拿一張圖當第一幀讓它動），沿用上面的 umt5 與 VAE。 */
+    private static final String VACE_BASE =
+            "https://huggingface.co/moonbox-dev/Wan2.1-VACE-1.3B-GGUF/resolve/main/";
+    private static final String VACE_BASE_MIRROR =
+            "https://hf-mirror.com/moonbox-dev/Wan2.1-VACE-1.3B-GGUF/resolve/main/";
     /** HuggingFace 在手機網路常斷在 2 GB 這種大檔；同一個檔的鏡像站，斷了會自己換過去 */
     private static final String BONSAI_MIRROR = "https://hf-mirror.com/litert-community/Bonsai-Image-ternary-4B/resolve/main/";
 
@@ -219,8 +224,26 @@ public class LocalModelPlugin extends Plugin {
                             204152464L)
             }, true),
             // 地端影片：Wan 2.1 T2V 1.3B（480p、5 秒、無聲），由 sd.cpp 引擎跑。
-            new BundleDef("wan13b", "地端影片 · Wan 2.1 T2V 1.3B（480p）", "生影片", buildWanFiles())
+            new BundleDef("wan13b", "地端影片 · Wan 2.1 T2V 1.3B（480p）", "生影片", buildWanFiles()),
+            // 圖片動畫：Wan2.1 VACE 1.3B，拿一張圖當第一幀讓它微動（封面、照片）。
+            // 只多下載生成器本體，文字編碼器與 VAE 跟地端影片共用同一份檔案。
+            new BundleDef("wanvace", "圖片動畫 · Wan 2.1 VACE 1.3B（480p）", "圖片動畫", buildVaceFiles())
     );
+
+    /** 圖片動畫的檔案：VACE 生成器＋共用的 umt5 與 VAE。 */
+    private static FileDef[] buildVaceFiles() {
+        return new FileDef[]{
+                new FileDef("wan2-1-vace-Q4_K_M.gguf",
+                        VACE_BASE + "wan2-1-vace-Q4_K_M.gguf", 1471882016L,
+                        VACE_BASE_MIRROR + "wan2-1-vace-Q4_K_M.gguf"),
+                new FileDef("umt5-xxl-encoder-Q4_K_M.gguf",
+                        WAN_COMPANION_BASE + "umt5-xxl-encoder-Q4_K_M.gguf", 3655145312L,
+                        WAN_COMPANION_MIRROR + "umt5-xxl-encoder-Q4_K_M.gguf"),
+                new FileDef("wan_2.1_vae.safetensors",
+                        WAN_COMPANION_BASE + "wan_2.1_vae.safetensors", 253815318L,
+                        WAN_COMPANION_MIRROR + "wan_2.1_vae.safetensors"),
+        };
+    }
 
     /** Wan 的檔案清單：生成器、文字編碼器、VAE，三個都要。 */
     private static FileDef[] buildWanFiles() {
@@ -643,12 +666,16 @@ public class LocalModelPlugin extends Plugin {
         // 手機的 Vulkan 驅動在 T5 那一關常算出空結果（錯誤就長成「prompt encoding failed」），
         // 而 T5 只跑一次、放 CPU 慢不了多少；影片的絕大多數時間在去噪，那裡才需要 GPU。
         final String backend = call.getString("backend", "vulkan0,te=cpu");
+        // flash attention 的模組指定（例："auto,te=off"）：留空就用預設全開。
+        // NPU 相容性測試用，平常不用帶。
+        final String attnMode = call.getString("attn", "");
         final int threads = Math.max(2, Runtime.getRuntime().availableProcessors() / 2);
         final File out = new File(videoDir(), "wan-" + System.currentTimeMillis() + ".mp4");
 
         // 引擎與崩潰紀錄寫在 App 的資料夾裡：NPU 出錯時是原生層直接掛掉，
         // 畫面上來不及顯示，只能靠這份紀錄知道停在哪。
         SdVideoEngine.setLogDir(getContext().getFilesDir().getAbsolutePath());
+        SdVideoEngine.logLine(videoEnvInfo(backend, attnMode, width, height, frames, fps, steps, cfg, seed));
         DownloadService.start(getContext(), "AI 影片");
         call.setKeepAlive(true);
         new Thread(() -> {
@@ -656,7 +683,7 @@ public class LocalModelPlugin extends Plugin {
                 final long[] lastPush = {0};
                 SdVideoEngine.Result r = SdVideoEngine.generate(
                         modelDir(), out, prompt, negative,
-                        width, height, frames, fps, steps, cfg, seed, backend, threads,
+                        width, height, frames, fps, steps, cfg, seed, backend, attnMode, threads,
                         (stage, step, total) -> pushVideoProgress(lastPush, stage, step, total));
 
                 // Vulkan 失敗就一律換 CPU 再跑一次：慢慢跑總比直接失敗好，
@@ -667,7 +694,7 @@ public class LocalModelPlugin extends Plugin {
                     usedCpu = true;
                     r = SdVideoEngine.generate(
                             modelDir(), out, prompt, negative,
-                            width, height, frames, fps, steps, cfg, seed, "cpu", threads,
+                            width, height, frames, fps, steps, cfg, seed, "cpu", attnMode, threads,
                             (stage, step, total) -> pushVideoProgress(lastPush, stage, step, total));
                 }
                 if (!r.ok) {
@@ -689,6 +716,150 @@ public class LocalModelPlugin extends Plugin {
                 DownloadService.stop(getContext());
             }
         }, "wan-video").start();
+    }
+
+    /**
+     * 圖片動畫：拿一張圖（封面、照片）當第一幀，讓畫面微動成 4～8 秒的影片。
+     *
+     * 走 Wan2.1 VACE 1.3B，沿用生影片的 umt5 與 VAE；
+     * motion 三檔只是提示詞與動作強度不同：subtle（微動）、push（微動＋推近）、strong（明顯動作）。
+     */
+    @PluginMethod
+    public void generateImageVideo(final PluginCall call) {
+        final String imageBase64 = call.getString("imageBase64", "");
+        if (imageBase64 == null || imageBase64.isEmpty()) {
+            call.reject("請先選一張圖片");
+            return;
+        }
+        if (SdVideoEngine.isBusy()) {
+            call.reject("已經有一支影片在生成了");
+            return;
+        }
+        final int width = Math.max(64, call.getInt("width", 480));
+        final int height = Math.max(64, call.getInt("height", 480));
+        final int fps = Math.max(4, call.getInt("fps", 16));
+        final double seconds = call.getDouble("seconds") == null ? 4.0 : call.getDouble("seconds");
+        final int frames = Math.max(9, (int) Math.round(seconds * fps));
+        final int steps = Math.max(4, call.getInt("steps", 20));
+        final String motion = call.getString("motion", "subtle");
+        final float cfg = 5.5f;
+        final long seed = -1L;
+        final String backend = call.getString("backend", "vulkan0,te=cpu");
+        final String attnMode = call.getString("attn", "");
+        final float vaceStrength = "strong".equals(motion) ? 0.75f : "push".equals(motion) ? 0.88f : 1.0f;
+        final boolean loop = call.getBoolean("loop", true);
+        final String prompt = motionPrompt(motion);
+        final int threads = Math.max(2, Runtime.getRuntime().availableProcessors() / 2);
+        final File out = new File(videoDir(), "anim-" + System.currentTimeMillis() + ".mp4");
+
+        // 先把圖解碼、裁成生成尺寸，再交給引擎；解碼失敗就不必開執行緒了。
+        final byte[] rgb;
+        try {
+            rgb = decodePlanarRgb(imageBase64, width, height);
+        } catch (Throwable e) {
+            call.reject("讀不到這張圖片：" + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()));
+            return;
+        }
+        if (rgb == null) {
+            call.reject("這張圖片解不開，換一張試試");
+            return;
+        }
+
+        SdVideoEngine.setLogDir(getContext().getFilesDir().getAbsolutePath());
+        SdVideoEngine.logLine(videoEnvInfo(backend, attnMode, width, height, frames, fps, steps, cfg, seed)
+                + "\nmode=image_to_video motion=" + motion + " vaceStrength=" + vaceStrength);
+        DownloadService.start(getContext(), "圖片動畫");
+        call.setKeepAlive(true);
+        new Thread(() -> {
+            try {
+                final long[] lastPush = {0};
+                SdVideoEngine.Result r = SdVideoEngine.generate(
+                        modelDir(), out, prompt, IMAGE_VIDEO_NEGATIVE,
+                        width, height, frames, fps, steps, cfg, seed, backend, attnMode, threads,
+                        (stage, step, total) -> pushVideoProgress(lastPush, stage, step, total),
+                        SdVideoEngine.VACE_FILE, rgb, width, height, vaceStrength, loop);
+
+                // 跟生影片一樣：GPU 版失敗就換 CPU 再跑一次。
+                boolean usedCpu = false;
+                if (!r.ok && backend.startsWith("vulkan") && !"已取消".equals(r.message)) {
+                    usedCpu = true;
+                    r = SdVideoEngine.generate(
+                            modelDir(), out, prompt, IMAGE_VIDEO_NEGATIVE,
+                            width, height, frames, fps, steps, cfg, seed, "cpu", attnMode, threads,
+                            (stage, step, total) -> pushVideoProgress(lastPush, stage, step, total),
+                            SdVideoEngine.VACE_FILE, rgb, width, height, vaceStrength, loop);
+                }
+                if (!r.ok) {
+                    call.reject("生成失敗：" + r.message);
+                    return;
+                }
+                JSObject ret = new JSObject();
+                ret.put("ok", true);
+                ret.put("path", out.getAbsolutePath());
+                ret.put("name", out.getName());
+                ret.put("seconds", r.seconds);
+                ret.put("cpuFallback", usedCpu);
+                ret.put("message", usedCpu ? "手機 GPU 跑不動這顆模型，已改用 CPU 完成" : r.message);
+                call.resolve(ret);
+            } catch (Throwable e) {
+                String msg = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+                call.reject("生成失敗：" + msg);
+            } finally {
+                DownloadService.stop(getContext());
+            }
+        }, "cover-video").start();
+    }
+
+    /** 圖片動畫的負面提示：不要扭曲、閃爍或改變主體。 */
+    private static final String IMAGE_VIDEO_NEGATIVE =
+            "blurry, distorted, deformed, flickering, warping, morphing faces, watermark, text changes";
+
+    /** 三檔動靜的提示詞。 */
+    private static String motionPrompt(String motion) {
+        if ("push".equals(motion)) {
+            return "subtle natural motion, hair gently swaying in the breeze, light rain falling, "
+                    + "clouds drifting slowly, soft light moving, slow cinematic dolly-in, "
+                    + "subject stays the same, smooth motion, album cover art, high quality";
+        }
+        if ("strong".equals(motion)) {
+            return "lively natural motion, hair blowing in the wind, rain pouring down, "
+                    + "clouds rolling across the sky, cars driving past with moving lights, "
+                    + "cinematic motion, album cover art, high quality";
+        }
+        return "subtle natural motion, hair gently swaying in the breeze, light rain falling, "
+                + "clouds drifting slowly, car headlights glowing, camera static, "
+                + "subject stays the same, smooth motion, album cover art, high quality";
+    }
+
+    /** 把圖解碼、等比放大後置中裁成目標尺寸，回傳平面排列的 RGB（R 平面、G 平面、B 平面）。 */
+    private static byte[] decodePlanarRgb(String base64, int width, int height) {
+        String data = base64;
+        int comma = data.indexOf(',');
+        if (comma >= 0) data = data.substring(comma + 1);
+        byte[] bytes = Base64.decode(data, Base64.DEFAULT);
+        Bitmap src = BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
+        if (src == null) return null;
+        float scale = Math.max((float) width / src.getWidth(), (float) height / src.getHeight());
+        int sw = Math.max(width, Math.round(src.getWidth() * scale));
+        int sh = Math.max(height, Math.round(src.getHeight() * scale));
+        Bitmap scaled = Bitmap.createScaledBitmap(src, sw, sh, true);
+        int x = (sw - width) / 2;
+        int y = (sh - height) / 2;
+        Bitmap crop = Bitmap.createBitmap(scaled, x, y, width, height);
+        int[] px = new int[width * height];
+        crop.getPixels(px, 0, width, 0, 0, width, height);
+        int plane = width * height;
+        byte[] rgb = new byte[plane * 3];
+        for (int i = 0; i < px.length; i++) {
+            int c = px[i];
+            rgb[i] = (byte) ((c >> 16) & 0xFF);
+            rgb[plane + i] = (byte) ((c >> 8) & 0xFF);
+            rgb[plane * 2 + i] = (byte) (c & 0xFF);
+        }
+        if (crop != scaled) crop.recycle();
+        if (scaled != src) scaled.recycle();
+        src.recycle();
+        return rgb;
     }
 
     /** 上次生影片是不是在原生層崩潰；有紀錄就回傳內容，沒有回空字串。 */
@@ -721,6 +892,47 @@ public class LocalModelPlugin extends Plugin {
             default: text = "準備中"; break;
         }
         DownloadService.update(getContext(), text, pct);
+    }
+
+    /** 生影片前把這台裝置與這一輪的設定寫進引擎紀錄，崩潰時看得到跑在什麼條件下。 */
+    private String videoEnvInfo(String backend, String attnMode,
+                                int width, int height, int frames, int fps,
+                                int steps, float cfg, long seed) {
+        String soc;
+        try {
+            // SOC_MODEL 是 Android 12 才有的欄位
+            soc = Build.VERSION.SDK_INT >= 31 && Build.SOC_MODEL != null ? Build.SOC_MODEL : "";
+        } catch (Throwable t) {
+            soc = "";
+        }
+        long totalMb = 0, availMb = 0, lowMb = 0;
+        boolean lowMemory = false;
+        try {
+            ActivityManager am = (ActivityManager) getContext().getSystemService(Context.ACTIVITY_SERVICE);
+            if (am != null) {
+                ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
+                am.getMemoryInfo(mi);
+                totalMb = mi.totalMem / (1024 * 1024);
+                availMb = mi.availMem / (1024 * 1024);
+                lowMb = mi.threshold / (1024 * 1024);
+                lowMemory = mi.lowMemory;
+            }
+        } catch (Throwable t) {
+            // 拿不到記憶體資訊不影響生成
+        }
+        Runtime rt = Runtime.getRuntime();
+        String abi = Build.SUPPORTED_ABIS.length > 0 ? Build.SUPPORTED_ABIS[0] : "";
+        return "== env ==\n"
+                + "device=" + Build.MANUFACTURER + " " + Build.MODEL + "\n"
+                + "board=" + Build.BOARD + " hardware=" + Build.HARDWARE + " soc=" + soc + "\n"
+                + "android=" + Build.VERSION.RELEASE + " (sdk " + Build.VERSION.SDK_INT + ") abi=" + abi + "\n"
+                + "cores=" + rt.availableProcessors() + " javaHeapMaxMb=" + rt.maxMemory() / (1024 * 1024) + "\n"
+                + "mem totalMb=" + totalMb + " availMb=" + availMb + " lowThresholdMb=" + lowMb
+                + " lowMemory=" + lowMemory + "\n"
+                + "backend=" + backend + " attn=" + (attnMode.isEmpty() ? "(default)" : attnMode) + "\n"
+                + "size=" + width + "x" + height + " frames=" + frames + " fps=" + fps
+                + " steps=" + steps + " cfg=" + cfg + " seed=" + seed
+                + "\n== env end ==";
     }
 
     /** 這個錯誤是不是「這台 GPU 跑不動」那類，值得換 CPU 再試一次。 */

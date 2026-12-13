@@ -93,6 +93,12 @@ export default function ChatPage({ keys, settings, pro }: Props) {
   const fileRef = useRef<HTMLInputElement>(null);
   const ocrRef = useRef<HTMLInputElement>(null);
   const upRef = useRef<HTMLInputElement>(null);
+  /** 圖片動畫：選好的封面（data URL）與三個選項；選圖後上方會多一列設定 */
+  const animRef = useRef<HTMLInputElement>(null);
+  const [animUrl, setAnimUrl] = useState('');
+  const [animMotion, setAnimMotion] = useState<'subtle' | 'push' | 'strong'>('subtle');
+  const [animSize, setAnimSize] = useState('480x480');
+  const [animSeconds, setAnimSeconds] = useState(4);
   const [ocrBusy, setOcrBusy] = useState(false);
   const bottomRef = useRef<HTMLDivElement>(null);
   const touchY = useRef(0);
@@ -1010,6 +1016,64 @@ export default function ChatPage({ keys, settings, pro }: Props) {
     }
   }
 
+  /** 圖片動畫：選一張圖（封面），選好後上方多一列設定，按生成才開始。 */
+  async function onPickAnim(e: React.ChangeEvent<HTMLInputElement>) {
+    const f = e.target.files?.[0];
+    e.target.value = '';
+    if (!f) return;
+    try {
+      const url = await readImageDataUrl(f);
+      setAnimUrl(url);
+      setToolErr('');
+    } catch {
+      setToolErr('這張圖片讀不進來，換一張試試');
+    }
+  }
+
+  /** 圖片動畫：Wan 2.1 VACE 1.3B，拿封面當第一幀，生成 4～6 秒短片。 */
+  async function runAnimVideo() {
+    if (!animUrl) return;
+    if (!isNative()) {
+      setToolErr('圖片動畫只在手機 App 裡跑，網頁版沒有地端引擎');
+      return;
+    }
+    try {
+      const models = await LocalModel.listModels();
+      const m = models.models.find((x) => x.id === 'wanvace');
+      if (!m || !m.downloaded) {
+        setToolErr('還沒有下載「圖片動畫」模型，到地端模型頁下載後再試');
+        return;
+      }
+    } catch {
+      setToolErr('查不到模型清單，稍後再試');
+      return;
+    }
+    const [w, h] = animSize.split('x').map((n) => Number(n));
+    const b64 = animUrl.includes(',') ? animUrl.slice(animUrl.indexOf(',') + 1) : animUrl;
+    setToolErr('');
+    setToolBusy('anim');
+    setToolMsg('圖片動畫：' + animSeconds + ' 秒、' + w + '×' + h + '，先生成第一版');
+    try {
+      const r = await LocalModel.generateImageVideo({
+        imageBase64: b64,
+        width: w,
+        height: h,
+        seconds: animSeconds,
+        motion: animMotion,
+        // 跟生影片同一套設定：GPU（Vulkan）跑，文字編碼留在 CPU。
+        backend: 'vulkan0,te=cpu',
+      });
+      const src = Capacitor.convertFileSrc(r.path);
+      pushNote('圖片動畫完成（' + animSeconds + ' 秒）', [], [], '地端 · 圖片動畫', [src]);
+      setAnimUrl('');
+    } catch (e) {
+      setToolErr('圖片動畫失敗：' + (e instanceof Error ? e.message : String(e)));
+    } finally {
+      setToolBusy('');
+      setToolMsg('');
+    }
+  }
+
   /** 影片的「儲存／分享」：交給系統的分享面板，可以存到相簿或傳出去 */
   async function onShareVideo(url: string) {
     setToolErr('');
@@ -1291,6 +1355,51 @@ export default function ChatPage({ keys, settings, pro }: Props) {
           </div>
         ) : null}
 
+        {animUrl ? (
+          <div className="anim-panel">
+            <img className="anim-thumb" src={animUrl} alt="" />
+            <div className="anim-body">
+              <div className="anim-row">
+                {(['subtle', 'push', 'strong'] as const).map((k) => (
+                  <button
+                    key={k}
+                    className={'chip' + (animMotion === k ? ' on' : '')}
+                    onClick={() => setAnimMotion(k)}
+                  >
+                    {k === 'subtle' ? '微動' : k === 'push' ? '微動＋推近' : '明顯動作'}
+                  </button>
+                ))}
+              </div>
+              <div className="anim-row">
+                {['480x480', '512x512', '432x768', '832x480'].map((s) => (
+                  <button
+                    key={s}
+                    className={'chip' + (animSize === s ? ' on' : '')}
+                    onClick={() => setAnimSize(s)}
+                  >
+                    {s.replace('x', '×')}
+                  </button>
+                ))}
+              </div>
+              <div className="anim-row">
+                {[4, 6].map((sec) => (
+                  <button
+                    key={sec}
+                    className={'chip' + (animSeconds === sec ? ' on' : '')}
+                    onClick={() => setAnimSeconds(sec)}
+                  >
+                    {sec} 秒
+                  </button>
+                ))}
+                <button className="chip go" disabled={toolBusy !== ''} onClick={() => void runAnimVideo()}>
+                  生成
+                </button>
+                <button className="chip" onClick={() => setAnimUrl('')}>取消</button>
+              </div>
+            </div>
+          </div>
+        ) : null}
+
         {toolsOpen ? (
           <div className="tools" onTouchStart={onBarTouchStart} onTouchEnd={onBarTouchEnd}>
             <button className="tool" aria-label={t('attach_image')} title={t('attach_image')} onClick={() => fileRef.current?.click()}>
@@ -1379,6 +1488,15 @@ export default function ChatPage({ keys, settings, pro }: Props) {
               ⚡
             </button>
             <button
+              className={'tool' + (animUrl ? ' on' : '')}
+              aria-label="圖片動畫"
+              title="圖片動畫：選一張封面，讓它微動成 4～6 秒短片"
+              disabled={toolBusy !== ''}
+              onClick={() => animRef.current?.click()}
+            >
+              🎞
+            </button>
+            <button
               className={'tool' + (toolBusy === 'upscale' ? ' on' : '')}
               aria-label={t('up_tool')}
               title={t('up_tool')}
@@ -1438,6 +1556,7 @@ export default function ChatPage({ keys, settings, pro }: Props) {
       <input ref={fileRef} type="file" accept="image/*" multiple style={{ display: 'none' }} onChange={(e) => void onPickFile(e)} />
       <input ref={ocrRef} type="file" accept="image/*" style={{ display: 'none' }} onChange={(e) => void runOcr(e)} />
       <input ref={upRef} type="file" accept="image/*" style={{ display: 'none' }} onChange={(e) => void runUpscale(e)} />
+      <input ref={animRef} type="file" accept="image/*" style={{ display: 'none' }} onChange={(e) => void onPickAnim(e)} />
 
       {viewing ? (
         <div className="lightbox" onClick={() => setViewing(null)}>
