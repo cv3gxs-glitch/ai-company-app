@@ -92,13 +92,15 @@ function backendActualLabel(actual: string | undefined, choice: string): string 
 }
 
 /** 各階段秒數，寫進影片紀錄；優化前後就看這行 */
-function phaseText(p?: { load?: number; prep?: number; sample?: number; encode?: number }): string {
+function phaseText(p?: { load?: number; prep?: number; sample?: number; encode?: number; text?: number; vae?: number }): string {
   if (!p) return '';
   const parts: string[] = [];
-  if (p.prep) parts.push('提示詞 ' + p.prep + ' 秒');
+  if (p.text) parts.push('提示詞編碼 ' + p.text + ' 秒');
+  if (p.vae) parts.push('VAE 解碼 ' + p.vae + ' 秒');
   if (p.sample) parts.push('去噪 ' + p.sample + ' 秒');
   if (p.load) parts.push('載入 ' + p.load + ' 秒');
-  if (p.encode) parts.push('編碼 ' + p.encode + ' 秒');
+  if (p.prep) parts.push('收尾 ' + p.prep + ' 秒');
+  if (p.encode) parts.push('影片編碼 ' + p.encode + ' 秒');
   return parts.length ? '（' + parts.join('・') + '）' : '';
 }
 
@@ -1117,7 +1119,7 @@ export default function ChatPage({ keys, settings, pro }: Props) {
   }
 
   /**
-   * 生影片（地端）：Wan 2.1 T2V 1.3B，480p、5 秒。
+   * 生影片（地端）：Wan 2.1 T2V 1.3B，片長與解析度照模型設定。
    * 一支要幾分鐘到幾十分鐘，進度由 videoProgress 事件推到工具列那一行。
    */
   async function runGenerateVideo(raw: string, quick = false) {
@@ -1155,6 +1157,10 @@ export default function ChatPage({ keys, settings, pro }: Props) {
     const height = quick ? 192 : await getModelNumber('wan13b', 'height', 360);
     // 832×480 是這支模型的原生比例；降到 360 時維持同一個比例
     const width = quick ? 320 : height >= 480 ? 832 : height >= 360 ? 624 : 416;
+    // Wan 的 VAE 在時間軸壓 4 倍，幀數要是 4 的倍數加 1（33、65、97），
+    // 換算跟圖片動畫同一套：秒數 × 16fps。
+    const seconds = quick ? 0 : await getModelNumber('wan13b', 'seconds', 2);
+    const frames = quick ? 17 : Math.min(121, 1 + 4 * Math.max(2, Math.round((seconds * 16) / 4)));
     setToolErr('');
     setToolBusy('video');
     videoGen('video');
@@ -1169,7 +1175,7 @@ export default function ChatPage({ keys, settings, pro }: Props) {
         prompt: p,
         width,
         height,
-        frames: quick ? 17 : 33,
+        frames,
         fps: 16,
         steps,
         cfg: 6,
@@ -1184,7 +1190,7 @@ export default function ChatPage({ keys, settings, pro }: Props) {
         kind: quick ? '快速測試' : '生影片',
         backend: backendActualLabel(r.backend, backendChoice),
         size: width + '×' + height,
-        frames: quick ? 17 : 33,
+        frames,
         steps,
         ok: true,
         seconds: r.seconds,
@@ -1212,7 +1218,7 @@ export default function ChatPage({ keys, settings, pro }: Props) {
         kind: quick ? '快速測試' : '生影片',
         backend: backendLabel(backendChoice),
         size: width + '×' + height,
-        frames: quick ? 17 : 33,
+        frames,
         steps,
         ok: false,
         seconds: 0,

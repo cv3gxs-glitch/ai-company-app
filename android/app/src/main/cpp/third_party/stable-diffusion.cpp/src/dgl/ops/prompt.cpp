@@ -11,6 +11,7 @@
 #include "dgl/models/text_encoder.h"
 #include "dgl/ops/image.h"
 #include "dgl/ops/video.h"
+#include "dgl/run_events.h"
 
 namespace sd::dgl::ops {
     MiniMaxH3PresentationItem prepare_prompt_media(PromptMedia input) {
@@ -66,6 +67,9 @@ namespace sd::dgl::ops {
     }
 
     SDCondition encode_prompt(models::TextEncoder& model, PromptEncodingOptions options) {
+        // 文字編碼（umt5）常常佔掉一次生成的一大段時間，卻以前都跟收尾混在同一格；
+        // 自己報一個階段，App 才能把它跟 VAE 解碼分開計時。
+        report_run_progress("text_encode");
         if (options.raw && options.system)
             throw std::runtime_error("raw prompt encoding cannot be combined with system");
         if (options.raw && (options.media || options.image_bindings))

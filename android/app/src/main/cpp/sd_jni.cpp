@@ -234,7 +234,8 @@ struct Session {
     sd_tensor_t* initImage = nullptr;
     float vaceStrength = 1.0f;
 
-    // 0 閒置、1 載入模型、2 去噪、3 收尾、-1 失敗
+    // 0 閒置、1 載入模型、2 去噪、3 收尾、4 影片編碼（App 端）、
+    // 5 文字編碼、6 VAE 解碼、-1 失敗
     std::atomic<int> stage{0};
     // 上一次寫進紀錄的階段：階段一換就留一行，崩潰時看得出停在哪
     std::atomic<int> loggedStage{-1};
@@ -265,6 +266,12 @@ void progress_cb(const sd_generation_progress_t* p, void* userdata) {
         s->stage.store(1);
         s->step.store(static_cast<int>(p->completed));
         s->total.store(static_cast<int>(p->total));
+    } else if (std::strcmp(stage, "text_encode") == 0) {
+        // 文字編碼（umt5）獨立一階：它常常是最大的一段固定成本，
+        // 以前跟 VAE 解碼、收尾混在 stage 3，看不出慢在哪。
+        s->stage.store(5);
+    } else if (std::strcmp(stage, "vae_decode") == 0) {
+        s->stage.store(6);
     } else if (stage[0] != '\0') {
         // 解碼、存檔這類沒有步數的階段：只更新階段，不動步數，
         // 畫面上的進度條就不會倒退。

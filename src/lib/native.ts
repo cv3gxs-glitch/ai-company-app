@@ -346,7 +346,7 @@ export interface LocalModelPlugin {
     /** 最後真正跑完的後端（例如 NPU 失敗退到 Vulkan 時是 vulkan0,te=cpu） */
     backend?: string;
     /** 各階段秒數：載入模型、準備（提示詞編碼）、去噪、影片編碼 */
-    phaseMs?: { load?: number; prep?: number; sample?: number; encode?: number };
+    phaseMs?: { load?: number; prep?: number; sample?: number; encode?: number; text?: number; vae?: number };
   }>;
   /**
    * 圖片動畫：拿一張圖當第一幀，生成 4～8 秒的短片（封面、照片微動）。
@@ -381,7 +381,7 @@ export interface LocalModelPlugin {
     message: string;
     cpuFallback?: boolean;
     backend?: string;
-    phaseMs?: { load?: number; prep?: number; sample?: number; encode?: number };
+    phaseMs?: { load?: number; prep?: number; sample?: number; encode?: number; text?: number; vae?: number };
   }>;
   /** 停止正在跑的生成 */
   cancelVideo(): Promise<{ ok: boolean }>;

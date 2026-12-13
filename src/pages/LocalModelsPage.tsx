@@ -156,7 +156,7 @@ const NPU_DIAG_FIELDS: FieldDef[] = [
     type: 'select',
     options: ['關', '開'],
     def: '關',
-    hint: '預設關：0.30.2 實測閃退就死在 repack 的權重重排（ggml_hexagon_graph_repack）。開＝權重先轉成 NPU 的排列（理論上較快），目前還會閃退，先別開',
+    hint: '只影響 NPU，CPU 完全不受這個開關影響。預設關：0.30.2 實測閃退就死在 repack 的權重重排（ggml_hexagon_graph_repack）；開＝權重先轉成 NPU 的排列，目前還會閃退',
   },
   {
     key: 'opbatch',
@@ -249,6 +249,7 @@ const SETTINGS_DEF: Record<string, FieldDef[]> = {
   ],
   bonsai: [{ key: 'steps', label: '生成步數', type: 'select', options: ['4', '6', '8'], def: '4', hint: '4 步就成形；多加步數會慢，細部不一定更好' }],
   wan13b: [
+    { key: 'seconds', label: '片長', type: 'select', options: ['2', '4', '6'], def: '2', hint: '手機 CPU 上 2 秒最實用；4、6 秒的幀數更多，去噪與解碼都會久很多' },
     { key: 'steps', label: '生成步數', type: 'select', options: ['10', '15', '20', '30'], def: '15', hint: '手機 CPU 上 15 步是平衡點；10 步最快但動作較粗，30 步細節多但久很多' },
     { key: 'height', label: '解析度', type: 'select', options: ['360', '480'], def: '360', hint: '360 是手機 CPU 的實用尺寸；480 是這支模型的原生尺寸，慢約一半' },
     ...NPU_DIAG_FIELDS,

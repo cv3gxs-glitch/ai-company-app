@@ -693,8 +693,9 @@ public class LocalModelPlugin extends Plugin {
         // flash attention 的模組指定（例："auto,te=off"）：留空就用預設全開。
         // NPU 相容性測試用，平常不用帶。
         final String attnMode = call.getString("attn", "");
-        // NPU 診斷用的引擎環境變數（GGML_HEXAGON_*），例如 MBUF、RT_REPACK。
-        final String npuEnv = call.getString("env", "");
+        // NPU 診斷用的引擎環境變數（GGML_HEXAGON_*），例如 MBUF、RT_REPACK；
+        // 後面再接上文字編碼磁碟快取（SD_COND_CACHE_*）。
+        final String envSpec = call.getString("env", "") + condCacheEnv("wan-t2v-umt5");
         // 後端對照時要測「這個後端本身」，不能自動退回，否則會把 CPU 的成績記在它頭上。
         final boolean allowFallback = call.getBoolean("fallback", true);
         // CPU 執行緒數：設定頁可指定 4／6／8；沒指定就用核心數的一半
@@ -708,7 +709,7 @@ public class LocalModelPlugin extends Plugin {
         // 畫面上來不及顯示，只能靠這份紀錄知道停在哪。
         SdVideoEngine.setLogDir(getContext().getFilesDir().getAbsolutePath());
         SdVideoEngine.logLine(videoEnvInfo(backend, attnMode, width, height, frames, fps, steps, cfg, seed)
-                + "\nnpuEnv=" + (npuEnv.isEmpty() ? "(default)" : npuEnv));
+                + "\nnpuEnv=" + (envSpec.isEmpty() ? "(default)" : envSpec));
         DownloadService.start(getContext(), "AI 影片");
         videoStartedAt = System.currentTimeMillis();
         resetPhases();
@@ -720,7 +721,7 @@ public class LocalModelPlugin extends Plugin {
                         modelDir(), out, prompt, negative,
                         width, height, frames, fps, steps, cfg, seed, backend, attnMode, threads,
                         (stage, step, total) -> pushVideoProgress(lastPush, stage, step, total),
-                        SdVideoEngine.DIFFUSION_FILE, null, 0, 0, 1.0f, false, npuEnv);
+                        SdVideoEngine.DIFFUSION_FILE, null, 0, 0, 1.0f, false, envSpec);
 
                 // 後端失敗時的接續順序：NPU → Vulkan → CPU（見 fallbackChain）。
                 // 後端對照（allowFallback=false）不退回，才看得出這個後端真正的結果。
@@ -733,7 +734,8 @@ public class LocalModelPlugin extends Plugin {
                     r = SdVideoEngine.generate(
                             modelDir(), out, prompt, negative,
                             width, height, frames, fps, steps, cfg, seed, chain[i], attnMode, threads,
-                            (stage, step, total) -> pushVideoProgress(lastPush, stage, step, total));
+                            (stage, step, total) -> pushVideoProgress(lastPush, stage, step, total),
+                            SdVideoEngine.DIFFUSION_FILE, null, 0, 0, 1.0f, false, envSpec);
                 }
                 if (!r.ok) {
                     call.reject("生成失敗：" + r.message);
@@ -789,7 +791,7 @@ public class LocalModelPlugin extends Plugin {
         final long seed = -1L;
         final String backend = call.getString("backend", "vulkan0,te=cpu");
         final String attnMode = call.getString("attn", "");
-        final String npuEnv = call.getString("env", "");
+        final String envSpec = call.getString("env", "") + condCacheEnv("wan-vace-umt5");
         final boolean allowFallback = call.getBoolean("fallback", true);
         final float vaceStrength = "strong".equals(motion) ? 0.75f : "push".equals(motion) ? 0.88f : 1.0f;
         final boolean loop = call.getBoolean("loop", true);
@@ -819,7 +821,7 @@ public class LocalModelPlugin extends Plugin {
         SdVideoEngine.setLogDir(getContext().getFilesDir().getAbsolutePath());
         SdVideoEngine.logLine(videoEnvInfo(backend, attnMode, width, height, frames, fps, steps, cfg, seed)
                 + "\nmode=image_to_video motion=" + motion + " vaceStrength=" + vaceStrength
-                + "\nnpuEnv=" + (npuEnv.isEmpty() ? "(default)" : npuEnv));
+                + "\nnpuEnv=" + (envSpec.isEmpty() ? "(default)" : envSpec));
         DownloadService.start(getContext(), "圖片動畫");
         videoStartedAt = System.currentTimeMillis();
         resetPhases();
@@ -831,7 +833,7 @@ public class LocalModelPlugin extends Plugin {
                         modelDir(), out, prompt, IMAGE_VIDEO_NEGATIVE,
                         width, height, frames, fps, steps, cfg, seed, backend, attnMode, threads,
                         (stage, step, total) -> pushVideoProgress(lastPush, stage, step, total),
-                        SdVideoEngine.VACE_FILE, rgb, width, height, vaceStrength, loop, npuEnv);
+                        SdVideoEngine.VACE_FILE, rgb, width, height, vaceStrength, loop, envSpec);
 
                 // 跟生影片一樣：NPU → Vulkan → CPU 依序重試（allowFallback=false 時不退回）。
                 final String[] chain = allowFallback ? fallbackChain(backend) : new String[] {backend};
@@ -843,7 +845,7 @@ public class LocalModelPlugin extends Plugin {
                             modelDir(), out, prompt, IMAGE_VIDEO_NEGATIVE,
                             width, height, frames, fps, steps, cfg, seed, chain[i], attnMode, threads,
                             (stage, step, total) -> pushVideoProgress(lastPush, stage, step, total),
-                            SdVideoEngine.VACE_FILE, rgb, width, height, vaceStrength, loop);
+                            SdVideoEngine.VACE_FILE, rgb, width, height, vaceStrength, loop, envSpec);
                 }
                 if (!r.ok) {
                     call.reject("生成失敗：" + r.message);
@@ -934,9 +936,10 @@ public class LocalModelPlugin extends Plugin {
     /** 這次生成開始的時間：狀態訊息加上「已跑」時間，階段沒變也看得出還活著 */
     private volatile long videoStartedAt = 0;
 
-    // 各階段累計毫秒（載入模型、準備／提示詞編碼、去噪、影片編碼）：
+    // 各階段累計毫秒（載入模型、收尾、去噪、影片編碼、文字編碼、VAE 解碼）：
     // 優化前後要比的就是這幾個數字，才知道快在哪裡。
     private volatile long phaseLoadMs = 0, phasePrepMs = 0, phaseSampleMs = 0, phaseEncodeMs = 0;
+    private volatile long phaseTextMs = 0, phaseVaeMs = 0;
     private volatile int lastPhaseStage = -1;
     private volatile long lastPhaseAt = 0;
 
@@ -945,6 +948,8 @@ public class LocalModelPlugin extends Plugin {
         phasePrepMs = 0;
         phaseSampleMs = 0;
         phaseEncodeMs = 0;
+        phaseTextMs = 0;
+        phaseVaeMs = 0;
         lastPhaseStage = -1;
         lastPhaseAt = 0;
     }
@@ -960,6 +965,8 @@ public class LocalModelPlugin extends Plugin {
                 case 2: phaseSampleMs += d; break;
                 case 3: phasePrepMs += d; break;
                 case 4: phaseEncodeMs += d; break;
+                case 5: phaseTextMs += d; break;
+                case 6: phaseVaeMs += d; break;
                 default: break;
             }
         }
@@ -975,6 +982,8 @@ public class LocalModelPlugin extends Plugin {
         o.put("prep", (phasePrepMs + (lastPhaseStage == 3 ? tail : 0)) / 1000);
         o.put("sample", (phaseSampleMs + (lastPhaseStage == 2 ? tail : 0)) / 1000);
         o.put("encode", (phaseEncodeMs + (lastPhaseStage == 4 ? tail : 0)) / 1000);
+        o.put("text", (phaseTextMs + (lastPhaseStage == 5 ? tail : 0)) / 1000);
+        o.put("vae", (phaseVaeMs + (lastPhaseStage == 6 ? tail : 0)) / 1000);
         return o;
     }
 
@@ -1006,10 +1015,23 @@ public class LocalModelPlugin extends Plugin {
             case 2: text = "去噪 " + step + " / " + total + " 步"; break;
             case 3: text = "收尾中"; break;
             case 4: text = "編碼 " + step + " / " + total + " 幀"; break;
+            case 5: text = "提示詞編碼中"; break;
+            case 6: text = "VAE 解碼中"; break;
             default: text = "準備中"; break;
         }
         // 通知列也帶上已跑時間：同樣的階段文字每幾秒會變一次，不會像卡住
         DownloadService.update(getContext(), text + " · 已跑 " + elapsedText(elapsed), pct);
+    }
+
+    /**
+     * 文字編碼磁碟快取的環境變數：同一組提示詞第二次起直接讀上次算好的結果。
+     * 目錄放 App 私有空間（換 App 版本不會被清），身分帶模型種類，換模型不會誤用。
+     */
+    private String condCacheEnv(String modelId) {
+        File dir = new File(getContext().getFilesDir(), "cond-cache");
+        // 目錄建不起來就讓引擎自己判斷（它會看到空字串就不啟用）
+        if (!dir.isDirectory()) dir.mkdirs();
+        return ";SD_COND_CACHE_DIR=" + dir.getAbsolutePath() + ";SD_COND_CACHE_ID=" + modelId;
     }
 
     /** 生影片前把這台裝置與這一輪的設定寫進引擎紀錄，崩潰時看得到跑在什麼條件下。 */

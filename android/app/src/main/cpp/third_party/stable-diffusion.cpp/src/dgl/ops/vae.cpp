@@ -3,6 +3,7 @@
 #include "core/image_tensor.h"
 #include "dgl/models/circular_axes.h"
 #include "dgl/models/vae.h"
+#include "dgl/run_events.h"
 
 namespace sd::dgl::ops {
 
@@ -38,6 +39,7 @@ namespace sd::dgl::ops {
     }
 
     Tensor<float> decode_vae(models::VAE& model, const Tensor<float>& latent, const VAEOptions& options) {
+        report_run_progress("vae_decode");
         models::Model::ExecutionScope scope(model);
         scope.require_ready();
         models::CircularAxesScope axes(model, options.circular_x, options.circular_y);

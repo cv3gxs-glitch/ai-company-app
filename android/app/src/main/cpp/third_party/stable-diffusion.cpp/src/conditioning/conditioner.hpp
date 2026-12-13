@@ -10,6 +10,7 @@
 #include <sstream>
 #include <stdexcept>
 #include "conditioning/conditioner.h"
+#include "conditioning/conditioning_disk_cache.h"
 #include "conditioning/prompt_input.h"
 #include "conditioning/prompt_templates.h"
 #include "conditioning/textual_inversion.h"
@@ -1267,6 +1268,9 @@ struct T5CLIPEmbedder : public Conditioner {
     bool use_mask    = false;
     int mask_pad     = 0;
     bool is_umt5     = false;
+    // 文字編碼結果的磁碟快取：App 每次生成都重建引擎，記憶體快取跨不過去，
+    // 只能靠它把同一組提示詞的編碼結果留到下一次。
+    std::shared_ptr<sd::ConditionDiskCache> disk_cache;
 
     T5CLIPEmbedder(ggml_backend_t backend,
                    const String2TensorStorage& tensor_storage_map      = {},
@@ -1306,6 +1310,10 @@ struct T5CLIPEmbedder : public Conditioner {
             return;
         } else {
             t5 = std::make_shared<T5Runner>(backend, tensor_storage_map, "text_encoders.t5xxl.transformer", is_umt5, weight_manager);
+        }
+        disk_cache = sd::ConditionDiskCache::from_env();
+        if (disk_cache) {
+            LOG_INFO("conditioning disk cache enabled: %s", disk_cache->identity().c_str());
         }
     }
 
@@ -1493,14 +1501,33 @@ struct T5CLIPEmbedder : public Conditioner {
 
     SDCondition get_learned_condition(int n_threads,
                                       const ConditionerParams& conditioner_params) override {
+        // 只有「純文字」這條路可以快取：帶圖、帶 LoRA 詞、帶多模態參照的請求
+        // 每次都不一樣，存了也用不到。
+        const bool cacheable = disk_cache && conditioner_params.textual_inversion == nullptr &&
+                               conditioner_params.prompt_input == nullptr &&
+                               conditioner_params.ref_images == nullptr &&
+                               conditioner_params.minimax_h3_references == nullptr;
+        uint64_t key = 0;
+        if (cacheable) {
+            key = disk_cache->key_for(conditioner_params);
+            SDCondition cached;
+            if (disk_cache->load(key, cached)) {
+                LOG_INFO("conditioning disk cache hit (%.48s)", conditioner_params.text.c_str());
+                return cached;
+            }
+        }
         auto tokens_and_weights = tokenize(conditioner_params.text, chunk_len, chunk_len);
         if (std::get<0>(tokens_and_weights).empty()) {
             return {};
         }
-        return get_learned_condition_common(n_threads,
-                                            tokens_and_weights,
-                                            conditioner_params.clip_skip,
-                                            conditioner_params.zero_out_masked);
+        auto condition = get_learned_condition_common(n_threads,
+                                                      tokens_and_weights,
+                                                      conditioner_params.clip_skip,
+                                                      conditioner_params.zero_out_masked);
+        if (cacheable && !condition.empty()) {
+            disk_cache->store(key, condition);
+        }
+        return condition;
     }
 };
 

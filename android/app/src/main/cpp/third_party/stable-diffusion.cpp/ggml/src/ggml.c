@@ -8105,6 +8105,61 @@ void ggml_log_set(ggml_log_callback log_callback, void * user_data) {
     g_logger_state.log_callback_user_data = user_data;
 }
 
+#if defined(__ANDROID__)
+// 把工作執行緒綁在容量最大的幾顆核。八核手機通常是 1 顆超大核、5 顆大核加
+// 2 顆小核；執行緒數一到 6 以上，兩顆小核就會卡住每一次 barrier 同步
+// （木桶效應）。這裡照 /sys/.../cpu*/cpu_capacity 動態挑，不寫死哪幾顆。
+static void ggml_threadpool_params_android_affinity(struct ggml_threadpool_params * p) {
+    if (p->n_threads <= 0) {
+        return;
+    }
+    int cpus[GGML_MAX_N_THREADS];
+    int capacities[GGML_MAX_N_THREADS];
+    int count = 0;
+    for (int i = 0; i < GGML_MAX_N_THREADS; ++i) {
+        char path[96];
+        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpu_capacity", i);
+        FILE * f = fopen(path, "r");
+        if (f == NULL) {
+            break;
+        }
+        int value = 0;
+        const int read_ok = fscanf(f, "%d", &value);
+        fclose(f);
+        if (read_ok != 1) {
+            break;
+        }
+        cpus[count]      = i;
+        capacities[count] = value;
+        count++;
+    }
+    if (count <= 0) {
+        return;
+    }
+    const int take = p->n_threads < count ? p->n_threads : count;
+    bool used[GGML_MAX_N_THREADS] = { false };
+    for (int slot = 0; slot < take; ++slot) {
+        int best = -1;
+        for (int i = 0; i < count; ++i) {
+            if (used[i]) {
+                continue;
+            }
+            if (best < 0 || capacities[i] > capacities[best]) {
+                best = i;
+            }
+        }
+        if (best < 0) {
+            break;
+        }
+        used[best] = true;
+        if (cpus[best] < GGML_MAX_N_THREADS) {
+            p->cpumask[cpus[best]] = true;
+        }
+    }
+    p->strict_cpu = true;
+}
+#endif
+
 void ggml_threadpool_params_init(struct ggml_threadpool_params * p, int n_threads) {
     p->n_threads  = n_threads;
     p->prio       = 0;     // default priority (usually means normal or inherited)
@@ -8112,6 +8167,9 @@ void ggml_threadpool_params_init(struct ggml_threadpool_params * p, int n_thread
     p->strict_cpu = false; // no strict placement (all threads share same cpumask)
     p->paused     = false; // threads are ready to go
     memset(p->cpumask, 0, GGML_MAX_N_THREADS); // all-zero means use the default affinity (usually inherited)
+#if defined(__ANDROID__)
+    ggml_threadpool_params_android_affinity(p);
+#endif
 }
 
 struct ggml_threadpool_params ggml_threadpool_params_default(int n_threads) {
