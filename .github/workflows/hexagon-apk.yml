@@ -38,6 +38,10 @@ jobs:
             -DSD_BUILD_EXAMPLES=OFF -DSD_BUILD_PCH=OFF \
             -DSD_WEBP=OFF -DSD_WEBM=OFF -DSD_OPENSSL=OFF
           cmake --build /tmp/hexbuild --target sdvk htp-v73 htp-v75 htp-v79 -j "$(nproc)"
+          # addr2line 要用「未剝除符號」的同一份引擎：strip 前先留一組
+          mkdir -p /tmp/stage-symbols
+          cp /tmp/hexbuild/libsdvk.so /tmp/stage-symbols/
+          cp /tmp/hexbuild/third_party/stable-diffusion.cpp/ggml/src/ggml-hexagon/libggml-htp-v*.so /tmp/stage-symbols/
           "$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" /tmp/hexbuild/libsdvk.so
           mkdir -p /tmp/stage
           cp /tmp/hexbuild/libsdvk.so /tmp/stage/
@@ -47,6 +51,10 @@ jobs:
         with:
           name: npu-engine
           path: /tmp/stage/*.so
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npu-engine-symbols
+          path: /tmp/stage-symbols/*.so
 
   apk:
     needs: engine
