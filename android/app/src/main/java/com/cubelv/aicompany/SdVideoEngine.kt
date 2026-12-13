@@ -345,14 +345,19 @@ object SdVideoEngine {
             if (image == null) {
                 // 少數裝置不支援取輸入影像，改用 YUV 緩衝（NV12）
                 val buf = codec.getInputBuffer(inIndex) ?: return true
+                val nv12 = rgbToNv12(rgb, width, height)
                 buf.clear()
-                buf.put(rgbToNv12(rgb, width, height))
-                codec.queueInputBuffer(inIndex, 0, buf.capacity(), frameIndex * 1_000_000L / fps, 0)
+                buf.put(nv12)
+                codec.queueInputBuffer(inIndex, 0, minOf(nv12.size, buf.capacity()), frameIndex * 1_000_000L / fps, 0)
             } else {
                 rgbToImage(rgb, width, height, image)
-                // Image 沒有「整張多大」的 API：三個平面剩下的位元組數加起來就是這格的資料量
-                val size = image.planes.sumOf { it.buffer.remaining() }
-                codec.queueInputBuffer(inIndex, 0, size, frameIndex * 1_000_000L / fps, 0)
+                // 送進編碼器的資料量固定是 YUV420：寬×高×3/2。
+                // 不能把三個平面的 remaining() 相加：採半平面（NV12／NV21）的機器，
+                // U 與 V 共用同一塊記憶體，會被算兩次，超過編碼器容量而被退件
+                //（錯誤：buffer offset and size goes beyond the capacity）。
+                val yuvSize = width * height * 3 / 2
+                val capacity = codec.getInputBuffer(inIndex)?.capacity() ?: yuvSize
+                codec.queueInputBuffer(inIndex, 0, minOf(yuvSize, capacity), frameIndex * 1_000_000L / fps, 0)
             }
             frameIndex++
             drain(false)

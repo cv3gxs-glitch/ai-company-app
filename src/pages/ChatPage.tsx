@@ -149,6 +149,11 @@ export default function ChatPage({ keys, settings, pro }: Props) {
   const [, setGenTick] = useState(0);
   /** 最後一次收到進度訊息的時間：太久沒變就提示可能卡住 */
   const [toolMsgAt, setToolMsgAt] = useState(0);
+  /** 按了停止、還在等引擎跑到下一個檢查點 */
+  const [stopping, setStopping] = useState(false);
+  const stoppingRef = useRef(false);
+  /** 後端對照進行中：記第幾輪、共幾輪、哪個後端，進度訊息要接在後面 */
+  const compareRef = useRef<{ i: number; n: number; label: string } | null>(null);
   const [ocrBusy, setOcrBusy] = useState(false);
   const bottomRef = useRef<HTMLDivElement>(null);
   const touchY = useRef(0);
@@ -363,7 +368,11 @@ export default function ChatPage({ keys, settings, pro }: Props) {
       } else {
         what = t('video_stage_finish');
       }
-      setToolMsg('🎬 ' + what);
+      // 後端對照時固定帶「第幾輪、哪個後端」，不然兩輪的進度看起來一模一樣
+      const cmp = compareRef.current;
+      const prefix = (cmp ? '第 ' + cmp.i + '/' + cmp.n + ' 輪 · ' + cmp.label + ' · ' : '')
+        + (stoppingRef.current ? '停止中（等這一步算完） · ' : '');
+      setToolMsg('🎬 ' + prefix + what);
       setToolMsgAt(Date.now());
     }).then((handle) => {
       if (alive) h = handle;
@@ -662,6 +671,8 @@ export default function ChatPage({ keys, settings, pro }: Props) {
     } finally {
       setToolBusy('');
       setToolMsg('');
+      setStopping(false);
+      stoppingRef.current = false;
     }
   }
 
@@ -1124,6 +1135,8 @@ export default function ChatPage({ keys, settings, pro }: Props) {
     } finally {
       setToolBusy('');
       setToolMsg('');
+      setStopping(false);
+      stoppingRef.current = false;
     }
   }
 
@@ -1165,8 +1178,22 @@ export default function ChatPage({ keys, settings, pro }: Props) {
     const lines: string[] = ['後端對照（320×192、17 幀、4 步）'];
     setToolErr('');
     setToolBusy('video');
-    for (const run of runs) {
-      setToolMsg('後端對照：' + run.label + ' 測試中…');
+    setStopping(false);
+    stoppingRef.current = false;
+    // 先講清楚這個按鈕會跑兩輪，不然會以為它跑個沒完
+    pushNote(
+      '開始後端對照，這次會跑兩輪：\n'
+        + '第 1/2 輪 · CPU（基準，慢但最穩）\n'
+        + '第 2/2 輪 · ' + backendLabel(backendChoice) + '\n'
+        + '兩輪都跑完才結束；要中止按右上角的停止。',
+      [],
+      [],
+      'NPU 診斷',
+    );
+    for (let i = 0; i < runs.length; i++) {
+      const run = runs[i];
+      compareRef.current = { i: i + 1, n: runs.length, label: run.label };
+      setToolMsg('第 ' + (i + 1) + '/' + runs.length + ' 輪 · ' + run.label + '：讀取模型…');
       setToolMsgAt(Date.now());
       try {
         const r = await LocalModel.generateVideo({
@@ -1188,8 +1215,11 @@ export default function ChatPage({ keys, settings, pro }: Props) {
       // 每一輪都先留一則，後端真的閃退時，至少看得到前面那幾輪的結果
       pushNote(lines.join('\n'), [], [], 'NPU 診斷');
     }
+    compareRef.current = null;
     setToolErr('後端對照跑完了，結果在對話裡');
     setToolBusy('');
+    setStopping(false);
+    stoppingRef.current = false;
     setToolMsg('');
   }
 
@@ -1277,6 +1307,8 @@ export default function ChatPage({ keys, settings, pro }: Props) {
     } finally {
       setToolBusy('');
       setToolMsg('');
+      setStopping(false);
+      stoppingRef.current = false;
     }
   }
 
@@ -1342,6 +1374,8 @@ export default function ChatPage({ keys, settings, pro }: Props) {
     } finally {
       setToolBusy('');
       setToolMsg('');
+      setStopping(false);
+      stoppingRef.current = false;
     }
   }
 
@@ -1434,13 +1468,21 @@ export default function ChatPage({ keys, settings, pro }: Props) {
         {generating ? (
           <div className="row" style={{ alignItems: 'center', gap: 6 }}>
             <span className="tps">
-              {(toolMsg || '🎬 ' + t('video_stage_load')) +
-                ' · ' +
-                t('elapsed_mmss', { t: fmtElapsed(genStartAt ? Date.now() - genStartAt : 0) })}
+              {t('elapsed_mmss', { t: fmtElapsed(genStartAt ? Date.now() - genStartAt : 0) })}
+              {stopping ? ' · 停止中…' : ''}
               {genStuck ? '（可能卡住了，可以按停止）' : ''}
             </span>
-            <button className="ghost small" onClick={() => void LocalModel.cancelVideo()}>
-              {t('stop')}
+            <button
+              className="ghost small"
+              disabled={stopping}
+              onClick={() => {
+                // 引擎要跑到下一步的開始才看得到取消；先讓畫面知道「收到了」
+                stoppingRef.current = true;
+                setStopping(true);
+                void LocalModel.cancelVideo();
+              }}
+            >
+              {stopping ? '停止中…' : t('stop')}
             </button>
           </div>
         ) : (
