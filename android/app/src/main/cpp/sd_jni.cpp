@@ -12,14 +12,15 @@
 
 #include <atomic>
 #include <csignal>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <deque>
-#include <execinfo.h>
 #include <fcntl.h>
 #include <mutex>
 #include <string>
 #include <unistd.h>
+#include <unwind.h>
 
 #include "stable-diffusion.h"
 
@@ -53,6 +54,36 @@ void append_log_file(const char* text) {
     (void) !write(g_log_fd, "\n", 1);
 }
 
+// NDK 的標頭沒有 backtrace()，用編譯器內建的 unwind 介面收位址。
+struct UnwindState {
+    void** pcs;
+    size_t count;
+    size_t max;
+};
+
+_Unwind_Reason_Code unwind_cb(struct _Unwind_Context* ctx, void* arg) {
+    auto* st = static_cast<UnwindState*>(arg);
+    const uintptr_t pc = _Unwind_GetIP(ctx);
+    if (pc != 0 && st->count < st->max) {
+        st->pcs[st->count++] = reinterpret_cast<void*>(pc);
+    }
+    return _URC_NO_REASON;
+}
+
+void write_unwind(int fd) {
+    void* pcs[64];
+    UnwindState st {pcs, 0, 64};
+    _Unwind_Backtrace(unwind_cb, &st);
+    char line[32];
+    for (size_t i = 0; i < st.count; ++i) {
+        const int n = snprintf(line, sizeof(line), "#%02zu %p\n", i, pcs[i]);
+        if (n > 0) {
+            const ssize_t w = write(fd, line, static_cast<size_t>(n));
+            (void) w;
+        }
+    }
+}
+
 void crash_handler(int sig, siginfo_t* info, void* /*uc*/) {
     int fd = g_crash_path[0] ? open(g_crash_path, O_WRONLY | O_CREAT | O_APPEND, 0600) : -1;
     if (fd >= 0) {
@@ -65,9 +96,7 @@ void crash_handler(int sig, siginfo_t* info, void* /*uc*/) {
             const ssize_t w = write(fd, buf, static_cast<size_t>(n));
             (void) w;
         }
-        void* frames[64];
-        const int nf = backtrace(frames, 64);
-        backtrace_symbols_fd(frames, nf, fd);
+        write_unwind(fd);
         if (g_log_path[0]) {
             const int lf = open(g_log_path, O_RDONLY);
             if (lf >= 0) {
