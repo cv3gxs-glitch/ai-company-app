@@ -41,4 +41,4 @@ endif()
 add_subdirectory(third_party/stable-diffusion.cpp EXCLUDE_FROM_ALL)
 
 add_library(sdvk SHARED sd_jni.cpp)
-target_link_libraries(sdvk PRIVATE stable-diffusion android log)
+target_link_libraries(sdvk PRIVATE stable-diffusion android log dl)

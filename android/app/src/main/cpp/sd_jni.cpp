@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <mutex>
 #include <string>
@@ -74,9 +75,20 @@ void write_unwind(int fd) {
     void* pcs[64];
     UnwindState st {pcs, 0, 64};
     _Unwind_Backtrace(unwind_cb, &st);
-    char line[32];
+    char line[512];
     for (size_t i = 0; i < st.count; ++i) {
-        const int n = snprintf(line, sizeof(line), "#%02zu %p\n", i, pcs[i]);
+        // 附上「哪個函式庫＋偏移」：把偏移餵給 addr2line 就能對回程式哪一行。
+        Dl_info di {};
+        const char* mod = "?";
+        unsigned long off = 0;
+        if (dladdr(pcs[i], &di) != 0 && di.dli_fname != nullptr) {
+            mod = di.dli_fname;
+            if (di.dli_fbase != nullptr) {
+                off = static_cast<unsigned long>(
+                    reinterpret_cast<uintptr_t>(pcs[i]) - reinterpret_cast<uintptr_t>(di.dli_fbase));
+            }
+        }
+        const int n = snprintf(line, sizeof(line), "#%02zu %p %s+0x%lx\n", i, pcs[i], mod, off);
         if (n > 0) {
             const ssize_t w = write(fd, line, static_cast<size_t>(n));
             (void) w;
@@ -181,6 +193,8 @@ struct Session {
 
     // 0 閒置、1 載入模型、2 去噪、3 收尾、-1 失敗
     std::atomic<int> stage{0};
+    // 上一次寫進紀錄的階段：階段一換就留一行，崩潰時看得出停在哪
+    std::atomic<int> loggedStage{-1};
     std::atomic<int> step{0};
     std::atomic<int> total{0};
     std::atomic<bool> cancelRequested{false};
@@ -209,6 +223,15 @@ void progress_cb(const sd_generation_progress_t* p, void* userdata) {
         // 解碼、存檔這類沒有步數的階段：只更新階段，不動步數，
         // 畫面上的進度條就不會倒退。
         s->stage.store(3);
+    }
+
+    // 階段一換就寫一行進紀錄（含引擎自己給的階段名），崩潰時看得到停在哪一步。
+    const int now = s->stage.load();
+    if (now != s->loggedStage.load()) {
+        s->loggedStage.store(now);
+        char line[96];
+        const int n = snprintf(line, sizeof(line), "-- stage %d (%.48s) --", now, stage);
+        if (n > 0) append_log_file(line);
     }
 }
 
@@ -333,8 +356,10 @@ Java_com_cubelv_aicompany_SdVideoEngine_nativeGenerate(
     }
     s->lastError.clear();
     clear_log();
+    append_log_file("-- generate start --");
     s->cancelRequested.store(false);
     s->stage.store(0);
+    s->loggedStage.store(-1);
     s->step.store(0);
     s->total.store(0);
 
@@ -368,6 +393,7 @@ Java_com_cubelv_aicompany_SdVideoEngine_nativeGenerate(
 
     if (st != SD_STATUS_OK || result == nullptr) {
         s->stage.store(-1);
+        append_log_file("-- generate failed --");
         if (st == SD_STATUS_CANCELLED) {
             s->lastError = "已取消";
             return -3;
@@ -380,6 +406,7 @@ Java_com_cubelv_aicompany_SdVideoEngine_nativeGenerate(
     s->fps = sd_result_get_fps(result) > 0 ? sd_result_get_fps(result) : fps;
     s->frames = static_cast<int>(sd_result_get_image_count(result));
     s->stage.store(3);
+    append_log_file("-- generate done --");
     return 0;
 }
 

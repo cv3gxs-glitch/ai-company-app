@@ -993,9 +993,10 @@ export default function ChatPage({ keys, settings, pro }: Props) {
         fps: quick ? 8 : 16,
         steps,
         cfg: 6,
-        // NPU 測試版：文字編碼與去噪交給手機的 Hexagon NPU；
-        // VAE 解碼先前在 NPU 上直接把 App 帶走，先放回 CPU 隔離問題。
-        backend: 'HTP0,te=HTP0,vae=cpu',
+        // NPU 測試版：去噪交給手機的 Hexagon NPU；
+        // 文字編碼（T5）與 VAE 解碼先留在 CPU。第一次實測發現 T5 在 NPU 上會崩，
+        // 先隔離開，確認去噪這一關能不能跑。
+        backend: 'HTP0,te=cpu,vae=cpu',
       });
       const src = Capacitor.convertFileSrc(r.path);
       pushNote(t('video_done', { p }), [], [], t('via_video') + ' · ' + t('video_local'), [src]);
