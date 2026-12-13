@@ -65,13 +65,13 @@ function fmtElapsed(ms: number): string {
 
 /**
  * 「運算後端」設定值 → 引擎吃的 backend 字串。
- * 自動＝先試 NPU；一般版沒有 NPU 時由原生端依序退回 Vulkan、CPU。
+ * 自動＝CPU：這台手機實測 NPU 極慢（37 分鐘才 3/4 步）、Vulkan 不支援這顆影片模型，
+ * 所以預設先走 CPU；要試其他後端在設定裡手動切。
  */
 function backendOf(choice: string): string {
   if (choice === 'HTP（NPU）') return 'HTP0,te=cpu,vae=cpu';
   if (choice === 'Vulkan（GPU）') return 'vulkan0,te=cpu';
-  if (choice === 'CPU') return 'cpu';
-  return 'HTP0,te=cpu,vae=cpu';
+  return 'cpu';
 }
 
 /** 後端名稱，顯示在狀態列與對照結果用 */
@@ -79,7 +79,7 @@ function backendLabel(choice: string): string {
   if (choice === 'HTP（NPU）') return 'HTP（NPU）';
   if (choice === 'Vulkan（GPU）') return 'Vulkan（GPU）';
   if (choice === 'CPU') return 'CPU';
-  return '自動（先 NPU）';
+  return '自動（CPU）';
 }
 
 /** 原生端回報「最後真正跑完」的後端字串 → 顯示名稱；失敗退過也能看出實際用哪個 */
@@ -89,6 +89,17 @@ function backendActualLabel(actual: string | undefined, choice: string): string 
   if (actual.startsWith('vulkan')) return 'Vulkan（GPU）';
   if (actual.startsWith('HTP')) return 'HTP（NPU）';
   return backendLabel(choice);
+}
+
+/** 各階段秒數，寫進影片紀錄；優化前後就看這行 */
+function phaseText(p?: { load?: number; prep?: number; sample?: number; encode?: number }): string {
+  if (!p) return '';
+  const parts: string[] = [];
+  if (p.prep) parts.push('提示詞 ' + p.prep + ' 秒');
+  if (p.sample) parts.push('去噪 ' + p.sample + ' 秒');
+  if (p.load) parts.push('載入 ' + p.load + ' 秒');
+  if (p.encode) parts.push('編碼 ' + p.encode + ' 秒');
+  return parts.length ? '（' + parts.join('・') + '）' : '';
 }
 
 /**
@@ -1139,8 +1150,8 @@ export default function ChatPage({ keys, settings, pro }: Props) {
       await getModelSetting('wan13b', 'mbuf', '2048,2048,6144'),
       await getModelSetting('wan13b', 'vmem', '預設'),
     );
-    const steps = quick ? 4 : await getModelNumber('wan13b', 'steps', 30);
-    const height = quick ? 192 : await getModelNumber('wan13b', 'height', 480);
+    const steps = quick ? 4 : await getModelNumber('wan13b', 'steps', 15);
+    const height = quick ? 192 : await getModelNumber('wan13b', 'height', 360);
     // 832×480 是這支模型的原生比例；降到 360 時維持同一個比例
     const width = quick ? 320 : height >= 480 ? 832 : height >= 360 ? 624 : 416;
     setToolErr('');
@@ -1157,7 +1168,7 @@ export default function ChatPage({ keys, settings, pro }: Props) {
         prompt: p,
         width,
         height,
-        frames: quick ? 17 : 81,
+        frames: quick ? 17 : 33,
         fps: 16,
         steps,
         cfg: 6,
@@ -1171,17 +1182,17 @@ export default function ChatPage({ keys, settings, pro }: Props) {
         kind: quick ? '快速測試' : '生影片',
         backend: backendActualLabel(r.backend, backendChoice),
         size: width + '×' + height,
-        frames: quick ? 17 : 81,
+        frames: quick ? 17 : 33,
         steps,
         ok: true,
         seconds: r.seconds,
-        message: r.message || '',
+        message: (r.message || '') + phaseText(r.phaseMs),
       });
       if (quick) {
         pushNote(
           '⚡ 快速測試完成（' + backendActualLabel(r.backend, backendChoice) + '）\n'
             + '320×192、17 幀、4 步，花了 ' + Math.round(r.seconds) + ' 秒。\n'
-            + (r.message || ''),
+            + (r.message || '') + phaseText(r.phaseMs),
           [],
           [],
           'NPU 診斷',
@@ -1199,7 +1210,7 @@ export default function ChatPage({ keys, settings, pro }: Props) {
         kind: quick ? '快速測試' : '生影片',
         backend: backendLabel(backendChoice),
         size: width + '×' + height,
-        frames: quick ? 17 : 81,
+        frames: quick ? 17 : 33,
         steps,
         ok: false,
         seconds: 0,
@@ -1303,7 +1314,7 @@ export default function ChatPage({ keys, settings, pro }: Props) {
           steps: 4,
           ok: true,
           seconds: r.seconds,
-          message: r.message || '',
+          message: (r.message || '') + phaseText(r.phaseMs),
         });
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
@@ -1418,7 +1429,7 @@ export default function ChatPage({ keys, settings, pro }: Props) {
         steps,
         ok: true,
         seconds: r.seconds,
-        message: r.message || '',
+        message: (r.message || '') + phaseText(r.phaseMs),
       });
       pushNote('圖片動畫完成（' + (r.seconds > 0 ? r.seconds + ' 秒' : seconds + ' 秒') + '）', [], [], '地端 · 圖片動畫', [out]);
     } catch (e) {
@@ -1502,7 +1513,7 @@ export default function ChatPage({ keys, settings, pro }: Props) {
         steps: 4,
         ok: true,
         seconds: r.seconds,
-        message: r.message || '',
+        message: (r.message || '') + phaseText(r.phaseMs),
       });
       pushNote(
         '⚡ 圖片動畫快速測試完成（' + backendLabel(backendChoice) + '）：花了 ' + Math.round(r.seconds) + ' 秒。',

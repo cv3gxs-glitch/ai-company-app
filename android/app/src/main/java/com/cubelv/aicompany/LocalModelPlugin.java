@@ -707,6 +707,7 @@ public class LocalModelPlugin extends Plugin {
                 + "\nnpuEnv=" + (npuEnv.isEmpty() ? "(default)" : npuEnv));
         DownloadService.start(getContext(), "AI 影片");
         videoStartedAt = System.currentTimeMillis();
+        resetPhases();
         call.setKeepAlive(true);
         new Thread(() -> {
             try {
@@ -742,6 +743,7 @@ public class LocalModelPlugin extends Plugin {
                 ret.put("seconds", r.seconds);
                 ret.put("cpuFallback", usedFallback);
                 ret.put("backend", usedBackend);
+                ret.put("phaseMs", phaseSummary());
                 ret.put("message", usedFallback ? fallbackMessage(usedBackend) : r.message);
                 call.resolve(ret);
             } catch (Throwable e) {
@@ -812,6 +814,7 @@ public class LocalModelPlugin extends Plugin {
                 + "\nnpuEnv=" + (npuEnv.isEmpty() ? "(default)" : npuEnv));
         DownloadService.start(getContext(), "圖片動畫");
         videoStartedAt = System.currentTimeMillis();
+        resetPhases();
         call.setKeepAlive(true);
         new Thread(() -> {
             try {
@@ -846,6 +849,7 @@ public class LocalModelPlugin extends Plugin {
                 ret.put("seconds", r.seconds);
                 ret.put("cpuFallback", usedFallback);
                 ret.put("backend", usedBackend);
+                ret.put("phaseMs", phaseSummary());
                 ret.put("message", usedFallback ? fallbackMessage(usedBackend) : r.message);
                 call.resolve(ret);
             } catch (Throwable e) {
@@ -922,6 +926,50 @@ public class LocalModelPlugin extends Plugin {
     /** 這次生成開始的時間：狀態訊息加上「已跑」時間，階段沒變也看得出還活著 */
     private volatile long videoStartedAt = 0;
 
+    // 各階段累計毫秒（載入模型、準備／提示詞編碼、去噪、影片編碼）：
+    // 優化前後要比的就是這幾個數字，才知道快在哪裡。
+    private volatile long phaseLoadMs = 0, phasePrepMs = 0, phaseSampleMs = 0, phaseEncodeMs = 0;
+    private volatile int lastPhaseStage = -1;
+    private volatile long lastPhaseAt = 0;
+
+    private void resetPhases() {
+        phaseLoadMs = 0;
+        phasePrepMs = 0;
+        phaseSampleMs = 0;
+        phaseEncodeMs = 0;
+        lastPhaseStage = -1;
+        lastPhaseAt = 0;
+    }
+
+    /** 進度事件換階段時，把上一段花的時間累積起來。 */
+    private void trackPhase(int stage) {
+        final long now = System.currentTimeMillis();
+        if (stage == lastPhaseStage) return;
+        if (lastPhaseAt > 0) {
+            final long d = now - lastPhaseAt;
+            switch (lastPhaseStage) {
+                case 1: phaseLoadMs += d; break;
+                case 2: phaseSampleMs += d; break;
+                case 3: phasePrepMs += d; break;
+                case 4: phaseEncodeMs += d; break;
+                default: break;
+            }
+        }
+        lastPhaseStage = stage;
+        lastPhaseAt = now;
+    }
+
+    /** 各階段秒數，回給前端寫進影片紀錄。 */
+    private JSONObject phaseSummary() {
+        final long tail = lastPhaseAt > 0 ? System.currentTimeMillis() - lastPhaseAt : 0;
+        JSONObject o = new JSONObject();
+        o.put("load", (phaseLoadMs + (lastPhaseStage == 1 ? tail : 0)) / 1000);
+        o.put("prep", (phasePrepMs + (lastPhaseStage == 3 ? tail : 0)) / 1000);
+        o.put("sample", (phaseSampleMs + (lastPhaseStage == 2 ? tail : 0)) / 1000);
+        o.put("encode", (phaseEncodeMs + (lastPhaseStage == 4 ? tail : 0)) / 1000);
+        return o;
+    }
+
     private static String elapsedText(long ms) {
         long s = Math.max(0, ms / 1000);
         return (s / 60) + ":" + (s % 60 < 10 ? "0" : "") + (s % 60);
@@ -929,6 +977,7 @@ public class LocalModelPlugin extends Plugin {
 
     private void pushVideoProgress(long[] lastPush, int stage, int step, int total) {
         long now = System.currentTimeMillis();
+        trackPhase(stage);
         if (now - lastPush[0] < 400 && stage != 4) return;
         lastPush[0] = now;
         int pct = total > 0 ? Math.min(100, (int) (step * 100L / total)) : 0;

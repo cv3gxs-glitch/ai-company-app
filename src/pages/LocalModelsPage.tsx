@@ -132,7 +132,7 @@ const NPU_DIAG_FIELDS: FieldDef[] = [
     type: 'select',
     options: ['自動', 'HTP（NPU）', 'Vulkan（GPU）', 'CPU'],
     def: '自動',
-    hint: '自動＝先試 NPU，跑不動會自動退回 Vulkan、再退 CPU。要單獨對照時手動指定。',
+    hint: '自動＝CPU（實測 NPU 太慢、Vulkan 不支援這顆影片模型）；要試其他後端手動指定，失敗會自動退回。',
   },
   {
     key: 'attn',
@@ -241,8 +241,8 @@ const SETTINGS_DEF: Record<string, FieldDef[]> = {
   ],
   bonsai: [{ key: 'steps', label: '生成步數', type: 'select', options: ['4', '6', '8'], def: '4', hint: '4 步就成形；多加步數會慢，細部不一定更好' }],
   wan13b: [
-    { key: 'steps', label: '生成步數', type: 'select', options: ['20', '30', '40'], def: '30', hint: '30 步是平衡點；20 步快一些，40 步細節多但慢很多' },
-    { key: 'height', label: '解析度', type: 'select', options: ['480', '360'], def: '480', hint: '480 是這支模型的原生尺寸（832×480）；360 快一些' },
+    { key: 'steps', label: '生成步數', type: 'select', options: ['10', '15', '20', '30'], def: '15', hint: '手機 CPU 上 15 步是平衡點；10 步最快但動作較粗，30 步細節多但久很多' },
+    { key: 'height', label: '解析度', type: 'select', options: ['360', '480'], def: '360', hint: '360 是手機 CPU 的實用尺寸；480 是這支模型的原生尺寸，慢約一半' },
     ...NPU_DIAG_FIELDS,
   ],
   wanvace: [
