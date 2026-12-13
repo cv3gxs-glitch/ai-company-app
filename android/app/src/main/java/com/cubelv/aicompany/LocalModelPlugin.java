@@ -674,13 +674,16 @@ public class LocalModelPlugin extends Plugin {
         // flash attention 的模組指定（例："auto,te=off"）：留空就用預設全開。
         // NPU 相容性測試用，平常不用帶。
         final String attnMode = call.getString("attn", "");
+        // NPU 診斷用的引擎環境變數（GGML_HEXAGON_*），例如 MBUF、RT_REPACK。
+        final String npuEnv = call.getString("env", "");
         final int threads = Math.max(2, Runtime.getRuntime().availableProcessors() / 2);
         final File out = new File(videoDir(), "wan-" + System.currentTimeMillis() + ".mp4");
 
         // 引擎與崩潰紀錄寫在 App 的資料夾裡：NPU 出錯時是原生層直接掛掉，
         // 畫面上來不及顯示，只能靠這份紀錄知道停在哪。
         SdVideoEngine.setLogDir(getContext().getFilesDir().getAbsolutePath());
-        SdVideoEngine.logLine(videoEnvInfo(backend, attnMode, width, height, frames, fps, steps, cfg, seed));
+        SdVideoEngine.logLine(videoEnvInfo(backend, attnMode, width, height, frames, fps, steps, cfg, seed)
+                + "\nnpuEnv=" + (npuEnv.isEmpty() ? "(default)" : npuEnv));
         DownloadService.start(getContext(), "AI 影片");
         videoStartedAt = System.currentTimeMillis();
         call.setKeepAlive(true);
@@ -690,13 +693,15 @@ public class LocalModelPlugin extends Plugin {
                 SdVideoEngine.Result r = SdVideoEngine.generate(
                         modelDir(), out, prompt, negative,
                         width, height, frames, fps, steps, cfg, seed, backend, attnMode, threads,
-                        (stage, step, total) -> pushVideoProgress(lastPush, stage, step, total));
+                        (stage, step, total) -> pushVideoProgress(lastPush, stage, step, total),
+                        SdVideoEngine.DIFFUSION_FILE, null, 0, 0, 1.0f, false, npuEnv);
 
-                // Vulkan 失敗就一律換 CPU 再跑一次：慢慢跑總比直接失敗好，
+                // 任何不是 CPU 的後端失敗就換 CPU 再跑一次：慢慢跑總比直接失敗好，
                 // 引擎的錯誤字串常常看不出是後端問題（例如「prompt encoding failed」）。
+                // NPU 的 SIGSEGV 會直接把程序帶走、來不及退，這種情況重開後再看崩潰摘要。
                 // 只有使用者自己取消才不重試。
                 boolean usedCpu = false;
-                if (!r.ok && backend.startsWith("vulkan") && !"已取消".equals(r.message)) {
+                if (!r.ok && !"cpu".equals(backend) && !"已取消".equals(r.message)) {
                     usedCpu = true;
                     r = SdVideoEngine.generate(
                             modelDir(), out, prompt, negative,
@@ -713,7 +718,7 @@ public class LocalModelPlugin extends Plugin {
                 ret.put("name", out.getName());
                 ret.put("seconds", r.seconds);
                 ret.put("cpuFallback", usedCpu);
-                ret.put("message", usedCpu ? "手機 GPU 跑不動這顆模型，已改用 CPU 完成" : r.message);
+                ret.put("message", usedCpu ? "這個運算後端跑不動這顆模型，已改用 CPU 完成" : r.message);
                 call.resolve(ret);
             } catch (Throwable e) {
                 String msg = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
@@ -754,6 +759,7 @@ public class LocalModelPlugin extends Plugin {
         final long seed = -1L;
         final String backend = call.getString("backend", "vulkan0,te=cpu");
         final String attnMode = call.getString("attn", "");
+        final String npuEnv = call.getString("env", "");
         final float vaceStrength = "strong".equals(motion) ? 0.75f : "push".equals(motion) ? 0.88f : 1.0f;
         final boolean loop = call.getBoolean("loop", true);
         // 你打的字是畫面描述；後面再接上這一檔動靜的動作提示，兩者一起用。
@@ -777,7 +783,8 @@ public class LocalModelPlugin extends Plugin {
 
         SdVideoEngine.setLogDir(getContext().getFilesDir().getAbsolutePath());
         SdVideoEngine.logLine(videoEnvInfo(backend, attnMode, width, height, frames, fps, steps, cfg, seed)
-                + "\nmode=image_to_video motion=" + motion + " vaceStrength=" + vaceStrength);
+                + "\nmode=image_to_video motion=" + motion + " vaceStrength=" + vaceStrength
+                + "\nnpuEnv=" + (npuEnv.isEmpty() ? "(default)" : npuEnv));
         DownloadService.start(getContext(), "圖片動畫");
         videoStartedAt = System.currentTimeMillis();
         call.setKeepAlive(true);
@@ -788,11 +795,11 @@ public class LocalModelPlugin extends Plugin {
                         modelDir(), out, prompt, IMAGE_VIDEO_NEGATIVE,
                         width, height, frames, fps, steps, cfg, seed, backend, attnMode, threads,
                         (stage, step, total) -> pushVideoProgress(lastPush, stage, step, total),
-                        SdVideoEngine.VACE_FILE, rgb, width, height, vaceStrength, loop);
+                        SdVideoEngine.VACE_FILE, rgb, width, height, vaceStrength, loop, npuEnv);
 
-                // 跟生影片一樣：GPU 版失敗就換 CPU 再跑一次。
+                // 跟生影片一樣：任何非 CPU 的後端失敗就換 CPU 再跑一次。
                 boolean usedCpu = false;
-                if (!r.ok && backend.startsWith("vulkan") && !"已取消".equals(r.message)) {
+                if (!r.ok && !"cpu".equals(backend) && !"已取消".equals(r.message)) {
                     usedCpu = true;
                     r = SdVideoEngine.generate(
                             modelDir(), out, prompt, IMAGE_VIDEO_NEGATIVE,
@@ -810,7 +817,7 @@ public class LocalModelPlugin extends Plugin {
                 ret.put("name", out.getName());
                 ret.put("seconds", r.seconds);
                 ret.put("cpuFallback", usedCpu);
-                ret.put("message", usedCpu ? "手機 GPU 跑不動這顆模型，已改用 CPU 完成" : r.message);
+                ret.put("message", usedCpu ? "這個運算後端跑不動這顆模型，已改用 CPU 完成" : r.message);
                 call.resolve(ret);
             } catch (Throwable e) {
                 String msg = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();

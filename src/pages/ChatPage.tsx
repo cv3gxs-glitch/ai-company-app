@@ -62,6 +62,44 @@ function fmtElapsed(ms: number): string {
   return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
 }
 
+/**
+ * 「運算後端」設定值 → 引擎吃的 backend 字串。
+ * 自動＝先試 NPU；一般版沒有 NPU 時由原生端依序退回 Vulkan、CPU。
+ */
+function backendOf(choice: string): string {
+  if (choice === 'HTP（NPU）') return 'HTP0,te=cpu,vae=cpu';
+  if (choice === 'Vulkan（GPU）') return 'vulkan0,te=cpu';
+  if (choice === 'CPU') return 'cpu';
+  return 'HTP0,te=cpu,vae=cpu';
+}
+
+/** 後端名稱，顯示在狀態列與對照結果用 */
+function backendLabel(choice: string): string {
+  if (choice === 'HTP（NPU）') return 'HTP（NPU）';
+  if (choice === 'Vulkan（GPU）') return 'Vulkan（GPU）';
+  if (choice === 'CPU') return 'CPU';
+  return '自動（先 NPU）';
+}
+
+/**
+ * NPU 診斷用的引擎環境變數。每次都送整組，避免上一次的設定殘留。
+ * MBUF 的 total 只是回報給記憶體規劃用；沒設時引擎會看到 0，
+ * 把模型權重全擺回 CPU，跟 DGL 指定的 HTP 後端互相矛盾。
+ */
+function npuEnvOf(repack: string, batch: string, mbuf: string, vmem: string): string {
+  return [
+    'GGML_HEXAGON_MBUF=' + (mbuf || '2048,2048,6144'),
+    'GGML_HEXAGON_RT_REPACK=' + (repack === '關' ? '0' : '1'),
+    'GGML_HEXAGON_OPBATCH=' + (batch || '2048'),
+    'GGML_HEXAGON_VMEM=' + (vmem && vmem !== '預設' ? vmem : '3200'),
+  ].join(';');
+}
+
+/** flash attention 的模組指定：相容模式＝除了文字編碼器外都關掉 */
+function attnOf(v: string): string {
+  return v === '相容模式（關閉）' ? 'auto,te=off' : '';
+}
+
 export default function ChatPage({ keys, settings, pro }: Props) {
   const state = useChatState();
   const locale = useLocale();
@@ -1011,7 +1049,8 @@ export default function ChatPage({ keys, settings, pro }: Props) {
    * 一支要幾分鐘到幾十分鐘，進度由 videoProgress 事件推到工具列那一行。
    */
   async function runGenerateVideo(raw: string, quick = false) {
-    const p = raw.trim();
+    // 快速測試不必先打字：帶一句預設的畫面，按了就有一組固定的對照條件
+    const p = raw.trim() || (quick ? '一隻小狗在草地上跑' : '');
     if (!p) {
       setToolErr(t('gen_need_text'));
       return;
@@ -1031,30 +1070,53 @@ export default function ChatPage({ keys, settings, pro }: Props) {
       setToolErr(t('video_need_model'));
       return;
     }
-    const steps = quick ? 2 : await getModelNumber('wan13b', 'steps', 30);
-    const height = quick ? 240 : await getModelNumber('wan13b', 'height', 480);
+    const backendChoice = await getModelSetting('wan13b', 'backend', '自動');
+    const attn = attnOf(await getModelSetting('wan13b', 'attn', '預設'));
+    const env = npuEnvOf(
+      await getModelSetting('wan13b', 'repack', '開'),
+      await getModelSetting('wan13b', 'opbatch', '2048'),
+      await getModelSetting('wan13b', 'mbuf', '2048,2048,6144'),
+      await getModelSetting('wan13b', 'vmem', '預設'),
+    );
+    const steps = quick ? 4 : await getModelNumber('wan13b', 'steps', 30);
+    const height = quick ? 192 : await getModelNumber('wan13b', 'height', 480);
     // 832×480 是這支模型的原生比例；降到 360 時維持同一個比例
-    const width = height >= 480 ? 832 : height >= 360 ? 624 : 416;
+    const width = quick ? 320 : height >= 480 ? 832 : height >= 360 ? 624 : 416;
     setToolErr('');
     setToolBusy('video');
-    setToolMsg(quick ? '⚡ 快速自測：240p、9 幀、2 步' : t('video_local_start'));
+    setToolMsg(
+      quick
+        ? '⚡ 快速測試：320×192、17 幀、4 步 · ' + backendLabel(backendChoice)
+        : t('video_local_start') + ' · ' + backendLabel(backendChoice),
+    );
     setToolMsgAt(Date.now());
     try {
       const r = await LocalModel.generateVideo({
         prompt: p,
         width,
         height,
-        frames: quick ? 9 : 81,
-        fps: quick ? 8 : 16,
+        frames: quick ? 17 : 81,
+        fps: 16,
         steps,
         cfg: 6,
-        // NPU 測試版：去噪交給手機的 Hexagon NPU；
-        // 文字編碼（T5）與 VAE 解碼先留在 CPU。第一次實測發現 T5 在 NPU 上會崩，
-        // 先隔離開，確認去噪這一關能不能跑。
-        backend: 'HTP0,te=cpu,vae=cpu',
+        backend: backendOf(backendChoice),
+        attn,
+        env,
       });
       const src = Capacitor.convertFileSrc(r.path);
-      pushNote(t('video_done', { p }), [], [], t('via_video') + ' · ' + t('video_local'), [src]);
+      if (quick) {
+        pushNote(
+          '⚡ 快速測試完成（' + backendLabel(backendChoice) + '）\n'
+            + '320×192、17 幀、4 步，花了 ' + Math.round(r.seconds) + ' 秒。\n'
+            + (r.message || ''),
+          [],
+          [],
+          'NPU 診斷',
+          [src],
+        );
+      } else {
+        pushNote(t('video_done', { p }), [], [], t('via_video') + ' · ' + t('video_local'), [src]);
+      }
       setInput('');
       setToolMsg('');
     } catch (e) {
@@ -1063,6 +1125,72 @@ export default function ChatPage({ keys, settings, pro }: Props) {
       setToolBusy('');
       setToolMsg('');
     }
+  }
+
+  /**
+   * 後端對照：同一組小參數（320×192、17 幀、4 步）先用 CPU 跑一次，再用目前選的後端跑一次。
+   * CPU 過了就代表模型與流程沒問題；接著掛掉的後端就是問題所在。
+   * 後端在原生層閃退時 App 會直接被系統關掉，所以上面那輪的結果會先寫進對話，
+   * 重開後「上次崩潰紀錄」會把引擎停在哪一段一起貼回來。
+   */
+  async function runBackendCompare() {
+    if (!isNative()) {
+      setToolErr(t('tool_native_only'));
+      return;
+    }
+    try {
+      const models = await LocalModel.listModels();
+      const m = models.models.find((x) => x.id === 'wan13b');
+      if (!m || !m.downloaded) {
+        setToolErr(t('video_need_model'));
+        return;
+      }
+    } catch {
+      setToolErr(t('video_need_model'));
+      return;
+    }
+    const prompt = input.trim() || '一隻小狗在草地上跑';
+    const backendChoice = await getModelSetting('wan13b', 'backend', '自動');
+    const attn = attnOf(await getModelSetting('wan13b', 'attn', '預設'));
+    const env = npuEnvOf(
+      await getModelSetting('wan13b', 'repack', '開'),
+      await getModelSetting('wan13b', 'opbatch', '2048'),
+      await getModelSetting('wan13b', 'mbuf', '2048,2048,6144'),
+      await getModelSetting('wan13b', 'vmem', '預設'),
+    );
+    const runs = [
+      { label: 'CPU', backend: 'cpu', env: '' },
+      { label: backendLabel(backendChoice), backend: backendOf(backendChoice), env },
+    ];
+    const lines: string[] = ['後端對照（320×192、17 幀、4 步）'];
+    setToolErr('');
+    setToolBusy('video');
+    for (const run of runs) {
+      setToolMsg('後端對照：' + run.label + ' 測試中…');
+      setToolMsgAt(Date.now());
+      try {
+        const r = await LocalModel.generateVideo({
+          prompt,
+          width: 320,
+          height: 192,
+          frames: 17,
+          fps: 16,
+          steps: 4,
+          cfg: 6,
+          backend: run.backend,
+          attn,
+          env: run.env,
+        });
+        lines.push('✅ ' + run.label + '：成功（' + Math.round(r.seconds) + ' 秒）' + (r.message ? '　' + r.message : ''));
+      } catch (e) {
+        lines.push('❌ ' + run.label + '：失敗 — ' + (e instanceof Error ? e.message : String(e)));
+      }
+      // 每一輪都先留一則，後端真的閃退時，至少看得到前面那幾輪的結果
+      pushNote(lines.join('\n'), [], [], 'NPU 診斷');
+    }
+    setToolErr('後端對照跑完了，結果在對話裡');
+    setToolBusy('');
+    setToolMsg('');
   }
 
   /** 圖片動畫：按「動畫」選一張圖（封面、照片），圖進附件預覽，打字按送出開始。 */
@@ -1113,11 +1241,19 @@ export default function ChatPage({ keys, settings, pro }: Props) {
     const sizeRaw = (await getModelSetting('wanvace', 'size', '480×480')).replace('×', 'x');
     const seconds = await getModelNumber('wanvace', 'seconds', 4);
     const steps = await getModelNumber('wanvace', 'steps', 20);
+    const backendChoice = await getModelSetting('wanvace', 'backend', '自動');
+    const attn = attnOf(await getModelSetting('wanvace', 'attn', '預設'));
+    const env = npuEnvOf(
+      await getModelSetting('wanvace', 'repack', '開'),
+      await getModelSetting('wanvace', 'opbatch', '2048'),
+      await getModelSetting('wanvace', 'mbuf', '2048,2048,6144'),
+      await getModelSetting('wanvace', 'vmem', '預設'),
+    );
     const [w, h] = sizeRaw.split('x').map((n) => Number(n));
     const b64 = src.includes(',') ? src.slice(src.indexOf(',') + 1) : src;
     setToolErr('');
     setToolBusy('anim');
-    setToolMsg('圖片動畫：' + w + '×' + h + '、' + seconds + ' 秒，讀取模型…');
+    setToolMsg('圖片動畫：' + w + '×' + h + '、' + seconds + ' 秒 · ' + backendLabel(backendChoice) + '，讀取模型…');
     setToolMsgAt(Date.now());
     pushUser(prompt, [src]);
     try {
@@ -1129,13 +1265,80 @@ export default function ChatPage({ keys, settings, pro }: Props) {
         seconds,
         steps,
         motion,
-        // 跟生影片同一套設定：GPU（Vulkan）跑，文字編碼留在 CPU。
-        backend: 'vulkan0,te=cpu',
+        // 後端與 NPU 設定跟生影片一樣，在地端模型頁那一張卡裡選。
+        backend: backendOf(backendChoice),
+        attn,
+        env,
       });
       const out = Capacitor.convertFileSrc(r.path);
       pushNote('圖片動畫完成（' + (r.seconds > 0 ? r.seconds + ' 秒' : seconds + ' 秒') + '）', [], [], '地端 · 圖片動畫', [out]);
     } catch (e) {
       setToolErr('圖片動畫失敗：' + (e instanceof Error ? e.message : String(e)));
+    } finally {
+      setToolBusy('');
+      setToolMsg('');
+    }
+  }
+
+  /**
+   * 圖片動畫的快速測試：已經選好圖、按 ⚡ 時走這條。
+   * 320×192、17 幀（4 的倍數加 1）、4 步，幾十秒就知道 NPU 跑不跑得動 VACE。
+   */
+  async function runAnimQuick(src: string) {
+    try {
+      const models = await LocalModel.listModels();
+      const m = models.models.find((x) => x.id === 'wanvace');
+      if (!m || !m.downloaded) {
+        setToolErr('還沒有下載「圖片動畫」模型，請到地端模型頁下載');
+        return;
+      }
+    } catch {
+      setToolErr('查不到模型清單，稍後再試');
+      return;
+    }
+    const p = input.trim() || '畫面輕輕動起來';
+    const backendChoice = await getModelSetting('wanvace', 'backend', '自動');
+    const attn = attnOf(await getModelSetting('wanvace', 'attn', '預設'));
+    const env = npuEnvOf(
+      await getModelSetting('wanvace', 'repack', '開'),
+      await getModelSetting('wanvace', 'opbatch', '2048'),
+      await getModelSetting('wanvace', 'mbuf', '2048,2048,6144'),
+      await getModelSetting('wanvace', 'vmem', '預設'),
+    );
+    const b64 = src.includes(',') ? src.slice(src.indexOf(',') + 1) : src;
+    setToolErr('');
+    setToolBusy('anim');
+    setToolMsg('⚡ 圖片動畫快速測試：320×192、17 幀、4 步 · ' + backendLabel(backendChoice));
+    setToolMsgAt(Date.now());
+    pushUser(p, [src]);
+    try {
+      const r = await LocalModel.generateImageVideo({
+        imageBase64: b64,
+        prompt: p,
+        width: 320,
+        height: 192,
+        fps: 16,
+        // 1 秒 × 16fps → 17 幀，符合 VAE 時間軸 4 倍壓縮的 4n+1
+        seconds: 1,
+        steps: 4,
+        motion: 'subtle',
+        loop: false,
+        backend: backendOf(backendChoice),
+        attn,
+        env,
+      });
+      const out = Capacitor.convertFileSrc(r.path);
+      pushNote(
+        '⚡ 圖片動畫快速測試完成（' + backendLabel(backendChoice) + '）：花了 ' + Math.round(r.seconds) + ' 秒。',
+        [],
+        [],
+        'NPU 診斷',
+        [out],
+      );
+      setPendingImages([]);
+      setAnimMode(false);
+    } catch (e) {
+      setToolErr('圖片動畫快速測試失敗：' + (e instanceof Error ? e.message : String(e)));
     } finally {
       setToolBusy('');
       setToolMsg('');
@@ -1522,13 +1725,29 @@ export default function ChatPage({ keys, settings, pro }: Props) {
               🎬
             </button>
             <button
-              className={'tool' + (toolBusy === 'video' ? ' on' : '')}
-              aria-label="快速自測"
-              title="快速自測：240p、9 幀、2 步（幾十秒就知道 NPU 跑不跑得動）"
+              className={'tool' + (toolBusy === 'video' || toolBusy === 'anim' ? ' on' : '')}
+              aria-label="快速測試"
+              title={
+                animMode && pendingImages.length > 0
+                  ? '快速測試圖片動畫：320×192、17 幀、4 步'
+                  : '快速測試生影片：320×192、17 幀、4 步，照地端模型頁選的後端跑'
+              }
               disabled={toolBusy !== ''}
-              onClick={() => void runGenerateVideo(input, true)}
+              onClick={() => {
+                if (animMode && pendingImages.length > 0) void runAnimQuick(pendingImages[0]);
+                else void runGenerateVideo(input, true);
+              }}
             >
               ⚡
+            </button>
+            <button
+              className={'tool' + (toolBusy === 'video' ? ' on' : '')}
+              aria-label="後端對照"
+              title="後端對照：同一組小參數先跑 CPU、再跑選的後端，看誰能過"
+              disabled={toolBusy !== ''}
+              onClick={() => void runBackendCompare()}
+            >
+              🔬
             </button>
             <button
               className={'tool' + (animMode ? ' on' : '')}

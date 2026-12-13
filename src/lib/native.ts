@@ -329,6 +329,8 @@ export interface LocalModelPlugin {
     backend?: string;
     /** flash attention 模組指定（例："auto,te=off"）；留空用預設全開 */
     attn?: string;
+    /** NPU 診斷用的引擎環境變數（KEY=VALUE;KEY=VALUE），平常不用帶 */
+    env?: string;
   }): Promise<{ ok: boolean; path: string; name: string; seconds: number; message: string }>;
   /**
    * 圖片動畫：拿一張圖當第一幀，生成 4～8 秒的短片（封面、照片微動）。
@@ -349,6 +351,8 @@ export interface LocalModelPlugin {
     loop?: boolean;
     backend?: string;
     attn?: string;
+    /** NPU 診斷用的引擎環境變數（KEY=VALUE;KEY=VALUE），平常不用帶 */
+    env?: string;
   }): Promise<{ ok: boolean; path: string; name: string; seconds: number; message: string; cpuFallback?: boolean }>;
   /** 停止正在跑的生成 */
   cancelVideo(): Promise<{ ok: boolean }>;

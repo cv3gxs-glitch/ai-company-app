@@ -115,6 +115,61 @@ interface FieldDef {
   hint?: string;
 }
 
+/**
+ * 影片生成的後端與 NPU 診斷設定（生影片、圖片動畫兩張卡共用同一組欄位）。
+ * 平常不用動；NPU 閃退時照著「快速測試／後端對照」的步驟調。
+ */
+const NPU_DIAG_FIELDS: FieldDef[] = [
+  {
+    key: 'backend',
+    label: '運算後端',
+    type: 'select',
+    options: ['自動', 'HTP（NPU）', 'Vulkan（GPU）', 'CPU'],
+    def: '自動',
+    hint: '自動＝先試 NPU，跑不動會自動退回 Vulkan、再退 CPU。要單獨對照時手動指定。',
+  },
+  {
+    key: 'attn',
+    label: 'flash attention',
+    type: 'select',
+    options: ['預設', '相容模式（關閉）'],
+    def: '預設',
+    hint: 'NPU 中途閃退時改「相容模式」，排除 flash attention 這一關',
+  },
+  {
+    key: 'repack',
+    label: 'NPU 權重 repack',
+    type: 'select',
+    options: ['開', '關'],
+    def: '開',
+    hint: '開＝權重先轉成 NPU 的排列（較快）。閃退在「讀取模型」附近時，關掉再試一次就知道是不是這一關',
+  },
+  {
+    key: 'opbatch',
+    label: 'NPU 批次',
+    type: 'select',
+    options: ['2048', '1024', '512'],
+    def: '2048',
+    hint: '一批送多少運算；還是閃退就往下調，小一點比較不擠',
+  },
+  {
+    key: 'mbuf',
+    label: 'NPU 記憶體（動態,權重,總量）',
+    type: 'select',
+    options: ['2048,2048,6144', '1024,2048,6144', '3072,3072,8192'],
+    def: '2048,2048,6144',
+    hint: '單位 MiB。總量要讓引擎知道 NPU 有記憶體可用，不然它會把權重全擺回 CPU',
+  },
+  {
+    key: 'vmem',
+    label: 'NPU 位址空間上限',
+    type: 'select',
+    options: ['3200', '3584', '4096'],
+    def: '3200',
+    hint: '單位 MiB；出現「塞不進」的錯誤時再往上調',
+  },
+];
+
 /** 每顆模型的細項設定（點開卡片才看到）；生成與聲音的共用設定在最上面的 global 卡 */
 const SETTINGS_DEF: Record<string, FieldDef[]> = {
   ultrasharp: [
@@ -174,6 +229,7 @@ const SETTINGS_DEF: Record<string, FieldDef[]> = {
   wan13b: [
     { key: 'steps', label: '生成步數', type: 'select', options: ['20', '30', '40'], def: '30', hint: '30 步是平衡點；20 步快一些，40 步細節多但慢很多' },
     { key: 'height', label: '解析度', type: 'select', options: ['480', '360'], def: '480', hint: '480 是這支模型的原生尺寸（832×480）；360 快一些' },
+    ...NPU_DIAG_FIELDS,
   ],
   wanvace: [
     {
@@ -194,6 +250,7 @@ const SETTINGS_DEF: Record<string, FieldDef[]> = {
     },
     { key: 'seconds', label: '片長', type: 'select', options: ['4', '6'], def: '4', hint: '4 秒較快；6 秒較久也較吃記憶體' },
     { key: 'steps', label: '生成步數', type: 'select', options: ['12', '20', '30'], def: '20', hint: '20 步是平衡點；12 步快一些，30 步細節多但慢很多' },
+    ...NPU_DIAG_FIELDS,
   ],
 };
 

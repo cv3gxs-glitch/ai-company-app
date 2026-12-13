@@ -55,6 +55,8 @@ object SdVideoEngine {
         backend: String,
         flashAttnMode: String,
         threads: Int,
+        // NPU 診斷用的環境變數：KEY=VALUE;KEY=VALUE（空字串＝不改）
+        envSpec: String,
     ): Long
 
     private external fun nativeGenerate(
@@ -142,6 +144,8 @@ object SdVideoEngine {
         vaceStrength: Float = 1.0f,
         // 首尾交叉淡化：接成可以循環播放的短片（圖片動畫用）。
         loopBlend: Boolean = false,
+        // NPU 診斷用的環境變數：KEY=VALUE;KEY=VALUE；空字串＝不改引擎預設。
+        envSpec: String = "",
     ): Result {
         if (!running.compareAndSet(false, true)) {
             return Result(false, "已經有一支影片在生成了", null, 0)
@@ -163,7 +167,7 @@ object SdVideoEngine {
             logLine("-- pipeline: create engine --")
             handle = nativeCreate(
                 diffusion.absolutePath, t5.absolutePath, vae.absolutePath,
-                backend, attnMode, threads,
+                backend, attnMode, threads, envSpec,
             )
             if (handle == 0L) {
                 logLine("-- pipeline: create engine failed --")

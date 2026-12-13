@@ -14,6 +14,7 @@
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <dlfcn.h>
@@ -54,6 +55,43 @@ void append_log_file(const char* text) {
         (void) w;
     }
     (void) !write(g_log_fd, "\n", 1);
+}
+
+// NPU 診斷用的環境變數（GGML_HEXAGON_*）。格式固定是「KEY=VALUE;KEY=VALUE」，
+// 在建立引擎之前套用；引擎的 Hexagon 後端就是在建立 registry 時讀這些值。
+void apply_env_spec(const std::string& spec) {
+    size_t pos = 0;
+    while (pos < spec.size()) {
+        const size_t end = spec.find(';', pos);
+        const std::string item = spec.substr(pos, end == std::string::npos ? std::string::npos : end - pos);
+        const size_t eq = item.find('=');
+        if (eq != std::string::npos && eq > 0) {
+            const std::string key = item.substr(0, eq);
+            const std::string val = item.substr(eq + 1);
+            if (setenv(key.c_str(), val.c_str(), 1) != 0) {
+                LOGE("setenv %s failed", key.c_str());
+            }
+        }
+        if (end == std::string::npos) break;
+        pos = end + 1;
+    }
+}
+
+// 讀一個檔案的尾段（崩潰摘要用）：只拿最後 max_bytes，不會把整份 log 塞進來。
+std::string read_file_tail(const std::string& path, size_t max_bytes) {
+    FILE* f = fopen(path.c_str(), "rb");
+    if (f == nullptr) return std::string();
+    std::string out;
+    if (fseek(f, 0, SEEK_END) == 0) {
+        const long size = ftell(f);
+        const long start = size > static_cast<long>(max_bytes) ? size - static_cast<long>(max_bytes) : 0;
+        if (start > 0) fseek(f, start, SEEK_SET);
+        char buf[4096];
+        size_t n;
+        while ((n = fread(buf, 1, sizeof(buf), f)) > 0) out.append(buf, n);
+    }
+    fclose(f);
+    return out;
 }
 
 // NDK 的標頭沒有 backtrace()，用編譯器內建的 unwind 介面收位址。
@@ -330,6 +368,13 @@ Java_com_cubelv_aicompany_SdVideoEngine_nativeReadCrashLog(
     fclose(f);
     unlink(path.c_str());
     if (out.empty()) return nullptr;
+    // 只有堆疊看不出「崩在哪一步」：把引擎紀錄的尾段一起帶上，
+    // 裡面有裝置資訊、後端、NPU 環境變數、最後一個階段與相關警告。
+    const std::string engine_tail = read_file_tail(d + "/npu_engine.log", 16384);
+    if (!engine_tail.empty()) {
+        out += "\n\n-- engine log tail --\n";
+        out += engine_tail;
+    }
     return env->NewStringUTF(out.c_str());
 }
 
@@ -343,7 +388,7 @@ JNIEXPORT jlong JNICALL
 Java_com_cubelv_aicompany_SdVideoEngine_nativeCreate(
         JNIEnv* env, jobject /*thiz*/,
         jstring diffusionPath, jstring t5Path, jstring vaePath,
-        jstring backend, jstring flashAttnMode, jint threads) {
+        jstring backend, jstring flashAttnMode, jint threads, jstring envSpec) {
     auto* s = new Session();
 
     static bool log_registered = false;
@@ -363,6 +408,13 @@ Java_com_cubelv_aicompany_SdVideoEngine_nativeCreate(
     const std::string vae = jstr(env, vaePath);
     const std::string bk = jstr(env, backend);
     const std::string attn = jstr(env, flashAttnMode);
+    const std::string npu_env = jstr(env, envSpec);
+
+    // 一定要在建立引擎之前套用：Hexagon 後端在建立時就把這些值讀走了。
+    if (!npu_env.empty()) {
+        append_log_file(("-- npu env: " + npu_env + " --").c_str());
+        apply_env_spec(npu_env);
+    }
 
     sd_opt_set_string(opt, "diffusion_model_path", diff.c_str());
     sd_opt_set_string(opt, "t5xxl_path", t5.c_str());
