@@ -21,6 +21,8 @@ public class DownloadService extends Service {
 
     private static final String CHANNEL = "model_download";
     private static final int NOTI_ID = 4711;
+    /** 通知列上「取消下載」按鈕送進來的動作。 */
+    static final String ACTION_CANCEL = "com.cubelv.aicompany.CANCEL_DOWNLOAD";
 
     private static volatile boolean running = false;
     private static volatile String title = "正在下載模型";
@@ -57,7 +59,8 @@ public class DownloadService extends Service {
     }
 
     public static synchronized void stop(Context ctx) {
-        if (!running) return;
+        // 不看 running：程序被系統收掉後 running 會被重設成 false，
+        // 但通知還在，這裡照樣要把它清掉。
         running = false;
         try {
             NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
@@ -87,6 +90,10 @@ public class DownloadService extends Service {
                 .setShowWhen(false)
                 .setContentIntent(pi)
                 .setPriority(NotificationCompat.PRIORITY_LOW);
+        // 下載卡住時不必進 App：通知列上直接按「取消下載」。
+        Intent cancel = new Intent(ctx, DownloadService.class).setAction(ACTION_CANCEL);
+        PendingIntent cancelPi = PendingIntent.getService(ctx, 1, cancel, flags);
+        b.addAction(0, "取消下載", cancelPi);
         if (percent >= 0) b.setProgress(100, Math.min(100, percent), false);
         else b.setProgress(0, 0, true);
         return b.build();
@@ -117,12 +124,38 @@ public class DownloadService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        return START_STICKY;
+        // App 被系統收掉後又被叫回來（intent 是 null）：沒有下載工作在跑，
+        // 留著只會變成一條永遠轉圈的通知，直接收掉。
+        if (intent == null) {
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        if (ACTION_CANCEL.equals(intent.getAction())) {
+            LocalModelPlugin.requestCancelDownload();
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        // 不要 START_STICKY：程序被殺就結束，不要自己復活成假的下載通知。
+        return START_NOT_STICKY;
     }
 
     @Override
     public void onDestroy() {
         running = false;
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE);
+            } else {
+                //noinspection deprecation
+                stopForeground(true);
+            }
+        } catch (Exception ignored) {
+        }
+        try {
+            NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null) nm.cancel(NOTI_ID);
+        } catch (Exception ignored) {
+        }
         super.onDestroy();
     }
 

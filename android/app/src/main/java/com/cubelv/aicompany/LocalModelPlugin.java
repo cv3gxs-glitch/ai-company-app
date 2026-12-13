@@ -182,8 +182,13 @@ public class LocalModelPlugin extends Plugin {
     private static final String MODELS_JSON_URL =
             "https://gist.githubusercontent.com/cv3gxs-glitch/84f29c8e3da960aee503ecee97790806/raw/models.json";
 
-    /** 下載中的取消旗標：按「停止下載」時設 true。 */
-    private volatile boolean cancelDownload = false;
+    /** 下載中的取消旗標：按「停止下載」或通知列的「取消下載」時設 true。 */
+    private static volatile boolean cancelDownload = false;
+
+    /** 通知列的「取消下載」按鈕用；下一次檢查就會停。 */
+    static void requestCancelDownload() {
+        cancelDownload = true;
+    }
     private volatile JSONObject remoteModels = null;
     private volatile long remoteFetchedAt = 0;
 
@@ -3303,6 +3308,11 @@ public class LocalModelPlugin extends Plugin {
     @Override
     public void load() {
         instance = this;
+        // 上一次 App 被系統收掉時留下的下載通知，開 App 就順手清掉。
+        try {
+            if (!DownloadService.isRunning()) DownloadService.stop(getContext());
+        } catch (Throwable ignored) {
+        }
     }
 
     /** 圓桌引擎每完成一步會叫這支，把最新狀態推給還開著的前端。 */
