@@ -69,7 +69,7 @@ export default function ChatPage({ keys, settings, pro }: Props) {
   const [toolErr, setToolErr] = useState('');
   const [confirmClear, setConfirmClear] = useState(false);
   const [headOpen, setHeadOpen] = useState(false);
-  const [toolsOpen, setToolsOpen] = useState(false);
+  const [toolsOpen, setToolsOpen] = useState(true);
   const [online, setOnline] = useState(typeof navigator === 'undefined' ? true : navigator.onLine !== false);
   const [llmMsg, setLlmMsg] = useState('');
   const [choice, setChoice] = useState('');
@@ -97,6 +97,33 @@ export default function ChatPage({ keys, settings, pro }: Props) {
   const bottomRef = useRef<HTMLDivElement>(null);
   const touchY = useRef(0);
   const swiped = useRef(false);
+  /** 工具列：從把手點開時給長一點，平常碰畫面／打字 4 秒後自己收起 */
+  const toolsDelayRef = useRef(4000);
+  /** 有工具在跑（生圖、生影片、掃描、聽譯）就不收，跑完再重新計時 */
+  const toolsBusy = toolBusy !== '' || ocrBusy || state.liveActive;
+
+  // 工具列跟底部工具列一樣會自己收起：沒在動就收起來，碰畫面或打字重新計時。
+  // 收起後那一條細把手還在，點一下或往上滑就回來。
+  useEffect(() => {
+    if (!toolsOpen || toolsBusy) return;
+    let delay = toolsDelayRef.current;
+    toolsDelayRef.current = 4000;
+    let timer = window.setTimeout(() => setToolsOpen(false), delay);
+    const wake = () => {
+      window.clearTimeout(timer);
+      delay = 4000;
+      timer = window.setTimeout(() => setToolsOpen(false), delay);
+    };
+    document.addEventListener('touchstart', wake, { passive: true });
+    document.addEventListener('focusin', wake);
+    document.addEventListener('input', wake);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener('touchstart', wake);
+      document.removeEventListener('focusin', wake);
+      document.removeEventListener('input', wake);
+    };
+  }, [toolsOpen, toolsBusy]);
 
   const imageKey = useMemo(
     () =>
@@ -363,6 +390,7 @@ export default function ChatPage({ keys, settings, pro }: Props) {
     const dy = (e.changedTouches[0]?.clientY ?? touchY.current) - touchY.current;
     if (dy < -24) {
       swiped.current = true;
+      toolsDelayRef.current = 8000;
       setToolsOpen(true);
     } else if (dy > 24) {
       swiped.current = true;
@@ -375,6 +403,7 @@ export default function ChatPage({ keys, settings, pro }: Props) {
       swiped.current = false;
       return;
     }
+    if (!toolsOpen) toolsDelayRef.current = 8000;
     setToolsOpen((v) => !v);
   }
 
