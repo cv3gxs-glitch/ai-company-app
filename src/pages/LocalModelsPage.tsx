@@ -10,6 +10,12 @@ import {
 import { copyText } from '../lib/save';
 import { t, useLocale } from '../lib/i18n';
 import { loadModelPrefs, saveModelPrefs, type ModelPrefs } from '../lib/modelPrefs';
+import {
+  clearVideoLog,
+  formatVideoLogEntry,
+  loadVideoLog,
+  type VideoLogEntry,
+} from '../lib/videoLog';
 import VoiceClonePanel from '../components/VoiceClonePanel';
 
 /** 畫面上顯示的短名字（規格名稱不翻譯） */
@@ -168,6 +174,14 @@ const NPU_DIAG_FIELDS: FieldDef[] = [
     def: '3200',
     hint: '單位 MiB；出現「塞不進」的錯誤時再往上調',
   },
+  {
+    key: 'compareCpu',
+    label: '對照時也跑 CPU 基準',
+    type: 'select',
+    options: ['關', '開'],
+    def: '關',
+    hint: '關＝按後端對照只跑你選的後端；開＝先跑 CPU 再跑選的後端（兩輪，時間約兩倍）',
+  },
 ];
 
 /** 每顆模型的細項設定（點開卡片才看到）；生成與聲音的共用設定在最上面的 global 卡 */
@@ -301,6 +315,7 @@ export default function LocalModelsPage({
   const [storage, setStorage] = useState<{ usedBytes: number; freeBytes: number } | null>(null);
   const [clearAsk, setClearAsk] = useState(false);
   const [errLog, setErrLog] = useState('');
+  const [videoLog, setVideoLog] = useState<VideoLogEntry[]>([]);
   const [updates, setUpdates] = useState<Record<string, boolean>>({});
   const [autoMsg, setAutoMsg] = useState('');
   const [sel, setSel] = useState<string[]>([]);
@@ -330,6 +345,7 @@ export default function LocalModelsPage({
     void refresh();
     void nativeDiagnose().then(setDiag);
     void loadModelPrefs().then(setModelSettings);
+    void loadVideoLog().then(setVideoLog);
     if (!isNative()) return;
     let handle: { remove: () => void } | null = null;
     void LocalModel.addListener('modelProgress', (p) => {
@@ -1063,6 +1079,45 @@ export default function LocalModelsPage({
           </div>
         );
       })}
+
+      <div className="card">
+        <h3>影片生成紀錄</h3>
+        <p className="muted">
+          每次生影片、快速測試、後端對照的結果都記在這（最多 30 筆）。閃退、被系統砍掉或切頁後，
+          回來照樣看得到上一次跑到哪、成功還是失敗。
+        </p>
+        <div className="row wrap" style={{ marginTop: 8 }}>
+          <button className="ghost small" onClick={() => void loadVideoLog().then(setVideoLog)}>
+            {t('refresh')}
+          </button>
+          <button
+            className="ghost small"
+            disabled={!videoLog.length}
+            onClick={() => void copyText(videoLog.map(formatVideoLogEntry).join('\n'))}
+          >
+            {t('copy')}
+          </button>
+          <button
+            className="danger small"
+            disabled={!videoLog.length}
+            onClick={() => {
+              void clearVideoLog();
+              setVideoLog([]);
+            }}
+          >
+            {t('clear')}
+          </button>
+        </div>
+        {videoLog.length ? (
+          <pre className="mono" style={{ marginTop: 8, maxHeight: 220, overflow: 'auto', whiteSpace: 'pre-wrap', fontSize: 11 }}>
+            {videoLog.slice(0, 10).map(formatVideoLogEntry).join('\n')}
+          </pre>
+        ) : (
+          <div className="muted" style={{ marginTop: 6 }}>
+            還沒有影片生成紀錄
+          </div>
+        )}
+      </div>
 
       <div className="card">
         <h3>{t('how_to')}</h3>

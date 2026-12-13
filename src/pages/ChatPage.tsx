@@ -29,6 +29,7 @@ import { PaintToolIcon } from '../components/PaintToolIcon';
 import { Markdown } from '../components/Markdown';
 import { useStickToBottom } from '../lib/useStickToBottom';
 import { getModelNumber, getModelSetting } from '../lib/modelPrefs';
+import { addVideoLog } from '../lib/videoLog';
 import { localeName, t, translateTarget, useLocale } from '../lib/i18n';
 import { chat } from '../lib/llm';
 
@@ -98,6 +99,22 @@ function npuEnvOf(repack: string, batch: string, mbuf: string, vmem: string): st
 /** flash attention 的模組指定：相容模式＝除了文字編碼器外都關掉 */
 function attnOf(v: string): string {
   return v === '相容模式（關閉）' ? 'auto,te=off' : '';
+}
+
+/**
+ * 正在跑的影片生成。放在元件外面：切到「地端模型」頁再回來時，
+ * 元件會重新掛載，狀態若只放在元件裡，右上角的已跑時間就會消失。
+ */
+type ActiveVideoGen = {
+  kind: 'video' | 'anim';
+  startedAt: number;
+  cmp: { i: number; n: number; label: string } | null;
+};
+let activeVideoGen: ActiveVideoGen | null = null;
+
+function videoGen(kind: 'video' | 'anim'): ActiveVideoGen {
+  activeVideoGen = { kind, startedAt: Date.now(), cmp: null };
+  return activeVideoGen;
 }
 
 export default function ChatPage({ keys, settings, pro }: Props) {
@@ -170,10 +187,34 @@ export default function ChatPage({ keys, settings, pro }: Props) {
       setGenStartAt(0);
       return;
     }
-    setGenStartAt(Date.now());
+    // 從別頁回來時，開始時間由共用狀態帶進來，不要覆蓋成現在
+    setGenStartAt((prev) => (prev > 0 ? prev : Date.now()));
     const id = window.setInterval(() => setGenTick((n) => n + 1), 1000);
     return () => window.clearInterval(id);
   }, [generating]);
+
+  // 切頁回來時，若引擎還在跑，把「已跑時間、第幾輪」接回來
+  useEffect(() => {
+    if (!isNative()) return;
+    let alive = true;
+    void LocalModel.videoStatus()
+      .then((s) => {
+        if (!alive) return;
+        if (!s.busy) {
+          activeVideoGen = null;
+          return;
+        }
+        const g = activeVideoGen;
+        if (!g) return;
+        setToolBusy(g.kind === 'anim' ? 'anim' : 'video');
+        setGenStartAt(g.startedAt);
+        compareRef.current = g.cmp;
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, []);
 
   /** 10 分鐘完全沒收到新進度：狀態列提醒可以停下來改用 CPU */
   const genStuck = generating && toolMsgAt > 0 && Date.now() - toolMsgAt > 600_000;
@@ -1095,6 +1136,7 @@ export default function ChatPage({ keys, settings, pro }: Props) {
     const width = quick ? 320 : height >= 480 ? 832 : height >= 360 ? 624 : 416;
     setToolErr('');
     setToolBusy('video');
+    videoGen('video');
     setToolMsg(
       quick
         ? '⚡ 快速測試：320×192、17 幀、4 步 · ' + backendLabel(backendChoice)
@@ -1115,6 +1157,17 @@ export default function ChatPage({ keys, settings, pro }: Props) {
         env,
       });
       const src = Capacitor.convertFileSrc(r.path);
+      void addVideoLog({
+        at: Date.now() - Math.round(r.seconds * 1000),
+        kind: quick ? '快速測試' : '生影片',
+        backend: backendLabel(backendChoice),
+        size: width + '×' + height,
+        frames: quick ? 17 : 81,
+        steps,
+        ok: true,
+        seconds: r.seconds,
+        message: r.message || '',
+      });
       if (quick) {
         pushNote(
           '⚡ 快速測試完成（' + backendLabel(backendChoice) + '）\n'
@@ -1131,8 +1184,21 @@ export default function ChatPage({ keys, settings, pro }: Props) {
       setInput('');
       setToolMsg('');
     } catch (e) {
-      setToolErr(t('video_fail') + (e instanceof Error ? e.message : String(e)));
+      const msg = e instanceof Error ? e.message : String(e);
+      void addVideoLog({
+        at: Date.now(),
+        kind: quick ? '快速測試' : '生影片',
+        backend: backendLabel(backendChoice),
+        size: width + '×' + height,
+        frames: quick ? 17 : 81,
+        steps,
+        ok: false,
+        seconds: 0,
+        message: msg,
+      });
+      setToolErr(t('video_fail') + msg);
     } finally {
+      activeVideoGen = null;
       setToolBusy('');
       setToolMsg('');
       setStopping(false);
@@ -1171,29 +1237,31 @@ export default function ChatPage({ keys, settings, pro }: Props) {
       await getModelSetting('wan13b', 'mbuf', '2048,2048,6144'),
       await getModelSetting('wan13b', 'vmem', '預設'),
     );
-    const runs = [
-      { label: 'CPU', backend: 'cpu', env: '' },
-      { label: backendLabel(backendChoice), backend: backendOf(backendChoice), env },
-    ];
-    const lines: string[] = ['後端對照（320×192、17 幀、4 步）'];
+    // 預設只跑「選的後端」；要 CPU 基準時在地端模型頁把開關打開
+    const compareCpu = (await getModelSetting('wan13b', 'compareCpu', '關')) === '開';
+    const chosen = { label: backendLabel(backendChoice), backend: backendOf(backendChoice), env };
+    const runs = compareCpu ? [{ label: 'CPU', backend: 'cpu', env: '' }, chosen] : [chosen];
+    const n = runs.length;
     setToolErr('');
     setToolBusy('video');
+    videoGen('video');
     setStopping(false);
     stoppingRef.current = false;
-    // 先講清楚這個按鈕會跑兩輪，不然會以為它跑個沒完
     pushNote(
-      '開始後端對照，這次會跑兩輪：\n'
-        + '第 1/2 輪 · CPU（基準，慢但最穩）\n'
-        + '第 2/2 輪 · ' + backendLabel(backendChoice) + '\n'
-        + '兩輪都跑完才結束；要中止按右上角的停止。',
+      '開始後端對照：' + runs.map((r, i) => '第 ' + (i + 1) + '/' + n + ' 輪 · ' + r.label).join('、')
+        + '\n每輪 320×192、17 幀、4 步；' + (compareCpu ? '兩輪都跑完才結束。' : '跑完這一輪就結束。')
+        + '要中止按右上角的停止。',
       [],
       [],
       'NPU 診斷',
     );
     for (let i = 0; i < runs.length; i++) {
       const run = runs[i];
-      compareRef.current = { i: i + 1, n: runs.length, label: run.label };
-      setToolMsg('第 ' + (i + 1) + '/' + runs.length + ' 輪 · ' + run.label + '：讀取模型…');
+      compareRef.current = { i: i + 1, n, label: run.label };
+      if (activeVideoGen) activeVideoGen.cmp = compareRef.current;
+      // 每輪開始先留一則：換頁或重掛時，對話裡還看得到跑到哪一輪
+      pushNote('▶ 第 ' + (i + 1) + '/' + n + ' 輪 · ' + run.label + '：開始（320×192、17 幀、4 步）', [], [], 'NPU 診斷');
+      setToolMsg('第 ' + (i + 1) + '/' + n + ' 輪 · ' + run.label + '：讀取模型…');
       setToolMsgAt(Date.now());
       try {
         const r = await LocalModel.generateVideo({
@@ -1208,14 +1276,42 @@ export default function ChatPage({ keys, settings, pro }: Props) {
           attn,
           env: run.env,
         });
-        lines.push('✅ ' + run.label + '：成功（' + Math.round(r.seconds) + ' 秒）' + (r.message ? '　' + r.message : ''));
+        pushNote(
+          '✅ 第 ' + (i + 1) + '/' + n + ' 輪 · ' + run.label + '：完成，花了 ' + Math.round(r.seconds) + ' 秒。'
+            + (r.message ? '\n' + r.message : ''),
+          [],
+          [],
+          'NPU 診斷',
+        );
+        void addVideoLog({
+          at: Date.now() - Math.round(r.seconds * 1000),
+          kind: '後端對照 · ' + run.label,
+          backend: run.label,
+          size: '320×192',
+          frames: 17,
+          steps: 4,
+          ok: true,
+          seconds: r.seconds,
+          message: r.message || '',
+        });
       } catch (e) {
-        lines.push('❌ ' + run.label + '：失敗 — ' + (e instanceof Error ? e.message : String(e)));
+        const msg = e instanceof Error ? e.message : String(e);
+        pushNote('❌ 第 ' + (i + 1) + '/' + n + ' 輪 · ' + run.label + '：失敗 — ' + msg, [], [], 'NPU 診斷');
+        void addVideoLog({
+          at: Date.now(),
+          kind: '後端對照 · ' + run.label,
+          backend: run.label,
+          size: '320×192',
+          frames: 17,
+          steps: 4,
+          ok: false,
+          seconds: 0,
+          message: msg,
+        });
       }
-      // 每一輪都先留一則，後端真的閃退時，至少看得到前面那幾輪的結果
-      pushNote(lines.join('\n'), [], [], 'NPU 診斷');
     }
     compareRef.current = null;
+    activeVideoGen = null;
     setToolErr('後端對照跑完了，結果在對話裡');
     setToolBusy('');
     setStopping(false);
@@ -1283,6 +1379,7 @@ export default function ChatPage({ keys, settings, pro }: Props) {
     const b64 = src.includes(',') ? src.slice(src.indexOf(',') + 1) : src;
     setToolErr('');
     setToolBusy('anim');
+    videoGen('anim');
     setToolMsg('圖片動畫：' + w + '×' + h + '、' + seconds + ' 秒 · ' + backendLabel(backendChoice) + '，讀取模型…');
     setToolMsgAt(Date.now());
     pushUser(prompt, [src]);
@@ -1301,10 +1398,34 @@ export default function ChatPage({ keys, settings, pro }: Props) {
         env,
       });
       const out = Capacitor.convertFileSrc(r.path);
+      void addVideoLog({
+        at: Date.now() - Math.round(r.seconds * 1000),
+        kind: '圖片動畫',
+        backend: backendLabel(backendChoice),
+        size: w + '×' + h,
+        frames: Math.min(121, 1 + 4 * Math.max(2, Math.round((seconds * 16) / 4))),
+        steps,
+        ok: true,
+        seconds: r.seconds,
+        message: r.message || '',
+      });
       pushNote('圖片動畫完成（' + (r.seconds > 0 ? r.seconds + ' 秒' : seconds + ' 秒') + '）', [], [], '地端 · 圖片動畫', [out]);
     } catch (e) {
-      setToolErr('圖片動畫失敗：' + (e instanceof Error ? e.message : String(e)));
+      const msg = e instanceof Error ? e.message : String(e);
+      void addVideoLog({
+        at: Date.now(),
+        kind: '圖片動畫',
+        backend: backendLabel(backendChoice),
+        size: w + '×' + h,
+        frames: Math.min(121, 1 + 4 * Math.max(2, Math.round((seconds * 16) / 4))),
+        steps,
+        ok: false,
+        seconds: 0,
+        message: msg,
+      });
+      setToolErr('圖片動畫失敗：' + msg);
     } finally {
+      activeVideoGen = null;
       setToolBusy('');
       setToolMsg('');
       setStopping(false);
@@ -1340,6 +1461,7 @@ export default function ChatPage({ keys, settings, pro }: Props) {
     const b64 = src.includes(',') ? src.slice(src.indexOf(',') + 1) : src;
     setToolErr('');
     setToolBusy('anim');
+    videoGen('anim');
     setToolMsg('⚡ 圖片動畫快速測試：320×192、17 幀、4 步 · ' + backendLabel(backendChoice));
     setToolMsgAt(Date.now());
     pushUser(p, [src]);
@@ -1360,6 +1482,17 @@ export default function ChatPage({ keys, settings, pro }: Props) {
         env,
       });
       const out = Capacitor.convertFileSrc(r.path);
+      void addVideoLog({
+        at: Date.now() - Math.round(r.seconds * 1000),
+        kind: '圖片動畫快速測試',
+        backend: backendLabel(backendChoice),
+        size: '320×192',
+        frames: 17,
+        steps: 4,
+        ok: true,
+        seconds: r.seconds,
+        message: r.message || '',
+      });
       pushNote(
         '⚡ 圖片動畫快速測試完成（' + backendLabel(backendChoice) + '）：花了 ' + Math.round(r.seconds) + ' 秒。',
         [],
@@ -1370,8 +1503,21 @@ export default function ChatPage({ keys, settings, pro }: Props) {
       setPendingImages([]);
       setAnimMode(false);
     } catch (e) {
-      setToolErr('圖片動畫快速測試失敗：' + (e instanceof Error ? e.message : String(e)));
+      const msg = e instanceof Error ? e.message : String(e);
+      void addVideoLog({
+        at: Date.now(),
+        kind: '圖片動畫快速測試',
+        backend: backendLabel(backendChoice),
+        size: '320×192',
+        frames: 17,
+        steps: 4,
+        ok: false,
+        seconds: 0,
+        message: msg,
+      });
+      setToolErr('圖片動畫快速測試失敗：' + msg);
     } finally {
+      activeVideoGen = null;
       setToolBusy('');
       setToolMsg('');
       setStopping(false);
@@ -1785,7 +1931,7 @@ export default function ChatPage({ keys, settings, pro }: Props) {
             <button
               className={'tool' + (toolBusy === 'video' ? ' on' : '')}
               aria-label="後端對照"
-              title="後端對照：同一組小參數先跑 CPU、再跑選的後端，看誰能過"
+              title="後端對照：用同一組小參數測目前選的後端（要加 CPU 基準在地端模型頁打開）"
               disabled={toolBusy !== ''}
               onClick={() => void runBackendCompare()}
             >
