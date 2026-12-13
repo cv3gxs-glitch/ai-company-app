@@ -1,8 +1,8 @@
 name: 編 Android 安裝檔
 
 on:
-  push:
-    branches: [main]
+  # 正常情況由 hexagon-apk.yml 編合一版（main 與 hexagon-build 都會觸發）；
+  # 這支只在需要「純 Vulkan 引擎、不含 NPU」的備援安裝檔時手動跑。
   workflow_dispatch:
 
 jobs:

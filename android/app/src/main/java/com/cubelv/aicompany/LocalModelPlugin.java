@@ -640,6 +640,25 @@ public class LocalModelPlugin extends Plugin {
     }
 
     /**
+     * 後端失敗時的接續順序：NPU → Vulkan → CPU，其餘直接退 CPU。
+     * 引擎的錯誤字串常常看不出是後端問題（例如「prompt encoding failed」），
+     * 慢慢跑總比直接失敗好。NPU 的 SIGSEGV 會直接把程序帶走、來不及退，
+     * 那種情況重開後看崩潰摘要。
+     */
+    private static String[] fallbackChain(String backend) {
+        if ("cpu".equals(backend)) return new String[] {"cpu"};
+        if (backend.startsWith("HTP0")) return new String[] {backend, "vulkan0,te=cpu", "cpu"};
+        return new String[] {backend, "cpu"};
+    }
+
+    /** 退回後要跟使用者講清楚最後是哪個後端跑完的。 */
+    private static String fallbackMessage(String usedBackend) {
+        if ("cpu".equals(usedBackend)) return "這個運算後端跑不動這顆模型，已改用 CPU 完成";
+        if (usedBackend.startsWith("vulkan")) return "NPU 跑不動這顆模型，已改用 GPU（Vulkan）完成";
+        return "已改用 " + usedBackend + " 完成";
+    }
+
+    /**
      * 用 Wan 2.1 T2V 1.3B 生一支影片。
      *
      * 生成要幾分鐘到幾十分鐘，這段時間有一支前景服務撐著，通知列看得到進度；
@@ -676,6 +695,8 @@ public class LocalModelPlugin extends Plugin {
         final String attnMode = call.getString("attn", "");
         // NPU 診斷用的引擎環境變數（GGML_HEXAGON_*），例如 MBUF、RT_REPACK。
         final String npuEnv = call.getString("env", "");
+        // 後端對照時要測「這個後端本身」，不能自動退回，否則會把 CPU 的成績記在它頭上。
+        final boolean allowFallback = call.getBoolean("fallback", true);
         final int threads = Math.max(2, Runtime.getRuntime().availableProcessors() / 2);
         final File out = new File(videoDir(), "wan-" + System.currentTimeMillis() + ".mp4");
 
@@ -696,29 +717,32 @@ public class LocalModelPlugin extends Plugin {
                         (stage, step, total) -> pushVideoProgress(lastPush, stage, step, total),
                         SdVideoEngine.DIFFUSION_FILE, null, 0, 0, 1.0f, false, npuEnv);
 
-                // 任何不是 CPU 的後端失敗就換 CPU 再跑一次：慢慢跑總比直接失敗好，
-                // 引擎的錯誤字串常常看不出是後端問題（例如「prompt encoding failed」）。
-                // NPU 的 SIGSEGV 會直接把程序帶走、來不及退，這種情況重開後再看崩潰摘要。
-                // 只有使用者自己取消才不重試。
-                boolean usedCpu = false;
-                if (!r.ok && !"cpu".equals(backend) && !"已取消".equals(r.message)) {
-                    usedCpu = true;
+                // 後端失敗時的接續順序：NPU → Vulkan → CPU（見 fallbackChain）。
+                // 後端對照（allowFallback=false）不退回，才看得出這個後端真正的結果。
+                // 只有使用者自己取消才不重試；NPU 的 SIGSEGV 來不及退，重開後看崩潰摘要。
+                final String[] chain = allowFallback ? fallbackChain(backend) : new String[] {backend};
+                String usedBackend = chain[0];
+                for (int i = 1; i < chain.length && !r.ok && !"已取消".equals(r.message); i++) {
+                    usedBackend = chain[i];
+                    SdVideoEngine.logLine("後端 " + chain[i - 1] + " 失敗：" + r.message + "，改用 " + chain[i]);
                     r = SdVideoEngine.generate(
                             modelDir(), out, prompt, negative,
-                            width, height, frames, fps, steps, cfg, seed, "cpu", attnMode, threads,
+                            width, height, frames, fps, steps, cfg, seed, chain[i], attnMode, threads,
                             (stage, step, total) -> pushVideoProgress(lastPush, stage, step, total));
                 }
                 if (!r.ok) {
                     call.reject("生成失敗：" + r.message);
                     return;
                 }
+                final boolean usedFallback = !chain[0].equals(usedBackend);
                 JSObject ret = new JSObject();
                 ret.put("ok", true);
                 ret.put("path", out.getAbsolutePath());
                 ret.put("name", out.getName());
                 ret.put("seconds", r.seconds);
-                ret.put("cpuFallback", usedCpu);
-                ret.put("message", usedCpu ? "這個運算後端跑不動這顆模型，已改用 CPU 完成" : r.message);
+                ret.put("cpuFallback", usedFallback);
+                ret.put("backend", usedBackend);
+                ret.put("message", usedFallback ? fallbackMessage(usedBackend) : r.message);
                 call.resolve(ret);
             } catch (Throwable e) {
                 String msg = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
@@ -760,6 +784,7 @@ public class LocalModelPlugin extends Plugin {
         final String backend = call.getString("backend", "vulkan0,te=cpu");
         final String attnMode = call.getString("attn", "");
         final String npuEnv = call.getString("env", "");
+        final boolean allowFallback = call.getBoolean("fallback", true);
         final float vaceStrength = "strong".equals(motion) ? 0.75f : "push".equals(motion) ? 0.88f : 1.0f;
         final boolean loop = call.getBoolean("loop", true);
         // 你打的字是畫面描述；後面再接上這一檔動靜的動作提示，兩者一起用。
@@ -797,13 +822,15 @@ public class LocalModelPlugin extends Plugin {
                         (stage, step, total) -> pushVideoProgress(lastPush, stage, step, total),
                         SdVideoEngine.VACE_FILE, rgb, width, height, vaceStrength, loop, npuEnv);
 
-                // 跟生影片一樣：任何非 CPU 的後端失敗就換 CPU 再跑一次。
-                boolean usedCpu = false;
-                if (!r.ok && !"cpu".equals(backend) && !"已取消".equals(r.message)) {
-                    usedCpu = true;
+                // 跟生影片一樣：NPU → Vulkan → CPU 依序重試（allowFallback=false 時不退回）。
+                final String[] chain = allowFallback ? fallbackChain(backend) : new String[] {backend};
+                String usedBackend = chain[0];
+                for (int i = 1; i < chain.length && !r.ok && !"已取消".equals(r.message); i++) {
+                    usedBackend = chain[i];
+                    SdVideoEngine.logLine("後端 " + chain[i - 1] + " 失敗：" + r.message + "，改用 " + chain[i]);
                     r = SdVideoEngine.generate(
                             modelDir(), out, prompt, IMAGE_VIDEO_NEGATIVE,
-                            width, height, frames, fps, steps, cfg, seed, "cpu", attnMode, threads,
+                            width, height, frames, fps, steps, cfg, seed, chain[i], attnMode, threads,
                             (stage, step, total) -> pushVideoProgress(lastPush, stage, step, total),
                             SdVideoEngine.VACE_FILE, rgb, width, height, vaceStrength, loop);
                 }
@@ -811,13 +838,15 @@ public class LocalModelPlugin extends Plugin {
                     call.reject("生成失敗：" + r.message);
                     return;
                 }
+                final boolean usedFallback = !chain[0].equals(usedBackend);
                 JSObject ret = new JSObject();
                 ret.put("ok", true);
                 ret.put("path", out.getAbsolutePath());
                 ret.put("name", out.getName());
                 ret.put("seconds", r.seconds);
-                ret.put("cpuFallback", usedCpu);
-                ret.put("message", usedCpu ? "這個運算後端跑不動這顆模型，已改用 CPU 完成" : r.message);
+                ret.put("cpuFallback", usedFallback);
+                ret.put("backend", usedBackend);
+                ret.put("message", usedFallback ? fallbackMessage(usedBackend) : r.message);
                 call.resolve(ret);
             } catch (Throwable e) {
                 String msg = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();

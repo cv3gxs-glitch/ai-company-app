@@ -1,9 +1,10 @@
-name: 編 NPU 測試版安裝檔
-# 只給手機實測用：引擎先在高通工具鏈容器編好（含 NPU 檔），再塞進 APK。
+name: 編安裝檔（GPU＋NPU 合一）
+# 一支安裝檔同時帶 Vulkan（GPU）與 Hexagon（NPU）兩個後端，
+# 模型頁的「運算後端」直接切換。引擎在高通工具鏈容器裡編。
 on:
   workflow_dispatch:
   push:
-    branches: [hexagon-build]
+    branches: [main, hexagon-build]
     paths:
       - '.github/workflows/hexagon-apk.yml'
       - 'android/app/build.gradle'
@@ -19,18 +20,20 @@ jobs:
       options: --user root
     steps:
       - uses: actions/checkout@v4
-      - name: 安裝建置工具
+      - name: 安裝建置工具與 Vulkan 著色器編譯器
         run: |
           apt-get update
           apt-get install -y --no-install-recommends cmake ninja-build python3 git ca-certificates
-      - name: 編 NPU 引擎（含 v73/v75/v79 的 NPU 檔）
+          apt-get install -y --no-install-recommends glslang-tools
+          apt-get install -y --no-install-recommends glslc || apt-get install -y --no-install-recommends shaderc
+      - name: 編合一引擎（Vulkan＋Hexagon，含 v73/v75/v79 的 NPU 檔）
         run: |
           cd android/app/src/main/cpp
           cmake -B /tmp/hexbuild -G Ninja \
             -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_ROOT/build/cmake/android.toolchain.cmake" \
             -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-28 \
             -DCMAKE_BUILD_TYPE=Release \
-            -DSDVK_VULKAN=OFF -DGGML_OPENMP=OFF \
+            -DSDVK_VULKAN=ON -DGGML_OPENMP=OFF \
             -DGGML_HEXAGON=ON \
             -DHEXAGON_SDK_ROOT="$HEXAGON_SDK_ROOT" \
             -DHEXAGON_TOOLS_ROOT="$HEXAGON_TOOLS_ROOT" \
@@ -75,7 +78,7 @@ jobs:
           npm run build
       - name: 產生 Android 專案設定
         run: npx cap sync android
-      - name: 放入預先編好的 NPU 引擎與 NPU 檔
+      - name: 放入預先編好的合一引擎
         uses: actions/download-artifact@v4
         with:
           name: npu-engine
@@ -85,8 +88,8 @@ jobs:
           cd android
           chmod +x gradlew
           ./gradlew assembleDebug -PsdvkPrebuilt=true --no-daemon
-      - name: 上傳測試安裝檔
+      - name: 上傳安裝檔
         uses: actions/upload-artifact@v4
         with:
-          name: npu-apk
+          name: app-debug
           path: android/app/build/outputs/apk/debug/app-debug.apk

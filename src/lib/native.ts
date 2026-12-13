@@ -331,7 +331,19 @@ export interface LocalModelPlugin {
     attn?: string;
     /** NPU 診斷用的引擎環境變數（KEY=VALUE;KEY=VALUE），平常不用帶 */
     env?: string;
-  }): Promise<{ ok: boolean; path: string; name: string; seconds: number; message: string }>;
+    /** 後端失敗時要不要自動退回（NPU → Vulkan → CPU）；後端對照時傳 false */
+    fallback?: boolean;
+  }): Promise<{
+    ok: boolean;
+    path: string;
+    name: string;
+    seconds: number;
+    message: string;
+    /** 有退回別的後端時是 true */
+    cpuFallback?: boolean;
+    /** 最後真正跑完的後端（例如 NPU 失敗退到 Vulkan 時是 vulkan0,te=cpu） */
+    backend?: string;
+  }>;
   /**
    * 圖片動畫：拿一張圖當第一幀，生成 4～8 秒的短片（封面、照片微動）。
    * motion：subtle 微動、push 微動＋推近、strong 明顯動作。
@@ -353,7 +365,9 @@ export interface LocalModelPlugin {
     attn?: string;
     /** NPU 診斷用的引擎環境變數（KEY=VALUE;KEY=VALUE），平常不用帶 */
     env?: string;
-  }): Promise<{ ok: boolean; path: string; name: string; seconds: number; message: string; cpuFallback?: boolean }>;
+    /** 後端失敗時要不要自動退回（NPU → Vulkan → CPU）；後端對照時傳 false */
+    fallback?: boolean;
+  }): Promise<{ ok: boolean; path: string; name: string; seconds: number; message: string; cpuFallback?: boolean; backend?: string }>;
   /** 停止正在跑的生成 */
   cancelVideo(): Promise<{ ok: boolean }>;
   /** 現在有沒有影片在生成 */

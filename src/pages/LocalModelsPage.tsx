@@ -146,9 +146,9 @@ const NPU_DIAG_FIELDS: FieldDef[] = [
     key: 'repack',
     label: 'NPU 權重 repack',
     type: 'select',
-    options: ['開', '關'],
-    def: '開',
-    hint: '開＝權重先轉成 NPU 的排列（較快）。閃退在「讀取模型」附近時，關掉再試一次就知道是不是這一關',
+    options: ['關', '開'],
+    def: '關',
+    hint: '預設關：0.30.2 實測閃退就死在 repack 的權重重排（ggml_hexagon_graph_repack）。開＝權重先轉成 NPU 的排列（理論上較快），目前還會閃退，先別開',
   },
   {
     key: 'opbatch',

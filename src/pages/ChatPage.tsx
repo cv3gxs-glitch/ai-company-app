@@ -82,6 +82,15 @@ function backendLabel(choice: string): string {
   return '自動（先 NPU）';
 }
 
+/** 原生端回報「最後真正跑完」的後端字串 → 顯示名稱；失敗退過也能看出實際用哪個 */
+function backendActualLabel(actual: string | undefined, choice: string): string {
+  if (!actual) return backendLabel(choice);
+  if (actual === 'cpu') return 'CPU';
+  if (actual.startsWith('vulkan')) return 'Vulkan（GPU）';
+  if (actual.startsWith('HTP')) return 'HTP（NPU）';
+  return backendLabel(choice);
+}
+
 /**
  * NPU 診斷用的引擎環境變數。每次都送整組，避免上一次的設定殘留。
  * MBUF 的 total 只是回報給記憶體規劃用；沒設時引擎會看到 0，
@@ -1125,7 +1134,7 @@ export default function ChatPage({ keys, settings, pro }: Props) {
     const backendChoice = await getModelSetting('wan13b', 'backend', '自動');
     const attn = attnOf(await getModelSetting('wan13b', 'attn', '預設'));
     const env = npuEnvOf(
-      await getModelSetting('wan13b', 'repack', '開'),
+      await getModelSetting('wan13b', 'repack', '關'),
       await getModelSetting('wan13b', 'opbatch', '2048'),
       await getModelSetting('wan13b', 'mbuf', '2048,2048,6144'),
       await getModelSetting('wan13b', 'vmem', '預設'),
@@ -1160,7 +1169,7 @@ export default function ChatPage({ keys, settings, pro }: Props) {
       void addVideoLog({
         at: Date.now() - Math.round(r.seconds * 1000),
         kind: quick ? '快速測試' : '生影片',
-        backend: backendLabel(backendChoice),
+        backend: backendActualLabel(r.backend, backendChoice),
         size: width + '×' + height,
         frames: quick ? 17 : 81,
         steps,
@@ -1170,7 +1179,7 @@ export default function ChatPage({ keys, settings, pro }: Props) {
       });
       if (quick) {
         pushNote(
-          '⚡ 快速測試完成（' + backendLabel(backendChoice) + '）\n'
+          '⚡ 快速測試完成（' + backendActualLabel(r.backend, backendChoice) + '）\n'
             + '320×192、17 幀、4 步，花了 ' + Math.round(r.seconds) + ' 秒。\n'
             + (r.message || ''),
           [],
@@ -1232,7 +1241,7 @@ export default function ChatPage({ keys, settings, pro }: Props) {
     const backendChoice = await getModelSetting('wan13b', 'backend', '自動');
     const attn = attnOf(await getModelSetting('wan13b', 'attn', '預設'));
     const env = npuEnvOf(
-      await getModelSetting('wan13b', 'repack', '開'),
+      await getModelSetting('wan13b', 'repack', '關'),
       await getModelSetting('wan13b', 'opbatch', '2048'),
       await getModelSetting('wan13b', 'mbuf', '2048,2048,6144'),
       await getModelSetting('wan13b', 'vmem', '預設'),
@@ -1275,6 +1284,8 @@ export default function ChatPage({ keys, settings, pro }: Props) {
           backend: run.backend,
           attn,
           env: run.env,
+          // 對照要的是「這個後端本身」的結果，不能自動退回 CPU
+          fallback: false,
         });
         pushNote(
           '✅ 第 ' + (i + 1) + '/' + n + ' 輪 · ' + run.label + '：完成，花了 ' + Math.round(r.seconds) + ' 秒。'
@@ -1370,7 +1381,7 @@ export default function ChatPage({ keys, settings, pro }: Props) {
     const backendChoice = await getModelSetting('wanvace', 'backend', '自動');
     const attn = attnOf(await getModelSetting('wanvace', 'attn', '預設'));
     const env = npuEnvOf(
-      await getModelSetting('wanvace', 'repack', '開'),
+      await getModelSetting('wanvace', 'repack', '關'),
       await getModelSetting('wanvace', 'opbatch', '2048'),
       await getModelSetting('wanvace', 'mbuf', '2048,2048,6144'),
       await getModelSetting('wanvace', 'vmem', '預設'),
@@ -1401,7 +1412,7 @@ export default function ChatPage({ keys, settings, pro }: Props) {
       void addVideoLog({
         at: Date.now() - Math.round(r.seconds * 1000),
         kind: '圖片動畫',
-        backend: backendLabel(backendChoice),
+        backend: backendActualLabel(r.backend, backendChoice),
         size: w + '×' + h,
         frames: Math.min(121, 1 + 4 * Math.max(2, Math.round((seconds * 16) / 4))),
         steps,
@@ -1453,7 +1464,7 @@ export default function ChatPage({ keys, settings, pro }: Props) {
     const backendChoice = await getModelSetting('wanvace', 'backend', '自動');
     const attn = attnOf(await getModelSetting('wanvace', 'attn', '預設'));
     const env = npuEnvOf(
-      await getModelSetting('wanvace', 'repack', '開'),
+      await getModelSetting('wanvace', 'repack', '關'),
       await getModelSetting('wanvace', 'opbatch', '2048'),
       await getModelSetting('wanvace', 'mbuf', '2048,2048,6144'),
       await getModelSetting('wanvace', 'vmem', '預設'),
@@ -1485,7 +1496,7 @@ export default function ChatPage({ keys, settings, pro }: Props) {
       void addVideoLog({
         at: Date.now() - Math.round(r.seconds * 1000),
         kind: '圖片動畫快速測試',
-        backend: backendLabel(backendChoice),
+        backend: backendActualLabel(r.backend, backendChoice),
         size: '320×192',
         frames: 17,
         steps: 4,
