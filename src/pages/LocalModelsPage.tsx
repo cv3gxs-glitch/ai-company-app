@@ -135,6 +135,14 @@ const NPU_DIAG_FIELDS: FieldDef[] = [
     hint: '自動＝CPU（實測 NPU 太慢、Vulkan 不支援這顆影片模型）；要試其他後端手動指定，失敗會自動退回。',
   },
   {
+    key: 'threads',
+    label: 'CPU 執行緒',
+    type: 'select',
+    options: ['4', '6', '8'],
+    def: '6',
+    hint: 'CPU 用幾條執行緒跑；6 條吃大核與中核，8 條會用到省電小核，有時反而變慢',
+  },
+  {
     key: 'attn',
     label: 'flash attention',
     type: 'select',
@@ -262,8 +270,8 @@ const SETTINGS_DEF: Record<string, FieldDef[]> = {
       def: '480×480',
       hint: '正方形適合唱片封面；432×768 是直式；832×480 是橫式',
     },
-    { key: 'seconds', label: '片長', type: 'select', options: ['4', '6'], def: '4', hint: '4 秒較快；6 秒較久也較吃記憶體' },
-    { key: 'steps', label: '生成步數', type: 'select', options: ['12', '20', '30'], def: '20', hint: '20 步是平衡點；12 步快一些，30 步細節多但慢很多' },
+    { key: 'seconds', label: '片長', type: 'select', options: ['2', '4', '6'], def: '2', hint: '手機 CPU 上 2 秒最實用；4、6 秒會久很多' },
+    { key: 'steps', label: '生成步數', type: 'select', options: ['8', '12', '20'], def: '12', hint: '手機 CPU 上 12 步是平衡點；8 步最快，20 步細節多但久很多' },
     ...NPU_DIAG_FIELDS,
   ],
 };
@@ -1081,10 +1089,10 @@ export default function LocalModelsPage({
       })}
 
       <div className="card">
-        <h3>影片生成紀錄</h3>
+        <h3>生成與錯誤紀錄</h3>
         <p className="muted">
-          每次生影片、快速測試、後端對照的結果都記在這（最多 30 筆）。閃退、被系統砍掉或切頁後，
-          回來照樣看得到上一次跑到哪、成功還是失敗。
+          每次生影片、快速測試、後端對照的結果都記在這（最多 30 筆）；下面是上次閃退的原因。
+          閃退、被系統砍掉或切頁後，回來照樣看得到上一次跑到哪、成功還是失敗。
         </p>
         <div className="row wrap" style={{ marginTop: 8 }}>
           <button className="ghost small" onClick={() => void loadVideoLog().then(setVideoLog)}>
@@ -1117,6 +1125,33 @@ export default function LocalModelsPage({
             還沒有影片生成紀錄
           </div>
         )}
+
+        <div style={{ marginTop: 14, borderTop: '1px solid var(--border)', paddingTop: 10 }}>
+          <h3 style={{ margin: 0 }}>{t('errlog')}</h3>
+          <p className="muted" style={{ marginTop: 4 }}>{t('errlog_body')}</p>
+          <div className="row wrap" style={{ marginTop: 8 }}>
+            <button className="ghost small" disabled={!isNative()} onClick={() => void refreshErrLog()}>
+              {t('refresh')}
+            </button>
+            <button className="ghost small" disabled={!errLog} onClick={() => void clearErrLog()}>
+              {t('clear')}
+            </button>
+            {errLog ? (
+              <button className="ghost small" onClick={() => void copyText(errLog)}>
+                {t('copy')}
+              </button>
+            ) : null}
+          </div>
+          {errLog ? (
+            <pre className="mono" style={{ marginTop: 8, maxHeight: 220, overflow: 'auto', whiteSpace: 'pre-wrap', fontSize: 11 }}>
+              {errLog}
+            </pre>
+          ) : (
+            <div className="muted" style={{ marginTop: 6 }}>
+              {t('no_errlog')}（被系統直接關掉時不會留下）
+            </div>
+          )}
+        </div>
       </div>
 
       <div className="card">
@@ -1124,32 +1159,6 @@ export default function LocalModelsPage({
         <p className="muted">{t('how_to_body')}</p>
       </div>
 
-      <div className="card">
-        <h3>{t('errlog')}</h3>
-        <p className="muted">{t('errlog_body')}</p>
-        <div className="row wrap" style={{ marginTop: 8 }}>
-          <button className="ghost small" disabled={!isNative()} onClick={() => void refreshErrLog()}>
-            {t('refresh')}
-          </button>
-          <button className="ghost small" disabled={!errLog} onClick={() => void clearErrLog()}>
-            {t('clear')}
-          </button>
-          {errLog ? (
-            <button className="ghost small" onClick={() => void copyText(errLog)}>
-              {t('copy')}
-            </button>
-          ) : null}
-        </div>
-        {errLog ? (
-          <pre className="mono" style={{ marginTop: 8, maxHeight: 220, overflow: 'auto', whiteSpace: 'pre-wrap', fontSize: 11 }}>
-            {errLog}
-          </pre>
-        ) : (
-          <div className="muted" style={{ marginTop: 6 }}>
-            {t('no_errlog')}
-          </div>
-        )}
-      </div>
     </div>
   );
 }

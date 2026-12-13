@@ -1143,6 +1143,7 @@ export default function ChatPage({ keys, settings, pro }: Props) {
       return;
     }
     const backendChoice = await getModelSetting('wan13b', 'backend', '自動');
+    const threads = Number(await getModelSetting('wan13b', 'threads', '6')) || 6;
     const attn = attnOf(await getModelSetting('wan13b', 'attn', '預設'));
     const env = npuEnvOf(
       await getModelSetting('wan13b', 'repack', '關'),
@@ -1173,6 +1174,7 @@ export default function ChatPage({ keys, settings, pro }: Props) {
         steps,
         cfg: 6,
         backend: backendOf(backendChoice),
+        threads,
         attn,
         env,
       });
@@ -1250,6 +1252,7 @@ export default function ChatPage({ keys, settings, pro }: Props) {
     }
     const prompt = input.trim() || '一隻小狗在草地上跑';
     const backendChoice = await getModelSetting('wan13b', 'backend', '自動');
+    const threads = Number(await getModelSetting('wan13b', 'threads', '6')) || 6;
     const attn = attnOf(await getModelSetting('wan13b', 'attn', '預設'));
     const env = npuEnvOf(
       await getModelSetting('wan13b', 'repack', '關'),
@@ -1293,6 +1296,7 @@ export default function ChatPage({ keys, settings, pro }: Props) {
           steps: 4,
           cfg: 6,
           backend: run.backend,
+          threads,
           attn,
           env: run.env,
           // 對照要的是「這個後端本身」的結果，不能自動退回 CPU
@@ -1387,9 +1391,10 @@ export default function ChatPage({ keys, settings, pro }: Props) {
     const motionRaw = await getModelSetting('wanvace', 'motion', '微動');
     const motion = motionRaw === '明顯動作' ? 'strong' : motionRaw === '微動＋推近' ? 'push' : 'subtle';
     const sizeRaw = (await getModelSetting('wanvace', 'size', '480×480')).replace('×', 'x');
-    const seconds = await getModelNumber('wanvace', 'seconds', 4);
-    const steps = await getModelNumber('wanvace', 'steps', 20);
+    const seconds = await getModelNumber('wanvace', 'seconds', 2);
+    const steps = await getModelNumber('wanvace', 'steps', 12);
     const backendChoice = await getModelSetting('wanvace', 'backend', '自動');
+    const threads = Number(await getModelSetting('wanvace', 'threads', '6')) || 6;
     const attn = attnOf(await getModelSetting('wanvace', 'attn', '預設'));
     const env = npuEnvOf(
       await getModelSetting('wanvace', 'repack', '關'),
@@ -1416,6 +1421,7 @@ export default function ChatPage({ keys, settings, pro }: Props) {
         motion,
         // 後端與 NPU 設定跟生影片一樣，在地端模型頁那一張卡裡選。
         backend: backendOf(backendChoice),
+        threads,
         attn,
         env,
       });
@@ -1473,6 +1479,7 @@ export default function ChatPage({ keys, settings, pro }: Props) {
     }
     const p = input.trim() || '畫面輕輕動起來';
     const backendChoice = await getModelSetting('wanvace', 'backend', '自動');
+    const threads = Number(await getModelSetting('wanvace', 'threads', '6')) || 6;
     const attn = attnOf(await getModelSetting('wanvace', 'attn', '預設'));
     const env = npuEnvOf(
       await getModelSetting('wanvace', 'repack', '關'),
@@ -1500,6 +1507,7 @@ export default function ChatPage({ keys, settings, pro }: Props) {
         motion: 'subtle',
         loop: false,
         backend: backendOf(backendChoice),
+        threads,
         attn,
         env,
       });

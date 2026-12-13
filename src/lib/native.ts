@@ -333,6 +333,8 @@ export interface LocalModelPlugin {
     env?: string;
     /** 後端失敗時要不要自動退回（NPU → Vulkan → CPU）；後端對照時傳 false */
     fallback?: boolean;
+    /** CPU 執行緒數（4／6／8）；不傳用核心數一半 */
+    threads?: number;
   }): Promise<{
     ok: boolean;
     path: string;
@@ -369,6 +371,8 @@ export interface LocalModelPlugin {
     env?: string;
     /** 後端失敗時要不要自動退回（NPU → Vulkan → CPU）；後端對照時傳 false */
     fallback?: boolean;
+    /** CPU 執行緒數（4／6／8）；不傳用核心數一半 */
+    threads?: number;
   }): Promise<{
     ok: boolean;
     path: string;

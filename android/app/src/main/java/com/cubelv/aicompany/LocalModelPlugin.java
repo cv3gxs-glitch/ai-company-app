@@ -229,10 +229,10 @@ public class LocalModelPlugin extends Plugin {
                             204152464L)
             }, true),
             // 地端影片：Wan 2.1 T2V 1.3B（480p、5 秒、無聲），由 sd.cpp 引擎跑。
-            new BundleDef("wan13b", "地端影片 · Wan 2.1 T2V 1.3B（480p）", "生影片", buildWanFiles()),
+            new BundleDef("wan13b", "Wan 2.1 T2V 1.3B (480p)", "生影片", buildWanFiles()),
             // 圖片動畫：Wan2.1 VACE 1.3B，拿一張圖當第一幀讓它微動（封面、照片）。
             // 只多下載生成器本體，文字編碼器與 VAE 跟地端影片共用同一份檔案。
-            new BundleDef("wanvace", "圖片動畫 · Wan 2.1 VACE 1.3B（480p）", "圖片動畫", buildVaceFiles())
+            new BundleDef("wanvace", "Wan 2.1 VACE 1.3B (480p)", "圖片動畫", buildVaceFiles())
     );
 
     /** 圖片動畫的檔案：VACE 生成器＋共用的 umt5 與 VAE。 */
@@ -697,7 +697,11 @@ public class LocalModelPlugin extends Plugin {
         final String npuEnv = call.getString("env", "");
         // 後端對照時要測「這個後端本身」，不能自動退回，否則會把 CPU 的成績記在它頭上。
         final boolean allowFallback = call.getBoolean("fallback", true);
-        final int threads = Math.max(2, Runtime.getRuntime().availableProcessors() / 2);
+        // CPU 執行緒數：設定頁可指定 4／6／8；沒指定就用核心數的一半
+        final int threadsReq = call.getInt("threads", 0);
+        final int threads = threadsReq > 0
+                ? Math.min(8, Math.max(2, threadsReq))
+                : Math.max(2, Runtime.getRuntime().availableProcessors() / 2);
         final File out = new File(videoDir(), "wan-" + System.currentTimeMillis() + ".mp4");
 
         // 引擎與崩潰紀錄寫在 App 的資料夾裡：NPU 出錯時是原生層直接掛掉，
@@ -792,7 +796,11 @@ public class LocalModelPlugin extends Plugin {
         // 你打的字是畫面描述；後面再接上這一檔動靜的動作提示，兩者一起用。
         final String userPrompt = call.getString("prompt", "").trim();
         final String prompt = userPrompt.isEmpty() ? motionPrompt(motion) : userPrompt + ", " + motionPrompt(motion);
-        final int threads = Math.max(2, Runtime.getRuntime().availableProcessors() / 2);
+        // CPU 執行緒數：設定頁可指定 4／6／8；沒指定就用核心數的一半
+        final int threadsReq = call.getInt("threads", 0);
+        final int threads = threadsReq > 0
+                ? Math.min(8, Math.max(2, threadsReq))
+                : Math.max(2, Runtime.getRuntime().availableProcessors() / 2);
         final File out = new File(videoDir(), "anim-" + System.currentTimeMillis() + ".mp4");
 
         // 先把圖解碼、裁成生成尺寸，再交給引擎；解碼失敗就不必開執行緒了。
