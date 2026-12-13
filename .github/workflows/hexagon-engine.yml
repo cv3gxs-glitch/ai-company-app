@@ -2,6 +2,9 @@ name: 試編 Hexagon NPU 引擎
 # 只驗證「手機 NPU 版引擎能不能編出來」，不影響正式 APK。
 on:
   workflow_dispatch:
+  push:
+    branches: [hexagon-build]
+    paths: ['.github/workflows/hexagon-engine.yml','android/app/src/main/cpp/**']
 
 jobs:
   build-hexagon:
