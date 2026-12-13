@@ -682,6 +682,7 @@ public class LocalModelPlugin extends Plugin {
         SdVideoEngine.setLogDir(getContext().getFilesDir().getAbsolutePath());
         SdVideoEngine.logLine(videoEnvInfo(backend, attnMode, width, height, frames, fps, steps, cfg, seed));
         DownloadService.start(getContext(), "AI 影片");
+        videoStartedAt = System.currentTimeMillis();
         call.setKeepAlive(true);
         new Thread(() -> {
             try {
@@ -778,6 +779,7 @@ public class LocalModelPlugin extends Plugin {
         SdVideoEngine.logLine(videoEnvInfo(backend, attnMode, width, height, frames, fps, steps, cfg, seed)
                 + "\nmode=image_to_video motion=" + motion + " vaceStrength=" + vaceStrength);
         DownloadService.start(getContext(), "圖片動畫");
+        videoStartedAt = System.currentTimeMillis();
         call.setKeepAlive(true);
         new Thread(() -> {
             try {
@@ -881,26 +883,40 @@ public class LocalModelPlugin extends Plugin {
     }
 
     /** 生成進度：最多每 400 毫秒推一次，編碼階段每一幀都推（那時很快）。 */
+    /** 這次生成開始的時間：狀態訊息加上「已跑」時間，階段沒變也看得出還活著 */
+    private volatile long videoStartedAt = 0;
+
+    private static String elapsedText(long ms) {
+        long s = Math.max(0, ms / 1000);
+        return (s / 60) + ":" + (s % 60 < 10 ? "0" : "") + (s % 60);
+    }
+
     private void pushVideoProgress(long[] lastPush, int stage, int step, int total) {
         long now = System.currentTimeMillis();
         if (now - lastPush[0] < 400 && stage != 4) return;
         lastPush[0] = now;
         int pct = total > 0 ? Math.min(100, (int) (step * 100L / total)) : 0;
+        long elapsed = videoStartedAt > 0 ? now - videoStartedAt : 0;
         JSObject p = new JSObject();
         p.put("stage", stage);
         p.put("step", step);
         p.put("total", total);
         p.put("percent", pct);
+        p.put("elapsed", elapsed);
         notifyListeners("videoProgress", p);
         String text;
         switch (stage) {
-            case 1: text = "讀取模型 " + pct + "%"; break;
+            case 1:
+                // 模型讀完之後引擎在編碼提示詞、準備第一輪去噪，這段沒有步數可報
+                text = pct >= 100 ? "準備第一輪去噪（提示詞編碼中）" : "讀取模型 " + pct + "%";
+                break;
             case 2: text = "去噪 " + step + " / " + total + " 步"; break;
             case 3: text = "收尾中"; break;
             case 4: text = "編碼 " + step + " / " + total + " 幀"; break;
             default: text = "準備中"; break;
         }
-        DownloadService.update(getContext(), text, pct);
+        // 通知列也帶上已跑時間：同樣的階段文字每幾秒會變一次，不會像卡住
+        DownloadService.update(getContext(), text + " · 已跑 " + elapsedText(elapsed), pct);
     }
 
     /** 生影片前把這台裝置與這一輪的設定寫進引擎紀錄，崩潰時看得到跑在什麼條件下。 */

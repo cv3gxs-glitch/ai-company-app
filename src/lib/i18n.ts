@@ -515,6 +515,8 @@ const D: Record<string, Row> = {
   video_stage_denoise: ['去噪 {a}／{b} 步', '去噪 {a}／{b} 步', 'Denoise {a}/{b}', 'ノイズ除去 {a}／{b}', '디노이즈 {a}/{b}', 'ดีนอยซ์ {a}/{b}', 'Khử nhiễu {a}/{b}', 'Denoise {a}/{b}'],
   video_stage_encode: ['編碼 {a}／{b} 幀', '编码 {a}／{b} 帧', 'Encoding {a}/{b}', 'エンコード {a}／{b}', '인코딩 {a}/{b}', 'เข้ารหัส {a}/{b}', 'Mã hóa {a}/{b}', 'Encode {a}/{b}'],
   video_stage_finish: ['收尾', '收尾', 'Finishing', '仕上げ', '마무리', 'เก็บงาน', 'Hoàn tất', 'Merapikan'],
+  video_stage_prep: ['準備第一輪去噪（提示詞編碼中）', '准备第一轮去噪（提示词编码中）', 'Preparing the first denoise step (encoding prompt)', '最初のノイズ除去の準備中（プロンプトを符号化）', '첫 디노이즈 준비 중(프롬프트 인코딩)', 'กำลังเตรียมดีนอยส์รอบแรก (เข้ารหัสข้อความ)', 'Đang chuẩn bị bước khử nhiễu đầu tiên (mã hoá mô tả)', 'Menyiapkan langkah denoise pertama (mengenkode teks)'],
+  elapsed_mmss: ['已跑 {t}', '已跑 {t}', 'Elapsed {t}', '経過 {t}', '경과 {t}', 'ผ่านไป {t}', 'Đã chạy {t}', 'Berjalan {t}'],
   video_working: ['影片任務送出中…', '影片任务送出中…', 'Sending the video job…', '動画ジョブを送信中…', '영상 작업 전송 중…', 'กำลังส่งงานวิดีโอ…', 'Đang gửi tác vụ video…', 'Mengirim tugas video…'],
   video_done: ['影片好了：{p}', '视频好了：{p}', 'Video ready: {p}', '動画ができました：{p}', '영상 완성: {p}', 'วิดีโอเสร็จแล้ว: {p}', 'Video xong: {p}', 'Video selesai: {p}'],
   video_fail: ['影片生成失敗：', '视频生成失败：', 'Video failed: ', '動画生成に失敗：', '영상 생성 실패: ', 'สร้างวิดีโอไม่สำเร็จ: ', 'Tạo video thất bại: ', 'Gagal membuat video: '],
