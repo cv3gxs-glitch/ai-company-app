@@ -31,6 +31,7 @@ jobs:
             -DGGML_HEXAGON=ON \
             -DHEXAGON_SDK_ROOT="$HEXAGON_SDK_ROOT" \
             -DHEXAGON_TOOLS_ROOT="$HEXAGON_TOOLS_ROOT" \
+            -DPREBUILT_LIB_DIR=toolv21_v75 \
             -DSD_BUILD_EXAMPLES=OFF \
             -DSD_BUILD_PCH=OFF \
             -DSD_WEBP=OFF \
