@@ -959,10 +959,10 @@ public class LocalModelPlugin extends Plugin {
         lastPhaseAt = now;
     }
 
-    /** 各階段秒數，回給前端寫進影片紀錄。 */
-    private JSONObject phaseSummary() {
+    /** 各階段秒數，回給前端寫進影片紀錄。用 JSObject 裝，put 不會丟 JSONException。 */
+    private JSObject phaseSummary() {
         final long tail = lastPhaseAt > 0 ? System.currentTimeMillis() - lastPhaseAt : 0;
-        JSONObject o = new JSONObject();
+        JSObject o = new JSObject();
         o.put("load", (phaseLoadMs + (lastPhaseStage == 1 ? tail : 0)) / 1000);
         o.put("prep", (phasePrepMs + (lastPhaseStage == 3 ? tail : 0)) / 1000);
         o.put("sample", (phaseSampleMs + (lastPhaseStage == 2 ? tail : 0)) / 1000);
