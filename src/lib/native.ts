@@ -336,6 +336,8 @@ export interface LocalModelPlugin {
    */
   generateImageVideo(options: {
     imageBase64: string;
+    /** 使用者打的畫面描述；會跟動靜檔位的動作提示合起來用 */
+    prompt?: string;
     width?: number;
     height?: number;
     fps?: number;

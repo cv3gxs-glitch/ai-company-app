@@ -24,6 +24,8 @@ const TABS: Array<{ id: Tab; key: string; icon: string }> = [
 
 export default function App() {
   const [tab, setTab] = useState<Tab>('chat');
+  /** 從對話頁按「去地端模型頁下載」帶過去的模型 id：進頁自動滾到那張卡 */
+  const [localFocus, setLocalFocus] = useState('');
   const [keys, setKeys] = useState<KeyEntry[]>([]);
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [ent, setEnt] = useState<ProStatus | null>(null);
@@ -108,7 +110,15 @@ export default function App() {
     <div className={'app' + (canCollapse && !barOpen ? ' tb-hidden' : '')}>
       <div className="app-main">
         {!ready || !settings ? null : tab === 'chat' ? (
-          <ChatPage keys={keys} settings={settings} pro={ent?.pro ?? true} />
+          <ChatPage
+            keys={keys}
+            settings={settings}
+            pro={ent?.pro ?? true}
+            onGoLocalModels={(id) => {
+              setLocalFocus(id ?? '');
+              setTab('local');
+            }}
+          />
         ) : tab === 'roundtable' ? (
           <RoundtablePage
             keys={keys}
@@ -116,7 +126,11 @@ export default function App() {
             onNeedPro={() => setTab('settings')}
           />
         ) : tab === 'local' ? (
-          <LocalModelsPage pro={ent?.pro ?? true} onNeedPro={() => setTab('settings')} />
+          <LocalModelsPage
+            pro={ent?.pro ?? true}
+            onNeedPro={() => setTab('settings')}
+            focusId={localFocus}
+          />
         ) : tab === 'browser' ? (
           <BrowserPage />
         ) : tab === 'records' ? (

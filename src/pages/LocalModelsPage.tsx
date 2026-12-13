@@ -26,6 +26,7 @@ const SHORT_NAME: Record<string, string> = {
   'z-image': 'Z-Image Turbo',
   'ltx-video': 'LTX-Video',
   wan13b: 'Wan 2.1 T2V',
+  wanvace: '圖片動畫 · VACE 1.3B',
 };
 
 const KIND_KEY: Record<string, string> = {
@@ -36,6 +37,7 @@ const KIND_KEY: Record<string, string> = {
   放大: 'kind_upscale',
   生圖: 'kind_image',
   圖片生影片: 'kind_video',
+  圖片動畫: 'kind_video',
   生影片: 'kind_makevideo',
   掃描文字: 'kind_ocr',
   語意搜尋: 'kind_chat',
@@ -53,10 +55,11 @@ const FALLBACK: ModelInfo[] = [
   { id: 'iris', name: 'iris-3b Turbo', kind: '生圖', bytes: 11308486792, hasSource: true, downloaded: false, downloadedBytes: 0 },
   { id: 'ppocr', name: 'PP-OCRv5', kind: '掃描文字', bytes: 21469411, hasSource: true, downloaded: false, downloadedBytes: 0 },
   { id: 'wan13b', name: '地端影片 · Wan 2.1 T2V 1.3B（480p）', kind: '生影片', bytes: 4725021654, hasSource: true, downloaded: false, downloadedBytes: 0 },
+  { id: 'wanvace', name: '圖片動畫 · Wan 2.1 VACE 1.3B（480p）', kind: '圖片動畫', bytes: 1471882016, hasSource: true, downloaded: false, downloadedBytes: 0 },
 ];
 
 /** 這幾顆目前手機上有原生推論可用；其餘仍列在清單、推論還沒接上。 */
-const READY_IDS = ['modnet', 'sensevoice', 'zipvoice', 'gemma4e2b', 'ultrasharp', 'ppocr', 'embed', 'wan13b', 'bonsai', 'iris'];
+const READY_IDS = ['modnet', 'sensevoice', 'zipvoice', 'gemma4e2b', 'ultrasharp', 'ppocr', 'embed', 'wan13b', 'wanvace', 'bonsai', 'iris'];
 
 /** 先收起來的模型：Bonsai 下載一直不穩，等 0.16.0 換 iris-3b；另外兩顆沒有可用模型檔 */
 const HIDDEN_IDS = ['bonsai', 'z-image', 'ltx-video'];
@@ -71,6 +74,7 @@ const PURPOSE_KEY: Record<string, string> = {
   ultrasharp: 'purpose_ultrasharp',
   ppocr: 'purpose_ppocr',
   wan13b: 'purpose_wan13b',
+  wanvace: 'purpose_wanvace',
   bonsai: 'purpose_iris',
   iris: 'purpose_iris',
 };
@@ -87,11 +91,12 @@ const NEEDS: Record<string, { ramMb: number; note: string }> = {
   iris: { ramMb: 4096, note: 'note_iris' },
   ppocr: { ramMb: 2048, note: 'note_ppocr' },
   wan13b: { ramMb: 6144, note: 'note_wan13b' },
+  wanvace: { ramMb: 6144, note: 'note_wanvace' },
 };
 
 /** 分組順序；畫面照這個排，模型卡的內容格式全部一致 */
 const GROUPS: { key: string; title: string; ids: string[] }[] = [
-  { key: 'video', title: 'grp_video', ids: ['wan13b'] },
+  { key: 'video', title: 'grp_video', ids: ['wan13b', 'wanvace'] },
   { key: 'image', title: 'grp_image', ids: ['iris', 'bonsai', 'z-image'] },
   { key: 'voice', title: 'grp_voice', ids: ['sensevoice', 'zipvoice', 'tts'] },
   { key: 'text', title: 'grp_text', ids: ['gemma4e2b', 'embed'] },
@@ -170,6 +175,26 @@ const SETTINGS_DEF: Record<string, FieldDef[]> = {
     { key: 'steps', label: '生成步數', type: 'select', options: ['20', '30', '40'], def: '30', hint: '30 步是平衡點；20 步快一些，40 步細節多但慢很多' },
     { key: 'height', label: '解析度', type: 'select', options: ['480', '360'], def: '480', hint: '480 是這支模型的原生尺寸（832×480）；360 快一些' },
   ],
+  wanvace: [
+    {
+      key: 'motion',
+      label: '動靜程度',
+      type: 'select',
+      options: ['微動', '微動＋推近', '明顯動作'],
+      def: '微動',
+      hint: '微動＝頭髮、雲、雨的細微變化；推近＝鏡頭緩緩靠近；明顯動作＝車子在動、頭髮被風吹',
+    },
+    {
+      key: 'size',
+      label: '解析度',
+      type: 'select',
+      options: ['480×480', '512×512', '432×768', '832×480'],
+      def: '480×480',
+      hint: '正方形適合唱片封面；432×768 是直式；832×480 是橫式',
+    },
+    { key: 'seconds', label: '片長', type: 'select', options: ['4', '6'], def: '4', hint: '4 秒較快；6 秒較久也較吃記憶體' },
+    { key: 'steps', label: '生成步數', type: 'select', options: ['12', '20', '30'], def: '20', hint: '20 步是平衡點；12 步快一些，30 步細節多但慢很多' },
+  ],
 };
 
 function formatSize(bytes: number): string {
@@ -197,11 +222,14 @@ function readTtsRate(): string {
 export default function LocalModelsPage({
   pro,
   onNeedPro,
+  focusId,
 }: {
   /** 三天試用內或已訂閱才有；到期後地端模型整頁鎖住 */
   pro: boolean;
   /** 按「去訂閱」帶去設定頁的訂閱卡 */
   onNeedPro: () => void;
+  /** 從對話頁帶過來要看的模型卡（例如圖片動畫沒下載時）：進頁就滾到那一張 */
+  focusId?: string;
 }) {
   const locale = useLocale();
   void locale;
@@ -258,6 +286,13 @@ export default function LocalModelsPage({
       handle?.remove();
     };
   }, [refresh]);
+
+  // 從對話頁帶過來「要看某顆模型」時，等卡片長出來就滾到那一張
+  useEffect(() => {
+    if (!focusId || !models.length) return;
+    const el = document.getElementById('model-card-' + focusId);
+    if (el) el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  }, [focusId, models.length]);
 
   /** 進頁先偵測一次版本，只標記、不自動下載：要不要更新由使用者勾選後按 */
   useEffect(() => {
@@ -578,6 +613,10 @@ export default function LocalModelsPage({
     const specs = [
       need ? t('spec_mem', { m: Math.round(need.ramMb / 1024) }) : '',
       m.bytes ? t('spec_space', { s: formatSize(m.bytes) }) : '',
+      // 共用的檔案（例如文字編碼器）已經在了：這次只要補差額，講清楚才不會被總大小嚇到
+      !m.downloaded && m.bytes && m.downloadedBytes > 0 && m.downloadedBytes < m.bytes
+        ? t('spec_need_more', { s: formatSize(m.bytes - m.downloadedBytes) })
+        : '',
       m.downloaded ? t('ver_installed', { v: m.installedVersion ?? 1 }) : '',
       up ? t('ver_new', { v: m.version ?? 1 }) : m.downloaded ? t('ver_uptodate') : '',
     ]
@@ -585,7 +624,7 @@ export default function LocalModelsPage({
       .join(' · ');
 
     return (
-      <div className="card model-card" key={m.id}>
+      <div className="card model-card" key={m.id} id={'model-card-' + m.id}>
         <div className="model-head-row">
           {m.hasSource && m.id !== TTS_ID ? (
             <input

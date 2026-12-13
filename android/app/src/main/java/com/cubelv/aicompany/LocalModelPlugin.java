@@ -744,7 +744,9 @@ public class LocalModelPlugin extends Plugin {
         final int height = Math.max(64, call.getInt("height", 480));
         final int fps = Math.max(4, call.getInt("fps", 16));
         final double seconds = call.getDouble("seconds") == null ? 4.0 : call.getDouble("seconds");
-        final int frames = Math.max(9, (int) Math.round(seconds * fps));
+        // Wan 的 VAE 在時間軸壓 4 倍，幀數必須是 4 的倍數加 1（65、81、97…），
+        // 不然最後幾幀對不齊，會漏幀或整支算錯。
+        final int frames = Math.min(121, 1 + 4 * Math.max(2, Math.round((float) seconds * fps / 4f)));
         final int steps = Math.max(4, call.getInt("steps", 20));
         final String motion = call.getString("motion", "subtle");
         final float cfg = 5.5f;
@@ -753,7 +755,9 @@ public class LocalModelPlugin extends Plugin {
         final String attnMode = call.getString("attn", "");
         final float vaceStrength = "strong".equals(motion) ? 0.75f : "push".equals(motion) ? 0.88f : 1.0f;
         final boolean loop = call.getBoolean("loop", true);
-        final String prompt = motionPrompt(motion);
+        // 你打的字是畫面描述；後面再接上這一檔動靜的動作提示，兩者一起用。
+        final String userPrompt = call.getString("prompt", "").trim();
+        final String prompt = userPrompt.isEmpty() ? motionPrompt(motion) : userPrompt + ", " + motionPrompt(motion);
         final int threads = Math.max(2, Runtime.getRuntime().availableProcessors() / 2);
         final File out = new File(videoDir(), "anim-" + System.currentTimeMillis() + ".mp4");
 

@@ -37,6 +37,8 @@ interface Props {
   settings: AppSettings;
   /** 全功能（還在試用、付費中或已解鎖）；false 時不能叫地端模型 */
   pro: boolean;
+  /** 缺模型時帶去地端模型頁，並滾到指定的那張卡 */
+  onGoLocalModels: (id?: string) => void;
 }
 
 type GenProvider = 'agnes' | 'gemini' | 'other' | 'none';
@@ -56,7 +58,7 @@ const TOOL_VIA: Record<ToolName, string> = {
   genimage: 'via_genimage',
 };
 
-export default function ChatPage({ keys, settings, pro }: Props) {
+export default function ChatPage({ keys, settings, pro, onGoLocalModels }: Props) {
   const state = useChatState();
   const locale = useLocale();
   const [input, setInput] = useState('');
@@ -93,12 +95,14 @@ export default function ChatPage({ keys, settings, pro }: Props) {
   const fileRef = useRef<HTMLInputElement>(null);
   const ocrRef = useRef<HTMLInputElement>(null);
   const upRef = useRef<HTMLInputElement>(null);
-  /** 圖片動畫：選好的封面（data URL）與三個選項；選圖後上方會多一列設定 */
+  /**
+   * 圖片動畫：按工具列的「動畫」先選一張圖，之後像平常一樣打字、按送出就開始。
+   * 動靜、尺寸、秒數、步數都在地端模型頁那張卡設定，這裡只記選好的圖與狀態。
+   */
   const animRef = useRef<HTMLInputElement>(null);
   const [animUrl, setAnimUrl] = useState('');
-  const [animMotion, setAnimMotion] = useState<'subtle' | 'push' | 'strong'>('subtle');
-  const [animSize, setAnimSize] = useState('480x480');
-  const [animSeconds, setAnimSeconds] = useState(4);
+  const [animErr, setAnimErr] = useState('');
+  const [animNeedModel, setAnimNeedModel] = useState(false);
   const [ocrBusy, setOcrBusy] = useState(false);
   const bottomRef = useRef<HTMLDivElement>(null);
   const touchY = useRef(0);
@@ -143,7 +147,7 @@ export default function ChatPage({ keys, settings, pro }: Props) {
   // 訊息長出來、串流每個字進來都往下跟；往上看歷史時會停住，滑回底部再恢復
   useStickToBottom(
     bottomRef,
-    `${state.messages.length}:${state.streaming.length}:${state.busy ? 1 : 0}:${state.stage ?? ''}:${confirmClear ? 1 : 0}`,
+    `${state.messages.length}:${state.streaming.length}:${state.busy ? 1 : 0}:${state.stage ?? ''}:${confirmClear ? 1 : 0}:${toolMsg.length}:${toolErr.length}:${animErr.length}`,
   );
 
   /** 正在翻的訊息，避免同一個語系重複送 */
@@ -799,6 +803,17 @@ export default function ChatPage({ keys, settings, pro }: Props) {
   }
 
   async function send(): Promise<void> {
+    // 動畫模式：選好圖之後，打一句描述按送出就開始做圖片動畫
+    if (animUrl) {
+      const animText = input.trim();
+      if (!animText) {
+        setAnimErr('打一句畫面描述（例如：頭髮在飄、下著小雨），再按送出');
+        return;
+      }
+      setInput('');
+      await runAnimVideo(animText);
+      return;
+    }
     const text = input.trim();
     if (!text && pendingImages.length === 0) return;
     if (!text) {
@@ -1016,7 +1031,7 @@ export default function ChatPage({ keys, settings, pro }: Props) {
     }
   }
 
-  /** 圖片動畫：選一張圖（封面），選好後上方多一列設定，按生成才開始。 */
+  /** 圖片動畫：按「動畫」選一張圖（封面、照片），選好就進動畫模式，打字按送出開始。 */
   async function onPickAnim(e: React.ChangeEvent<HTMLInputElement>) {
     const f = e.target.files?.[0];
     e.target.value = '';
@@ -1024,50 +1039,69 @@ export default function ChatPage({ keys, settings, pro }: Props) {
     try {
       const url = await readImageDataUrl(f);
       setAnimUrl(url);
-      setToolErr('');
+      setAnimErr('');
+      setAnimNeedModel(false);
     } catch {
       setToolErr('這張圖片讀不進來，換一張試試');
     }
   }
 
-  /** 圖片動畫：Wan 2.1 VACE 1.3B，拿封面當第一幀，生成 4～6 秒短片。 */
-  async function runAnimVideo() {
-    if (!animUrl) return;
+  /**
+   * 圖片動畫：Wan 2.1 VACE 1.3B，拿選好的圖當第一幀。
+   * 你打的字就是畫面描述；動靜、尺寸、秒數、步數照地端模型頁那張卡的設定。
+   */
+  async function runAnimVideo(prompt: string) {
+    const src = animUrl;
+    if (!src) {
+      setAnimErr('先按工具列的「動畫」選一張圖');
+      return;
+    }
     if (!isNative()) {
-      setToolErr('圖片動畫只在手機 App 裡跑，網頁版沒有地端引擎');
+      setAnimErr('圖片動畫只在手機 App 裡跑，網頁版沒有地端引擎');
       return;
     }
     try {
       const models = await LocalModel.listModels();
       const m = models.models.find((x) => x.id === 'wanvace');
       if (!m || !m.downloaded) {
-        setToolErr('還沒有下載「圖片動畫」模型，到地端模型頁下載後再試');
+        setAnimNeedModel(true);
+        setAnimErr('');
         return;
       }
     } catch {
-      setToolErr('查不到模型清單，稍後再試');
+      setAnimErr('查不到模型清單，稍後再試');
       return;
     }
-    const [w, h] = animSize.split('x').map((n) => Number(n));
-    const b64 = animUrl.includes(',') ? animUrl.slice(animUrl.indexOf(',') + 1) : animUrl;
-    setToolErr('');
+    const motionRaw = await getModelSetting('wanvace', 'motion', '微動');
+    const motion = motionRaw === '明顯動作' ? 'strong' : motionRaw === '微動＋推近' ? 'push' : 'subtle';
+    const sizeRaw = (await getModelSetting('wanvace', 'size', '480×480')).replace('×', 'x');
+    const seconds = await getModelNumber('wanvace', 'seconds', 4);
+    const steps = await getModelNumber('wanvace', 'steps', 20);
+    const [w, h] = sizeRaw.split('x').map((n) => Number(n));
+    const b64 = src.includes(',') ? src.slice(src.indexOf(',') + 1) : src;
+    setAnimErr('');
+    setAnimNeedModel(false);
     setToolBusy('anim');
-    setToolMsg('圖片動畫：' + animSeconds + ' 秒、' + w + '×' + h + '，先生成第一版');
+    setToolMsg('圖片動畫：' + w + '×' + h + '、' + seconds + ' 秒，讀取模型…');
+    pushUser(prompt, [src]);
     try {
       const r = await LocalModel.generateImageVideo({
         imageBase64: b64,
+        prompt,
         width: w,
         height: h,
-        seconds: animSeconds,
-        motion: animMotion,
+        seconds,
+        steps,
+        motion,
         // 跟生影片同一套設定：GPU（Vulkan）跑，文字編碼留在 CPU。
         backend: 'vulkan0,te=cpu',
       });
-      const src = Capacitor.convertFileSrc(r.path);
-      pushNote('圖片動畫完成（' + animSeconds + ' 秒）', [], [], '地端 · 圖片動畫', [src]);
+      const out = Capacitor.convertFileSrc(r.path);
+      pushNote('圖片動畫完成（' + (r.seconds > 0 ? r.seconds + ' 秒' : seconds + ' 秒') + '）', [], [], '地端 · 圖片動畫', [out]);
+      // 做完就收起動畫模式，下一則回到一般對話
       setAnimUrl('');
     } catch (e) {
-      setToolErr('圖片動畫失敗：' + (e instanceof Error ? e.message : String(e)));
+      setAnimErr('圖片動畫失敗：' + (e instanceof Error ? e.message : String(e)));
     } finally {
       setToolBusy('');
       setToolMsg('');
@@ -1359,43 +1393,36 @@ export default function ChatPage({ keys, settings, pro }: Props) {
           <div className="anim-panel">
             <img className="anim-thumb" src={animUrl} alt="" />
             <div className="anim-body">
-              <div className="anim-row">
-                {(['subtle', 'push', 'strong'] as const).map((k) => (
-                  <button
-                    key={k}
-                    className={'chip' + (animMotion === k ? ' on' : '')}
-                    onClick={() => setAnimMotion(k)}
-                  >
-                    {k === 'subtle' ? '微動' : k === 'push' ? '微動＋推近' : '明顯動作'}
-                  </button>
-                ))}
-              </div>
-              <div className="anim-row">
-                {['480x480', '512x512', '432x768', '832x480'].map((s) => (
-                  <button
-                    key={s}
-                    className={'chip' + (animSize === s ? ' on' : '')}
-                    onClick={() => setAnimSize(s)}
-                  >
-                    {s.replace('x', '×')}
-                  </button>
-                ))}
-              </div>
-              <div className="anim-row">
-                {[4, 6].map((sec) => (
-                  <button
-                    key={sec}
-                    className={'chip' + (animSeconds === sec ? ' on' : '')}
-                    onClick={() => setAnimSeconds(sec)}
-                  >
-                    {sec} 秒
-                  </button>
-                ))}
-                <button className="chip go" disabled={toolBusy !== ''} onClick={() => void runAnimVideo()}>
-                  生成
+              <div className="anim-row" style={{ justifyContent: 'space-between' }}>
+                <span style={{ fontWeight: 600 }}>圖片動畫</span>
+                <button
+                  className="chip"
+                  disabled={toolBusy !== ''}
+                  onClick={() => {
+                    setAnimUrl('');
+                    setAnimErr('');
+                    setAnimNeedModel(false);
+                  }}
+                >
+                  取消
                 </button>
-                <button className="chip" onClick={() => setAnimUrl('')}>取消</button>
               </div>
+              {animNeedModel ? (
+                <>
+                  <div className="muted">這顆模型還沒下載（約 1.5 GB）。</div>
+                  <div className="anim-row">
+                    <button className="chip go" onClick={() => onGoLocalModels('wanvace')}>
+                      去地端模型頁下載
+                    </button>
+                  </div>
+                </>
+              ) : toolBusy === 'anim' ? (
+                <div className="muted">{toolMsg || '準備中…'}</div>
+              ) : animErr ? (
+                <div className="err">{animErr}</div>
+              ) : (
+                <div className="muted">打完畫面描述按送出就開始；動靜、尺寸、秒數在地端模型頁設定。</div>
+              )}
             </div>
           </div>
         ) : null}
@@ -1490,7 +1517,7 @@ export default function ChatPage({ keys, settings, pro }: Props) {
             <button
               className={'tool' + (animUrl ? ' on' : '')}
               aria-label="圖片動畫"
-              title="圖片動畫：選一張封面，讓它微動成 4～6 秒短片"
+              title="圖片動畫：選一張圖，打字描述畫面後按送出就開始"
               disabled={toolBusy !== ''}
               onClick={() => animRef.current?.click()}
             >
@@ -1540,7 +1567,12 @@ export default function ChatPage({ keys, settings, pro }: Props) {
           </div>
         ) : null}
         <div className="row">
-          <textarea value={input} onChange={(e) => setInput(e.target.value)} placeholder={t('ask_placeholder')} rows={1} />
+          <textarea
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+            placeholder={animUrl ? '打畫面描述，例如：頭髮在飄、下著小雨…' : t('ask_placeholder')}
+            rows={1}
+          />
           {state.busy ? (
             <button className="danger" onClick={stopChat}>
               {t('stop')}
