@@ -7,6 +7,8 @@ on:
     paths:
       - '.github/workflows/hexagon-apk.yml'
       - 'android/app/build.gradle'
+      - 'android/app/src/main/cpp/**'
+      - 'android/app/src/main/java/**'
       - 'src/**'
 
 jobs:
