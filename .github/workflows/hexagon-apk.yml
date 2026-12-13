@@ -1,0 +1,82 @@
+name: 編 NPU 測試版安裝檔
+# 只給手機實測用：引擎先在高通工具鏈容器編好（含 NPU 檔），再塞進 APK。
+on:
+  workflow_dispatch:
+  push:
+    branches: [hexagon-build]
+    paths:
+      - '.github/workflows/hexagon-apk.yml'
+      - 'android/app/build.gradle'
+      - 'src/**'
+
+jobs:
+  engine:
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/snapdragon-toolchain/arm64-android:v0.8
+      options: --user root
+    steps:
+      - uses: actions/checkout@v4
+      - name: 安裝建置工具
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends cmake ninja-build python3 git ca-certificates
+      - name: 編 NPU 引擎（含 v73/v75/v79 的 NPU 檔）
+        run: |
+          cd android/app/src/main/cpp
+          cmake -B /tmp/hexbuild -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_ROOT/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-28 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DSDVK_VULKAN=OFF -DGGML_OPENMP=OFF \
+            -DGGML_HEXAGON=ON \
+            -DHEXAGON_SDK_ROOT="$HEXAGON_SDK_ROOT" \
+            -DHEXAGON_TOOLS_ROOT="$HEXAGON_TOOLS_ROOT" \
+            -DPREBUILT_LIB_DIR=toolv21_v75 \
+            -DSD_BUILD_EXAMPLES=OFF -DSD_BUILD_PCH=OFF \
+            -DSD_WEBP=OFF -DSD_WEBM=OFF -DSD_OPENSSL=OFF
+          cmake --build /tmp/hexbuild --target sdvk htp-v73 htp-v75 htp-v79 -j "$(nproc)"
+          "$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" /tmp/hexbuild/libsdvk.so
+          mkdir -p /tmp/stage
+          cp /tmp/hexbuild/libsdvk.so /tmp/stage/
+          cp /tmp/hexbuild/third_party/stable-diffusion.cpp/ggml/src/ggml-hexagon/libggml-htp-v*.so /tmp/stage/
+          ls -l /tmp/stage
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npu-engine
+          path: /tmp/stage/*.so
+
+  apk:
+    needs: engine
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: 安裝依賴並打包網頁
+        run: |
+          npm ci
+          npm run build
+      - name: 產生 Android 專案設定
+        run: npx cap sync android
+      - name: 放入預先編好的 NPU 引擎與 NPU 檔
+        uses: actions/download-artifact@v4
+        with:
+          name: npu-engine
+          path: android/app/src/main/jniLibs/arm64-v8a
+      - name: 編譯（不重編引擎）
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug -PsdvkPrebuilt=true --no-daemon
+      - name: 上傳測試安裝檔
+        uses: actions/upload-artifact@v4
+        with:
+          name: npu-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk

@@ -8,8 +8,8 @@ android {
         applicationId "com.cubelv.aicompany"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 72
-        versionName "0.27.2"
+        versionCode 73
+        versionName "0.28.0-npu"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         // 手機只裝 arm64 版：本機生影片的引擎與模型本來就排除 32 位元裝置
         ndk {
@@ -45,11 +45,15 @@ android {
     }
     // 本機生影片的引擎（stable-diffusion.cpp）用 C++ 寫，經 NDK 編成 arm64 的函式庫
     ndkVersion "27.0.12077973"
-    externalNativeBuild {
-        cmake {
-            path "src/main/cpp/CMakeLists.txt"
-            // 3.24 以後才認得 Vulkan 的 glslc 組件（引擎要用它編著色器）
-            version "3.31.6"
+    // NPU 測試版：引擎已經在高通工具鏈容器裡編好（libsdvk.so 與 NPU 檔一起），
+    // 這裡就不要再叫 Gradle 重新編一次（這台機器沒有 Hexagon SDK）。
+    if (!project.hasProperty('sdvkPrebuilt')) {
+        externalNativeBuild {
+            cmake {
+                path "src/main/cpp/CMakeLists.txt"
+                // 3.24 以後才認得 Vulkan 的 glslc 組件（引擎要用它編著色器）
+                version "3.31.6"
+            }
         }
     }
     packagingOptions {

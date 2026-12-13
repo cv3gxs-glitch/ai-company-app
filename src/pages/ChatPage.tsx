@@ -977,6 +977,8 @@ export default function ChatPage({ keys, settings, pro }: Props) {
         fps: 16,
         steps,
         cfg: 6,
+        // NPU 測試版：文字編碼、去噪、解碼都交給手機的 Hexagon NPU
+        backend: 'HTP0,te=HTP0,vae=HTP0',
       });
       const src = Capacitor.convertFileSrc(r.path);
       pushNote(t('video_done', { p }), [], [], t('via_video') + ' · ' + t('video_local'), [src]);

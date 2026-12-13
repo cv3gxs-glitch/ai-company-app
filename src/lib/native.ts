@@ -326,7 +326,7 @@ export interface LocalModelPlugin {
     steps?: number;
     cfg?: number;
     seed?: number;
-    backend?: 'vulkan0' | 'cpu';
+    backend?: string;
   }): Promise<{ ok: boolean; path: string; name: string; seconds: number; message: string }>;
   /** 停止正在跑的生成 */
   cancelVideo(): Promise<{ ok: boolean }>;
