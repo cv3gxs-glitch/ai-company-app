@@ -37,11 +37,15 @@ jobs:
             -DSD_WEBP=OFF \
             -DSD_WEBM=OFF \
             -DSD_OPENSSL=OFF
-          cmake --build /tmp/hexbuild --target sdvk -j "$(nproc)"
+          cmake --build /tmp/hexbuild --target sdvk htp-v73 htp-v75 htp-v79 -j "$(nproc)"
+          # 引擎帶著除錯符號會很肥；正式打包會再 strip，這裡先看大小
+          "$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" /tmp/hexbuild/libsdvk.so || true
       - name: 列出產物
         run: |
           echo '--- 引擎與 NPU 檔 ---'
           find /tmp/hexbuild -name '*.so' -printf '%s\t%p\n' | sort -rn | head -20
+          echo '--- NPU 檔 ---'
+          ls -l /tmp/hexbuild/libggml-htp-v*.so 2>/dev/null || echo '沒有編出 NPU 檔'
       - uses: actions/upload-artifact@v4
         with:
           name: hexagon-engine
