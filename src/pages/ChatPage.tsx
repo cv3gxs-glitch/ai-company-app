@@ -258,6 +258,22 @@ export default function ChatPage({ keys, settings, pro }: Props) {
     };
   }, []);
 
+  // 上次生影片在原生層崩潰（App 直接跳出）時，把留下的紀錄貼進對話，方便回報
+  useEffect(() => {
+    if (!isNative()) return;
+    let alive = true;
+    void LocalModel.videoCrashLog()
+      .then((r) => {
+        if (!alive || !r?.text) return;
+        pushNote('上次生影片在手機原生層崩潰，留下的紀錄如下：\n\n' + r.text, [], [], 'NPU 診斷');
+        setToolErr('上次生影片崩潰了，原因已貼在對話裡');
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, []);
+
   // 地端生影片的進度：一支要跑很久，把「讀模型／去噪第幾步／編碼第幾幀」寫在工具列那一行
   useEffect(() => {
     if (!isNative()) return;
@@ -940,7 +956,7 @@ export default function ChatPage({ keys, settings, pro }: Props) {
    * 生影片（地端）：Wan 2.1 T2V 1.3B，480p、5 秒。
    * 一支要幾分鐘到幾十分鐘，進度由 videoProgress 事件推到工具列那一行。
    */
-  async function runGenerateVideo(raw: string) {
+  async function runGenerateVideo(raw: string, quick = false) {
     const p = raw.trim();
     if (!p) {
       setToolErr(t('gen_need_text'));
@@ -961,24 +977,25 @@ export default function ChatPage({ keys, settings, pro }: Props) {
       setToolErr(t('video_need_model'));
       return;
     }
-    const steps = await getModelNumber('wan13b', 'steps', 30);
-    const height = await getModelNumber('wan13b', 'height', 480);
+    const steps = quick ? 2 : await getModelNumber('wan13b', 'steps', 30);
+    const height = quick ? 240 : await getModelNumber('wan13b', 'height', 480);
     // 832×480 是這支模型的原生比例；降到 360 時維持同一個比例
-    const width = height >= 480 ? 832 : 624;
+    const width = height >= 480 ? 832 : height >= 360 ? 624 : 416;
     setToolErr('');
     setToolBusy('video');
-    setToolMsg(t('video_local_start'));
+    setToolMsg(quick ? '⚡ 快速自測：240p、9 幀、2 步' : t('video_local_start'));
     try {
       const r = await LocalModel.generateVideo({
         prompt: p,
         width,
         height,
-        frames: 81,
-        fps: 16,
+        frames: quick ? 9 : 81,
+        fps: quick ? 8 : 16,
         steps,
         cfg: 6,
-        // NPU 測試版：文字編碼、去噪、解碼都交給手機的 Hexagon NPU
-        backend: 'HTP0,te=HTP0,vae=HTP0',
+        // NPU 測試版：文字編碼與去噪交給手機的 Hexagon NPU；
+        // VAE 解碼先前在 NPU 上直接把 App 帶走，先放回 CPU 隔離問題。
+        backend: 'HTP0,te=HTP0,vae=cpu',
       });
       const src = Capacitor.convertFileSrc(r.path);
       pushNote(t('video_done', { p }), [], [], t('via_video') + ' · ' + t('video_local'), [src]);
@@ -1350,6 +1367,15 @@ export default function ChatPage({ keys, settings, pro }: Props) {
               onClick={() => void runGenerateVideo(input)}
             >
               🎬
+            </button>
+            <button
+              className={'tool' + (toolBusy === 'video' ? ' on' : '')}
+              aria-label="快速自測"
+              title="快速自測：240p、9 幀、2 步（幾十秒就知道 NPU 跑不跑得動）"
+              disabled={toolBusy !== ''}
+              onClick={() => void runGenerateVideo(input, true)}
+            >
+              ⚡
             </button>
             <button
               className={'tool' + (toolBusy === 'upscale' ? ' on' : '')}

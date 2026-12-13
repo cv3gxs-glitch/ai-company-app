@@ -18,6 +18,10 @@
         <uses-native-library
             android:name="libvndksupport.so"
             android:required="false" />
+        <!-- 手機 NPU（Hexagon）透過高通的 FastRPC 呼叫，沒有宣告這個就接不上 -->
+        <uses-native-library
+            android:name="libcdsprpc.so"
+            android:required="false" />
 
         <activity
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode|navigation"

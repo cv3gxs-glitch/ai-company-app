@@ -76,6 +76,18 @@ object SdVideoEngine {
     private external fun nativeCancel(handle: Long)
     private external fun nativeLastError(handle: Long): String
     private external fun nativeFree(handle: Long)
+    private external fun nativeSetLogDir(dir: String)
+    private external fun nativeReadCrashLog(dir: String): String?
+
+    /** 引擎紀錄與崩潰紀錄要寫進 App 的資料夾；每次生成前呼叫一次。 */
+    @JvmStatic
+    fun setLogDir(dir: String) {
+        runCatching { nativeSetLogDir(dir) }
+    }
+
+    /** 讀出上次崩潰的紀錄（讀完就刪）；沒有就回 null。 */
+    @JvmStatic
+    fun readCrashLog(dir: String): String? = runCatching { nativeReadCrashLog(dir) }.getOrNull()
 
     // ── 對外 ───────────────────────────────────────────────
 

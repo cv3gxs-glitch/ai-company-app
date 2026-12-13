@@ -646,6 +646,9 @@ public class LocalModelPlugin extends Plugin {
         final int threads = Math.max(2, Runtime.getRuntime().availableProcessors() / 2);
         final File out = new File(videoDir(), "wan-" + System.currentTimeMillis() + ".mp4");
 
+        // 引擎與崩潰紀錄寫在 App 的資料夾裡：NPU 出錯時是原生層直接掛掉，
+        // 畫面上來不及顯示，只能靠這份紀錄知道停在哪。
+        SdVideoEngine.setLogDir(getContext().getFilesDir().getAbsolutePath());
         DownloadService.start(getContext(), "AI 影片");
         call.setKeepAlive(true);
         new Thread(() -> {
@@ -686,6 +689,15 @@ public class LocalModelPlugin extends Plugin {
                 DownloadService.stop(getContext());
             }
         }, "wan-video").start();
+    }
+
+    /** 上次生影片是不是在原生層崩潰；有紀錄就回傳內容，沒有回空字串。 */
+    @PluginMethod
+    public void videoCrashLog(PluginCall call) {
+        String text = SdVideoEngine.readCrashLog(getContext().getFilesDir().getAbsolutePath());
+        JSObject ret = new JSObject();
+        ret.put("text", text == null ? "" : text);
+        call.resolve(ret);
     }
 
     /** 生成進度：最多每 400 毫秒推一次，編碼階段每一幀都推（那時很快）。 */

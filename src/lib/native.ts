@@ -332,6 +332,8 @@ export interface LocalModelPlugin {
   cancelVideo(): Promise<{ ok: boolean }>;
   /** 現在有沒有影片在生成 */
   videoStatus(): Promise<{ busy: boolean }>;
+  /** 上次生影片在原生層崩潰的原因（沒有就回空字串）；讀完會清掉 */
+  videoCrashLog(): Promise<{ text: string }>;
   recordsList(): Promise<{ records: TranscriptRecord[] }>;
   recordsGet(options: { id: string }): Promise<{ json: string }>;
   recordsDelete(options: { id: string }): Promise<{ ok: boolean }>;

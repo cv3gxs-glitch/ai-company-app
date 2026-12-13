@@ -11,10 +11,15 @@
 #include <android/log.h>
 
 #include <atomic>
+#include <csignal>
+#include <cstdio>
 #include <cstring>
 #include <deque>
+#include <execinfo.h>
+#include <fcntl.h>
 #include <mutex>
 #include <string>
+#include <unistd.h>
 
 #include "stable-diffusion.h"
 
@@ -29,9 +34,96 @@ namespace {
 std::mutex g_log_mutex;
 std::deque<std::string> g_log_lines;
 
+// NPU 跑不動時常常是原生層直接中斷（App 跳出、來不及顯示錯誤），
+// 所以引擎紀錄同時寫進檔案，崩潰時再把最後一段附在崩潰紀錄裡。
+std::mutex g_log_file_mutex;
+int g_log_fd = -1;
+char g_log_path[512] = {0};
+char g_crash_path[512] = {0};
+bool g_crash_installed = false;
+
+void append_log_file(const char* text) {
+    std::lock_guard<std::mutex> lock(g_log_file_mutex);
+    if (g_log_fd < 0 || text == nullptr) return;
+    const size_t n = std::strlen(text);
+    if (n > 0) {
+        const ssize_t w = write(g_log_fd, text, n);
+        (void) w;
+    }
+    (void) !write(g_log_fd, "\n", 1);
+}
+
+void crash_handler(int sig, siginfo_t* info, void* /*uc*/) {
+    int fd = g_crash_path[0] ? open(g_crash_path, O_WRONLY | O_CREAT | O_APPEND, 0600) : -1;
+    if (fd >= 0) {
+        const char* name = sig == SIGSEGV ? "SIGSEGV" : sig == SIGABRT ? "SIGABRT"
+                         : sig == SIGBUS  ? "SIGBUS"  : sig == SIGILL  ? "SIGILL" : "SIGFPE";
+        char buf[256];
+        const int n = snprintf(buf, sizeof(buf), "signal %d (%s) addr=%p\n", sig, name,
+                               info ? info->si_addr : nullptr);
+        if (n > 0) {
+            const ssize_t w = write(fd, buf, static_cast<size_t>(n));
+            (void) w;
+        }
+        void* frames[64];
+        const int nf = backtrace(frames, 64);
+        backtrace_symbols_fd(frames, nf, fd);
+        if (g_log_path[0]) {
+            const int lf = open(g_log_path, O_RDONLY);
+            if (lf >= 0) {
+                const off_t end = lseek(lf, 0, SEEK_END);
+                const off_t start = end > 16384 ? end - 16384 : 0;
+                lseek(lf, start, SEEK_SET);
+                const char marker[] = "\n-- engine log tail --\n";
+                (void) !write(fd, marker, sizeof(marker) - 1);
+                char chunk[4096];
+                ssize_t r;
+                while ((r = read(lf, chunk, sizeof(chunk))) > 0) {
+                    const ssize_t w = write(fd, chunk, static_cast<size_t>(r));
+                    (void) w;
+                }
+                close(lf);
+            }
+        }
+        close(fd);
+    }
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+void install_crash_handler() {
+    if (g_crash_installed) return;
+    g_crash_installed = true;
+    struct sigaction sa {};
+    sa.sa_sigaction = crash_handler;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGSEGV, &sa, nullptr);
+    sigaction(SIGABRT, &sa, nullptr);
+    sigaction(SIGBUS, &sa, nullptr);
+    sigaction(SIGILL, &sa, nullptr);
+    sigaction(SIGFPE, &sa, nullptr);
+}
+
+void set_log_dir(const std::string& dir) {
+    if (dir.empty()) return;
+    {
+        std::lock_guard<std::mutex> lock(g_log_file_mutex);
+        if (g_log_fd >= 0) {
+            close(g_log_fd);
+            g_log_fd = -1;
+        }
+        snprintf(g_log_path, sizeof(g_log_path), "%s/npu_engine.log", dir.c_str());
+        snprintf(g_crash_path, sizeof(g_crash_path), "%s/npu_crash.log", dir.c_str());
+        g_log_fd = open(g_log_path, O_WRONLY | O_CREAT | O_APPEND, 0600);
+    }
+    install_crash_handler();
+}
+
 void sd_log_bridge(enum sd_log_level_t level, const char* text, void* /*data*/) {
     if (text == nullptr) return;
     __android_log_print(ANDROID_LOG_INFO, LOG_TAG, "%s", text);
+    append_log_file(text);
     if (level < SD_LOG_INFO) return;
     std::lock_guard<std::mutex> lock(g_log_mutex);
     g_log_lines.push_back(text);
@@ -114,6 +206,32 @@ void set_error(Session* s, const char* where) {
 }  // namespace
 
 extern "C" {
+
+/** 指定紀錄檔放哪（App 的 files 目錄），之後的引擎訊息與崩潰紀錄都寫在這裡。 */
+JNIEXPORT void JNICALL
+Java_com_cubelv_aicompany_SdVideoEngine_nativeSetLogDir(
+        JNIEnv* env, jobject /*thiz*/, jstring dir) {
+    set_log_dir(jstr(env, dir));
+}
+
+/** 讀出上次崩潰的紀錄（讀完就刪，避免下次重複顯示）。 */
+JNIEXPORT jstring JNICALL
+Java_com_cubelv_aicompany_SdVideoEngine_nativeReadCrashLog(
+        JNIEnv* env, jobject /*thiz*/, jstring dir) {
+    const std::string d = jstr(env, dir);
+    if (d.empty()) return nullptr;
+    const std::string path = d + "/npu_crash.log";
+    FILE* f = fopen(path.c_str(), "rb");
+    if (f == nullptr) return nullptr;
+    std::string out;
+    char buf[4096];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) out.append(buf, n);
+    fclose(f);
+    unlink(path.c_str());
+    if (out.empty()) return nullptr;
+    return env->NewStringUTF(out.c_str());
+}
 
 /**
  * 建立一個生成工作階段。模型採延遲載入：這裡只記設定，第一次生成才真正讀權重，
