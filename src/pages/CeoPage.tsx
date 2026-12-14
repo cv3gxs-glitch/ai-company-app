@@ -224,7 +224,7 @@ export default function CeoPage({ keys, settings, onOpenSettings }: Props) {
   const [confirmClear, setConfirmClear] = useState(false);
   const [revertConfirmId, setRevertConfirmId] = useState('');
   /** 模型列展開／收起（跟對談頁一樣） */
-  const [headOpen, setHeadOpen] = useState(true);
+  const [headOpen, setHeadOpen] = useState(false);
   /** 工具列展開／收起 */
   const [toolsOpen, setToolsOpen] = useState(true);
   /** 已完成的任務紀錄面板 */
@@ -820,57 +820,56 @@ export default function CeoPage({ keys, settings, onOpenSettings }: Props) {
   return (
     <div className="chat-wrap">
       <div className="chat-top">
-        {headOpen ? (
-          <div className="chat-head grow">
-            <select
-              value={state.modelChoice}
-              onChange={(e) => setCeoModelChoice(e.target.value)}
-              aria-label={t('ceo_model')}
-            >
-              <option value="">{t('auto_pick')}</option>
-              <option value="local">{t('local_gemma')}</option>
-              {keys.map((k) => (
-                <option key={k.id} value={'key:' + k.id}>
-                  {k.label} · {k.model}
-                </option>
-              ))}
-            </select>
-            <button className="ghost small" onClick={() => setHeadOpen(false)}>
-              {t('collapse')}
+        <div className="top-left">
+          {state.busy ? (
+            <span className="tps">
+              {state.stage || t('processing')}
+            </span>
+          ) : headOpen ? (
+            <div className="chat-head">
+              <select
+                value={state.modelChoice}
+                onChange={(e) => setCeoModelChoice(e.target.value)}
+                aria-label={t('ceo_model')}
+              >
+                <option value="">{t('auto_pick')}</option>
+                <option value="local">{t('local_gemma')}</option>
+                {keys.map((k) => (
+                  <option key={k.id} value={'key:' + k.id}>
+                    {k.label} · {k.model}
+                  </option>
+                ))}
+              </select>
+              <button className="ghost small top-btn" onClick={() => setHeadOpen(false)}>
+                {t('collapse')}
+              </button>
+            </div>
+          ) : (
+            <button className="bar-collapsed" onClick={() => setHeadOpen(true)}>
+              {modelLabel} ⌄
             </button>
-          </div>
-        ) : (
-          <button className="bar-collapsed grow" onClick={() => setHeadOpen(true)}>
-            {modelLabel} ⌄
-          </button>
-        )}
-        {state.busy ? (
-          <span className="tps" style={{ maxWidth: '42%', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-            {state.stage || t('processing')}
+          )}
+        </div>
+        <button
+          className="ghost small top-btn"
+          onClick={() => setRecordsOpen(true)}
+          title={t('ceo_records')}
+        >
+          <Icon name="history" size={16} />
+          <span>
+            {t('ceo_records')}
+            {state.tasks.filter((x) => x.status === 'success').length > 0
+              ? '（' + state.tasks.filter((x) => x.status === 'success').length + '）'
+              : ''}
           </span>
-        ) : (
-          <>
-            <button
-              className="ghost small"
-              onClick={() => setRecordsOpen(true)}
-              title={t('ceo_records')}
-              style={{ flex: 'none', whiteSpace: 'nowrap' }}
-            >
-              <Icon name="history" size={16} /> {t('ceo_records')}
-              {state.tasks.filter((x) => x.status === 'success').length > 0
-                ? '（' + state.tasks.filter((x) => x.status === 'success').length + '）'
-                : ''}
-            </button>
-            <button
-              className="ghost small"
-              onClick={() => onOpenSettings?.()}
-              style={{ maxWidth: '30%', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
-              title={t('ceo_settings')}
-            >
-              {repoShown || t('ceo_settings')}
-            </button>
-          </>
-        )}
+        </button>
+        <button
+          className="ghost small top-btn"
+          onClick={() => onOpenSettings?.()}
+          title={repoShown || t('ceo_settings')}
+        >
+          {t('ceo_settings')}
+        </button>
       </div>
 
       <div className="thread">

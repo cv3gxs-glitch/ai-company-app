@@ -178,8 +178,11 @@ export default function GitHubSettingsCard() {
         autoCapitalize="off"
         autoCorrect="off"
         spellCheck={false}
-        style={{ marginBottom: 10 }}
+        style={{ marginBottom: 6 }}
       />
+      <div className="muted" style={{ marginBottom: 10 }}>
+        {t('gh_repo_help')}
+      </div>
 
       <div className="row" style={{ flexWrap: 'wrap', gap: 8 }}>
         <button className="primary small" disabled={!!busy} onClick={() => void save(false)}>

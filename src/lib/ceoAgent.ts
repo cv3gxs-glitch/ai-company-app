@@ -8,6 +8,7 @@ import {
   GhConflictError,
   cancelWorkflowRun,
   dispatchWorkflow,
+  ensureRepo,
   getBranchHead,
   getCommitDetail,
   getJobLogs,
@@ -798,12 +799,25 @@ async function initRepoCtx(
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     if (/404|not found/i.test(msg)) {
-      throw new Error(
-        `找不到 repo「${task.repo}」（或 token 沒有權限）。請確認 repo 名稱正確，` +
-          '且 token 有 Contents、Actions、Workflows 的讀寫權限。',
-      );
+      const own = owner.toLowerCase() === (login || '').toLowerCase();
+      if (own && login) {
+        try {
+          await ensureRepo(token, repo, true);
+          logTask(task.id, 'repo', `目標 repo 不存在，已自動建立私有的 ${task.repo}`);
+          repoInfo = await getRepo(token, owner, repo);
+        } catch (e2) {
+          const m2 = e2 instanceof Error ? e2.message : String(e2);
+          throw new Error(`找不到 repo「${task.repo}」，自動建立也失敗：${m2}`);
+        }
+      } else {
+        throw new Error(
+          `找不到 repo「${task.repo}」（或 token 沒有權限）。只能自動建立你自己帳號（${login || '登入帳號'}）底下的 repo，` +
+            '請確認名稱正確，且 token 有 Contents、Actions、Workflows 的讀寫權限。',
+        );
+      }
+    } else {
+      throw e;
     }
-    throw e;
   }
   const branch = repoInfo.default_branch || 'main';
   let tree: GhTreeEntry[] = [];

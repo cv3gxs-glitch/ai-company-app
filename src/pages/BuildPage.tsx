@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Preferences } from '@capacitor/preferences';
 import { Browser } from '@capacitor/browser';
 import {
   appSlug,
@@ -18,6 +17,7 @@ import {
   pushZip,
   type BillingActions,
 } from '../lib/githubBuild';
+import { loadGhConn } from '../lib/ceoStore';
 import { downloadAndInstallApk } from '../lib/apk';
 import { isNative } from '../lib/native';
 
@@ -103,14 +103,10 @@ export default function BuildPage({ onOpenSettings }: { onOpenSettings?: () => v
 
   useEffect(() => {
     void (async () => {
-      const [t, l, v] = await Promise.all([
-        Preferences.get({ key: K_TOKEN }),
-        Preferences.get({ key: K_LOGIN }),
-        Preferences.get({ key: K_VIS }),
-      ]);
-      setToken(t.value || '');
-      setLogin(l.value || '');
-      if (v.value === 'public' || v.value === 'private') setVisibility(v.value);
+      const conn = await loadGhConn();
+      setToken(conn.token);
+      setLogin(conn.login);
+      setVisibility(conn.visibility);
     })();
   }, []);
 

@@ -152,6 +152,11 @@ label { font-size: 12px; color: var(--muted); display: block; margin-bottom: 4px
   white-space: nowrap;
 }
 .chat-top .tps:empty { display: none; }
+.chat-top .top-left { flex: 1 1 0; min-width: 0; display: flex; align-items: center; gap: 8px; }
+.chat-top .top-left .chat-head { flex: 1 1 0; min-width: 0; gap: 6px; }
+.chat-top .top-left .chat-head select { flex: 1 1 0; min-width: 0; width: auto; }
+.chat-top .top-left .bar-collapsed { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chat-top .top-btn { flex: none; display: inline-flex; align-items: center; justify-content: center; gap: 4px; white-space: nowrap; padding: 6px 10px; line-height: 1.2; }
 /* 裝置卡：名稱靠左、已安裝／可更新標籤貼最右 */
 .device-head { align-items: center; gap: 8px; }
 .device-head h3 { margin: 0; }
