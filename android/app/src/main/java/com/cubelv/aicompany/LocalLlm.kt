@@ -84,7 +84,11 @@ class LocalLlm {
             modelPath = modelPath,
             maxNumTokens = tokens,
             cacheDir = cacheDir,
-            backend = b
+            backend = b,
+            // 多模態模型要另外指定「看圖用哪個後端」；沒給的話引擎初始化時不會帶視覺執行器，
+            // 使用者選了圖片也只會得到「Vision executor should not be null」。
+            visionBackend = b,
+            maxNumImages = 1
         )
         val e = Engine(cfg)
         e.initialize()
@@ -106,7 +110,7 @@ class LocalLlm {
             conversation = c
         }
         val input: Contents = if (image != null && image.isNotEmpty()) {
-            Contents.of(Content.Text(text), Content.ImageBytes(image))
+            Contents.of(Content.ImageBytes(image), Content.Text(text))
         } else {
             Contents.of(text)
         }

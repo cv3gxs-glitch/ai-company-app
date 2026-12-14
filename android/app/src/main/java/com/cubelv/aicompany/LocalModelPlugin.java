@@ -1803,10 +1803,25 @@ public class LocalModelPlugin extends Plugin {
                     Log.e("LocalModel", "localChat failed", e);
                     writeLiveError("localChat", e);
                     String m = e.getMessage() == null ? "未知錯誤" : e.getMessage();
-                    call.reject("地端大腦跑不動：" + m);
+                    call.reject("地端大腦跑不動：" + llmErrorText(m));
                 }
             }
         }).start();
+    }
+
+    /** 地端大腦的錯誤訊息翻成使用者看得懂的話（原生層原本只丟 Status Code 或英文）。 */
+    private String llmErrorText(String m) {
+        String low = m.toLowerCase();
+        if (low.contains("vision") || low.contains("image executor")) {
+            return "這台手機的看圖引擎載不起來。先把圖片拿掉再問一次，或改用雲端模型。";
+        }
+        if (low.contains("out of memory") || low.contains("outofmemory") || low.contains("alloc")) {
+            return "記憶體不夠。到「地端模型」把不用的模型放掉，再試一次。";
+        }
+        if (low.contains("status code") || low.contains("internal")) {
+            return "地端大腦這次跑不動，再問一次看看；一直不行就先改用雲端模型。";
+        }
+        return m;
     }
 
     private JSObject state(String s, String msg) {

@@ -27,6 +27,7 @@ import {
 import { brainList } from '../lib/brains';
 import { testKey } from '../lib/llm';
 import { LOCALES, setLocale, t, useLocale, type Locale } from '../lib/i18n';
+import { Icon, type IconName } from '../components/icons';
 
 interface Props {
   keys: KeyEntry[];
@@ -55,10 +56,27 @@ const PROVIDERS: Array<{ id: ProviderId; label: string }> = [
 type SetTab = 'sub' | 'ai' | 'chat' | 'app';
 const SETTINGS_TAB_KEY = 'settings_tab_v1';
 
+/** 對談頁工具列每一顆按鈕的用途（跟 ChatPage 的順序一致；開發者專用的四顆不列） */
+const TOOL_GUIDE: Array<{ icon: IconName; title: string; desc: string }> = [
+  { icon: 'attach', title: 'guide_t1', desc: 'guide_d1' },
+  { icon: 'mic', title: 'guide_t2', desc: 'guide_d2' },
+  { icon: 'speaker', title: 'guide_t3', desc: 'guide_d3' },
+  { icon: 'ocr', title: 'guide_t4', desc: 'guide_d4' },
+  { icon: 'rag', title: 'guide_t5', desc: 'guide_d5' },
+  { icon: 'genCloud', title: 'guide_t6', desc: 'guide_d6' },
+  { icon: 'genLocal', title: 'guide_t7', desc: 'guide_d7' },
+  { icon: 'upscale', title: 'guide_t8', desc: 'guide_d8' },
+  { icon: 'searchImage', title: 'guide_t9', desc: 'guide_d9' },
+  { icon: 'globe', title: 'guide_t10', desc: 'guide_d10' },
+  { icon: 'trash', title: 'guide_t11', desc: 'guide_d11' },
+];
+
 export default function SettingsPage({ keys, onChange, settings, onSettings, ent, onEnt }: Props) {
   const locale = useLocale();
   /** 設定頁分四頁，記住上次看的那一頁 */
   const [tab, setTab] = useState<SetTab>('ai');
+  /** 工具列說明頁（設定最上面的入口點進來） */
+  const [guideOpen, setGuideOpen] = useState(false);
 
   useEffect(() => {
     void Preferences.get({ key: SETTINGS_TAB_KEY }).then(({ value }) => {
@@ -294,8 +312,53 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
     }
   }
 
+  if (guideOpen) {
+    return (
+      <div className="page">
+        <div className="row">
+          <button className="ghost small" onClick={() => setGuideOpen(false)}>
+            ‹ {t('guide_back')}
+          </button>
+          <div className="grow" style={{ fontWeight: 600, textAlign: 'center' }}>
+            {t('guide_title')}
+          </div>
+          <span style={{ width: 72 }} />
+        </div>
+        <div className="card">
+          <div className="muted" style={{ marginBottom: 4 }}>
+            {t('guide_intro')}
+          </div>
+          {TOOL_GUIDE.map((it, i) => (
+            <div
+              className="row"
+              key={it.icon}
+              style={{ padding: '10px 0', borderTop: i === 0 ? 'none' : '1px solid var(--border)' }}
+            >
+              <Icon name={it.icon} size={24} />
+              <div className="grow" style={{ marginLeft: 12 }}>
+                <div style={{ fontWeight: 600 }}>{t(it.title)}</div>
+                <div className="muted" style={{ fontSize: 13 }}>
+                  {t(it.desc)}
+                </div>
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="page">
+      <div className="card" onClick={() => setGuideOpen(true)} style={{ cursor: 'pointer' }}>
+        <div className="row">
+          <div className="grow">
+            <div style={{ fontWeight: 600 }}>{t('guide_title')}</div>
+            <div className="muted">{t('guide_open')}</div>
+          </div>
+          <span className="muted">›</span>
+        </div>
+      </div>
       <div className="card">
         <div className="row wrap">
           <button className={tab === 'sub' ? 'primary small' : 'ghost small'} onClick={() => pickTab('sub')}>
