@@ -1,4 +1,4 @@
-import { useMemo, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { beautifyPlain } from '../lib/plainLayout';
 
 /**
@@ -20,7 +20,7 @@ type Block =
   | { t: 'h'; level: number; text: string }
   | { t: 'ul'; items: ListItem[] }
   | { t: 'ol'; items: ListItem[]; start: number }
-  | { t: 'code'; text: string }
+  | { t: 'code'; text: string; lang?: string }
   | { t: 'quote'; text: string }
   | { t: 'hr' }
   | { t: 'table'; head: string[]; rows: string[][]; align: Align[] };
@@ -81,6 +81,8 @@ function parse(src: string): Block[] {
     }
 
     if (FENCE_RE.test(line)) {
+      const info = line.trim().replace(/^`+/, '').trim();
+      const lang = info.split(/\s+/)[0] || '';
       i += 1;
       const buf: string[] = [];
       while (i < lines.length && !FENCE_RE.test(lines[i])) {
@@ -88,7 +90,7 @@ function parse(src: string): Block[] {
         i += 1;
       }
       if (i < lines.length) i += 1;
-      out.push({ t: 'code', text: buf.join('\n') });
+      out.push({ t: 'code', text: buf.join('\n'), lang });
       continue;
     }
 
@@ -246,6 +248,80 @@ function ListBlock({ block }: { block: Extract<Block, { t: 'ul' | 'ol' }> }) {
   );
 }
 
+async function copyToClipboard(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    /* 換備用方式 */
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.top = '0';
+    ta.style.left = '0';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+const FOLD_LINES = 20;
+const SHOW_LINES = 12;
+
+function CodeBlock({ text, lang }: { text: string; lang?: string }) {
+  const allLines = text.split('\n');
+  const long = allLines.length > FOLD_LINES;
+  const [open, setOpen] = useState(!long);
+  const [state, setState] = useState<'idle' | 'ok' | 'fail'>('idle');
+  const timer = useRef<number | null>(null);
+
+  useEffect(
+    () => () => {
+      if (timer.current) window.clearTimeout(timer.current);
+    },
+    [],
+  );
+
+  async function onCopy(): Promise<void> {
+    const ok = await copyToClipboard(text);
+    setState(ok ? 'ok' : 'fail');
+    if (timer.current) window.clearTimeout(timer.current);
+    timer.current = window.setTimeout(() => setState('idle'), 1600);
+  }
+
+  const shown = open ? text : allLines.slice(0, SHOW_LINES).join('\n');
+
+  return (
+    <div className="code-block">
+      <div className="code-head">
+        <span className="code-lang">{lang || '程式碼'}</span>
+        <button type="button" className="code-copy" onClick={() => void onCopy()}>
+          {state === 'ok' ? '已複製' : state === 'fail' ? '複製失敗，再按一次' : '複製程式碼'}
+        </button>
+      </div>
+      <pre className={open ? undefined : 'code-folded'}>
+        <code>{shown}</code>
+      </pre>
+      {long ? (
+        <button type="button" className="code-toggle" onClick={() => setOpen((v) => !v)}>
+          {open ? '收起程式碼' : '展開全部（共 ' + allLines.length + ' 行）'}
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
 export function Markdown({ text }: { text: string }) {
   // 沒有格式的純文字（網站抓回來的、地端小模型寫的）先整理成段落與清單
   const blocks = useMemo(() => parse(beautifyPlain(text)), [text]);
@@ -259,11 +335,7 @@ export function Markdown({ text }: { text: string }) {
             return <Tag key={idx}>{inline(b.text)}</Tag>;
           }
           case 'code':
-            return (
-              <pre key={idx}>
-                <code>{b.text}</code>
-              </pre>
-            );
+            return <CodeBlock key={idx} text={b.text} lang={b.lang} />;
           case 'quote':
             return <blockquote key={idx}>{lines(b.text)}</blockquote>;
           case 'hr':
