@@ -50,8 +50,8 @@ final class LiveTranslator {
     private Translator translator;
     private String translatorFrom = "";
 
-    /** 同一句在幾秒內重複送達就丟掉 */
-    private String lastLine = "";
+    /** 同一句重複送達就丟掉：比對去掉標點空白後的內容，10 秒內都算同一次 */
+    private String lastKey = "";
     private long lastLineAt = 0;
 
     LiveTranslator(SenseVoiceEngine engine, String whisperLang, String targetLang, Sink sink) {
@@ -192,11 +192,22 @@ final class LiveTranslator {
         }
     }
 
-    /** 同一句在 4 秒內重複出現就當成同一次，不重複寫進對話 */
+    /** 比對用：只留字和數字，「每次都還是一樣，是兩句。」和「每次都還是一樣是兩句」算同一句 */
+    private static String dedupeKey(String s) {
+        StringBuilder sb = new StringBuilder(s.length());
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (Character.isLetterOrDigit(c)) sb.append(c);
+        }
+        return sb.toString();
+    }
+
+    /** 同一句重複出現就當成同一次，不重複寫進對話（講慢一點、隔幾秒重送也擋得住） */
     private void deliver(String text, String translation) {
         long now = System.currentTimeMillis();
-        if (text.equals(lastLine) && now - lastLineAt < 4000) return;
-        lastLine = text;
+        String key = dedupeKey(text);
+        if (!key.isEmpty() && key.equals(lastKey) && now - lastLineAt < 10000) return;
+        lastKey = key;
         lastLineAt = now;
         sink.onLine(text, translation);
     }
@@ -204,8 +215,10 @@ final class LiveTranslator {
     private void translate(final String src) {
         // auto 時用 SenseVoice 剛剛判斷到的語言當來源，不要一律當英文
         final String from = "auto".equals(whisperLang) ? codeOf(engine.lastLang(), "en") : whisperLang;
-        if (from.equals(targetLang)) {
-            deliver(src, src);
+        final boolean hant = Hant.isHant(targetLang);
+        // 講的語言就是介面語言：只顯示原文（中文一律轉繁體），不用再翻一次
+        if (sameLang(from, targetLang)) {
+            deliver(hant ? Hant.convert(src) : src, "");
             sink.onState("listening", "正在聽…");
             return;
         }
@@ -226,30 +239,58 @@ final class LiveTranslator {
                 translator = Translation.getClient(opts);
                 translatorFrom = from;
             }
+            final String orig = hant ? Hant.convert(src) : src;
             translator.downloadModelIfNeeded(new DownloadConditions.Builder().build())
                     .addOnSuccessListener(v -> translator.translate(src)
                             .addOnSuccessListener(out -> {
-                                deliver(src, out);
+                                deliver(orig, hant ? Hant.convert(out) : out);
                                 sink.onState("listening", "正在聽…");
                             })
                             .addOnFailureListener(e -> {
-                                deliver(src, "");
+                                deliver(orig, "");
                                 sink.onState("listening", "翻譯失敗，先顯示原文：" + e.getMessage());
                             }))
                     .addOnFailureListener(e -> {
-                        deliver(src, "");
+                        deliver(orig, "");
                         sink.onState("error", "離線翻譯的語言包下載失敗，第一次要連網路：" + e.getMessage());
                     });
         } catch (Throwable e) {
-            deliver(src, "");
+            deliver(hant ? Hant.convert(src) : src, "");
             sink.onState("error", "翻譯引擎開不起來：" + e.getMessage());
         }
+    }
+
+    /** 語言代碼比對：繁中、簡中、粵語、港中都是同一種「中文」 */
+    private static String normLang(String lang) {
+        if (lang == null) return "";
+        switch (lang) {
+            case "zh":
+            case "yue":
+            case "zh-Hant":
+            case "zh-Hans":
+            case "zh-HK":
+            case "zh-TW":
+            case "zh-CN":
+                return "zh";
+            default:
+                return lang;
+        }
+    }
+
+    private static boolean sameLang(String from, String to) {
+        String a = normLang(from);
+        return !a.isEmpty() && a.equals(normLang(to));
     }
 
     private static String codeOf(String lang, String fallback) {
         switch (lang) {
             case "zh":
             case "yue":
+            case "zh-Hant":
+            case "zh-Hans":
+            case "zh-HK":
+            case "zh-TW":
+            case "zh-CN":
                 return TranslateLanguage.CHINESE;
             case "en":
                 return TranslateLanguage.ENGLISH;
@@ -257,6 +298,12 @@ final class LiveTranslator {
                 return TranslateLanguage.JAPANESE;
             case "ko":
                 return TranslateLanguage.KOREAN;
+            case "th":
+                return TranslateLanguage.THAI;
+            case "vi":
+                return TranslateLanguage.VIETNAMESE;
+            case "id":
+                return TranslateLanguage.INDONESIAN;
             default:
                 return fallback;
         }
@@ -297,6 +344,8 @@ final class LiveTranslator {
     /** 一次性翻譯（手動貼上一句也能用） */
     static void translateOnce(String text, String from, String to,
                               java.util.function.BiConsumer<String, String> cb) {
+        // 翻成中文時 Google 只給簡體，介面是繁體就轉成繁體再交回去
+        final boolean hant = Hant.isHant(to);
         TranslatorOptions opts = new TranslatorOptions.Builder()
                 .setSourceLanguage(codeOf(from, TranslateLanguage.ENGLISH))
                 .setTargetLanguage(codeOf(to, TranslateLanguage.CHINESE))
@@ -305,7 +354,7 @@ final class LiveTranslator {
         t.downloadModelIfNeeded(new DownloadConditions.Builder().build())
                 .addOnSuccessListener(v -> t.translate(text)
                         .addOnSuccessListener(out -> {
-                            cb.accept(out, "");
+                            cb.accept(hant ? Hant.convert(out) : out, "");
                             t.close();
                         })
                         .addOnFailureListener(e -> {

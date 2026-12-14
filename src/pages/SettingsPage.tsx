@@ -53,7 +53,7 @@ const PROVIDERS: Array<{ id: ProviderId; label: string }> = [
   { id: 'custom', label: 'Custom' },
 ];
 
-type SetTab = 'sub' | 'ai' | 'chat' | 'app';
+type SetTab = 'sub' | 'ai' | 'chat' | 'app' | 'guide';
 const SETTINGS_TAB_KEY = 'settings_tab_v1';
 
 /** 對談頁工具列每一顆按鈕的用途（跟 ChatPage 的順序一致；開發者專用的四顆不列） */
@@ -73,14 +73,14 @@ const TOOL_GUIDE: Array<{ icon: IconName; title: string; desc: string }> = [
 
 export default function SettingsPage({ keys, onChange, settings, onSettings, ent, onEnt }: Props) {
   const locale = useLocale();
-  /** 設定頁分四頁，記住上次看的那一頁 */
+  /** 設定頁分五頁，記住上次看的那一頁 */
   const [tab, setTab] = useState<SetTab>('ai');
-  /** 工具列說明頁（設定最上面的入口點進來） */
-  const [guideOpen, setGuideOpen] = useState(false);
 
   useEffect(() => {
     void Preferences.get({ key: SETTINGS_TAB_KEY }).then(({ value }) => {
-      if (value === 'sub' || value === 'ai' || value === 'chat' || value === 'app') setTab(value);
+      if (value === 'sub' || value === 'ai' || value === 'chat' || value === 'app' || value === 'guide') {
+        setTab(value);
+      }
     });
   }, []);
 
@@ -312,53 +312,8 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
     }
   }
 
-  if (guideOpen) {
-    return (
-      <div className="page">
-        <div className="row">
-          <button className="ghost small" onClick={() => setGuideOpen(false)}>
-            ‹ {t('guide_back')}
-          </button>
-          <div className="grow" style={{ fontWeight: 600, textAlign: 'center' }}>
-            {t('guide_title')}
-          </div>
-          <span style={{ width: 72 }} />
-        </div>
-        <div className="card">
-          <div className="muted" style={{ marginBottom: 4 }}>
-            {t('guide_intro')}
-          </div>
-          {TOOL_GUIDE.map((it, i) => (
-            <div
-              className="row"
-              key={it.icon}
-              style={{ padding: '10px 0', borderTop: i === 0 ? 'none' : '1px solid var(--border)' }}
-            >
-              <Icon name={it.icon} size={24} />
-              <div className="grow" style={{ marginLeft: 12 }}>
-                <div style={{ fontWeight: 600 }}>{t(it.title)}</div>
-                <div className="muted" style={{ fontSize: 13 }}>
-                  {t(it.desc)}
-                </div>
-              </div>
-            </div>
-          ))}
-        </div>
-      </div>
-    );
-  }
-
   return (
     <div className="page">
-      <div className="card" onClick={() => setGuideOpen(true)} style={{ cursor: 'pointer' }}>
-        <div className="row">
-          <div className="grow">
-            <div style={{ fontWeight: 600 }}>{t('guide_title')}</div>
-            <div className="muted">{t('guide_open')}</div>
-          </div>
-          <span className="muted">›</span>
-        </div>
-      </div>
       <div className="card">
         <div className="row wrap">
           <button className={tab === 'sub' ? 'primary small' : 'ghost small'} onClick={() => pickTab('sub')}>
@@ -373,6 +328,9 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
           <button className={tab === 'app' ? 'primary small' : 'ghost small'} onClick={() => pickTab('app')}>
             {t('set_tab_app')}
           </button>
+          <button className={tab === 'guide' ? 'primary small' : 'ghost small'} onClick={() => pickTab('guide')}>
+            {t('set_tab_guide')}
+          </button>
         </div>
         <div className="muted" style={{ marginTop: 8 }}>
           {ent?.dev
@@ -384,6 +342,29 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
                 : t('sub_expired')}
         </div>
       </div>
+
+      {tab === 'guide' ? (
+      <div className="card">
+        <div className="muted" style={{ marginBottom: 4 }}>
+          {t('guide_intro')}
+        </div>
+        {TOOL_GUIDE.map((it, i) => (
+          <div
+            className="row"
+            key={it.icon}
+            style={{ padding: '10px 0', borderTop: i === 0 ? 'none' : '1px solid var(--border)' }}
+          >
+            <Icon name={it.icon} size={24} />
+            <div className="grow" style={{ marginLeft: 12 }}>
+              <div style={{ fontWeight: 600 }}>{t(it.title)}</div>
+              <div className="muted" style={{ fontSize: 13 }}>
+                {t(it.desc)}
+              </div>
+            </div>
+          </div>
+        ))}
+      </div>
+      ) : null}
 
       {tab === 'chat' ? (
       <div className="card">

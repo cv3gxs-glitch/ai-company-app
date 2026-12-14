@@ -127,47 +127,48 @@ export function setLiveActive(on: boolean): void {
   set({ liveActive: on });
 }
 
-/** 同一句在幾秒內重複送達就當成同一次（模型安靜時會重唸上一句） */
+/** 同一句在 10 秒內重複送達就當成同一次（模型安靜時會重唸上一句） */
 let lastLiveText = '';
 let lastLiveAt = 0;
+
+/** 比對用：只留字和數字，標點、空白不同也算同一句 */
+function liveKey(s: string): string {
+  return s.replace(/[^\p{L}\p{N}]/gu, '');
+}
 
 /** 即時聽譯的每一句：直接把原文＋翻譯放進對話。 */
 export function pushLiveLine(text: string, translation: string): void {
   const key = text.trim();
   if (!key) return;
   const now = Date.now();
+  const k = liveKey(key);
+  const lastKey = liveKey(lastLiveText);
+  const last = state.messages[state.messages.length - 1];
+  const lastHead = last && last.role === 'assistant' ? liveKey(last.text.split('\n')[0]) : '';
+  // 跟最後一則一模一樣：不管是幾秒後重送，都不要再放一則
+  if (lastHead !== '' && lastHead === k && now - lastLiveAt < 10000) return;
   // 引擎會先送半句、過一下再送修好的整句（「我想買」→「我想買一台手機」）。
   // 這種同一個開頭的續修，直接換掉上一則，不要變成兩句。
-  const grown =
-    lastLiveText !== '' && (key.startsWith(lastLiveText) || lastLiveText.startsWith(key));
-  if (grown && now - lastLiveAt < 8000) {
-    const last = state.messages[state.messages.length - 1];
-    if (last && last.role === 'assistant' && last.text.split('\n')[0].trim() === lastLiveText) {
-      lastLiveText = key;
-      lastLiveAt = now;
-      const rest = last.text.split('\n').slice(1);
-      set({
-        messages: state.messages.map((m) =>
-          m.id === last.id ? { ...m, text: [key, ...(translation ? [translation] : rest)].join('\n') } : m,
-        ),
-      });
-      void persist();
-      return;
-    }
+  const grown = lastKey !== '' && (k.startsWith(lastKey) || lastKey.startsWith(k));
+  if (grown && now - lastLiveAt < 8000 && lastHead === lastKey) {
+    lastLiveText = key;
+    lastLiveAt = now;
+    const rest = last.text.split('\n').slice(1);
+    // 翻譯跟原文一樣（或沒有翻譯）就只顯示一行
+    const tr = translation && liveKey(translation) !== k ? translation : '';
+    const lines = tr ? [key, tr] : [key, ...rest];
+    set({
+      messages: state.messages.map((m) =>
+        m.id === last.id ? { ...m, text: lines.join('\n') } : m,
+      ),
+    });
+    void persist();
+    return;
   }
-  if (key === lastLiveText && now - lastLiveAt < 3000) return;
   lastLiveText = key;
   lastLiveAt = now;
-  pushNote(key, [], [], translation ? t('via_listen') : t('via_dictate'));
-  if (translation) {
-    // 翻譯接在同一則下面比較好讀
-    const last = state.messages[state.messages.length - 1];
-    if (last) {
-      set({
-        messages: state.messages.map((m) => (m.id === last.id ? { ...m, text: m.text + '\n' + translation } : m)),
-      });
-    }
-  }
+  const tr = translation && liveKey(translation) !== k ? translation : '';
+  pushNote(tr ? key + '\n' + tr : key, [], [], tr ? t('via_listen') : t('via_dictate'));
   void persist();
 }
 

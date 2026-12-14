@@ -2393,6 +2393,7 @@ public class LocalModelPlugin extends Plugin {
                 // 卡在哪一段要看得出來：準備 → 載模型 → 開麥克風
                 String stage = "prepare";
                 try {
+                    Hant.init(getContext()); // 聽譯的中文一律顯示繁體（簡中語系不受影響）
                     liveNote("prepare", "先放掉其他大模型");
                     releaseHeavyForListen();
 
@@ -2965,7 +2966,12 @@ public class LocalModelPlugin extends Plugin {
         String s = v.trim().toLowerCase();
         // auto 留給聽寫與翻譯自己判斷，不要再一律當英文
         if (s.isEmpty() || "auto".equals(s)) return "auto";
-        if ("zh-tw".equals(s) || "zh-hant".equals(s) || "chinese".equals(s)) return "zh";
+        // 繁體與簡中要分開留著：翻成中文時才不會一律給簡體
+        if ("zh-tw".equals(s) || "zh-hant".equals(s) || "zh-hk".equals(s) || "chinese".equals(s)) {
+            return "zh-Hant";
+        }
+        if ("zh-cn".equals(s) || "zh-hans".equals(s)) return "zh-Hans";
+        if ("zh".equals(s)) return "zh";
         if ("english".equals(s)) return "en";
         if ("japanese".equals(s)) return "ja";
         if ("korean".equals(s)) return "ko";
@@ -3402,6 +3408,11 @@ public class LocalModelPlugin extends Plugin {
     @Override
     public void load() {
         instance = this;
+        // 簡體轉繁的字表先讀好（聽譯、翻譯都靠它）
+        try {
+            Hant.init(getContext());
+        } catch (Throwable ignored) {
+        }
         // 上一次 App 被系統收掉時留下的下載通知，開 App 就順手清掉。
         try {
             if (!DownloadService.isRunning()) DownloadService.stop(getContext());
