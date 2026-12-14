@@ -38,6 +38,7 @@ export function useDragOrder(key: string, ids: string[]) {
   const timer = useRef<number | null>(null);
   const startPos = useRef({ x: 0, y: 0 });
   const suppressClick = useRef(false);
+  const unblock = useRef<(() => void) | null>(null);
   const [draggingId, setDraggingId] = useState('');
 
   useEffect(() => {
@@ -50,9 +51,20 @@ export function useDragOrder(key: string, ids: string[]) {
   useEffect(
     () => () => {
       if (timer.current) window.clearTimeout(timer.current);
+      if (unblock.current) {
+        unblock.current();
+        unblock.current = null;
+      }
     },
     [],
   );
+
+  function releaseTouchBlock(): void {
+    if (unblock.current) {
+      unblock.current();
+      unblock.current = null;
+    }
+  }
 
   function save(next: string[]): void {
     try {
@@ -82,6 +94,12 @@ export function useDragOrder(key: string, ids: string[]) {
     timer.current = window.setTimeout(() => {
       dragId.current = id;
       setDraggingId(id);
+      // 長按後才擋住頁面滑動；還沒長按時手指滑動照常左右捲動工具列
+      const block = (ev: TouchEvent) => {
+        if (dragId.current) ev.preventDefault();
+      };
+      document.addEventListener('touchmove', block, { passive: false });
+      unblock.current = () => document.removeEventListener('touchmove', block);
       try {
         containerRef.current?.setPointerCapture?.(pid);
       } catch {
@@ -125,6 +143,7 @@ export function useDragOrder(key: string, ids: string[]) {
 
   function finish(e: React.PointerEvent<HTMLDivElement>): void {
     clearTimer();
+    releaseTouchBlock();
     if (dragId.current) {
       dragId.current = '';
       setDraggingId('');
