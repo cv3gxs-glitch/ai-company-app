@@ -155,6 +155,37 @@ export interface TranscriptRecord {
   to: string;
   count: number;
   preview: string;
+  /** live＝聽譯、meeting＝會議摘要 */
+  kind?: 'live' | 'meeting' | string;
+  /** 會議摘要記錄的音檔檔名 */
+  name?: string;
+  /** 會議摘要跑完才有；清單只帶開頭一段 */
+  summary?: string;
+  status?: 'running' | 'done' | 'error' | 'cancelled' | string;
+  durationMs?: number;
+}
+
+/** 會議摘要：進度與結果 */
+export interface MeetingSummaryStatus {
+  running: boolean;
+  state:
+    | 'idle'
+    | 'decoding'
+    | 'transcribing'
+    | 'summarizing'
+    | 'done'
+    | 'error'
+    | 'cancelled'
+    | string;
+  percent: number;
+  message: string;
+  recordId: string;
+  error: string;
+  summary: string;
+  /** SenseVoice 模型在不在 */
+  svReady: boolean;
+  /** Gemma 4 E2B 在不在 */
+  llmReady: boolean;
 }
 
 export interface LiveLine {
@@ -394,6 +425,10 @@ export interface LocalModelPlugin {
   videoStatus(): Promise<{ busy: boolean }>;
   /** 上次生影片在原生層崩潰的原因（沒有就回空字串）；讀完會清掉 */
   videoCrashLog(): Promise<{ text: string }>;
+  /** 會議摘要：選一個音檔（上限 300MB）就開始轉文字與摘要，背景服務跑完 */
+  summaryPick(): Promise<{ ok: boolean; name?: string; size?: number }>;
+  summaryStatus(): Promise<MeetingSummaryStatus>;
+  summaryCancel(): Promise<{ ok: boolean }>;
   recordsList(): Promise<{ records: TranscriptRecord[] }>;
   recordsGet(options: { id: string }): Promise<{ json: string }>;
   recordsDelete(options: { id: string }): Promise<{ ok: boolean }>;

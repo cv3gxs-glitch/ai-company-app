@@ -535,34 +535,60 @@ public class WebAIPlugin extends Plugin {
         private final Runnable onSwipe;
         private float downX;
         private float downY;
+        private boolean tracking;
+        private boolean consumed;
 
         SwipeWebView(Context context, Runnable onSwipe) {
             super(context);
             this.onSwipe = onSwipe;
         }
 
+        /**
+         * 用 dispatchTouchEvent 而不是 onTouchEvent：網頁裡有些元素（影片、可拖曳元件、
+         * 輸入框）會把觸控事件吃掉，onTouchEvent 有時收不到，左右兩邊就只剩一邊有感。
+         * 這裡用螢幕座標判斷，兩側都能用，中間的滑動照常交給網頁。
+         */
         @Override
-        public boolean onTouchEvent(MotionEvent e) {
+        public boolean dispatchTouchEvent(MotionEvent e) {
             switch (e.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN:
-                    downX = e.getX();
-                    downY = e.getY();
+                    downX = e.getRawX();
+                    downY = e.getRawY();
+                    tracking = true;
+                    consumed = false;
                     break;
-                case MotionEvent.ACTION_UP: {
-                    float dx = e.getX() - downX;
-                    float dy = Math.abs(e.getY() - downY);
-                    int w = getWidth();
+                case MotionEvent.ACTION_MOVE: {
+                    if (!tracking || consumed) break;
+                    float dx = e.getRawX() - downX;
+                    float dy = Math.abs(e.getRawY() - downY);
+                    int w = getRootView().getWidth();
+                    if (w <= 0) w = getWidth();
                     boolean edge = downX < w * 0.25f || downX > w * 0.75f;
-                    if (edge && Math.abs(dx) > 110 && dy < 90) {
+                    if (edge && Math.abs(dx) > 90 && dy < 80) {
+                        consumed = true;
+                        tracking = false;
+                        // 告訴網頁這一指被取消了，不然它會以為還按著
+                        try {
+                            MotionEvent cancel = MotionEvent.obtain(e);
+                            cancel.setAction(MotionEvent.ACTION_CANCEL);
+                            super.dispatchTouchEvent(cancel);
+                            cancel.recycle();
+                        } catch (Throwable ignored) {
+                        }
                         onSwipe.run();
                         return true;
                     }
                     break;
                 }
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    tracking = false;
+                    if (consumed) return true;
+                    break;
                 default:
                     break;
             }
-            return super.onTouchEvent(e);
+            return super.dispatchTouchEvent(e);
         }
     }
 

@@ -53,6 +53,7 @@ final class TranscriptStore {
             o.put("id", id);
             o.put("startedAt", System.currentTimeMillis());
             o.put("endedAt", 0);
+            o.put("kind", "live");
             o.put("engine", engine == null ? "" : engine);
             o.put("from", from == null ? "" : from);
             o.put("to", to == null ? "" : to);
@@ -91,6 +92,74 @@ final class TranscriptStore {
         }
     }
 
+    /* ------------------------------------------------ 會議摘要 */
+
+    /** 開一份會議摘要紀錄：音檔轉出的逐字稿與最後的三段式摘要都存這裡 */
+    synchronized void beginMeeting(String id, String sourceName, long durationMs) {
+        try {
+            JSONObject o = new JSONObject();
+            o.put("id", id);
+            o.put("kind", "meeting");
+            o.put("name", sourceName == null ? "" : sourceName);
+            o.put("startedAt", System.currentTimeMillis());
+            o.put("endedAt", 0);
+            o.put("durationMs", Math.max(0, durationMs));
+            o.put("engine", "meeting");
+            o.put("from", "");
+            o.put("to", "");
+            o.put("status", "running");
+            o.put("summary", "");
+            o.put("lines", new JSONArray());
+            write(fileOf(id), o.toString());
+        } catch (Exception ignored) {
+        }
+    }
+
+    /** 一段音檔轉出來的文字（t 是這段在音檔裡的開始時間） */
+    synchronized void appendSegment(String id, String text, long startMs) {
+        try {
+            File f = fileOf(id);
+            if (!f.exists()) return;
+            JSONObject o = new JSONObject(read(f));
+            JSONArray lines = o.optJSONArray("lines");
+            if (lines == null) lines = new JSONArray();
+            JSONObject line = new JSONObject();
+            line.put("t", Math.max(0, startMs));
+            line.put("text", text == null ? "" : text);
+            line.put("tr", "");
+            lines.put(line);
+            o.put("lines", lines);
+            write(f, o.toString());
+        } catch (Exception ignored) {
+        }
+    }
+
+    synchronized void setSummary(String id, String summary) {
+        try {
+            File f = fileOf(id);
+            if (!f.exists()) return;
+            JSONObject o = new JSONObject(read(f));
+            o.put("summary", summary == null ? "" : summary);
+            o.put("status", "done");
+            o.put("endedAt", System.currentTimeMillis());
+            write(f, o.toString());
+        } catch (Exception ignored) {
+        }
+    }
+
+    synchronized void setStatus(String id, String status, String error) {
+        try {
+            File f = fileOf(id);
+            if (!f.exists()) return;
+            JSONObject o = new JSONObject(read(f));
+            o.put("status", status == null ? "" : status);
+            o.put("error", error == null ? "" : error);
+            o.put("endedAt", System.currentTimeMillis());
+            write(f, o.toString());
+        } catch (Exception ignored) {
+        }
+    }
+
     /** 清單：新的在前，只帶摘要 */
     synchronized String list() {
         JSONArray out = new JSONArray();
@@ -106,8 +175,14 @@ final class TranscriptStore {
                 row.put("startedAt", o.optLong("startedAt"));
                 row.put("endedAt", o.optLong("endedAt"));
                 row.put("engine", o.optString("engine"));
+                row.put("kind", o.optString("kind", "live"));
+                row.put("name", o.optString("name"));
                 row.put("from", o.optString("from"));
                 row.put("to", o.optString("to"));
+                row.put("status", o.optString("status", "done"));
+                row.put("durationMs", o.optLong("durationMs"));
+                String summary = o.optString("summary");
+                row.put("summary", summary.length() > 300 ? summary.substring(0, 300) : summary);
                 JSONArray lines = o.optJSONArray("lines");
                 int n = lines == null ? 0 : lines.length();
                 row.put("count", n);
@@ -148,7 +223,8 @@ final class TranscriptStore {
             JSONArray lines = o.optJSONArray("lines");
             if (lines == null) lines = new JSONArray();
             boolean srt = "srt".equalsIgnoreCase(format);
-            String stem = "聽譯_" + stamp(o.optLong("startedAt", System.currentTimeMillis()));
+            String stem = ("meeting".equals(o.optString("kind")) ? "會議摘要_" : "聽譯_")
+                    + stamp(o.optLong("startedAt", System.currentTimeMillis()));
             String name = stem + (srt ? ".srt" : ".txt");
             String body = srt ? toSrt(lines) : toTxt(o, lines);
             return writeDownload(name, body);
@@ -161,12 +237,21 @@ final class TranscriptStore {
         StringBuilder sb = new StringBuilder();
         String from = o.optString("from");
         String to = o.optString("to");
-        sb.append("聽譯紀錄　").append(stamp(o.optLong("startedAt"))).append('\n');
-        if (!from.isEmpty() || !to.isEmpty()) {
+        boolean meeting = "meeting".equals(o.optString("kind"));
+        sb.append(meeting ? "會議摘要　" : "聽譯紀錄　").append(stamp(o.optLong("startedAt"))).append('\n');
+        if (meeting) {
+            String name = o.optString("name");
+            if (!name.isEmpty()) sb.append("音檔：").append(name).append('\n');
+        } else if (!from.isEmpty() || !to.isEmpty()) {
             sb.append(from.isEmpty() ? "自動" : from).append(" → ")
                     .append(to.isEmpty() ? "不翻譯" : to).append('\n');
         }
         sb.append('\n');
+        String summary = o.optString("summary");
+        if (!summary.isEmpty()) {
+            sb.append(summary).append("\n\n");
+            sb.append("—— 逐字稿 ——\n\n");
+        }
         for (int i = 0; i < lines.length(); i++) {
             JSONObject l = lines.optJSONObject(i);
             if (l == null) continue;

@@ -27,6 +27,7 @@ import { checkAppUpdate, type AppRelease } from '../lib/updates';
 import { downloadAndInstallApk } from '../lib/apk';
 import { Icon } from '../components/icons';
 import { Markdown } from '../components/Markdown';
+import MeetingSummaryPanel from '../components/MeetingSummaryPanel';
 import { useStickToBottom } from '../lib/useStickToBottom';
 import { getModelNumber, getModelSetting } from '../lib/modelPrefs';
 import { addVideoLog } from '../lib/videoLog';
@@ -192,6 +193,8 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
   const [toolMsg, setToolMsg] = useState('');
   const [toolErr, setToolErr] = useState('');
   const [confirmClear, setConfirmClear] = useState(false);
+  /** 會議摘要面板：從工具列開關，選檔後在背景跑 */
+  const [meetingOpen, setMeetingOpen] = useState(false);
   const [headOpen, setHeadOpen] = useState(false);
   const [toolsOpen, setToolsOpen] = useState(true);
   const [online, setOnline] = useState(typeof navigator === 'undefined' ? true : navigator.onLine !== false);
@@ -2036,6 +2039,12 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
           </div>
         ) : null}
 
+        {meetingOpen ? (
+          <div style={{ marginBottom: 8 }}>
+            <MeetingSummaryPanel />
+          </div>
+        ) : null}
+
         {toolsOpen ? (
           <div className="tools" onTouchStart={onBarTouchStart} onTouchEnd={onBarTouchEnd}>
             <button className="tool" aria-label={t('attach_image')} title={t('attach_image')} onClick={() => fileRef.current?.click()}>
@@ -2048,6 +2057,14 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
               onClick={() => (state.liveActive ? stopListening() : void startListening())}
             >
               <Icon name={state.liveActive ? 'stop' : 'mic'} size={24} />
+            </button>
+            <button
+              className={'tool' + (meetingOpen ? ' on' : '')}
+              aria-label={t('summary_entry')}
+              title={t('summary_entry')}
+              onClick={() => setMeetingOpen((v) => !v)}
+            >
+              <Icon name="meeting" size={24} />
             </button>
             <button
               className={'tool' + (speakingText && speakingText === input.trim() ? ' on' : '')}

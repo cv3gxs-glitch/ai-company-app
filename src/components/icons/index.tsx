@@ -29,7 +29,8 @@ export type IconName =
   | 'trash'
   | 'stop'
   | 'hourglass'
-  | 'build';
+  | 'build'
+  | 'meeting';
 
 const ICONS: Record<IconName, ReactNode> = {
   chat: (
@@ -204,6 +205,15 @@ const ICONS: Record<IconName, ReactNode> = {
     <>
       <path className="m" d="M7 3.6h10M7 20.4h10" />
       <path className="m" d="M8.2 3.6c0 4 3.8 5.9 3.8 8.4s-3.8 4.4-3.8 8.4M15.8 3.6c0 4-3.8 5.9-3.8 8.4s3.8 4.4 3.8 8.4" />
+    </>
+  ),
+  // 會議摘要：一張紀錄紙＋旁邊的聲波，代表音檔變成重點
+  meeting: (
+    <>
+      <path className="m" d="M13.4 3.2H7a2 2 0 0 0-2 2v13.6a2 2 0 0 0 2 2h7.2a2 2 0 0 0 2-2V6.8z" />
+      <path className="d" d="M13.4 3.2v3.6h3.8" />
+      <path className="d" d="M7.8 11.2h5.2M7.8 14h3.8" />
+      <path className="ds" d="M18.6 10.4v3.2M21 8.6v6.8" />
     </>
   ),
 };

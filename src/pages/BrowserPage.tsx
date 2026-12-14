@@ -124,6 +124,26 @@ export default function BrowserPage() {
     }
   }, [rounds]);
 
+  // 工具列跟對話頁一樣會自己收起：4 秒沒動就收，碰畫面或打字重新計時。
+  // 正在等網站回話時先不收，免得使用者想看進度又找不到。
+  useEffect(() => {
+    if (!toolsOpen || busy) return;
+    let timer = window.setTimeout(() => setToolsOpen(false), 4000);
+    const wake = () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => setToolsOpen(false), 4000);
+    };
+    document.addEventListener('touchstart', wake, { passive: true });
+    document.addEventListener('focusin', wake);
+    document.addEventListener('input', wake);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener('touchstart', wake);
+      document.removeEventListener('focusin', wake);
+      document.removeEventListener('input', wake);
+    };
+  }, [toolsOpen, busy]);
+
   useEffect(() => {
     if (!isNative()) return;
     let pa: { remove: () => void } | null = null;

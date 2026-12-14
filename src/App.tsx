@@ -36,18 +36,18 @@ export default function App() {
   const barTimer = useRef<number | null>(null);
   const locale = useLocale();
 
-  // 底部那一排分頁：對談頁沒在用就自動收起，畫面只剩對話與輸入框。
-  // 其他分頁一定要看得到，不然回不到對談。
-  const canCollapse = ready && !onboard && tab === 'chat';
+  // 底部那一排分頁：每個分頁沒在用就自動收起，畫面留給內容。
+  // 收起後最底部那一條細把手還在，點一下或往上滑就回來。
+  const canCollapse = ready && !onboard;
 
   const armCollapse = useCallback(
     (delay = 4000) => {
       if (barTimer.current) window.clearTimeout(barTimer.current);
       barTimer.current = window.setTimeout(() => {
-        if (tab === 'chat' && !onboard) setBarOpen(false);
+        if (!onboard) setBarOpen(false);
       }, delay);
     },
-    [tab, onboard],
+    [onboard],
   );
 
   useEffect(() => {

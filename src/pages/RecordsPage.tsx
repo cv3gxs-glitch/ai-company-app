@@ -1,12 +1,17 @@
 import { useCallback, useEffect, useState } from 'react';
 import { isNative, LocalModel, type TranscriptLine, type TranscriptRecord } from '../lib/native';
 import { t } from '../lib/i18n';
+import MeetingSummaryPanel from '../components/MeetingSummaryPanel';
 
 /** 聽譯紀錄：每一場存一筆，可看逐句原文＋譯文、匯出 txt／srt、刪除 */
 export default function RecordsPage() {
   const [list, setList] = useState<TranscriptRecord[]>([]);
   const [openId, setOpenId] = useState('');
   const [lines, setLines] = useState<TranscriptLine[]>([]);
+  /** 打開的那一筆的摘要（會議摘要才有）與原始資料 */
+  const [openDoc, setOpenDoc] = useState<{ summary?: string; kind?: string; name?: string; status?: string }>({});
+  /** 會議摘要面板：選音檔開始跑 */
+  const [meetingOpen, setMeetingOpen] = useState(false);
   const [msg, setMsg] = useState('');
   const [err, setErr] = useState('');
   const [confirmId, setConfirmId] = useState('');
@@ -39,8 +44,15 @@ export default function RecordsPage() {
     setMsg('');
     try {
       const r = await LocalModel.recordsGet({ id });
-      const data = JSON.parse(r.json || '{}') as { lines?: TranscriptLine[] };
+      const data = JSON.parse(r.json || '{}') as {
+        lines?: TranscriptLine[];
+        summary?: string;
+        kind?: string;
+        name?: string;
+        status?: string;
+      };
       setLines(data.lines ?? []);
+      setOpenDoc({ summary: data.summary, kind: data.kind, name: data.name, status: data.status });
       setOpenId(id);
     } catch {
       setErr(t('records_export_fail'));
@@ -142,6 +154,12 @@ export default function RecordsPage() {
           {t('records_title')}
         </h3>
         <button
+          className={'ghost small' + (meetingOpen ? ' on' : '')}
+          onClick={() => setMeetingOpen((v) => !v)}
+        >
+          {t('summary_entry')}
+        </button>
+        <button
           className={'ghost small' + (selectMode ? ' on' : '')}
           disabled={list.length === 0}
           onClick={() => {
@@ -155,6 +173,12 @@ export default function RecordsPage() {
           ↻
         </button>
       </div>
+
+      {meetingOpen ? (
+        <div style={{ marginBottom: 8 }}>
+          <MeetingSummaryPanel onFinished={() => void load()} />
+        </div>
+      ) : null}
 
       {selectMode ? (
         <div className="row" style={{ marginBottom: 8, flexWrap: 'wrap' }}>
@@ -208,14 +232,28 @@ export default function RecordsPage() {
           >
             <div className="grow">
               <div className="rec-title">{when(r.startedAt)}</div>
-              <div className="muted rec-sub">
-                {t('records_lines', { n: r.count })}
-                {' · '}
-                {r.from} → {r.to || '—'}
-                {' · '}
-                {r.engine}
-              </div>
-              {r.preview ? <div className="rec-preview">{r.preview}</div> : null}
+              {r.kind === 'meeting' ? (
+                <div className="muted rec-sub">
+                  {t('records_meeting')}
+                  {r.name ? ' · ' + r.name : ''}
+                  {r.status === 'running' ? ' · ' + t('summary_running') : ''}
+                  {r.status === 'error' ? ' · ' + t('summary_fail') : ''}
+                  {r.status === 'cancelled' ? ' · ' + t('summary_cancel') : ''}
+                </div>
+              ) : (
+                <div className="muted rec-sub">
+                  {t('records_lines', { n: r.count })}
+                  {' · '}
+                  {r.from} → {r.to || '—'}
+                  {' · '}
+                  {r.engine}
+                </div>
+              )}
+              {r.kind === 'meeting' && r.summary ? (
+                <div className="rec-preview">{r.summary}</div>
+              ) : r.preview ? (
+                <div className="rec-preview">{r.preview}</div>
+              ) : null}
             </div>
             <span className="rec-arrow">{openId === r.id ? '▾' : '▸'}</span>
           </button>
@@ -223,6 +261,14 @@ export default function RecordsPage() {
 
           {openId === r.id ? (
             <div className="rec-body">
+              {openDoc.summary ? (
+                <div style={{ marginBottom: 10 }}>
+                  <div style={{ whiteSpace: 'pre-wrap', lineHeight: 1.7 }}>{openDoc.summary}</div>
+                  <div className="muted" style={{ fontSize: 12, marginTop: 10 }}>
+                    {t('summary_transcript')}
+                  </div>
+                </div>
+              ) : null}
               {lines.map((l, i) => (
                 <div className="rec-line" key={i}>
                   <span className="rec-time">{clock(l.t)}</span>

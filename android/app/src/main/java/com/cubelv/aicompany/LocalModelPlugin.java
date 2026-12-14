@@ -6,6 +6,9 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.database.Cursor;
+import android.net.Uri;
+import android.provider.OpenableColumns;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.media.AudioAttributes;
@@ -2969,6 +2972,108 @@ public class LocalModelPlugin extends Plugin {
         JSObject ret = new JSObject();
         ret.put("ok", path != null && !path.isEmpty());
         ret.put("path", path == null ? "" : path);
+        call.resolve(ret);
+    }
+
+    /* --------------------------------------------------------------- 會議摘要 */
+
+    private static final long SUMMARY_MAX_BYTES = 300L * 1024 * 1024;
+
+    /** 會議摘要：能不能用（兩顆模型都在）、現在跑到哪 */
+    @PluginMethod
+    public void summaryStatus(PluginCall call) {
+        MeetingSummaryEngine e = MeetingSummaryEngine.get(getContext());
+        JSObject ret = new JSObject();
+        ret.put("running", e.isRunning());
+        ret.put("state", e.state());
+        ret.put("percent", e.percent());
+        ret.put("message", e.message());
+        ret.put("recordId", e.recordId());
+        ret.put("error", e.error());
+        ret.put("summary", e.summary());
+        ret.put("svReady", senseVoiceReady());
+        ret.put("llmReady", llmReady(DEFAULT_LLM));
+        call.resolve(ret);
+    }
+
+    /** 選一個音檔就開始跑：轉文字與摘要都在背景服務做完，切 App 也不中斷 */
+    @PluginMethod
+    public void summaryPick(final PluginCall call) {
+        if (!senseVoiceReady()) {
+            call.reject("先到「地端模型」下載 SenseVoice（音檔轉文字要用）");
+            return;
+        }
+        if (!llmReady(DEFAULT_LLM)) {
+            call.reject("先到「地端模型」下載 Gemma 4 E2B（整理摘要要用）");
+            return;
+        }
+        if (MeetingSummaryEngine.get(getContext()).isRunning()) {
+            call.reject("已經有一份會議摘要在處理，等它跑完或先按停止");
+            return;
+        }
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("audio/*");
+        // 錄音筆常把 m4a 標成 video/mp4，一起列出來才選得到
+        intent.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"audio/*", "video/mp4", "video/3gpp"});
+        try {
+            startActivityForResult(call, intent, "summaryPicked");
+        } catch (Exception e) {
+            call.reject("叫不出系統的選檔畫面：" + (e.getMessage() == null ? "請用檔案管理器把音檔分享給本 App" : e.getMessage()));
+        }
+    }
+
+    @ActivityCallback
+    private void summaryPicked(final PluginCall call, ActivityResult result) {
+        if (call == null) return;
+        Intent data = result == null ? null : result.getData();
+        Uri uri = data == null ? null : data.getData();
+        if (uri == null) {
+            call.reject("沒有選擇音檔");
+            return;
+        }
+        String name = "";
+        long size = -1;
+        try (Cursor c = getContext().getContentResolver().query(uri, null, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                int ni = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                if (ni >= 0 && !c.isNull(ni)) name = c.getString(ni);
+                int si = c.getColumnIndex(OpenableColumns.SIZE);
+                if (si >= 0 && !c.isNull(si)) size = c.getLong(si);
+            }
+        } catch (Exception ignored) {
+        }
+        if (size > SUMMARY_MAX_BYTES) {
+            call.reject("音檔超過 300 MB，請先壓縮或切成幾段再選");
+            return;
+        }
+        try {
+            int flags = data.getFlags()
+                    & (Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+            getContext().getContentResolver().takePersistableUriPermission(uri, flags);
+        } catch (Exception ignored) {
+            // 有些檔案來源不支援保留授權：這次的處理還在同一條程序裡，照樣讀得到
+        }
+        try {
+            // 先放掉 App 自己開著的模型，記憶體留給轉文字與摘要
+            releaseHeavyForListen();
+            // 交給前景服務：切到別的 App、關螢幕都照樣跑完
+            MeetingSummaryService.start(getContext(), uri.toString(), name, 0);
+            JSObject ret = new JSObject();
+            ret.put("ok", true);
+            ret.put("name", name);
+            ret.put("size", size);
+            call.resolve(ret);
+        } catch (Throwable t) {
+            call.reject(t.getMessage() == null ? "無法開始處理" : t.getMessage());
+        }
+    }
+
+    @PluginMethod
+    public void summaryCancel(PluginCall call) {
+        MeetingSummaryEngine.get(getContext()).cancel();
+        JSObject ret = new JSObject();
+        ret.put("ok", true);
         call.resolve(ret);
     }
 
