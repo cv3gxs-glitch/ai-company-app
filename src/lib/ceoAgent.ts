@@ -46,6 +46,7 @@ import {
   addCeoMessage,
   addCeoTaskLog,
   addCeoUsage,
+  clearCeoStreaming,
   findWaitingTask,
   getCeoState,
   getCeoTask,
@@ -55,6 +56,7 @@ import {
   patchCeoTask,
   setCeoPlanStep,
   setCeoRuntime,
+  setCeoStreaming,
   upsertCeoTask,
   type CeoCommitInfo,
   type CeoPlan,
@@ -286,6 +288,8 @@ async function callModel(
     images?: string[];
     modelOffset?: number;
     allowLocal?: boolean;
+    /** 串流回呼：只傳給畫面看得到的文字（工具指令已濾掉） */
+    onDelta?: (text: string) => void;
   },
 ): Promise<{ text: string; label: string; tokens: number }> {
   const candidates = orderedCandidates(
@@ -330,6 +334,12 @@ async function callModel(
             images: opts.images,
             maxTokens,
             signal: opts.signal,
+            onDelta: opts.onDelta
+              ? (fullText: string) => {
+                  const visible = visibleStreamText(fullText);
+                  if (visible) opts.onDelta?.(visible);
+                }
+              : undefined,
           });
           if (res.text && res.text.trim()) {
             return {
@@ -378,6 +388,61 @@ function trimHistory(msgs: ChatMessage[], maxChars = 110000): ChatMessage[] {
     total -= cut - 1200;
   }
   return out;
+}
+
+/** 串流時只顯示給使用者看的文字：藏起模型寫給系統的 <ceo> 工具指令 */
+function visibleStreamText(raw: string): string {
+  let s = raw.replace(/<ceo>[\s\S]*?<\/ceo>/gi, '');
+  const open = s.search(/<ceo>/i);
+  if (open >= 0) s = s.slice(0, open);
+  // 有些模型會改用 code fence 包工具 JSON，也不要顯示
+  s = s.replace(/```(?:json)?[\s\S]*?(?:```|$)/gi, (m) => (/"(?:tool|calls)"/.test(m) ? '' : m));
+  // 已經開始打 <ceo 標籤但還沒打完，先藏到整段結束
+  s = s.replace(/<c(?:e(?:o)?)?\s*$/i, '');
+  return s.trim();
+}
+
+/** 讓串流更新不要太密集，畫面才不會一直重排 */
+function createStreamUpdater(): (text: string) => void {
+  let lastAt = 0;
+  let lastLen = 0;
+  return (text: string) => {
+    const now = Date.now();
+    if (now - lastAt < 50 && text.length < lastLen + 24) return;
+    lastAt = now;
+    lastLen = text.length;
+    setCeoStreaming(text);
+  };
+}
+
+/** 同一段對話前面的往來內容：重開 App 也接得上，CEO 不會忘記剛才談過什麼 */
+function conversationHistory(limit = 24, maxChars = 24000): ChatMessage[] {
+  const all = getCeoState().messages;
+  const out: ChatMessage[] = [];
+  for (let i = all.length - 1; i >= 0 && out.length < limit; i--) {
+    const m = all[i];
+    if (m.kind === 'error' || m.kind === 'note') continue;
+    const text = (m.text || '').trim();
+    if (!text) continue;
+    out.unshift({ role: m.role === 'user' ? 'user' : 'assistant', content: text.slice(0, 4000) });
+  }
+  let total = out.reduce((n, m) => n + (typeof m.content === 'string' ? m.content.length : 0), 0);
+  while (out.length > 2 && total > maxChars) {
+    const first = out[0];
+    if (typeof first.content === 'string') total -= first.content.length;
+    out.shift();
+  }
+  return out;
+}
+
+function prependHistory(ctx: RunCtx, history: ChatMessage[]): void {
+  if (history.length > 0) ctx.messages.push(...history);
+}
+
+function historyToText(history: ChatMessage[]): string {
+  return history
+    .map((m) => (m.role === 'user' ? '使用者：' : '助理：') + (typeof m.content === 'string' ? m.content : ''))
+    .join('\n\n');
 }
 
 // ---------------------------------------------------------------------------
@@ -562,6 +627,7 @@ function stageOf(ctx: RunCtx, text: string): void {
 function buildSystemPrompt(ctx: RunCtx): string {
   const lines: string[] = [];
   lines.push('請一律使用繁體中文（台灣用語）回覆與寫給使用者的說明。');
+  lines.push('你和使用者在同一段對話裡：請延續前文已經談過的內容，不要重複問使用者已經講過的事，也不要說自己沒有上下文。');
   lines.push(CEO_SYSTEM_RULES);
   lines.push(CEO_ACTION_PROTOCOL);
   lines.push(CEO_TOOL_PROMPT);
@@ -1341,6 +1407,7 @@ async function executePlanning(ctx: RunCtx, startPrompt: string, isRevision: boo
     }
     stageOf(ctx, isRevision ? '修改計畫中…' : '規劃中…');
     const trimmed = trimHistory(ctx.messages);
+    setCeoStreaming('');
     const res = await callModel(trimmed, ctx.systemPrompt, {
       keys: ctx.keys,
       settings: ctx.settings,
@@ -1350,7 +1417,9 @@ async function executePlanning(ctx: RunCtx, startPrompt: string, isRevision: boo
       images: firstCall ? ctx.images : undefined,
       modelOffset: ctx.modelOffset,
       allowLocal: false,
+      onDelta: createStreamUpdater(),
     });
+    clearCeoStreaming();
     firstCall = false;
     addCeoUsage(taskId, res.tokens, res.text.length);
     logTask(taskId, 'model', `規劃模型回應（${res.label}，約 ${res.tokens} tokens）`);
@@ -1493,6 +1562,7 @@ async function executeTask(ctx: RunCtx, startPrompt: string, imagesFirst: boolea
     }
     stageOf(ctx, '思考中…');
     const trimmed = trimHistory(ctx.messages);
+    setCeoStreaming('');
     const res = await callModel(trimmed, ctx.systemPrompt, {
       keys: ctx.keys,
       settings: ctx.settings,
@@ -1502,7 +1572,9 @@ async function executeTask(ctx: RunCtx, startPrompt: string, imagesFirst: boolea
       images: firstCall ? ctx.images : undefined,
       modelOffset: ctx.modelOffset,
       allowLocal: ctx.kind === 'assistant',
+      onDelta: createStreamUpdater(),
     });
+    clearCeoStreaming();
     firstCall = false;
     addCeoUsage(taskId, res.tokens, res.text.length);
     if (!ctx.task.model || ctx.task.model !== res.label) {
@@ -1853,15 +1925,21 @@ async function beginRun(taskId: string, stage: string): Promise<AbortSignal> {
 function finishRun(): void {
   currentAbort = null;
   activeCtx = null;
+  clearCeoStreaming();
   releaseLiveListener();
   setCeoRuntime({ busy: false, stage: '', activeTaskId: '' });
 }
 
-async function answerLocal(requirement: string, images: string[]): Promise<void> {
+async function answerLocal(requirement: string, images: string[], history: ChatMessage[]): Promise<void> {
   try {
+    const prev = historyToText(history);
+    const prompt = prev
+      ? '【同一段對話前面的內容】\n' + prev + '\n\n【使用者最新訊息】\n' + requirement
+      : requirement;
     const r = await LocalModel.localChat({
-      text: requirement,
-      system: '你是 AI智能公司的 CEO 助理，用繁體中文簡潔回答。',
+      text: prompt,
+      system:
+        '你是 AI智能公司的 CEO 助理，用繁體中文簡潔回答。你記得同一段對話前面講過的內容，請直接延續，不要重複問使用者已經講過的事。',
       maxNumTokens: 4096,
       imageBase64: images[0] ? stripDataUrl(images[0]) : '',
     });
@@ -1903,6 +1981,7 @@ export async function sendCeoMessage(text: string, input: CeoRunInput): Promise<
 
   const images = input.images ?? [];
   const docsText = input.docsText || '';
+  const history = conversationHistory();
   addCeoMessage({ role: 'user', text: requirement, images: images.length ? images : undefined });
 
   const conn = await loadGhConn();
@@ -1923,7 +2002,7 @@ export async function sendCeoMessage(text: string, input: CeoRunInput): Promise<
         kind: 'note',
       });
     }
-    await answerLocal(requirement, images);
+    await answerLocal(requirement, images, history);
     return;
   }
 
@@ -1965,6 +2044,7 @@ export async function sendCeoMessage(text: string, input: CeoRunInput): Promise<
       const ctx = await initRepoCtx(task, conn.token, conn.login, input.keys, input.settings, choice, images, docsText, signal);
       ctx.mode = 'plan';
       ctx.systemPrompt = buildSystemPrompt(ctx);
+      prependHistory(ctx, history);
       activeCtx = ctx;
       await executePlanning(ctx, initialPlanPrompt(ctx, requirement, images.length), false);
     } catch (e) {
@@ -1978,7 +2058,7 @@ export async function sendCeoMessage(text: string, input: CeoRunInput): Promise<
   // 助理模式
   if (usable.length === 0) {
     if (isNative()) {
-      await answerLocal(requirement, images);
+      await answerLocal(requirement, images, history);
     } else {
       addCeoMessage({
         role: 'assistant',
@@ -2006,6 +2086,7 @@ export async function sendCeoMessage(text: string, input: CeoRunInput): Promise<
   try {
     const signal = await beginRun(task.id, heavy ? '規劃中' : '執行中');
     const ctx = await initAssistantCtx(task, input.keys, input.settings, choice, images, docsText, signal);
+    prependHistory(ctx, history);
     activeCtx = ctx;
     if (heavy) {
       ctx.mode = 'plan';
@@ -2044,6 +2125,7 @@ export async function approveCeoPlan(taskId: string, input: CeoRunInput): Promis
   const images = input.images ?? [];
   const docsText = input.docsText || '';
   const plan = task.plan;
+  const history = conversationHistory();
 
   if (task.kind === 'app') {
     const conn = await loadGhConn();
@@ -2059,6 +2141,7 @@ export async function approveCeoPlan(taskId: string, input: CeoRunInput): Promis
       const ctx = await initRepoCtx(fresh, conn.token, conn.login, input.keys, input.settings, choice, images, docsText, signal);
       ctx.mode = 'exec';
       ctx.systemPrompt = buildSystemPrompt(ctx);
+      prependHistory(ctx, history);
       activeCtx = ctx;
       const currentPlan = ctx.task.plan || plan;
       await executeTask(ctx, initialExecPrompt(ctx, task.requirement, images.length, currentPlan), images.length > 0);
@@ -2078,6 +2161,7 @@ export async function approveCeoPlan(taskId: string, input: CeoRunInput): Promis
     const ctx = await initAssistantCtx(fresh, input.keys, input.settings, choice, images, docsText, signal);
     ctx.mode = 'assistant';
     ctx.systemPrompt = buildSystemPrompt(ctx);
+    prependHistory(ctx, history);
     activeCtx = ctx;
     const currentPlan = ctx.task.plan || plan;
     await executeTask(ctx, initialExecPrompt(ctx, task.requirement, images.length, currentPlan), images.length > 0);
@@ -2100,6 +2184,7 @@ export async function reviseCeoPlan(taskId: string, feedback: string, input: Ceo
   if (!fb) return;
   const images = input.images ?? [];
   const docsText = input.docsText || '';
+  const history = conversationHistory();
   addCeoMessage({ role: 'user', text: fb, images: images.length ? images : undefined });
 
   const choice = getCeoState().modelChoice;
@@ -2128,6 +2213,7 @@ export async function reviseCeoPlan(taskId: string, feedback: string, input: Ceo
     }
     ctx.mode = 'plan';
     ctx.systemPrompt = buildSystemPrompt(ctx);
+    prependHistory(ctx, history);
     activeCtx = ctx;
     await executePlanning(ctx, initialPlanPrompt(ctx, task.requirement, images.length, fb), true);
   } catch (e) {
@@ -2172,6 +2258,7 @@ export async function resumeCeoTask(taskId: string, input: CeoRunInput): Promise
   }
   const docsText = input.docsText || '';
   const images: string[] = [];
+  const history = conversationHistory();
 
   // 助理任務
   if (task.kind === 'assistant') {
@@ -2186,6 +2273,7 @@ export async function resumeCeoTask(taskId: string, input: CeoRunInput): Promise
         const ctx = await initAssistantCtx(fresh, input.keys, input.settings, choice, images, docsText, signal);
         ctx.mode = 'plan';
         ctx.systemPrompt = buildSystemPrompt(ctx);
+        prependHistory(ctx, history);
         activeCtx = ctx;
         await executePlanning(ctx, initialPlanPrompt(ctx, task.requirement, 0), false);
       } catch (e) {
@@ -2203,6 +2291,7 @@ export async function resumeCeoTask(taskId: string, input: CeoRunInput): Promise
       const ctx = await initAssistantCtx(fresh, input.keys, input.settings, choice, images, docsText, signal);
       ctx.mode = 'assistant';
       ctx.systemPrompt = buildSystemPrompt(ctx);
+      prependHistory(ctx, history);
       activeCtx = ctx;
       const prompt = task.plan
         ? initialExecPrompt(ctx, task.requirement, 0, task.plan)
@@ -2233,6 +2322,7 @@ export async function resumeCeoTask(taskId: string, input: CeoRunInput): Promise
       const ctx = await initRepoCtx(fresh, conn.token, conn.login, input.keys, input.settings, choice, images, docsText, signal);
       ctx.mode = 'plan';
       ctx.systemPrompt = buildSystemPrompt(ctx);
+      prependHistory(ctx, history);
       activeCtx = ctx;
       await executePlanning(ctx, initialPlanPrompt(ctx, task.requirement, 0), false);
     } catch (e) {
@@ -2257,6 +2347,7 @@ export async function resumeCeoTask(taskId: string, input: CeoRunInput): Promise
     const ctx = await initRepoCtx(fresh, conn.token, conn.login, input.keys, input.settings, choice, images, docsText, signal);
     ctx.mode = 'exec';
     ctx.systemPrompt = buildSystemPrompt(ctx);
+    prependHistory(ctx, history);
     activeCtx = ctx;
     stageOf(ctx, '接續上次進度…');
     const runs = await listRuns(ctx.token, ctx.owner, ctx.repo, ctx.branch, 10);
@@ -2401,6 +2492,7 @@ export async function revertCeoToStable(taskId: string, input: CeoRunInput): Pro
 }
 
 async function handleTaskError(taskId: string, e: unknown, userFacing: boolean): Promise<void> {
+  clearCeoStreaming();
   if (isAbort(e) || currentAbort?.signal.aborted) {
     const ctx = activeCtx;
     let canceledCi = false;

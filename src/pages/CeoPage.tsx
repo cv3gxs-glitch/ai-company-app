@@ -227,6 +227,8 @@ export default function CeoPage({ keys, settings, onOpenSettings }: Props) {
   const [headOpen, setHeadOpen] = useState(true);
   /** 工具列展開／收起 */
   const [toolsOpen, setToolsOpen] = useState(true);
+  /** 已完成的任務紀錄面板 */
+  const [recordsOpen, setRecordsOpen] = useState(false);
   const [flashMsg, setFlashMsg] = useState('');
   const [speakErr, setSpeakErr] = useState('');
   const [speakingText, setSpeakingText] = useState('');
@@ -323,6 +325,8 @@ export default function CeoPage({ keys, settings, onOpenSettings }: Props) {
     state.messages.length +
     '|' +
     (state.stage || '') +
+    '|' +
+    state.streamingText.length +
     '|' +
     state.tasks
       .map(
@@ -610,6 +614,209 @@ export default function CeoPage({ keys, settings, onOpenSettings }: Props) {
         ? t('local_gemma')
         : keys.find((k) => 'key:' + k.id === state.modelChoice)?.label ?? '';
 
+  const renderTaskCard = (task: CeoTask) => {
+      const a = apk[task.id];
+      const running = (task.status === 'running' || task.status === 'planning') && state.busy && state.activeTaskId === task.id;
+      const waiting = task.status === 'waiting' && !!task.plan;
+      const u = task.usage;
+      const usageText =
+        u && u.calls > 0
+          ? t('ceo_usage', {
+              calls: String(u.calls),
+              tokens: u.tokens >= 1000 ? (u.tokens / 1000).toFixed(1) + 'k' : String(u.tokens),
+            })
+          : '';
+      return (
+        <div key={task.id} className="card" style={{ margin: '0 0 2px' }}>
+          <div className="row" style={{ alignItems: 'center', gap: 8 }}>
+            <div className="grow" style={{ fontWeight: 600, wordBreak: 'break-word' }}>
+              {task.title}
+            </div>
+            <span
+              className="badge"
+              style={{ flex: 'none', background: statusColor(task.status), color: '#fff' }}
+            >
+              {statusLabel(task.status)}
+            </span>
+          </div>
+          <div className="muted" style={{ marginTop: 4, fontSize: 13 }}>
+            {task.phase}
+            {task.kind === 'app' && task.attempts > 0 ? ' · ' + t('ceo_attempts', { n: task.attempts }) : ''}
+            {task.model ? ' · ' + task.model : ''}
+            {task.repo ? ' · ' + task.repo : ''}
+          </div>
+          {usageText || (task.kind === 'app' && task.attempts > 0) ? (
+            <div className="muted" style={{ marginTop: 2, fontSize: 12 }}>
+              {usageText}
+              {usageText && task.kind === 'app' && task.attempts > 0 ? ' · ' : ''}
+              {task.kind === 'app' && task.attempts > 0 ? t('ceo_compile_count', { n: task.attempts }) : ''}
+            </div>
+          ) : null}
+          {task.plan ? <PlanBlock plan={task.plan} /> : null}
+          {task.error ? (
+            <div className="err" style={{ marginTop: 6, whiteSpace: 'pre-wrap' }}>
+              {task.error}
+            </div>
+          ) : null}
+          {task.commitUrl || task.runUrl || task.releaseUrl ? (
+            <div style={{ marginTop: 6, fontSize: 12.5, display: 'flex', flexDirection: 'column', gap: 2 }}>
+              {task.commitUrl ? (
+                <a href={task.commitUrl} target="_blank" rel="noreferrer" className="link">
+                  {t('ceo_commit')} {task.commitSha ? task.commitSha.slice(0, 7) : ''}
+                </a>
+              ) : null}
+              {task.runUrl ? (
+                <a href={task.runUrl} target="_blank" rel="noreferrer" className="link">
+                  {t('ceo_actions')} {task.runNumber ? '#' + task.runNumber : ''}
+                </a>
+              ) : null}
+              {task.releaseUrl ? (
+                <a href={task.releaseUrl} target="_blank" rel="noreferrer" className="link">
+                  {t('ceo_release')}
+                </a>
+              ) : null}
+            </div>
+          ) : null}
+          {task.commits && task.commits.length > 0 ? (
+            <div style={{ marginTop: 6 }}>
+              <div className="muted" style={{ fontSize: 12, fontWeight: 600 }}>
+                {t('ceo_commits')}（{task.commits.length}）
+              </div>
+              {task.commits
+                .slice(-3)
+                .reverse()
+                .map((c) => (
+                  <div key={c.sha} style={{ fontSize: 12.5, marginTop: 2, wordBreak: 'break-word' }}>
+                    <a href={c.url} target="_blank" rel="noreferrer" className="link">
+                      {c.sha.slice(0, 7)}
+                    </a>{' '}
+                    {c.message}
+                    {c.additions != null || c.deletions != null ? (
+                      <span className="muted">
+                        {' '}
+                        +{c.additions || 0} −{c.deletions || 0}
+                        {c.files != null ? ' · ' + c.files + ' 檔' : ''}
+                      </span>
+                    ) : null}
+                  </div>
+                ))}
+            </div>
+          ) : null}
+          {task.logs && task.logs.length > 0 ? (
+            <details style={{ marginTop: 6 }}>
+              <summary className="muted" style={{ cursor: 'pointer', fontSize: 12.5 }}>
+                {t('ceo_logs')}（{task.logs.length}）
+              </summary>
+              <div
+                style={{
+                  marginTop: 4,
+                  maxHeight: 220,
+                  overflowY: 'auto',
+                  fontSize: 12,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 2,
+                }}
+              >
+                {task.logs
+                  .slice()
+                  .reverse()
+                  .map((l, i) => (
+                    <div key={i} style={{ wordBreak: 'break-word' }}>
+                      <span className="muted">{fmtTime(l.at)}</span> {l.text}
+                    </div>
+                  ))}
+              </div>
+            </details>
+          ) : null}
+          {a && (a.busy || a.msg) ? (
+            <div className="muted" style={{ marginTop: 6, fontSize: 12.5 }}>
+              {a.busy
+                ? a.pct >= 0
+                  ? t('ceo_installing', { p: a.pct })
+                  : t('processing')
+                : a.msg}
+            </div>
+          ) : null}
+          {revertConfirmId === task.id ? (
+            <div
+              style={{
+                marginTop: 8,
+                padding: 8,
+                borderRadius: 8,
+                border: '1px solid var(--border, #ddd)',
+              }}
+            >
+              <div style={{ fontSize: 13 }}>{t('ceo_revert_confirm')}</div>
+              <div className="row" style={{ marginTop: 6, gap: 6 }}>
+                <button
+                  className="danger small"
+                  disabled={state.busy}
+                  onClick={() => {
+                    setRevertConfirmId('');
+                    void revertCeoToStable(task.id, { keys, settings });
+                  }}
+                >
+                  {t('ceo_revert_yes')}
+                </button>
+                <button className="ghost small" onClick={() => setRevertConfirmId('')}>
+                  {t('cancel')}
+                </button>
+              </div>
+            </div>
+          ) : null}
+          <div className="row" style={{ marginTop: 8, gap: 8, flexWrap: 'wrap' }}>
+            {task.apkUrl ? (
+              <button className="primary small" disabled={!!a?.busy} onClick={() => void install(task)}>
+                {t('ceo_install_apk')}
+              </button>
+            ) : null}
+            {waiting && !state.busy ? (
+              <>
+                <button
+                  className="primary small"
+                  onClick={() => void approveCeoPlan(task.id, { keys, settings })}
+                >
+                  {t('ceo_plan_start')}
+                </button>
+                <button
+                  className="ghost small"
+                  onClick={() => {
+                    inputRef.current?.focus();
+                  }}
+                >
+                  {t('ceo_plan_modify')}
+                </button>
+                <button className="ghost small" onClick={() => void cancelCeoTask(task.id)}>
+                  {t('ceo_plan_cancel')}
+                </button>
+              </>
+            ) : null}
+            {running ? (
+              <button className="danger small" onClick={() => stopCeo()}>
+                {t('stop')}
+              </button>
+            ) : null}
+            {(task.status === 'stopped' || task.status === 'failed') && !state.busy ? (
+              <button className="ghost small" onClick={() => void resumeCeoTask(task.id, { keys, settings })}>
+                {t('ceo_continue')}
+              </button>
+            ) : null}
+            {task.kind === 'app' && task.commitUrl && !running && !waiting && !state.busy ? (
+              <button className="ghost small" onClick={() => setRevertConfirmId(task.id)}>
+                {t('ceo_revert')}
+              </button>
+            ) : null}
+            {!running && !waiting ? (
+              <button className="ghost small" onClick={() => deleteCeoTask(task.id)}>
+                {t('delete')}
+              </button>
+            ) : null}
+          </div>
+        </div>
+      );
+  };
+
   return (
     <div className="chat-wrap">
       <div className="chat-top">
@@ -642,14 +849,27 @@ export default function CeoPage({ keys, settings, onOpenSettings }: Props) {
             {state.stage || t('processing')}
           </span>
         ) : (
-          <button
-            className="ghost small"
-            onClick={() => onOpenSettings?.()}
-            style={{ maxWidth: '42%', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
-            title={t('ceo_settings')}
-          >
-            {repoShown || t('ceo_settings')}
-          </button>
+          <>
+            <button
+              className="ghost small"
+              onClick={() => setRecordsOpen(true)}
+              title={t('ceo_records')}
+              style={{ flex: 'none', whiteSpace: 'nowrap' }}
+            >
+              <Icon name="history" size={16} /> {t('ceo_records')}
+              {state.tasks.filter((x) => x.status === 'success').length > 0
+                ? '（' + state.tasks.filter((x) => x.status === 'success').length + '）'
+                : ''}
+            </button>
+            <button
+              className="ghost small"
+              onClick={() => onOpenSettings?.()}
+              style={{ maxWidth: '30%', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+              title={t('ceo_settings')}
+            >
+              {repoShown || t('ceo_settings')}
+            </button>
+          </>
         )}
       </div>
 
@@ -697,7 +917,7 @@ export default function CeoPage({ keys, settings, onOpenSettings }: Props) {
             );
           }
           return (
-            <div key={m.id} className="msg ai">
+            <div key={m.id} className="msg ai plain">
               {m.images && m.images.length > 0 ? (
                 <div className="msg-images">
                   {m.images.map((src, i) => (
@@ -762,214 +982,22 @@ export default function CeoPage({ keys, settings, onOpenSettings }: Props) {
           );
         })}
 
-        {state.busy ? (
-          <div className="msg ai muted">
+        {state.streamingText ? (
+          <div className="msg ai plain streaming">
+            <div className="msg-text md">
+              <Markdown text={state.streamingText} />
+              <span className="streaming-caret" />
+            </div>
+          </div>
+        ) : null}
+
+        {state.busy && !state.streamingText ? (
+          <div className="msg ai plain muted">
             <span>{state.stage || t('processing')}</span>
           </div>
         ) : null}
 
-        {state.tasks.slice(0, 6).map((task) => {
-          const a = apk[task.id];
-          const running = (task.status === 'running' || task.status === 'planning') && state.busy && state.activeTaskId === task.id;
-          const waiting = task.status === 'waiting' && !!task.plan;
-          const u = task.usage;
-          const usageText =
-            u && u.calls > 0
-              ? t('ceo_usage', {
-                  calls: String(u.calls),
-                  tokens: u.tokens >= 1000 ? (u.tokens / 1000).toFixed(1) + 'k' : String(u.tokens),
-                })
-              : '';
-          return (
-            <div key={task.id} className="card" style={{ margin: '0 0 2px' }}>
-              <div className="row" style={{ alignItems: 'center', gap: 8 }}>
-                <div className="grow" style={{ fontWeight: 600, wordBreak: 'break-word' }}>
-                  {task.title}
-                </div>
-                <span
-                  className="badge"
-                  style={{ flex: 'none', background: statusColor(task.status), color: '#fff' }}
-                >
-                  {statusLabel(task.status)}
-                </span>
-              </div>
-              <div className="muted" style={{ marginTop: 4, fontSize: 13 }}>
-                {task.phase}
-                {task.kind === 'app' && task.attempts > 0 ? ' · ' + t('ceo_attempts', { n: task.attempts }) : ''}
-                {task.model ? ' · ' + task.model : ''}
-                {task.repo ? ' · ' + task.repo : ''}
-              </div>
-              {usageText || (task.kind === 'app' && task.attempts > 0) ? (
-                <div className="muted" style={{ marginTop: 2, fontSize: 12 }}>
-                  {usageText}
-                  {usageText && task.kind === 'app' && task.attempts > 0 ? ' · ' : ''}
-                  {task.kind === 'app' && task.attempts > 0 ? t('ceo_compile_count', { n: task.attempts }) : ''}
-                </div>
-              ) : null}
-              {task.plan ? <PlanBlock plan={task.plan} /> : null}
-              {task.error ? (
-                <div className="err" style={{ marginTop: 6, whiteSpace: 'pre-wrap' }}>
-                  {task.error}
-                </div>
-              ) : null}
-              {task.commitUrl || task.runUrl || task.releaseUrl ? (
-                <div style={{ marginTop: 6, fontSize: 12.5, display: 'flex', flexDirection: 'column', gap: 2 }}>
-                  {task.commitUrl ? (
-                    <a href={task.commitUrl} target="_blank" rel="noreferrer" className="link">
-                      {t('ceo_commit')} {task.commitSha ? task.commitSha.slice(0, 7) : ''}
-                    </a>
-                  ) : null}
-                  {task.runUrl ? (
-                    <a href={task.runUrl} target="_blank" rel="noreferrer" className="link">
-                      {t('ceo_actions')} {task.runNumber ? '#' + task.runNumber : ''}
-                    </a>
-                  ) : null}
-                  {task.releaseUrl ? (
-                    <a href={task.releaseUrl} target="_blank" rel="noreferrer" className="link">
-                      {t('ceo_release')}
-                    </a>
-                  ) : null}
-                </div>
-              ) : null}
-              {task.commits && task.commits.length > 0 ? (
-                <div style={{ marginTop: 6 }}>
-                  <div className="muted" style={{ fontSize: 12, fontWeight: 600 }}>
-                    {t('ceo_commits')}（{task.commits.length}）
-                  </div>
-                  {task.commits
-                    .slice(-3)
-                    .reverse()
-                    .map((c) => (
-                      <div key={c.sha} style={{ fontSize: 12.5, marginTop: 2, wordBreak: 'break-word' }}>
-                        <a href={c.url} target="_blank" rel="noreferrer" className="link">
-                          {c.sha.slice(0, 7)}
-                        </a>{' '}
-                        {c.message}
-                        {c.additions != null || c.deletions != null ? (
-                          <span className="muted">
-                            {' '}
-                            +{c.additions || 0} −{c.deletions || 0}
-                            {c.files != null ? ' · ' + c.files + ' 檔' : ''}
-                          </span>
-                        ) : null}
-                      </div>
-                    ))}
-                </div>
-              ) : null}
-              {task.logs && task.logs.length > 0 ? (
-                <details style={{ marginTop: 6 }}>
-                  <summary className="muted" style={{ cursor: 'pointer', fontSize: 12.5 }}>
-                    {t('ceo_logs')}（{task.logs.length}）
-                  </summary>
-                  <div
-                    style={{
-                      marginTop: 4,
-                      maxHeight: 220,
-                      overflowY: 'auto',
-                      fontSize: 12,
-                      display: 'flex',
-                      flexDirection: 'column',
-                      gap: 2,
-                    }}
-                  >
-                    {task.logs
-                      .slice()
-                      .reverse()
-                      .map((l, i) => (
-                        <div key={i} style={{ wordBreak: 'break-word' }}>
-                          <span className="muted">{fmtTime(l.at)}</span> {l.text}
-                        </div>
-                      ))}
-                  </div>
-                </details>
-              ) : null}
-              {a && (a.busy || a.msg) ? (
-                <div className="muted" style={{ marginTop: 6, fontSize: 12.5 }}>
-                  {a.busy
-                    ? a.pct >= 0
-                      ? t('ceo_installing', { p: a.pct })
-                      : t('processing')
-                    : a.msg}
-                </div>
-              ) : null}
-              {revertConfirmId === task.id ? (
-                <div
-                  style={{
-                    marginTop: 8,
-                    padding: 8,
-                    borderRadius: 8,
-                    border: '1px solid var(--border, #ddd)',
-                  }}
-                >
-                  <div style={{ fontSize: 13 }}>{t('ceo_revert_confirm')}</div>
-                  <div className="row" style={{ marginTop: 6, gap: 6 }}>
-                    <button
-                      className="danger small"
-                      disabled={state.busy}
-                      onClick={() => {
-                        setRevertConfirmId('');
-                        void revertCeoToStable(task.id, { keys, settings });
-                      }}
-                    >
-                      {t('ceo_revert_yes')}
-                    </button>
-                    <button className="ghost small" onClick={() => setRevertConfirmId('')}>
-                      {t('cancel')}
-                    </button>
-                  </div>
-                </div>
-              ) : null}
-              <div className="row" style={{ marginTop: 8, gap: 8, flexWrap: 'wrap' }}>
-                {task.apkUrl ? (
-                  <button className="primary small" disabled={!!a?.busy} onClick={() => void install(task)}>
-                    {t('ceo_install_apk')}
-                  </button>
-                ) : null}
-                {waiting && !state.busy ? (
-                  <>
-                    <button
-                      className="primary small"
-                      onClick={() => void approveCeoPlan(task.id, { keys, settings })}
-                    >
-                      {t('ceo_plan_start')}
-                    </button>
-                    <button
-                      className="ghost small"
-                      onClick={() => {
-                        inputRef.current?.focus();
-                      }}
-                    >
-                      {t('ceo_plan_modify')}
-                    </button>
-                    <button className="ghost small" onClick={() => void cancelCeoTask(task.id)}>
-                      {t('ceo_plan_cancel')}
-                    </button>
-                  </>
-                ) : null}
-                {running ? (
-                  <button className="danger small" onClick={() => stopCeo()}>
-                    {t('stop')}
-                  </button>
-                ) : null}
-                {(task.status === 'stopped' || task.status === 'failed') && !state.busy ? (
-                  <button className="ghost small" onClick={() => void resumeCeoTask(task.id, { keys, settings })}>
-                    {t('ceo_continue')}
-                  </button>
-                ) : null}
-                {task.kind === 'app' && task.commitUrl && !running && !waiting && !state.busy ? (
-                  <button className="ghost small" onClick={() => setRevertConfirmId(task.id)}>
-                    {t('ceo_revert')}
-                  </button>
-                ) : null}
-                {!running && !waiting ? (
-                  <button className="ghost small" onClick={() => deleteCeoTask(task.id)}>
-                    {t('delete')}
-                  </button>
-                ) : null}
-              </div>
-            </div>
-          );
-        })}
+        {state.tasks.filter((t) => t.status !== 'success').slice(0, 6).map((task) => renderTaskCard(task))}
 
         {flashMsg ? <div className="muted center">{flashMsg}</div> : null}
         {speakErr ? <div className="err">{speakErr}</div> : null}
@@ -1072,6 +1100,28 @@ export default function CeoPage({ keys, settings, onOpenSettings }: Props) {
           )}
         </div>
       </div>
+
+      {recordsOpen ? (
+        <div className="lightbox" onClick={() => setRecordsOpen(false)}>
+          <div className="lightbox-box records-box" onClick={(e) => e.stopPropagation()}>
+            <div className="row" style={{ alignItems: 'center', marginBottom: 8 }}>
+              <div className="grow" style={{ fontWeight: 600 }}>{t('ceo_records')}</div>
+              <button className="ghost small" onClick={() => setRecordsOpen(false)}>
+                {t('close')}
+              </button>
+            </div>
+            {state.tasks.filter((x) => x.status === 'success').length === 0 ? (
+              <div className="muted center" style={{ padding: '18px 0' }}>{t('ceo_records_empty')}</div>
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                {state.tasks
+                  .filter((x) => x.status === 'success')
+                  .map((task) => renderTaskCard(task))}
+              </div>
+            )}
+          </div>
+        </div>
+      ) : null}
 
       <input
         ref={fileRef}

@@ -114,6 +114,8 @@ export interface CeoState {
   busy: boolean;
   stage: string;
   activeTaskId: string;
+  /** 正在串流中的助理回覆文字（只給畫面即時顯示，不存檔） */
+  streamingText: string;
   /** ''＝自動、'local'、或 'key:<金鑰 id>' */
   modelChoice: string;
 }
@@ -136,6 +138,7 @@ let state: CeoState = {
   busy: false,
   stage: '',
   activeTaskId: '',
+  streamingText: '',
   modelChoice: '',
 };
 
@@ -253,6 +256,7 @@ async function hydrateCeoOnce(): Promise<void> {
       busy: false,
       stage: '',
       activeTaskId: '',
+      streamingText: '',
     });
     hydrated = true;
   } catch {
@@ -371,9 +375,18 @@ export function setCeoRuntime(patch: Partial<Pick<CeoState, 'busy' | 'stage' | '
   set(patch);
 }
 
+export function setCeoStreaming(text: string): void {
+  if (text === state.streamingText) return;
+  set({ streamingText: text });
+}
+
+export function clearCeoStreaming(): void {
+  if (state.streamingText) set({ streamingText: '' });
+}
+
 export function clearCeoChat(): void {
   if (state.busy) return;
-  set({ messages: [], tasks: [], stage: '', activeTaskId: '' });
+  set({ messages: [], tasks: [], stage: '', activeTaskId: '', streamingText: '' });
   void persistMessages();
   void persistTasks();
 }

@@ -168,6 +168,10 @@ label { font-size: 12px; color: var(--muted); display: block; margin-bottom: 4px
 .msg { padding: 10px 12px; border-radius: 12px; max-width: 92%; word-break: break-word; }
 .msg.user { align-self: flex-end; background: var(--primary); color: var(--primary-fg); }
 .msg.ai { align-self: flex-start; background: var(--card); border: 1px solid var(--border); }
+.msg.ai.plain { align-self: stretch; max-width: 100%; background: transparent; border: 0; border-radius: 0; padding: 6px 2px; }
+.streaming-caret { display: inline-block; width: 8px; height: 1.05em; margin-left: 2px; vertical-align: text-bottom; background: var(--primary); border-radius: 2px; animation: caret-blink 1s steps(2, start) infinite; }
+@keyframes caret-blink { to { visibility: hidden; } }
+.records-box { max-width: 640px; background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 14px; }
 .msg-text { white-space: pre-wrap; }
 
 /* 模型回覆的排版：標題、清單、表格照層次排開，不要全部擠成一段 */
