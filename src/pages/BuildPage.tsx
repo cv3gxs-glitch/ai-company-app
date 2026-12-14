@@ -1,0 +1,688 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Preferences } from '@capacitor/preferences';
+import { Browser } from '@capacitor/browser';
+import {
+  appSlug,
+  scriptFor,
+  singleFileProject,
+  zipProjectFiles,
+  type ProjectFiles,
+} from '../lib/androidTemplate';
+import {
+  billingActions,
+  ensureRepo,
+  fileToBase64,
+  getLogin,
+  latestRelease,
+  latestRun,
+  pushFiles,
+  pushZip,
+  type BillingActions,
+} from '../lib/githubBuild';
+import { downloadAndInstallApk } from '../lib/apk';
+import { isNative } from '../lib/native';
+
+type Mode = 'code' | 'zip' | 'script';
+type Lang = 'kotlin' | 'java';
+type ScriptLang = 'bash' | 'powershell' | 'python';
+type Visibility = 'public' | 'private';
+type BuildStatus = 'queued' | 'running' | 'success' | 'failed' | 'error';
+
+interface BuildRecord {
+  id: string;
+  name: string;
+  owner: string;
+  repo: string;
+  visibility: Visibility;
+  mode: 'code' | 'zip';
+  lang: Lang | 'zip';
+  status: BuildStatus;
+  runId?: number;
+  runNumber?: number;
+  runUrl?: string;
+  releaseUrl?: string;
+  apkUrl?: string;
+  apkName?: string;
+  error?: string;
+  createdAt: number;
+  finishedAt?: number;
+  durationSec?: number;
+}
+
+const K_TOKEN = 'ai_company_gh_token_v1';
+const K_LOGIN = 'ai_company_gh_login_v1';
+const K_VIS = 'ai_company_gh_vis_v1';
+const K_BUILDS = 'ai_company_builds_v1';
+
+const STATUS_TEXT: Record<BuildStatus, string> = {
+  queued: '排隊中',
+  running: '編譯中',
+  success: '完成',
+  failed: '失敗',
+  error: '沒有送出成功',
+};
+
+function fmtTime(ms: number): string {
+  const d = new Date(ms);
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `${d.getMonth() + 1}/${d.getDate()} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+function loadBuilds(): BuildRecord[] {
+  try {
+    const raw = localStorage.getItem(K_BUILDS);
+    if (!raw) return [];
+    const arr = JSON.parse(raw) as BuildRecord[];
+    return Array.isArray(arr) ? arr : [];
+  } catch {
+    return [];
+  }
+}
+
+export default function BuildPage() {
+  const [token, setToken] = useState('');
+  const [tokenInput, setTokenInput] = useState('');
+  const [login, setLogin] = useState('');
+  const [visibility, setVisibility] = useState<Visibility>('private');
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [connMsg, setConnMsg] = useState('');
+  const [billing, setBilling] = useState<BillingActions | null>(null);
+  const [billingNote, setBillingNote] = useState('');
+
+  const [mode, setMode] = useState<Mode>('code');
+  const [appName, setAppName] = useState('');
+  const [lang, setLang] = useState<Lang>('kotlin');
+  const [code, setCode] = useState('');
+  const [zipFile, setZipFile] = useState<File | null>(null);
+  const [scriptLang, setScriptLang] = useState<ScriptLang>('bash');
+  const [script, setScript] = useState('');
+
+  const [builds, setBuilds] = useState<BuildRecord[]>(() => loadBuilds());
+  const [sending, setSending] = useState(false);
+  const [msg, setMsg] = useState('');
+  const [err, setErr] = useState('');
+
+  const fileRef = useRef<HTMLInputElement>(null);
+  const polling = useRef(false);
+
+  useEffect(() => {
+    void (async () => {
+      const [t, l, v] = await Promise.all([
+        Preferences.get({ key: K_TOKEN }),
+        Preferences.get({ key: K_LOGIN }),
+        Preferences.get({ key: K_VIS }),
+      ]);
+      setToken(t.value || '');
+      setLogin(l.value || '');
+      if (v.value === 'public' || v.value === 'private') setVisibility(v.value);
+    })();
+  }, []);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(K_BUILDS, JSON.stringify(builds.slice(0, 60)));
+    } catch {
+      /* 存不下就算了 */
+    }
+  }, [builds]);
+
+  const myBuilds = useMemo(() => builds.slice().sort((a, b) => b.createdAt - a.createdAt), [builds]);
+
+  const doneMinutes = useMemo(() => {
+    const sec = builds.reduce((sum, b) => sum + (b.durationSec || 0), 0);
+    return Math.round((sec / 60) * 10) / 10;
+  }, [builds]);
+
+  async function saveConnection(nextToken: string, nextLogin: string, nextVis: Visibility) {
+    await Preferences.set({ key: K_TOKEN, value: nextToken });
+    await Preferences.set({ key: K_LOGIN, value: nextLogin });
+    await Preferences.set({ key: K_VIS, value: nextVis });
+    setToken(nextToken);
+    setLogin(nextLogin);
+    setVisibility(nextVis);
+  }
+
+  async function testConnection() {
+    setConnMsg('');
+    setErr('');
+    const raw = tokenInput.trim() || token;
+    if (!raw) {
+      setErr('先貼上 GitHub token');
+      return;
+    }
+    try {
+      const u = await getLogin(raw);
+      setTokenInput('');
+      await saveConnection(raw, u.login, visibility);
+      setConnMsg('已連上 ' + u.login);
+      void refreshBilling(raw, u.login);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : '連不上 GitHub');
+    }
+  }
+
+  async function refreshBilling(rawToken: string, who: string) {
+    setBilling(null);
+    setBillingNote('');
+    if (visibility === 'public') {
+      setBillingNote('公開 repo：GitHub 不收編譯分鐘數');
+      return;
+    }
+    const b = await billingActions(rawToken, who);
+    if (b) {
+      setBilling(b);
+    } else {
+      setBillingNote('這組 token 沒有讀計費的權限（classic token 且勾 user 才有）');
+    }
+  }
+
+  useEffect(() => {
+    if (!token || !login) return;
+    void refreshBilling(token, login);
+    // 只在連線或可見度變了時更新
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [token, login, visibility]);
+
+  function pushError(text: string) {
+    setErr(text);
+    setMsg('');
+  }
+
+  function makeRecord(name: string, repo: string, m: 'code' | 'zip', l: Lang | 'zip'): BuildRecord {
+    return {
+      id: 'b' + Date.now(),
+      name,
+      owner: login,
+      repo,
+      visibility,
+      mode: m,
+      lang: l,
+      status: 'queued',
+      createdAt: Date.now(),
+    };
+  }
+
+  async function startBuild(record: BuildRecord, files: ProjectFiles, zipBase64?: string) {
+    const msgText = record.mode === 'zip' ? '更新專案 zip' : '更新程式碼';
+    await ensureRepo(token, record.repo, record.visibility === 'private');
+    if (record.mode === 'zip' && zipBase64) {
+      await pushZip(token, login, record.repo, zipBase64, files, msgText);
+    } else {
+      await pushFiles(token, login, record.repo, files, msgText);
+    }
+    setBuilds((prev) => [record, ...prev]);
+  }
+
+  async function submitCode() {
+    const name = appName.trim();
+    if (!name) {
+      pushError('先填 App 名稱');
+      return;
+    }
+    if (!token) {
+      pushError('先在設定貼上 GitHub token');
+      setSettingsOpen(true);
+      return;
+    }
+    if (!code.trim()) {
+      pushError('先貼上程式碼（Kotlin 或 Java 的 Activity）');
+      return;
+    }
+    setSending(true);
+    setErr('');
+    setMsg('');
+    try {
+      const files = singleFileProject({ name, lang, code });
+      const repo = appSlug(name);
+      const record = makeRecord(name, repo, 'code', lang);
+      await startBuild(record, files);
+      setMsg('已送出「' + name + '」，GitHub 開始編譯');
+      setCode('');
+    } catch (e) {
+      pushError(e instanceof Error ? e.message : '送出失敗');
+    } finally {
+      setSending(false);
+    }
+  }
+
+  async function submitZip() {
+    const name = appName.trim();
+    if (!name) {
+      pushError('先填 App 名稱');
+      return;
+    }
+    if (!token) {
+      pushError('先在設定貼上 GitHub token');
+      setSettingsOpen(true);
+      return;
+    }
+    if (!zipFile) {
+      pushError('先選擇 Android 專案 zip');
+      return;
+    }
+    if (zipFile.size > 20 * 1024 * 1024) {
+      pushError('zip 太大（上限 20MB）');
+      return;
+    }
+    setSending(true);
+    setErr('');
+    setMsg('');
+    try {
+      const b64 = await fileToBase64(zipFile);
+      const files = zipProjectFiles(name);
+      const record = makeRecord(name, appSlug(name), 'zip', 'zip');
+      await startBuild(record, files, b64);
+      setMsg('已送出「' + name + '」，GitHub 開始編譯');
+      setZipFile(null);
+    } catch (e) {
+      pushError(e instanceof Error ? e.message : '送出失敗');
+    } finally {
+      setSending(false);
+    }
+  }
+
+  function makeScript() {
+    const name = appName.trim();
+    if (!name) {
+      pushError('先填 App 名稱');
+      return;
+    }
+    const files = singleFileProject({ name, lang, code: code.trim() || undefined });
+    const text = scriptFor(scriptLang, name, files);
+    setScript(text);
+    setMsg('腳本做好了，複製到電腦執行即可');
+    setErr('');
+  }
+
+  async function copyScript() {
+    try {
+      await navigator.clipboard.writeText(script);
+      setMsg('已複製腳本');
+    } catch {
+      pushError('複製失敗，長按選取複製');
+    }
+  }
+
+  async function removeBuild(id: string) {
+    setBuilds((prev) => prev.filter((b) => b.id !== id));
+  }
+
+  async function openExternal(url: string) {
+    if (!url) return;
+    try {
+      if (isNative()) await Browser.open({ url });
+      else window.open(url, '_blank');
+    } catch {
+      /* 打不開就算了 */
+    }
+  }
+
+  async function installApk(rec: BuildRecord) {
+    if (!rec.apkUrl) return;
+    setErr('');
+    setMsg('開始下載 ' + (rec.apkName || 'APK'));
+    try {
+      const r = await downloadAndInstallApk(rec.apkUrl, (pct) => {
+        if (pct >= 0) setMsg('下載中 ' + pct + '%');
+      });
+      if (r.ok) {
+        setMsg('下載完成，已開啟安裝畫面');
+      } else if (r.needPermission) {
+        setErr('請先允許這個 App 安裝未知來源的應用程式，再按一次');
+      } else {
+        setErr(r.error || '下載失敗');
+      }
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : '下載失敗');
+    }
+  }
+
+  /** 輪詢：把還在跑的建置更新到最新狀態 */
+  const pollOnce = useCallback(async () => {
+    if (!token || !login || polling.current) return;
+    const active = builds.filter((b) => b.status === 'queued' || b.status === 'running');
+    if (!active.length) return;
+    polling.current = true;
+    try {
+      for (const rec of active) {
+        const run = await latestRun(token, rec.owner, rec.repo);
+        if (!run) {
+          if (Date.now() - rec.createdAt > 10 * 60 * 1000) {
+            setBuilds((prev) =>
+              prev.map((b) =>
+                b.id === rec.id
+                  ? { ...b, status: 'failed', error: 'GitHub 一直沒有開始編譯，請看 repo 的 Actions' }
+                  : b,
+              ),
+            );
+          }
+          continue;
+        }
+        if (run.status !== 'completed') {
+          setBuilds((prev) =>
+            prev.map((b) =>
+              b.id === rec.id && b.status !== 'running'
+                ? { ...b, status: 'running', runId: run.id, runUrl: run.html_url, runNumber: run.run_number }
+                : b,
+            ),
+          );
+          continue;
+        }
+        if (run.conclusion === 'success') {
+          const rel = await latestRelease(token, rec.owner, rec.repo);
+          const asset = rel?.assets?.find((a) => /\.apk$/i.test(a.name)) || rel?.assets?.[0];
+          setBuilds((prev) =>
+            prev.map((b) =>
+              b.id === rec.id
+                ? {
+                    ...b,
+                    status: 'success',
+                    runUrl: run.html_url,
+                    runNumber: run.run_number,
+                    releaseUrl: rel?.html_url,
+                    apkUrl: asset?.browser_download_url,
+                    apkName: asset?.name,
+                    finishedAt: Date.now(),
+                    durationSec: Math.max(
+                      1,
+                      Math.round((Date.now() - new Date(run.created_at).getTime()) / 1000),
+                    ),
+                  }
+                : b,
+            ),
+          );
+          setMsg('「' + rec.name + '」編譯完成了');
+        } else {
+          setBuilds((prev) =>
+            prev.map((b) =>
+              b.id === rec.id
+                ? {
+                    ...b,
+                    status: 'failed',
+                    runUrl: run.html_url,
+                    error: '編譯失敗（' + (run.conclusion || '未知原因') + '），點開看 GitHub 上的錯誤',
+                    finishedAt: Date.now(),
+                  }
+                : b,
+            ),
+          );
+          setErr('「' + rec.name + '」編譯失敗，點建置紀錄的「看錯誤」');
+        }
+      }
+    } catch (e) {
+      /* 下一輪再試 */
+      void e;
+    } finally {
+      polling.current = false;
+    }
+  }, [token, login, builds]);
+
+  useEffect(() => {
+    if (!token || !login) return;
+    void pollOnce();
+    const timer = window.setInterval(() => void pollOnce(), 20000);
+    return () => window.clearInterval(timer);
+  }, [token, login, pollOnce]);
+
+  const billingText = useMemo(() => {
+    if (visibility === 'public') return '公開 repo · 編譯次數不限';
+    if (billing) {
+      const used = billing.total_minutes_used || 0;
+      const included = billing.included_minutes || 2000;
+      const left = Math.max(0, included - used);
+      return `私有 repo · 本月已用 ${used} 分鐘，剩 ${left} 分鐘（含額度 ${included}）`;
+    }
+    return '私有 repo · 每月 2000 分鐘免費' + (billingNote ? '（' + billingNote + '）' : '');
+  }, [visibility, billing, billingNote]);
+
+  return (
+    <div className="chat-wrap">
+      <div className="thread">
+        <div className="card">
+          <div className="row">
+            <div className="grow" style={{ fontWeight: 600 }}>
+              編譯機
+            </div>
+            <button className="ghost small" onClick={() => setSettingsOpen((v) => !v)}>
+              {token ? (login ? '已連線 ' + login : '設定') : '設定 GitHub'}
+            </button>
+          </div>
+          <div className="muted" style={{ marginTop: 4 }}>
+            貼程式碼或上傳整包 → 送到你的 GitHub → 免費伺服器編成 APK → 下載安裝
+          </div>
+          <div className="muted" style={{ marginTop: 4 }}>
+            {billingText}
+          </div>
+          <div className="muted" style={{ marginTop: 2 }}>
+            這個 App 累計編譯 {doneMinutes} 分鐘
+          </div>
+        </div>
+
+        {settingsOpen ? (
+          <div className="card">
+            <div className="muted">GitHub Personal Access Token（只存在這台手機）</div>
+            <textarea
+              value={tokenInput}
+              onChange={(e) => setTokenInput(e.target.value)}
+              placeholder={token ? '已儲存，要換一組再貼上來' : 'ghp_... 或 github_pat_...'}
+              rows={2}
+              style={{ marginTop: 6 }}
+            />
+            <div className="row" style={{ marginTop: 6 }}>
+              <button className="primary" onClick={() => void testConnection()}>
+                測試連線
+              </button>
+              {connMsg ? <span className="muted">{connMsg}</span> : null}
+            </div>
+            <div className="muted" style={{ marginTop: 8 }}>
+              token 要的權限：Contents（讀寫）、Actions（讀寫）、Workflows（讀寫）；
+              想顯示本月額度再加 classic token 的 user 權限。
+            </div>
+            <div className="row" style={{ marginTop: 8 }}>
+              <span className="muted">新建 repo：</span>
+              <button
+                className={'ghost small' + (visibility === 'public' ? ' on' : '')}
+                onClick={() => {
+                  void saveConnection(token, login, 'public');
+                }}
+              >
+                公開
+              </button>
+              <button
+                className={'ghost small' + (visibility === 'private' ? ' on' : '')}
+                onClick={() => {
+                  void saveConnection(token, login, 'private');
+                }}
+              >
+                私有
+              </button>
+            </div>
+            <div className="muted" style={{ marginTop: 6 }}>
+              公開：編譯不限次數、App 內可直接下載 APK。私有：程式碼不公開，下載改開 GitHub 頁面。
+            </div>
+          </div>
+        ) : null}
+
+        <div className="sites">
+          <button className={'site' + (mode === 'code' ? ' active' : '')} onClick={() => setMode('code')}>
+            貼程式碼
+          </button>
+          <button className={'site' + (mode === 'zip' ? ' active' : '')} onClick={() => setMode('zip')}>
+            整包專案
+          </button>
+          <button className={'site' + (mode === 'script' ? ' active' : '')} onClick={() => setMode('script')}>
+            一鍵腳本
+          </button>
+        </div>
+
+        <div className="card">
+          <div className="muted">App 名稱（同一個名稱＝同一個 App，新版會覆蓋更新）</div>
+          <input
+            value={appName}
+            onChange={(e) => setAppName(e.target.value)}
+            placeholder="例如：我的記帳工具"
+            style={{ marginTop: 6 }}
+          />
+
+          {mode === 'code' ? (
+            <>
+              <div className="row" style={{ marginTop: 10 }}>
+                <span className="muted">語言：</span>
+                <button
+                  className={'ghost small' + (lang === 'kotlin' ? ' on' : '')}
+                  onClick={() => setLang('kotlin')}
+                >
+                  Kotlin
+                </button>
+                <button
+                  className={'ghost small' + (lang === 'java' ? ' on' : '')}
+                  onClick={() => setLang('java')}
+                >
+                  Java
+                </button>
+              </div>
+              <textarea
+                value={code}
+                onChange={(e) => setCode(e.target.value)}
+                placeholder="貼上完整的 MainActivity 類別（不貼也可以，會給一個預設畫面）"
+                rows={10}
+                style={{ marginTop: 8 }}
+              />
+              <button className="primary" onClick={() => void submitCode()} disabled={sending}>
+                {sending ? '送出中…' : '送出編譯'}
+              </button>
+            </>
+          ) : null}
+
+          {mode === 'zip' ? (
+            <>
+              <div className="muted" style={{ marginTop: 10 }}>
+                選一個 Android 專案 zip（含 settings.gradle 與程式碼），編譯時會自動解壓。上限 20MB。
+              </div>
+              <div className="row" style={{ marginTop: 8 }}>
+                <button className="ghost" onClick={() => fileRef.current?.click()}>
+                  {zipFile ? '換一個檔' : '選擇 zip'}
+                </button>
+                <span className="muted">{zipFile ? zipFile.name : '還沒選檔案'}</span>
+              </div>
+              <button className="primary" onClick={() => void submitZip()} disabled={sending}>
+                {sending ? '送出中…' : '送出編譯'}
+              </button>
+            </>
+          ) : null}
+
+          {mode === 'script' ? (
+            <>
+              <div className="muted" style={{ marginTop: 10 }}>
+                在電腦上執行一次，就會生出整個專案資料夾，再依指示推上 GitHub。
+                貼程式碼欄位有內容的話，會一起包進腳本。
+              </div>
+              <div className="row" style={{ marginTop: 8 }}>
+                <span className="muted">腳本：</span>
+                <button
+                  className={'ghost small' + (scriptLang === 'bash' ? ' on' : '')}
+                  onClick={() => setScriptLang('bash')}
+                >
+                  Bash
+                </button>
+                <button
+                  className={'ghost small' + (scriptLang === 'powershell' ? ' on' : '')}
+                  onClick={() => setScriptLang('powershell')}
+                >
+                  PowerShell
+                </button>
+                <button
+                  className={'ghost small' + (scriptLang === 'python' ? ' on' : '')}
+                  onClick={() => setScriptLang('python')}
+                >
+                  Python
+                </button>
+              </div>
+              <button className="primary" onClick={makeScript} style={{ marginTop: 8 }}>
+                產生腳本
+              </button>
+              {script ? (
+                <>
+                  <textarea
+                    value={script}
+                    readOnly
+                    rows={12}
+                    style={{ marginTop: 8, fontFamily: 'monospace', fontSize: 12 }}
+                  />
+                  <div className="row" style={{ marginTop: 6 }}>
+                    <button className="ghost" onClick={() => void copyScript()}>
+                      複製腳本
+                    </button>
+                  </div>
+                </>
+              ) : null}
+            </>
+          ) : null}
+
+          {err ? <div className="err" style={{ marginTop: 8 }}>{err}</div> : null}
+          {msg ? <div className="muted" style={{ marginTop: 6 }}>{msg}</div> : null}
+        </div>
+
+        <div className="muted" style={{ marginTop: 8 }}>
+          建置紀錄
+        </div>
+        {myBuilds.length === 0 ? <div className="muted">還沒有編譯過</div> : null}
+        {myBuilds.map((b) => (
+          <div className="card" key={b.id}>
+            <div className="row">
+              <div className="grow">{b.name}</div>
+              <span
+                className="muted"
+                style={{ color: b.status === 'failed' ? '#ff7a7a' : undefined }}
+              >
+                {STATUS_TEXT[b.status] || b.status}
+              </span>
+            </div>
+            <div className="muted" style={{ marginTop: 2, fontSize: 12 }}>
+              {b.owner}/{b.repo} · {b.visibility === 'private' ? '私有' : '公開'} ·{' '}
+              {fmtTime(b.createdAt)}
+              {b.durationSec ? ' · 編譯 ' + Math.max(1, Math.round(b.durationSec / 60)) + ' 分' : ''}
+            </div>
+            <div className="msg-actions">
+              {b.status === 'success' && b.apkUrl ? (
+                <>
+                  <button onClick={() => void installApk(b)}>下載並安裝</button>
+                  <button onClick={() => void openExternal(b.releaseUrl || b.runUrl || '')}>
+                    開啟 Release
+                  </button>
+                </>
+              ) : null}
+              {b.status === 'success' && !b.apkUrl ? (
+                <button onClick={() => void openExternal(b.releaseUrl || b.runUrl || '')}>
+                  在 GitHub 下載
+                </button>
+              ) : null}
+              {(b.status === 'running' || b.status === 'queued') && b.runUrl ? (
+                <button onClick={() => void openExternal(b.runUrl || '')}>看編譯進度</button>
+              ) : null}
+              {b.status === 'failed' || b.status === 'error' ? (
+                <>
+                  <button onClick={() => void openExternal(b.runUrl || '')}>看錯誤</button>
+                  {b.error ? <span className="muted">{b.error}</span> : null}
+                </>
+              ) : null}
+              <button onClick={() => void removeBuild(b.id)}>移除紀錄</button>
+            </div>
+          </div>
+        ))}
+      </div>
+
+      <input
+        ref={fileRef}
+        type="file"
+        accept=".zip,application/zip"
+        style={{ display: 'none' }}
+        onChange={(e) => {
+          const f = e.target.files?.[0] || null;
+          e.target.value = '';
+          setZipFile(f);
+        }}
+      />
+    </div>
+  );
+}

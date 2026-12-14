@@ -90,6 +90,7 @@ const D: Record<string, Row> = {
   tab_local: ['地端模型', '本地模型', 'On-device', 'オンデバイス', '온디바이스', 'โมเดลในเครื่อง', 'Mô hình máy', 'Model lokal'],
   tab_browser: ['瀏覽器', '浏览器', 'Browser', 'ブラウザ', '브라우저', 'เบราว์เซอร์', 'Trình duyệt', 'Peramban'],
   tab_settings: ['設定', '设置', 'Settings', '設定', '설정', 'ตั้งค่า', 'Cài đặt', 'Pengaturan'],
+  tab_build: ['編譯', '编译', 'Build', 'ビルド', '빌드', 'บิลด์', 'Biên dịch', 'Build'],
   tab_show: ['顯示分頁列', '显示分页栏', 'Show tabs', 'タブを表示', '탭 표시', 'แสดงแถบแท็บ', 'Hiện thanh tab', 'Tampilkan tab'],
 
   // 共用

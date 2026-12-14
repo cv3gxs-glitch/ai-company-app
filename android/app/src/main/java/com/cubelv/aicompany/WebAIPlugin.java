@@ -1,12 +1,15 @@
 package com.cubelv.aicompany;
 
+import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.app.DownloadManager;
 import android.content.ClipData;
 import android.content.ContentValues;
+import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
@@ -24,6 +27,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
+import android.webkit.PermissionRequest;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
@@ -37,6 +41,8 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import androidx.core.app.ActivityCompat;
+import androidx.core.content.ContextCompat;
 import androidx.core.content.FileProvider;
 
 import com.getcapacitor.JSObject;
@@ -222,6 +228,7 @@ public class WebAIPlugin extends Plugin {
         titleView.setTextColor(Color.WHITE);
         titleView.setTextSize(14f);
         titleView.setGravity(Gravity.CENTER_VERTICAL);
+        titleView.setOnClickListener(v -> switchSite());
         bar.addView(titleView, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
@@ -343,7 +350,7 @@ public class WebAIPlugin extends Plugin {
         ensureContainer();
         for (String s : SITES) ensureView(s);
         shown = site;
-        if (titleView != null) titleView.setText(labelOf(site));
+        if (titleView != null) titleView.setText(labelOf(site) + "  ⇄");
         layoutViews(false);
         // ChatGPT 平常是用網址帶問題送出的，回來時先回首頁，
         // 左邊的對話紀錄才載得進來
@@ -362,7 +369,7 @@ public class WebAIPlugin extends Plugin {
     @SuppressLint("SetJavaScriptEnabled")
     private WebView createView(final String site) {
         Activity act = getActivity();
-        WebView wv = new WebView(act);
+        WebView wv = new SwipeWebView(act, this::switchSite);
         WebSettings s = wv.getSettings();
         s.setJavaScriptEnabled(true);
         s.setDomStorageEnabled(true);
@@ -486,8 +493,77 @@ public class WebAIPlugin extends Plugin {
                 }
                 return true;
             }
+
+            @Override
+            public void onPermissionRequest(final PermissionRequest request) {
+                final Activity act = getActivity();
+                boolean audio = false;
+                for (String r : request.getResources()) {
+                    if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(r)) audio = true;
+                }
+                if (!audio) {
+                    request.deny();
+                    return;
+                }
+                if (ContextCompat.checkSelfPermission(act, Manifest.permission.RECORD_AUDIO)
+                        == PackageManager.PERMISSION_GRANTED) {
+                    request.grant(new String[]{PermissionRequest.RESOURCE_AUDIO_CAPTURE});
+                } else {
+                    request.deny();
+                    ActivityCompat.requestPermissions(act,
+                            new String[]{Manifest.permission.RECORD_AUDIO}, 9021);
+                    toast("請允許麥克風，再按一次語音輸入");
+                }
+            }
         });
         return wv;
+    }
+
+    /** 換另一家（ChatGPT ↔ Gemini）；左右滑或點頂部標題都走這裡 */
+    private void switchSite() {
+        if (SITES.length < 2) return;
+        int idx = 0;
+        for (int i = 0; i < SITES.length; i++) {
+            if (SITES[i].equals(shown)) idx = i;
+        }
+        attach(SITES[(idx + 1) % SITES.length]);
+        if (container != null) container.setVisibility(View.VISIBLE);
+    }
+
+    /** 從畫面左右兩側往內滑就換站，中間滑動留給網頁自己 */
+    private static class SwipeWebView extends WebView {
+        private final Runnable onSwipe;
+        private float downX;
+        private float downY;
+
+        SwipeWebView(Context context, Runnable onSwipe) {
+            super(context);
+            this.onSwipe = onSwipe;
+        }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent e) {
+            switch (e.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    downX = e.getX();
+                    downY = e.getY();
+                    break;
+                case MotionEvent.ACTION_UP: {
+                    float dx = e.getX() - downX;
+                    float dy = Math.abs(e.getY() - downY);
+                    int w = getWidth();
+                    boolean edge = downX < w * 0.25f || downX > w * 0.75f;
+                    if (edge && Math.abs(dx) > 110 && dy < 90) {
+                        onSwipe.run();
+                        return true;
+                    }
+                    break;
+                }
+                default:
+                    break;
+            }
+            return super.onTouchEvent(e);
+        }
     }
 
     private WebView ensureView(String site) {

@@ -5,6 +5,7 @@ import LocalModelsPage from './pages/LocalModelsPage';
 import BrowserPage from './pages/BrowserPage';
 import RecordsPage from './pages/RecordsPage';
 import SettingsPage from './pages/SettingsPage';
+import BuildPage from './pages/BuildPage';
 import Onboarding, { onboardingDone } from './pages/Onboarding';
 import { Icon, type IconName } from './components/icons';
 import { hydrateChat } from './lib/chatStore';
@@ -12,7 +13,7 @@ import { initLocale, t, useLocale } from './lib/i18n';
 import { loadEntitlement, toStatus, type Entitlement, type ProStatus } from './lib/entitle';
 import { loadKeys, loadSettings, saveKeys, saveSettings, type AppSettings, type KeyEntry } from './lib/store';
 
-type Tab = 'chat' | 'roundtable' | 'local' | 'browser' | 'records' | 'settings';
+type Tab = 'chat' | 'roundtable' | 'local' | 'browser' | 'records' | 'settings' | 'build';
 
 const TABS: Array<{ id: Tab; key: string; icon: IconName }> = [
   { id: 'chat', key: 'tab_chat', icon: 'chat' },
@@ -20,6 +21,7 @@ const TABS: Array<{ id: Tab; key: string; icon: IconName }> = [
   { id: 'local', key: 'tab_local', icon: 'local' },
   { id: 'records', key: 'tab_records', icon: 'history' },
   { id: 'browser', key: 'tab_browser', icon: 'browser' },
+  { id: 'build', key: 'tab_build', icon: 'build' },
   { id: 'settings', key: 'tab_settings', icon: 'settings' },
 ];
 
@@ -140,6 +142,8 @@ export default function App() {
           <BrowserPage />
         ) : tab === 'records' ? (
           <RecordsPage />
+        ) : tab === 'build' ? (
+          <BuildPage />
         ) : (
           <SettingsPage
             keys={keys}
@@ -172,7 +176,7 @@ export default function App() {
         }}
       />
       <div className="tabbar">
-        {TABS.map((b) => (
+        {(ent?.dev ? TABS : TABS.filter((b) => b.id !== 'build')).map((b) => (
           <button
             key={b.id}
             className={tab === b.id ? 'active' : ''}

@@ -28,7 +28,8 @@ export type IconName =
   | 'globe'
   | 'trash'
   | 'stop'
-  | 'hourglass';
+  | 'hourglass'
+  | 'build';
 
 const ICONS: Record<IconName, ReactNode> = {
   chat: (
@@ -193,6 +194,12 @@ const ICONS: Record<IconName, ReactNode> = {
     </>
   ),
   stop: <rect className="ms" x="7" y="7" width="10" height="10" rx="2.5" />,
+  build: (
+    <>
+      <path className="m" d="M14.7 6.2a3.6 3.6 0 0 0-4.9 4.4L5 15.4a1.9 1.9 0 0 0 0 2.7l.9.9a1.9 1.9 0 0 0 2.7 0l4.8-4.8a3.6 3.6 0 0 0 4.4-4.9l-2.1 2.1-2.2-.6-.6-2.2 2.1-2.1z" />
+      <path className="d" d="M15.4 15.2l3.2 3.2" />
+    </>
+  ),
   hourglass: (
     <>
       <path className="m" d="M7 3.6h10M7 20.4h10" />
