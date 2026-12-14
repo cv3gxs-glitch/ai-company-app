@@ -3,6 +3,8 @@
  * Token 只存在這台手機（Preferences），不上傳到任何地方。
  */
 
+import { unzipSync } from 'fflate';
+
 const API = 'https://api.github.com';
 
 export interface GhUser {
@@ -21,6 +23,7 @@ export interface GhRun {
   updated_at: string;
   event?: string;
   head_branch?: string;
+  head_sha?: string;
 }
 
 export interface GhReleaseAsset {
@@ -331,4 +334,317 @@ export async function fileToBase64(file: File): Promise<string> {
 /** 檔案轉成 UTF-8 文字 */
 export function readAsText(file: File): Promise<string> {
   return file.text();
+}
+
+// ---------------------------------------------------------------------------
+// 指定 repo 的讀寫、Actions 紀錄與 log（CEO 分頁用）
+// ---------------------------------------------------------------------------
+
+function fromBase64Utf8(b64: string): string {
+  const clean = b64.replace(/\s/g, '');
+  const bin = atob(clean);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new TextDecoder().decode(bytes);
+}
+
+export interface GhRepo {
+  id: number;
+  full_name: string;
+  default_branch: string;
+  private: boolean;
+  permissions?: { admin?: boolean; push?: boolean; pull?: boolean };
+}
+
+export async function getRepo(token: string, owner: string, repo: string): Promise<GhRepo> {
+  return gh<GhRepo>(token, `/repos/${owner}/${repo}`);
+}
+
+export interface GhTreeEntry {
+  path: string;
+  type: 'blob' | 'tree';
+  size?: number;
+  sha: string;
+}
+
+export async function getRepoTree(
+  token: string,
+  owner: string,
+  repo: string,
+  ref?: string,
+): Promise<GhTreeEntry[]> {
+  let branch = ref;
+  if (!branch) {
+    const info = await getRepo(token, owner, repo);
+    branch = info.default_branch;
+  }
+  const data = await gh<{ tree?: GhTreeEntry[]; truncated?: boolean }>(
+    token,
+    `/repos/${owner}/${repo}/git/trees/${encodeURIComponent(branch)}?recursive=1`,
+  );
+  return data.tree || [];
+}
+
+/** 讀一個檔案的文字內容（UTF-8） */
+export async function getRepoFile(
+  token: string,
+  owner: string,
+  repo: string,
+  path: string,
+  ref?: string,
+): Promise<string> {
+  const enc = path
+    .split('/')
+    .map((p) => encodeURIComponent(p))
+    .join('/');
+  const q = ref ? '?ref=' + encodeURIComponent(ref) : '';
+  const data = await gh<{ content?: string; encoding?: string; size?: number }>(
+    token,
+    `/repos/${owner}/${repo}/contents/${enc}${q}`,
+  );
+  if (data.content && data.encoding === 'base64') return fromBase64Utf8(data.content);
+  if (data.content) return data.content;
+  throw new Error('這個檔案沒有內容（可能超過 API 大小限制）');
+}
+
+export class GhConflictError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'GhConflictError';
+  }
+}
+
+/**
+ * 一次把多個檔案的新增／修改／刪除推上指定分支。
+ * expectedHead 有給時，遠端 head 跟讀取時不同就拒絕（避免蓋掉別人的改動）。
+ */
+export async function pushChanges(
+  token: string,
+  owner: string,
+  repo: string,
+  branch: string,
+  writes: Record<string, string>,
+  deletes: string[],
+  message: string,
+  expectedHead?: string,
+): Promise<PushResult> {
+  let headSha = '';
+  try {
+    const ref = await gh<RefInfo>(
+      token,
+      `/repos/${owner}/${repo}/git/ref/heads/${encodeURIComponent(branch)}`,
+    );
+    headSha = ref.object.sha;
+  } catch {
+    // 分支還不存在（空 repo）：等一下建立第一個 commit
+  }
+  if (expectedHead && headSha && headSha !== expectedHead) {
+    throw new GhConflictError('遠端分支在你工作期間被更新了，請重新讀取後再推。');
+  }
+  let baseTree = '';
+  if (headSha) {
+    const baseCommit = await gh<CommitInfo>(token, `/repos/${owner}/${repo}/git/commits/${headSha}`);
+    baseTree = baseCommit.tree && baseCommit.tree.sha ? baseCommit.tree.sha : '';
+  }
+  // 空 repo 的第一個 commit 沒有 tree，GitHub 會回 404；改從空 tree 開始
+  if (!baseTree) {
+    const emptyTree = await gh<{ sha: string }>(token, `/repos/${owner}/${repo}/git/trees`, {
+      method: 'POST',
+      body: JSON.stringify({ tree: [] }),
+    });
+    baseTree = emptyTree.sha;
+  }
+
+  type AnyEntry = { path: string; mode: '100644'; type: 'blob'; sha: string | null };
+  const entries: AnyEntry[] = [];
+  for (const [path, content] of Object.entries(writes)) {
+    if (!path || path.startsWith('/') || path.includes('..')) throw new Error('檔案路徑不對：' + path);
+    const blob = await gh<{ sha: string }>(token, `/repos/${owner}/${repo}/git/blobs`, {
+      method: 'POST',
+      body: JSON.stringify({ content: base64Utf8(content), encoding: 'base64' }),
+    });
+    entries.push({ path, mode: '100644', type: 'blob', sha: blob.sha });
+  }
+  for (const path of deletes) {
+    if (!path || path.startsWith('/') || path.includes('..')) throw new Error('檔案路徑不對：' + path);
+    entries.push({ path, mode: '100644', type: 'blob', sha: null });
+  }
+  if (entries.length === 0) throw new Error('沒有要提交的變更');
+
+  const tree = await gh<{ sha: string }>(token, `/repos/${owner}/${repo}/git/trees`, {
+    method: 'POST',
+    body: JSON.stringify({ base_tree: baseTree, tree: entries }),
+  });
+  const commit = await gh<{ sha: string }>(token, `/repos/${owner}/${repo}/git/commits`, {
+    method: 'POST',
+    body: JSON.stringify({
+      message,
+      tree: tree.sha,
+      ...(headSha ? { parents: [headSha] } : {}),
+    }),
+  });
+  if (headSha) {
+    await gh<unknown>(token, `/repos/${owner}/${repo}/git/refs/heads/${encodeURIComponent(branch)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ sha: commit.sha, force: false }),
+    });
+  } else {
+    await gh<unknown>(token, `/repos/${owner}/${repo}/git/refs`, {
+      method: 'POST',
+      body: JSON.stringify({ ref: 'refs/heads/' + branch, sha: commit.sha }),
+    });
+  }
+  return { commit: commit.sha, branch };
+}
+
+export interface GhRunList {
+  workflow_runs: GhRun[];
+}
+
+export async function listRuns(
+  token: string,
+  owner: string,
+  repo: string,
+  branch?: string,
+  perPage = 10,
+): Promise<GhRun[]> {
+  const q = `?per_page=${perPage}` + (branch ? '&branch=' + encodeURIComponent(branch) : '');
+  const r = await gh<GhRunList>(token, `/repos/${owner}/${repo}/actions/runs${q}`);
+  return r.workflow_runs || [];
+}
+
+export interface GhJobStep {
+  name: string;
+  status: string;
+  conclusion: string | null;
+  number: number;
+}
+
+export interface GhJob {
+  id: number;
+  run_id: number;
+  name: string;
+  status: string;
+  conclusion: string | null;
+  html_url?: string;
+  steps?: GhJobStep[];
+}
+
+export async function getRunJobs(
+  token: string,
+  owner: string,
+  repo: string,
+  runId: number,
+): Promise<GhJob[]> {
+  const r = await gh<{ jobs?: GhJob[] }>(
+    token,
+    `/repos/${owner}/${repo}/actions/runs/${runId}/jobs?per_page=30`,
+  );
+  return r.jobs || [];
+}
+
+/** 抓一個 job 的 log（GitHub 回的是 zip，這裡在手機解壓成純文字） */
+export async function getJobLogs(
+  token: string,
+  owner: string,
+  repo: string,
+  jobId: number,
+): Promise<string> {
+  const res = await fetch(API + `/repos/${owner}/${repo}/actions/jobs/${jobId}/logs`, {
+    headers: {
+      Accept: 'application/vnd.github+json',
+      Authorization: 'Bearer ' + token,
+      'X-GitHub-Api-Version': '2022-11-28',
+    },
+    redirect: 'follow',
+  });
+  if (!res.ok) {
+    const msg = await res.text().catch(() => '');
+    throw new Error('抓編譯紀錄失敗（HTTP ' + res.status + '）' + (msg ? '：' + msg.slice(0, 120) : ''));
+  }
+  const ctype = (res.headers.get('content-type') || '').toLowerCase();
+  if (!ctype.includes('zip')) {
+    // 有些情況直接回純文字
+    return await res.text();
+  }
+  const buf = new Uint8Array(await res.arrayBuffer());
+  let files: Record<string, Uint8Array>;
+  try {
+    files = unzipSync(buf);
+  } catch {
+    return '';
+  }
+  const dec = new TextDecoder();
+  const names = Object.keys(files)
+    .filter((n) => !n.endsWith('/'))
+    .sort();
+  let out = '';
+  for (const n of names) {
+    const raw = dec.decode(files[n]);
+    const cleaned = raw.replace(/\x1b\[[0-9;]*m/g, '');
+    out += '\n===== ' + n + ' =====\n' + cleaned;
+  }
+  return out;
+}
+
+/** repo 裡現有的 workflow 檔案（.github/workflows/*.yml） */
+export function workflowFilesIn(tree: GhTreeEntry[]): string[] {
+  return tree
+    .filter(
+      (e) =>
+        e.type === 'blob' &&
+        /^\.github\/workflows\/[^/]+\.(ya?ml)$/i.test(e.path),
+    )
+    .map((e) => e.path);
+}
+
+/** 手動觸發某個 workflow 檔（檔名含路徑也可以） */
+export async function dispatchWorkflow(
+  token: string,
+  owner: string,
+  repo: string,
+  workflowFile: string,
+  branch: string,
+): Promise<boolean> {
+  const name = workflowFile.split('/').pop() || workflowFile;
+  try {
+    await gh<unknown>(
+      token,
+      `/repos/${owner}/${repo}/actions/workflows/${encodeURIComponent(name)}/dispatches`,
+      { method: 'POST', body: JSON.stringify({ ref: branch }) },
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function getReleaseByTag(
+  token: string,
+  owner: string,
+  repo: string,
+  tag: string,
+): Promise<GhRelease | null> {
+  try {
+    return await gh<GhRelease>(
+      token,
+      `/repos/${owner}/${repo}/releases/tags/${encodeURIComponent(tag)}`,
+    );
+  } catch {
+    return null;
+  }
+}
+
+/** 查今天有哪些檔案被改過（不需要，先保留） */
+export async function getBranchHead(
+  token: string,
+  owner: string,
+  repo: string,
+  branch: string,
+): Promise<string> {
+  const ref = await gh<RefInfo>(
+    token,
+    `/repos/${owner}/${repo}/git/ref/heads/${encodeURIComponent(branch)}`,
+  );
+  return ref.object.sha;
 }

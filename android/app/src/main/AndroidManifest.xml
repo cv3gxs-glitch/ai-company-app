@@ -56,6 +56,12 @@
             android:exported="false"
             android:foregroundServiceType="dataSync" />
 
+        <!-- CEO 分頁的長任務（等編譯、自動修錯）在前景撐住 -->
+        <service
+            android:name=".CeoService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
         <!-- 會議摘要（音檔轉文字＋摘要）也要在背景跑完 -->
         <service
             android:name=".MeetingSummaryService"

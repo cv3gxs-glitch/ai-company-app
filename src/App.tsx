@@ -6,17 +6,20 @@ import BrowserPage from './pages/BrowserPage';
 import RecordsPage from './pages/RecordsPage';
 import SettingsPage from './pages/SettingsPage';
 import BuildPage from './pages/BuildPage';
+import CeoPage from './pages/CeoPage';
 import Onboarding, { onboardingDone } from './pages/Onboarding';
 import { Icon, type IconName } from './components/icons';
 import { hydrateChat } from './lib/chatStore';
+import { hydrateCeo } from './lib/ceoStore';
 import { initLocale, t, useLocale } from './lib/i18n';
 import { loadEntitlement, toStatus, type Entitlement, type ProStatus } from './lib/entitle';
 import { loadKeys, loadSettings, saveKeys, saveSettings, type AppSettings, type KeyEntry } from './lib/store';
 
-type Tab = 'chat' | 'roundtable' | 'local' | 'browser' | 'records' | 'settings' | 'build';
+type Tab = 'chat' | 'ceo' | 'roundtable' | 'local' | 'browser' | 'records' | 'settings' | 'build';
 
 const TABS: Array<{ id: Tab; key: string; icon: IconName }> = [
   { id: 'chat', key: 'tab_chat', icon: 'chat' },
+  { id: 'ceo', key: 'tab_ceo', icon: 'ceo' },
   { id: 'roundtable', key: 'tab_roundtable', icon: 'roundtable' },
   { id: 'local', key: 'tab_local', icon: 'local' },
   { id: 'records', key: 'tab_records', icon: 'history' },
@@ -72,6 +75,7 @@ export default function App() {
   }, [canCollapse, armCollapse]);
 
   useEffect(() => {
+    void hydrateCeo();
     void Promise.all([
       loadKeys(),
       loadSettings(),
@@ -126,6 +130,8 @@ export default function App() {
             pro={ent?.pro ?? true}
             dev={!!ent?.dev}
           />
+        ) : tab === 'ceo' ? (
+          <CeoPage keys={keys} settings={settings} />
         ) : tab === 'roundtable' ? (
           <RoundtablePage
             keys={keys}
@@ -176,7 +182,7 @@ export default function App() {
         }}
       />
       <div className="tabbar">
-        {(ent?.dev ? TABS : TABS.filter((b) => b.id !== 'build')).map((b) => (
+        {(ent?.dev ? TABS : TABS.filter((b) => b.id !== 'build' && b.id !== 'ceo')).map((b) => (
           <button
             key={b.id}
             className={tab === b.id ? 'active' : ''}

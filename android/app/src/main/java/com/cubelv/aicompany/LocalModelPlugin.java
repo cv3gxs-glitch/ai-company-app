@@ -482,6 +482,28 @@ public class LocalModelPlugin extends Plugin {
         call.resolve(ret);
     }
 
+    /** CEO 長時間任務：撐住前景服務並更新通知文字 */
+    @PluginMethod
+    public void ceoKeepAlive(PluginCall call) {
+        String title = call.getString("title", "CEO 工作中");
+        String text = call.getString("text", "");
+        CeoService.startOrUpdate(getContext(), title, text);
+        JSObject ret = new JSObject();
+        ret.put("ok", true);
+        call.resolve(ret);
+    }
+
+    /** CEO 任務結束：收掉前景通知；需要時發一則完成／失敗通知 */
+    @PluginMethod
+    public void ceoStopKeepAlive(PluginCall call) {
+        String nt = call.getString("notifyTitle", "");
+        String nx = call.getString("notifyText", "");
+        CeoService.stop(getContext(), nt, nx);
+        JSObject ret = new JSObject();
+        ret.put("ok", true);
+        call.resolve(ret);
+    }
+
     /** 比對已下載的模型在雲端有沒有新版。 */
     @PluginMethod
     public void checkModelUpdates(final PluginCall call) {
@@ -1851,10 +1873,45 @@ public class LocalModelPlugin extends Plugin {
         call.resolve(ret);
     }
 
+    /**
+     * 開一個下載連線：支援 GitHub 私有 repo 的 Release 檔（帶 token），
+     * 手動處理轉址，只有 GitHub 網域才送 Authorization，避免簽章網址拒收。
+     */
+    private HttpURLConnection openGithub(String url, String token, boolean range, int connectMs, int readMs) throws Exception {
+        String cur = url;
+        for (int i = 0; i < 6; i++) {
+            HttpURLConnection c = (HttpURLConnection) new URL(cur).openConnection();
+            c.setConnectTimeout(connectMs);
+            c.setReadTimeout(readMs);
+            c.setInstanceFollowRedirects(false);
+            c.setRequestProperty("User-Agent", "AICollegeApp");
+            if (token != null && !token.isEmpty()) {
+                String host = new URL(cur).getHost();
+                if (host != null && (host.equals("github.com") || host.endsWith(".github.com"))) {
+                    c.setRequestProperty("Authorization", "Bearer " + token);
+                    c.setRequestProperty("Accept", "application/octet-stream");
+                }
+            }
+            if (range) c.setRequestProperty("Range", "bytes=0-0");
+            c.connect();
+            int code = c.getResponseCode();
+            if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                String loc = c.getHeaderField("Location");
+                c.disconnect();
+                if (loc == null) throw new Exception("HTTP " + code);
+                cur = new URL(new URL(cur), loc).toString();
+                continue;
+            }
+            return c;
+        }
+        throw new Exception("重新導向次數太多");
+    }
+
     /** 下載前先確認安裝檔載點抓得到（只抓開頭一小段，不抓整個檔） */
     @PluginMethod
     public void probeApk(final PluginCall call) {
         final String url = call.getString("url", "");
+        final String token = call.getString("token", "");
         if (url == null || !url.startsWith("https://")) {
             JSObject ret = new JSObject();
             ret.put("ok", false);
@@ -1866,13 +1923,7 @@ public class LocalModelPlugin extends Plugin {
         new Thread(() -> {
             HttpURLConnection conn = null;
             try {
-                conn = (HttpURLConnection) new URL(url).openConnection();
-                conn.setConnectTimeout(10000);
-                conn.setReadTimeout(15000);
-                conn.setInstanceFollowRedirects(true);
-                conn.setRequestProperty("User-Agent", "AICollegeApp");
-                conn.setRequestProperty("Range", "bytes=0-0");
-                conn.connect();
+                conn = openGithub(url, token, true, 10000, 15000);
                 int code = conn.getResponseCode();
                 JSObject ret = new JSObject();
                 ret.put("ok", code >= 200 && code < 300);
@@ -1898,6 +1949,7 @@ public class LocalModelPlugin extends Plugin {
     @PluginMethod
     public void downloadApk(final PluginCall call) {
         final String url = call.getString("url", "");
+        final String token = call.getString("token", "");
         if (url == null || !url.startsWith("https://")) {
             call.reject("安裝檔網址不對");
             return;
@@ -1927,12 +1979,7 @@ public class LocalModelPlugin extends Plugin {
                 File dir = new File(base, "updates");
                 if (!dir.exists() && !dir.mkdirs()) throw new Exception("無法建立下載資料夾");
                 out = new File(dir, "ai-company-app.apk");
-                conn = (HttpURLConnection) new URL(url).openConnection();
-                conn.setConnectTimeout(20000);
-                conn.setReadTimeout(120000);
-                conn.setInstanceFollowRedirects(true);
-                conn.setRequestProperty("User-Agent", "AICollegeApp");
-                conn.connect();
+                conn = openGithub(url, token, false, 20000, 120000);
                 int code = conn.getResponseCode();
                 if (code < 200 || code >= 300) throw new Exception("HTTP " + code);
                 long total = conn.getContentLengthLong();

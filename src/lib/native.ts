@@ -231,7 +231,7 @@ export interface LocalModelPlugin {
   }>;
   appVersion(): Promise<{ versionCode: number; versionName: string }>;
   /** 下載新版 APK 並跳出系統安裝；needPermission 代表要先允許安裝未知應用 */
-  downloadApk(options: { url: string; versionName?: string }): Promise<{
+  downloadApk(options: { url: string; versionName?: string; token?: string }): Promise<{
     ok: boolean;
     needPermission?: boolean;
     path?: string;
@@ -288,7 +288,11 @@ export interface LocalModelPlugin {
   roundtableTranslate(options: { id: string; lang: string }): Promise<RoundtableTask>;
   roundtableHistory(): Promise<{ items: RoundtableRow[]; running: boolean; runningId: string }>;
   /** 下載安裝檔前先確認載點抓得到（原生做，不受網頁跨域限制） */
-  probeApk(options: { url: string }): Promise<{ ok: boolean; status: number; error?: string }>;
+  probeApk(options: { url: string; token?: string }): Promise<{ ok: boolean; status: number; error?: string }>;
+  /** CEO 分頁跑長時間任務時撐住前景服務，避免切到背景被系統暫停 */
+  ceoKeepAlive(options: { title?: string; text?: string }): Promise<{ ok: boolean }>;
+  /** 收起前景服務；notifyTitle 有給就順便發一則完成／失敗通知 */
+  ceoStopKeepAlive(options?: { notifyTitle?: string; notifyText?: string }): Promise<{ ok: boolean }>;
   roundtableCancel(options: { id: string }): Promise<{ ok: boolean }>;
   roundtableDelete(options: { id: string }): Promise<{ ok: boolean }>;
   /** 測 FinMind token 能不能用（抓台積電最近兩週股價） */

@@ -30,6 +30,7 @@ export type IconName =
   | 'stop'
   | 'hourglass'
   | 'build'
+  | 'ceo'
   | 'meeting';
 
 const ICONS: Record<IconName, ReactNode> = {
@@ -199,6 +200,13 @@ const ICONS: Record<IconName, ReactNode> = {
     <>
       <path className="m" d="M14.7 6.2a3.6 3.6 0 0 0-4.9 4.4L5 15.4a1.9 1.9 0 0 0 0 2.7l.9.9a1.9 1.9 0 0 0 2.7 0l4.8-4.8a3.6 3.6 0 0 0 4.4-4.9l-2.1 2.1-2.2-.6-.6-2.2 2.1-2.1z" />
       <path className="d" d="M15.4 15.2l3.2 3.2" />
+    </>
+  ),
+  ceo: (
+    <>
+      <path className="m" d="M4 8.2l3.8 3.2L12 5.4l4.2 6L20 8.2l-1.5 9.4H5.5z" />
+      <path className="d" d="M7.4 18.6h9.2" />
+      <circle className="ds" cx="12" cy="5.4" r="0.9" />
     </>
   ),
   hourglass: (
