@@ -36,6 +36,27 @@ export interface SavedImage {
   where: string;
 }
 
+/** 把一段 wav（base64）寫成 App 快取裡的檔案，回傳檔案網址（播放器與分享都用它） */
+export async function writeAudio(base64: string, baseName = 'voice'): Promise<{ uri: string; fileName: string }> {
+  const fileName = baseName + '-' + Date.now() + '.wav';
+  if (!Capacitor.isNativePlatform()) {
+    return { uri: 'data:audio/wav;base64,' + base64, fileName };
+  }
+  const written = await Filesystem.writeFile({
+    path: 'AI智能公司/' + fileName,
+    data: base64,
+    directory: Directory.Cache,
+    recursive: true,
+  });
+  return { uri: written.uri, fileName };
+}
+
+/** 音檔的「儲存／分享」：交給系統的分享面板，可以存到檔案或傳出去 */
+export async function shareAudio(uri: string, title = 'AI 語音'): Promise<void> {
+  if (!Capacitor.isNativePlatform()) return;
+  await Share.share({ title, text: '', files: [uri], dialogTitle: title });
+}
+
 /**
  * 把一張圖存到手機，然後打開分享面板（可以直接存到相簿、傳給別人）。
  * 網址來源的圖會先抓下來，dataURL 直接寫檔。

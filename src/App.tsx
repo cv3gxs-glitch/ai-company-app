@@ -109,7 +109,12 @@ export default function App() {
     <div className={'app' + (canCollapse && !barOpen ? ' tb-hidden' : '')}>
       <div className="app-main">
         {!ready || !settings ? null : tab === 'chat' ? (
-          <ChatPage keys={keys} settings={settings} pro={ent?.pro ?? true} />
+          <ChatPage
+            keys={keys}
+            settings={settings}
+            pro={ent?.pro ?? true}
+            dev={!!ent?.dev}
+          />
         ) : tab === 'roundtable' ? (
           <RoundtablePage
             keys={keys}
@@ -117,7 +122,11 @@ export default function App() {
             onNeedPro={() => setTab('settings')}
           />
         ) : tab === 'local' ? (
-          <LocalModelsPage pro={ent?.pro ?? true} onNeedPro={() => setTab('settings')} />
+          <LocalModelsPage
+            pro={ent?.pro ?? true}
+            onNeedPro={() => setTab('settings')}
+            dev={!!ent?.dev}
+          />
         ) : tab === 'browser' ? (
           <BrowserPage />
         ) : tab === 'records' ? (

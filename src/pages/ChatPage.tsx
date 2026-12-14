@@ -3,7 +3,7 @@ import { Capacitor } from '@capacitor/core';
 import { Browser } from '@capacitor/browser';
 import { Share } from '@capacitor/share';
 import { readImageDataUrl } from '../lib/image';
-import { copyText, saveImage } from '../lib/save';
+import { copyText, saveImage, shareAudio, writeAudio } from '../lib/save';
 import { generateImage, imageSearch, type ImageHit } from '../lib/web';
 import {
   clearChat,
@@ -38,6 +38,8 @@ interface Props {
   settings: AppSettings;
   /** 全功能（還在試用、付費中或已解鎖）；false 時不能叫地端模型 */
   pro: boolean;
+  /** 開發者解鎖：生影片、圖片動畫這些還沒調好的功能只在這裡出現 */
+  dev: boolean;
 }
 
 type GenProvider = 'agnes' | 'gemini' | 'other' | 'none';
@@ -55,6 +57,20 @@ const TOOL_VIA: Record<ToolName, string> = {
   translate: 'via_translate',
   listen: 'via_listen',
   genimage: 'via_genimage',
+};
+
+/** 工具跑起來時頂欄要提的標籤：沒列到的就不提名字，只顯示已跑時間 */
+const BUSY_LABEL: Record<string, string> = {
+  ocr: 'via_ocr',
+  rag: 'via_rag',
+  bg: 'via_bg',
+  upscale: 'via_up',
+  translate: 'via_translate',
+  'gen-cloud': 'via_genimage',
+  'gen-local': 'via_localimage',
+  video: 'via_video',
+  anim: 'via_video',
+  search: 'via_web',
 };
 
 /** 把毫秒寫成「分:秒」，生成中的「已跑」用 */
@@ -126,6 +142,31 @@ function attnOf(v: string): string {
 }
 
 /**
+ * 生影片與圖片動畫共用的後端設定：後端、執行緒、注意力、加速環境變數一次讀齊。
+ * 四個入口（正式、快速、後端對照、圖片動畫）都走這裡，改一處就全部一致。
+ */
+async function wanRunConfig(
+  id: 'wan13b' | 'wanvace',
+): Promise<{ backend: string; threads: number; attn: string; env: string }> {
+  const [backend, threadsRaw, attnRaw, repack, batch, mbuf, vmem, mmap] = await Promise.all([
+    getModelSetting(id, 'backend', '自動'),
+    getModelSetting(id, 'threads', '6'),
+    getModelSetting(id, 'attn', '預設'),
+    getModelSetting(id, 'repack', '關'),
+    getModelSetting(id, 'opbatch', '2048'),
+    getModelSetting(id, 'mbuf', '2048,2048,6144'),
+    getModelSetting(id, 'vmem', '預設'),
+    getModelSetting(id, 'mmap', '關'),
+  ]);
+  return {
+    backend,
+    threads: Number(threadsRaw) || 6,
+    attn: attnOf(attnRaw),
+    env: npuEnvOf(repack, batch, mbuf, vmem, mmap),
+  };
+}
+
+/**
  * 正在跑的影片生成。放在元件外面：切到「地端模型」頁再回來時，
  * 元件會重新掛載，狀態若只放在元件裡，右上角的已跑時間就會消失。
  */
@@ -141,7 +182,7 @@ function videoGen(kind: 'video' | 'anim'): ActiveVideoGen {
   return activeVideoGen;
 }
 
-export default function ChatPage({ keys, settings, pro }: Props) {
+export default function ChatPage({ keys, settings, pro, dev }: Props) {
   const state = useChatState();
   const locale = useLocale();
   const [input, setInput] = useState('');
@@ -190,6 +231,8 @@ export default function ChatPage({ keys, settings, pro }: Props) {
   const [, setGenTick] = useState(0);
   /** 最後一次收到進度訊息的時間：太久沒變就提示可能卡住 */
   const [toolMsgAt, setToolMsgAt] = useState(0);
+  /** 其他地端工作（掃描、去背、放大、翻譯、生圖、搜尋）的開始時間：頂欄統一看得到跑多久 */
+  const [toolStartAt, setToolStartAt] = useState(0);
   /** 生成中的階段文字與百分比：放在頂欄，工具列收起、換頁回來也看得到 */
   const [genStageText, setGenStageText] = useState('');
   const [genPct, setGenPct] = useState(-1);
@@ -208,6 +251,9 @@ export default function ChatPage({ keys, settings, pro }: Props) {
   const toolsBusy = toolBusy !== '' || ocrBusy || state.liveActive;
   /** 生影片或圖片動畫正在跑：右上角改顯示階段與已跑時間 */
   const generating = toolBusy === 'video' || toolBusy === 'anim';
+  /** 頂欄要提的工具名稱，沒有在跑就空字串 */
+  const busyLabel = BUSY_LABEL[toolBusy] || (ocrBusy ? BUSY_LABEL.ocr : '');
+  const busyText = busyLabel ? t(busyLabel) + ' · ' : '';
 
   useEffect(() => {
     if (!generating) {
@@ -226,6 +272,22 @@ export default function ChatPage({ keys, settings, pro }: Props) {
     const id = window.setInterval(() => setGenTick((n) => n + 1), 1000);
     return () => window.clearInterval(id);
   }, [generating]);
+
+  // 一般地端工作也統一計時：一按下去就記，跑完清掉（生影片與動畫走上一個 effect）
+  useEffect(() => {
+    if (generating) return;
+    if (toolBusy === '' && !ocrBusy) {
+      setToolStartAt(0);
+      return;
+    }
+    setToolStartAt((prev) => (prev > 0 ? prev : Date.now()));
+  }, [generating, toolBusy, ocrBusy]);
+
+  useEffect(() => {
+    if (toolStartAt <= 0) return;
+    const id = window.setInterval(() => setGenTick((n) => n + 1), 1000);
+    return () => window.clearInterval(id);
+  }, [toolStartAt]);
 
   // 切頁回來時，若引擎還在跑，把「已跑時間、第幾輪」接回來
   useEffect(() => {
@@ -843,6 +905,20 @@ export default function ChatPage({ keys, settings, pro }: Props) {
       setActionNote(t('took_sec', { n: String(Math.round((Date.now() - t0) / 1000)) }) + ' · ' + t('voice_label'));
       // 合成途中按了停止或換了句子，就不要突然播出來
       if (speakingIdRef.current !== token) return;
+      // 先寫成檔案：對話裡留一張可以重播、可以存下來的卡片，關掉 App 也還在
+      try {
+        const saved = await writeAudio(r.audioBase64, 'voice');
+        pushNote(
+          text,
+          [],
+          [],
+          t('voice_label') + ' · ' + t('took_sec', { n: String(Math.round((Date.now() - t0) / 1000)) }),
+          [],
+          [saved.uri],
+        );
+      } catch {
+        // 檔案寫不進去還是要讓他聽到
+      }
       const audio = new Audio('data:audio/wav;base64,' + r.audioBase64);
       cloneAudioRef.current = audio;
       audio.onended = () => {
@@ -1180,16 +1256,11 @@ export default function ChatPage({ keys, settings, pro }: Props) {
       setToolErr(t('video_need_model'));
       return;
     }
-    const backendChoice = await getModelSetting('wan13b', 'backend', '自動');
-    const threads = Number(await getModelSetting('wan13b', 'threads', '6')) || 6;
-    const attn = attnOf(await getModelSetting('wan13b', 'attn', '預設'));
-    const env = npuEnvOf(
-      await getModelSetting('wan13b', 'repack', '關'),
-      await getModelSetting('wan13b', 'opbatch', '2048'),
-      await getModelSetting('wan13b', 'mbuf', '2048,2048,6144'),
-      await getModelSetting('wan13b', 'vmem', '預設'),
-      await getModelSetting('wan13b', 'mmap', '關'),
-    );
+    const run = await wanRunConfig('wan13b');
+    const backendChoice = run.backend;
+    const threads = run.threads;
+    const attn = run.attn;
+    const env = run.env;
     const steps = quick ? 4 : await getModelNumber('wan13b', 'steps', 15);
     const height = quick ? 192 : await getModelNumber('wan13b', 'height', 360);
     // 832×480 是這支模型的原生尺寸；小尺寸維持大致相同的寬高比
@@ -1304,16 +1375,11 @@ export default function ChatPage({ keys, settings, pro }: Props) {
       return;
     }
     const prompt = input.trim() || '一隻小狗在草地上跑';
-    const backendChoice = await getModelSetting('wan13b', 'backend', '自動');
-    const threads = Number(await getModelSetting('wan13b', 'threads', '6')) || 6;
-    const attn = attnOf(await getModelSetting('wan13b', 'attn', '預設'));
-    const env = npuEnvOf(
-      await getModelSetting('wan13b', 'repack', '關'),
-      await getModelSetting('wan13b', 'opbatch', '2048'),
-      await getModelSetting('wan13b', 'mbuf', '2048,2048,6144'),
-      await getModelSetting('wan13b', 'vmem', '預設'),
-      await getModelSetting('wan13b', 'mmap', '關'),
-    );
+    const run = await wanRunConfig('wan13b');
+    const backendChoice = run.backend;
+    const threads = run.threads;
+    const attn = run.attn;
+    const env = run.env;
     // 預設只跑「選的後端」；要 CPU 基準時在地端模型頁把開關打開
     const compareCpu = (await getModelSetting('wan13b', 'compareCpu', '關')) === '開';
     const chosen = { label: backendLabel(backendChoice), backend: backendOf(backendChoice), env };
@@ -1447,16 +1513,11 @@ export default function ChatPage({ keys, settings, pro }: Props) {
     const sizeRaw = (await getModelSetting('wanvace', 'size', '480×480')).replace('×', 'x');
     const seconds = await getModelNumber('wanvace', 'seconds', 2);
     const steps = await getModelNumber('wanvace', 'steps', 12);
-    const backendChoice = await getModelSetting('wanvace', 'backend', '自動');
-    const threads = Number(await getModelSetting('wanvace', 'threads', '6')) || 6;
-    const attn = attnOf(await getModelSetting('wanvace', 'attn', '預設'));
-    const env = npuEnvOf(
-      await getModelSetting('wanvace', 'repack', '關'),
-      await getModelSetting('wanvace', 'opbatch', '2048'),
-      await getModelSetting('wanvace', 'mbuf', '2048,2048,6144'),
-      await getModelSetting('wanvace', 'vmem', '預設'),
-      await getModelSetting('wanvace', 'mmap', '關'),
-    );
+    const run = await wanRunConfig('wanvace');
+    const backendChoice = run.backend;
+    const threads = run.threads;
+    const attn = run.attn;
+    const env = run.env;
     const [w, h] = sizeRaw.split('x').map((n) => Number(n));
     const b64 = src.includes(',') ? src.slice(src.indexOf(',') + 1) : src;
     setToolErr('');
@@ -1533,16 +1594,11 @@ export default function ChatPage({ keys, settings, pro }: Props) {
       return;
     }
     const p = input.trim() || '畫面輕輕動起來';
-    const backendChoice = await getModelSetting('wanvace', 'backend', '自動');
-    const threads = Number(await getModelSetting('wanvace', 'threads', '6')) || 6;
-    const attn = attnOf(await getModelSetting('wanvace', 'attn', '預設'));
-    const env = npuEnvOf(
-      await getModelSetting('wanvace', 'repack', '關'),
-      await getModelSetting('wanvace', 'opbatch', '2048'),
-      await getModelSetting('wanvace', 'mbuf', '2048,2048,6144'),
-      await getModelSetting('wanvace', 'vmem', '預設'),
-      await getModelSetting('wanvace', 'mmap', '關'),
-    );
+    const run = await wanRunConfig('wanvace');
+    const backendChoice = run.backend;
+    const threads = run.threads;
+    const attn = run.attn;
+    const env = run.env;
     const b64 = src.includes(',') ? src.slice(src.indexOf(',') + 1) : src;
     setToolErr('');
     setToolBusy('anim');
@@ -1625,6 +1681,16 @@ export default function ChatPage({ keys, settings, pro }: Props) {
     }
   }
 
+  /** 語音的「儲存／下載」：交給系統的分享面板，可以存成檔案或傳出去 */
+  async function onShareAudio(uri: string) {
+    setToolErr('');
+    try {
+      await shareAudio(uri, t('voice_label'));
+    } catch {
+      setToolErr(t('save_failed'));
+    }
+  }
+
   async function runImageSearch(raw: string) {
     const q = raw.trim();
     if (!q) {
@@ -1702,8 +1768,8 @@ export default function ChatPage({ keys, settings, pro }: Props) {
             <span className="tps">
               {genStageText ? genStageText + (genPct >= 0 ? ' ' + genPct + '%' : '') + ' · ' : ''}
               {t('elapsed_mmss', { t: fmtElapsed(genStartAt ? Date.now() - genStartAt : 0) })}
-              {stopping ? ' · 停止中…' : ''}
-              {genStuck ? '（可能卡住了，可以按停止）' : ''}
+              {stopping ? ' · ' + t('stopping') : ''}
+              {genStuck ? t('gen_stuck') : ''}
             </span>
             <button
               className="ghost small"
@@ -1715,9 +1781,14 @@ export default function ChatPage({ keys, settings, pro }: Props) {
                 void LocalModel.cancelVideo();
               }}
             >
-              {stopping ? '停止中…' : t('stop')}
+              {stopping ? t('stopping') : t('stop')}
             </button>
           </div>
+        ) : toolStartAt > 0 ? (
+          <span className="tps">
+            {busyText}
+            {t('elapsed_mmss', { t: fmtElapsed(Date.now() - toolStartAt) })}
+          </span>
         ) : (
           <span className="tps">{state.tps > 0 ? state.tps + ' tok/s' : actionNote}</span>
         )}
@@ -1756,6 +1827,24 @@ export default function ChatPage({ keys, settings, pro }: Props) {
                     />
                     <button className="imgbtn" onClick={() => void onShareVideo(src)}>
                       {t('download_video')}
+                    </button>
+                  </div>
+                ))}
+              </div>
+            ) : null}
+
+            {(m.audios ?? []).length > 0 ? (
+              <div className="msg-images">
+                {(m.audios ?? []).map((src, i) => (
+                  <div className="msg-image" key={i} style={{ maxWidth: '100%', width: '100%' }}>
+                    <audio
+                      controls
+                      preload="metadata"
+                      src={Capacitor.convertFileSrc(src)}
+                      style={{ width: '100%' }}
+                    />
+                    <button className="imgbtn" onClick={() => void onShareAudio(src)}>
+                      {t('download_audio')}
                     </button>
                   </div>
                 ))}
@@ -1990,49 +2079,54 @@ export default function ChatPage({ keys, settings, pro }: Props) {
             >
               <Icon name="genLocal" size={22} />
             </button>
-            <button
-              className={'tool' + (toolBusy === 'video' ? ' on' : '')}
-              aria-label={t('gen_video')}
-              title={t('gen_video') + ' · ' + t('eng_local')}
-              disabled={toolBusy !== ''}
-              onClick={() => void runGenerateVideo(input)}
-            >
-              <Icon name="video" size={22} />
-            </button>
-            <button
-              className={'tool' + (toolBusy === 'video' || toolBusy === 'anim' ? ' on' : '')}
-              aria-label="快速測試"
-              title={
-                animMode && pendingImages.length > 0
-                  ? '快速測試圖片動畫：320×192、17 幀、4 步'
-                  : '快速測試生影片：320×192、17 幀、4 步，照地端模型頁選的後端跑'
-              }
-              disabled={toolBusy !== ''}
-              onClick={() => {
-                if (animMode && pendingImages.length > 0) void runAnimQuick(pendingImages[0]);
-                else void runGenerateVideo(input, true);
-              }}
-            >
-              <Icon name="bolt" size={22} />
-            </button>
-            <button
-              className={'tool' + (toolBusy === 'video' ? ' on' : '')}
-              aria-label="後端對照"
-              title="後端對照：用同一組小參數測目前選的後端（要加 CPU 基準在地端模型頁打開）"
-              disabled={toolBusy !== ''}
-              onClick={() => void runBackendCompare()}
-            >
-              <Icon name="balance" size={22} />
-            </button>
-            <button
-              className={'tool' + (animMode ? ' on' : '')}
-              aria-label="圖片動畫"
-              title="圖片動畫：選一張圖，打字描述畫面後按送出就開始"
-              disabled={toolBusy !== ''}
-              onClick={() => animRef.current?.click()}
-            >
-              <Icon name="anim" size={22} />
-            </button>
+            {/* 生影片與圖片動畫還沒調好，只給開發者解鎖的帳號看到 */}
+            {dev ? (
+              <>
+                <button
+                  className={'tool' + (toolBusy === 'video' ? ' on' : '')}
+                  aria-label={t('gen_video')}
+                  title={t('gen_video') + ' · ' + t('eng_local')}
+                  disabled={toolBusy !== ''}
+                  onClick={() => void runGenerateVideo(input)}
+                >
+                  <Icon name="video" size={22} />
+                </button>
+                <button
+                  className={'tool' + (toolBusy === 'video' || toolBusy === 'anim' ? ' on' : '')}
+                  aria-label="快速測試"
+                  title={
+                    animMode && pendingImages.length > 0
+                      ? '快速測試圖片動畫：320×192、17 幀、4 步'
+                      : '快速測試生影片：320×192、17 幀、4 步，照地端模型頁選的後端跑'
+                  }
+                  disabled={toolBusy !== ''}
+                  onClick={() => {
+                    if (animMode && pendingImages.length > 0) void runAnimQuick(pendingImages[0]);
+                    else void runGenerateVideo(input, true);
+                  }}
+                >
+                  <Icon name="bolt" size={22} />
+                </button>
+                <button
+                  className={'tool' + (toolBusy === 'video' ? ' on' : '')}
+                  aria-label="後端對照"
+                  title="後端對照：用同一組小參數測目前選的後端（要加 CPU 基準在地端模型頁打開）"
+                  disabled={toolBusy !== ''}
+                  onClick={() => void runBackendCompare()}
+                >
+                  <Icon name="balance" size={22} />
+                </button>
+                <button
+                  className={'tool' + (animMode ? ' on' : '')}
+                  aria-label="圖片動畫"
+                  title="圖片動畫：選一張圖，打字描述畫面後按送出就開始"
+                  disabled={toolBusy !== ''}
+                  onClick={() => animRef.current?.click()}
+                >
+                  <Icon name="anim" size={22} />
+                </button>
+              </>
+            ) : null}
             <button
               className={'tool' + (toolBusy === 'upscale' ? ' on' : '')}
               aria-label={t('up_tool')}

@@ -16,6 +16,8 @@ export interface ChatMsg {
   images: string[];
   /** 生成的影片網址（mp4）；舊訊息沒有這個欄位 */
   videos?: string[];
+  /** 合成好的語音檔（聲音克隆、朗讀存檔）；舊訊息沒有這個欄位 */
+  audios?: string[];
   sources: SearchHit[];
   at: number;
   failed?: boolean;
@@ -94,11 +96,12 @@ export async function hydrateChat(): Promise<void> {
   try {
     const parsed = JSON.parse(value);
     if (Array.isArray(parsed)) {
-      // 舊版存的訊息沒有 videos 欄位，讀回來時補一個空陣列
+      // 舊版存的訊息沒有 videos、audios 欄位，讀回來時補空陣列
       set({
         messages: parsed.map((m: Partial<ChatMsg>) => ({
           ...m,
           videos: Array.isArray(m.videos) ? m.videos : [],
+          audios: Array.isArray(m.audios) ? m.audios : [],
         })) as ChatMsg[],
       });
     }
@@ -133,6 +136,25 @@ export function pushLiveLine(text: string, translation: string): void {
   const key = text.trim();
   if (!key) return;
   const now = Date.now();
+  // 引擎會先送半句、過一下再送修好的整句（「我想買」→「我想買一台手機」）。
+  // 這種同一個開頭的續修，直接換掉上一則，不要變成兩句。
+  const grown =
+    lastLiveText !== '' && (key.startsWith(lastLiveText) || lastLiveText.startsWith(key));
+  if (grown && now - lastLiveAt < 8000) {
+    const last = state.messages[state.messages.length - 1];
+    if (last && last.role === 'assistant' && last.text.split('\n')[0].trim() === lastLiveText) {
+      lastLiveText = key;
+      lastLiveAt = now;
+      const rest = last.text.split('\n').slice(1);
+      set({
+        messages: state.messages.map((m) =>
+          m.id === last.id ? { ...m, text: [key, ...(translation ? [translation] : rest)].join('\n') } : m,
+        ),
+      });
+      void persist();
+      return;
+    }
+  }
   if (key === lastLiveText && now - lastLiveAt < 3000) return;
   lastLiveText = key;
   lastLiveAt = now;
@@ -208,6 +230,7 @@ export function pushNote(
   sources: SearchHit[] = [],
   via = '',
   videos: string[] = [],
+  audios: string[] = [],
 ): void {
   const msg: ChatMsg = {
     id: makeId(),
@@ -215,6 +238,7 @@ export function pushNote(
     text,
     images,
     videos,
+    audios,
     sources,
     at: Date.now(),
     via: via || undefined,

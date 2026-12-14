@@ -318,6 +318,7 @@ export default function LocalModelsPage({
   pro,
   onNeedPro,
   focusId,
+  dev,
 }: {
   /** 三天試用內或已訂閱才有；到期後地端模型整頁鎖住 */
   pro: boolean;
@@ -325,6 +326,8 @@ export default function LocalModelsPage({
   onNeedPro: () => void;
   /** 從對話頁帶過來要看的模型卡（例如圖片動畫沒下載時）：進頁就滾到那一張 */
   focusId?: string;
+  /** 開發者解鎖：影片生成這組還在調，只給開發者看 */
+  dev: boolean;
 }) {
   const locale = useLocale();
   void locale;
@@ -1091,6 +1094,7 @@ export default function LocalModelsPage({
       ) : null}
 
       {GROUPS.map((g) => {
+        if (g.key === 'video' && !dev) return null;
         const rows = g.ids
           .map((id) => models.find((m) => m.id === id))
           .filter((m): m is ModelInfo => !!m);

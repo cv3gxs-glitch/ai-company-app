@@ -29,6 +29,7 @@ keystore.properties
 
 # 本機解開套件用的暫存
 .build/
+.aarwork/
 
 # 編輯器與系統檔
 .DS_Store
