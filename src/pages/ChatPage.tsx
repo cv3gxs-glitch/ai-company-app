@@ -1,3 +1,4 @@
+import { useDragOrder } from '../lib/useDragOrder';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Capacitor } from '@capacitor/core';
 import { Browser } from '@capacitor/browser';
@@ -197,6 +198,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
   const [meetingOpen, setMeetingOpen] = useState(false);
   const [headOpen, setHeadOpen] = useState(false);
   const [toolsOpen, setToolsOpen] = useState(true);
+  const chatToolsDrag = useDragOrder('chat_tools', ['attach', 'live', 'meeting', 'speak', 'ocr', 'rag', 'genCloud', 'genLocal', 'devVideo', 'devQuick', 'devCompare', 'devAnim', 'upscale', 'searchImage', 'web', 'trash']);
   const [online, setOnline] = useState(typeof navigator === 'undefined' ? true : navigator.onLine !== false);
   const [llmMsg, setLlmMsg] = useState('');
   const [choice, setChoice] = useState('');
@@ -2046,11 +2048,11 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
         ) : null}
 
         {toolsOpen ? (
-          <div className="tools" onTouchStart={onBarTouchStart} onTouchEnd={onBarTouchEnd}>
-            <button className="tool" aria-label={t('attach_image')} title={t('attach_image')} onClick={() => fileRef.current?.click()}>
+          <div className={'tools' + chatToolsDrag.dragClass} {...chatToolsDrag.bind} onTouchStart={onBarTouchStart} onTouchEnd={onBarTouchEnd}>
+            <button data-drag-id="attach" style={chatToolsDrag.styleFor('attach')} className="tool" aria-label={t('attach_image')} title={t('attach_image')} onClick={() => fileRef.current?.click()}>
               <Icon name="attach" size={24} />
             </button>
-            <button
+            <button data-drag-id="live" style={chatToolsDrag.styleFor('live')}
               className={'tool' + (state.liveActive ? ' on' : '')}
               aria-label={state.liveActive ? t('live_stop') : t('via_listen')}
               title={state.liveActive ? t('live_stop') : t('via_listen')}
@@ -2058,7 +2060,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
             >
               <Icon name={state.liveActive ? 'stop' : 'mic'} size={24} />
             </button>
-            <button
+            <button data-drag-id="meeting" style={chatToolsDrag.styleFor('meeting')}
               className={'tool' + (meetingOpen ? ' on' : '')}
               aria-label={t('summary_entry')}
               title={t('summary_entry')}
@@ -2066,7 +2068,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
             >
               <Icon name="meeting" size={24} />
             </button>
-            <button
+            <button data-drag-id="speak" style={chatToolsDrag.styleFor('speak')}
               className={'tool' + (speakingText && speakingText === input.trim() ? ' on' : '')}
               aria-label={t('speak_input')}
               title={t('speak_input')}
@@ -2086,7 +2088,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
                 <Icon name="speaker" size={24} />
               )}
             </button>
-            <button
+            <button data-drag-id="ocr" style={chatToolsDrag.styleFor('ocr')}
               className={'tool' + (ocrBusy ? ' on' : '')}
               aria-label={t('ocr_tool')}
               title={t('ocr_tool')}
@@ -2095,7 +2097,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
             >
               <Icon name="ocr" size={24} />
             </button>
-            <button
+            <button data-drag-id="rag" style={chatToolsDrag.styleFor('rag')}
               className={'tool' + (toolBusy === 'rag' ? ' on' : '')}
               aria-label={t('rag_tool')}
               title={t('rag_tool')}
@@ -2104,7 +2106,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
             >
               <Icon name="rag" size={24} />
             </button>
-            <button
+            <button data-drag-id="genCloud" style={chatToolsDrag.styleFor('genCloud')}
               className={'tool' + (toolBusy === 'gen-cloud' ? ' on' : '')}
               aria-label={t('gen_cloud')}
               title={t('gen_cloud')}
@@ -2113,7 +2115,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
             >
               <Icon name="genCloud" size={24} />
             </button>
-            <button
+            <button data-drag-id="genLocal" style={chatToolsDrag.styleFor('genLocal')}
               className={'tool' + (toolBusy === 'gen-local' ? ' on' : '')}
               aria-label={t('gen_local')}
               title={t('gen_local')}
@@ -2125,7 +2127,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
             {/* 生影片與圖片動畫還沒調好，只給開發者解鎖的帳號看到 */}
             {dev ? (
               <>
-                <button
+                <button data-drag-id="devVideo" style={chatToolsDrag.styleFor('devVideo')}
                   className={'tool' + (toolBusy === 'video' ? ' on' : '')}
                   aria-label={t('gen_video')}
                   title={t('gen_video') + ' · ' + t('eng_local')}
@@ -2134,7 +2136,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
                 >
                   <Icon name="video" size={24} />
                 </button>
-                <button
+                <button data-drag-id="devQuick" style={chatToolsDrag.styleFor('devQuick')}
                   className={'tool' + (toolBusy === 'video' || toolBusy === 'anim' ? ' on' : '')}
                   aria-label="快速測試"
                   title={
@@ -2150,7 +2152,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
                 >
                   <Icon name="bolt" size={24} />
                 </button>
-                <button
+                <button data-drag-id="devCompare" style={chatToolsDrag.styleFor('devCompare')}
                   className={'tool' + (toolBusy === 'video' ? ' on' : '')}
                   aria-label="後端對照"
                   title="後端對照：用同一組小參數測目前選的後端（要加 CPU 基準在地端模型頁打開）"
@@ -2159,7 +2161,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
                 >
                   <Icon name="balance" size={24} />
                 </button>
-                <button
+                <button data-drag-id="devAnim" style={chatToolsDrag.styleFor('devAnim')}
                   className={'tool' + (animMode ? ' on' : '')}
                   aria-label="圖片動畫"
                   title="圖片動畫：選一張圖，打字描述畫面後按送出就開始"
@@ -2170,7 +2172,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
                 </button>
               </>
             ) : null}
-            <button
+            <button data-drag-id="upscale" style={chatToolsDrag.styleFor('upscale')}
               className={'tool' + (toolBusy === 'upscale' ? ' on' : '')}
               aria-label={t('up_tool')}
               title={t('up_tool')}
@@ -2179,7 +2181,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
             >
               <Icon name="upscale" size={24} />
             </button>
-            <button
+            <button data-drag-id="searchImage" style={chatToolsDrag.styleFor('searchImage')}
               className={'tool' + (toolBusy === 'search' ? ' on' : '')}
               aria-label={t('search_from_text')}
               title={t('search_from_text')}
@@ -2188,7 +2190,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
             >
               <Icon name="searchImage" size={24} />
             </button>
-            <button
+            <button data-drag-id="web" style={chatToolsDrag.styleFor('web')}
               className={'tool' + (useWeb ? ' on' : '')}
               aria-label={useWeb ? t('web_on') : t('web_off')}
               title={useWeb ? t('web_on') : t('web_off')}
@@ -2196,7 +2198,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
             >
               <Icon name="globe" size={24} />
             </button>
-            <button
+            <button data-drag-id="trash" style={chatToolsDrag.styleFor('trash')}
               className="tool"
               aria-label={t('clear_chat')}
               title={t('clear_chat')}

@@ -768,3 +768,35 @@ export async function revertToTree(
   });
   return { commit: commit.sha };
 }
+
+
+export interface GhRepoItem {
+  id: number;
+  name: string;
+  full_name: string;
+  private: boolean;
+  default_branch: string;
+  updated_at: string;
+  html_url: string;
+  owner: { login: string };
+}
+
+/** 列出 token 這個帳號底下的 repo（最近更新的在前，最多抓 300 個） */
+export async function listMyRepos(token: string): Promise<GhRepoItem[]> {
+  const out: GhRepoItem[] = [];
+  for (let page = 1; page <= 3; page++) {
+    const rows = await gh<GhRepoItem[]>(
+      token,
+      `/user/repos?per_page=100&sort=updated&affiliation=owner,collaborator,organization_member&page=${page}`,
+    );
+    if (!Array.isArray(rows) || rows.length === 0) break;
+    out.push(...rows);
+    if (rows.length < 100) break;
+  }
+  return out;
+}
+
+/** 刪除 repo（會刪掉整個 repo，呼叫前一定要先讓使用者確認） */
+export async function deleteRepo(token: string, owner: string, repo: string): Promise<void> {
+  await gh<unknown>(token, `/repos/${owner}/${repo}`, { method: 'DELETE' });
+}

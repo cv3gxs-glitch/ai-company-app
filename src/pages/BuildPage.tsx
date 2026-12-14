@@ -94,6 +94,10 @@ export default function BuildPage({ onOpenSettings }: { onOpenSettings?: () => v
   const [script, setScript] = useState('');
 
   const [builds, setBuilds] = useState<BuildRecord[]>(() => loadBuilds());
+  const [buildQuery, setBuildQuery] = useState('');
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [confirmDeleteId, setConfirmDeleteId] = useState('');
+  const [confirmBatch, setConfirmBatch] = useState(false);
   const [sending, setSending] = useState(false);
   const [msg, setMsg] = useState('');
   const [err, setErr] = useState('');
@@ -269,6 +273,19 @@ export default function BuildPage({ onOpenSettings }: { onOpenSettings?: () => v
 
   async function removeBuild(id: string) {
     setBuilds((prev) => prev.filter((b) => b.id !== id));
+    setSelectedIds((prev) => prev.filter((x) => x !== id));
+    setConfirmDeleteId('');
+  }
+
+  function toggleSelect(id: string) {
+    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+    setConfirmBatch(false);
+  }
+
+  function removeSelected() {
+    setBuilds((prev) => prev.filter((b) => !selectedIds.includes(b.id)));
+    setSelectedIds([]);
+    setConfirmBatch(false);
   }
 
   async function openExternal(url: string) {
@@ -387,6 +404,19 @@ export default function BuildPage({ onOpenSettings }: { onOpenSettings?: () => v
     const timer = window.setInterval(() => void pollOnce(), 20000);
     return () => window.clearInterval(timer);
   }, [token, login, pollOnce]);
+
+  const filteredBuilds = useMemo(() => {
+    const q = buildQuery.trim().toLowerCase();
+    if (!q) return myBuilds;
+    return myBuilds.filter((b) => {
+      const status = STATUS_TEXT[b.status] || b.status;
+      return (
+        b.name.toLowerCase().includes(q) ||
+        (b.owner + '/' + b.repo).toLowerCase().includes(q) ||
+        status.toLowerCase().includes(q)
+      );
+    });
+  }, [myBuilds, buildQuery]);
 
   const billingText = useMemo(() => {
     if (visibility === 'public') return '公開 repo · 編譯次數不限';
@@ -543,12 +573,72 @@ export default function BuildPage({ onOpenSettings }: { onOpenSettings?: () => v
         </div>
 
         <div className="muted" style={{ marginTop: 8 }}>
-          建置紀錄
+          建置紀錄管理
+        </div>
+        <div className="card">
+          <div className="row" style={{ alignItems: 'center', gap: 8 }}>
+            <div className="grow" style={{ fontWeight: 600 }}>
+              建置紀錄（{filteredBuilds.length} / {myBuilds.length}）
+            </div>
+            <button
+              className="ghost small"
+              disabled={filteredBuilds.length === 0}
+              onClick={() => {
+                const all = filteredBuilds.length > 0 && filteredBuilds.every((b) => selectedIds.includes(b.id));
+                setSelectedIds(all ? [] : filteredBuilds.map((b) => b.id));
+                setConfirmBatch(false);
+              }}
+            >
+              {filteredBuilds.length > 0 && filteredBuilds.every((b) => selectedIds.includes(b.id))
+                ? '取消全選'
+                : '全選'}
+            </button>
+          </div>
+          <input
+            value={buildQuery}
+            onChange={(e) => setBuildQuery(e.target.value)}
+            placeholder="搜尋 App 名稱、repo、狀態"
+            style={{ marginTop: 6 }}
+          />
+          {selectedIds.length > 0 ? (
+            <div className="row" style={{ marginTop: 8, alignItems: 'center', gap: 8 }}>
+              <span className="muted grow">已選 {selectedIds.length} 筆</span>
+              {confirmBatch ? (
+                <>
+                  <button className="danger small" onClick={removeSelected}>
+                    確定刪除（{selectedIds.length}）
+                  </button>
+                  <button className="ghost small" onClick={() => setConfirmBatch(false)}>
+                    取消
+                  </button>
+                </>
+              ) : (
+                <button className="danger small" onClick={() => setConfirmBatch(true)}>
+                  刪除選取
+                </button>
+              )}
+            </div>
+          ) : null}
+          {confirmBatch ? (
+            <div className="err" style={{ marginTop: 6, fontSize: 12.5 }}>
+              確定要刪除選取的 {selectedIds.length} 筆編譯紀錄嗎？（只刪這台手機上的紀錄）
+            </div>
+          ) : null}
         </div>
         {myBuilds.length === 0 ? <div className="muted">還沒有編譯過</div> : null}
-        {myBuilds.map((b) => (
+        {myBuilds.length > 0 && filteredBuilds.length === 0 ? (
+          <div className="muted">沒有符合搜尋的編譯紀錄</div>
+        ) : null}
+        {filteredBuilds.map((b) => (
           <div className="card" key={b.id}>
-            <div className="row">
+            <div className="row" style={{ alignItems: 'center', gap: 8 }}>
+              <input
+                type="checkbox"
+                checked={selectedIds.includes(b.id)}
+                onChange={() => toggleSelect(b.id)}
+                aria-label={'選取 ' + b.name}
+                style={{ width: 18, height: 18, margin: 0, flex: 'none' }}
+              />
               <div className="grow">{b.name}</div>
               <span
                 className="muted"
@@ -565,7 +655,7 @@ export default function BuildPage({ onOpenSettings }: { onOpenSettings?: () => v
             <div className="msg-actions">
               {b.status === 'success' && b.apkUrl ? (
                 <>
-                  <button onClick={() => void installApk(b)}>下載並安裝</button>
+                  <button onClick={() => void installApk(b)}>重新下載 APK</button>
                   <button onClick={() => void openExternal(b.releaseUrl || b.runUrl || '')}>
                     開啟 Release
                   </button>
@@ -585,8 +675,34 @@ export default function BuildPage({ onOpenSettings }: { onOpenSettings?: () => v
                   {b.error ? <span className="muted">{b.error}</span> : null}
                 </>
               ) : null}
-              <button onClick={() => void removeBuild(b.id)}>移除紀錄</button>
+              {b.runUrl ? (
+                <button onClick={() => void openExternal(b.runUrl || '')}>GitHub Actions</button>
+              ) : null}
+              <button
+                onClick={() =>
+                  void openExternal('https://github.com/' + b.owner + '/' + b.repo)
+                }
+              >
+                GitHub repo
+              </button>
+              {confirmDeleteId === b.id ? (
+                <>
+                  <button className="danger small" onClick={() => void removeBuild(b.id)}>
+                    確定刪除
+                  </button>
+                  <button className="ghost small" onClick={() => setConfirmDeleteId('')}>
+                    取消
+                  </button>
+                </>
+              ) : (
+                <button onClick={() => setConfirmDeleteId(b.id)}>刪除</button>
+              )}
             </div>
+            {confirmDeleteId === b.id ? (
+              <div className="err" style={{ marginTop: 6, fontSize: 12.5 }}>
+                確定要刪除「{b.name}」這筆編譯紀錄嗎？（只刪這台手機上的紀錄）
+              </div>
+            ) : null}
           </div>
         ))}
       </div>

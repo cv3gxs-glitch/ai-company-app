@@ -14,6 +14,7 @@ import {
   type SiteState,
   type WebSite,
 } from '../lib/webai';
+import { useDragOrder } from '../lib/useDragOrder';
 
 type AnswerState = 'idle' | 'running' | 'sent' | 'done' | 'error';
 type SendMode = 'all' | 'single';
@@ -89,6 +90,7 @@ export default function BrowserPage() {
   const [err, setErr] = useState('');
   const [notice, setNotice] = useState('');
   const [toolsOpen, setToolsOpen] = useState(false);
+  const browserToolsDrag = useDragOrder('browser_tools', ['history', 'site', 'settings', 'clear', 'mode']);
   // 預設單次發送：只送目前這一家
   const [mode, setMode] = useState<SendMode>('single');
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -653,16 +655,40 @@ export default function BrowserPage() {
       ) : null}
 
         {toolsOpen ? (
-          <div className="tools" onTouchStart={onBarTouchStart} onTouchEnd={onBarTouchEnd}>
-            <button className="tool txt" onClick={() => void openHistory()}>
-              {t('br_history')}
-            </button>
-            <button className="tool txt" onClick={() => void openSite(site)}>
-              {t('br_open_site', { n: activeSite.name })}
-            </button>
-            <button className="tool txt" onClick={() => void openSettings()}>⚙ {t('settings_btn')}</button>
+          <div
+            className={'tools' + browserToolsDrag.dragClass}
+            {...browserToolsDrag.bind}
+            onTouchStart={onBarTouchStart}
+            onTouchEnd={onBarTouchEnd}
+          >
             <button
               className="tool txt"
+              data-drag-id="history"
+              style={browserToolsDrag.styleFor('history')}
+              onClick={() => void openHistory()}
+            >
+              {t('br_history')}
+            </button>
+            <button
+              className="tool txt"
+              data-drag-id="site"
+              style={browserToolsDrag.styleFor('site')}
+              onClick={() => void openSite(site)}
+            >
+              {t('br_open_site', { n: activeSite.name })}
+            </button>
+            <button
+              className="tool txt"
+              data-drag-id="settings"
+              style={browserToolsDrag.styleFor('settings')}
+              onClick={() => void openSettings()}
+            >
+              ⚙ {t('settings_btn')}
+            </button>
+            <button
+              className="tool txt"
+              data-drag-id="clear"
+              style={browserToolsDrag.styleFor('clear')}
               disabled={rounds.length === 0}
               onClick={() => setConfirmClear(true)}
             >
@@ -670,6 +696,8 @@ export default function BrowserPage() {
             </button>
             <button
               className={'tool txt' + (mode === 'single' ? ' on' : '')}
+              data-drag-id="mode"
+              style={browserToolsDrag.styleFor('mode')}
               onClick={() => setMode(mode === 'single' ? 'all' : 'single')}
             >
               {mode === 'single' ? t('br_mode_single') : t('br_mode_all')}

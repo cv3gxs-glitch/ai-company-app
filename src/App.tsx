@@ -11,6 +11,7 @@ import Onboarding, { onboardingDone } from './pages/Onboarding';
 import { Icon, type IconName } from './components/icons';
 import { hydrateChat } from './lib/chatStore';
 import { hydrateCeo } from './lib/ceoStore';
+import { useDragOrder } from './lib/useDragOrder';
 import { initLocale, t, useLocale } from './lib/i18n';
 import { loadEntitlement, toStatus, type Entitlement, type ProStatus } from './lib/entitle';
 import { loadKeys, loadSettings, saveKeys, saveSettings, type AppSettings, type KeyEntry } from './lib/store';
@@ -40,6 +41,8 @@ export default function App() {
   const [settingsInitialTab, setSettingsInitialTab] = useState<SetTab | null>(null);
   const barTimer = useRef<number | null>(null);
   const locale = useLocale();
+  const visibleTabs = ent?.dev ? TABS : TABS.filter((b) => b.id !== 'build' && b.id !== 'ceo');
+  const tabDrag = useDragOrder('tabs', visibleTabs.map((b) => b.id));
 
   // 底部那一排分頁：每個分頁沒在用就自動收起，畫面留給內容。
   // 收起後最底部那一條細把手還在，點一下或往上滑就回來。
@@ -191,10 +194,12 @@ export default function App() {
           armCollapse(8000);
         }}
       />
-      <div className="tabbar">
-        {(ent?.dev ? TABS : TABS.filter((b) => b.id !== 'build' && b.id !== 'ceo')).map((b) => (
+      <div className={'tabbar' + tabDrag.dragClass} {...tabDrag.bind}>
+        {visibleTabs.map((b) => (
           <button
             key={b.id}
+            data-drag-id={b.id}
+            style={tabDrag.styleFor(b.id)}
             className={tab === b.id ? 'active' : ''}
             onClick={() => {
               setTab(b.id);

@@ -156,6 +156,27 @@ label { font-size: 12px; color: var(--muted); display: block; margin-bottom: 4px
 .chat-top .top-left .chat-head { flex: 1 1 0; min-width: 0; gap: 6px; }
 .chat-top .top-left .chat-head select { flex: 1 1 0; min-width: 0; width: auto; }
 .chat-top .top-left .bar-collapsed { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+[data-drag-id] { touch-action: pan-y; }
+.drag-active [data-drag-id] { transition: transform .12s ease; }
+.chat-top .top-left { position: relative; }
+.chat-top .top-left .bar-collapsed.model-toggle {
+  flex: 1 1 0; min-width: 0; max-width: 100%; display: flex; align-items: center; gap: 6px;
+  border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; font-size: 13px;
+  color: var(--fg); background: transparent; text-align: left;
+}
+.chat-top .top-left .model-toggle-text { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chat-top .top-left .model-caret { flex: none; color: var(--muted); }
+.model-menu {
+  position: absolute; left: 0; right: 0; top: calc(100% + 4px); z-index: 30;
+  background: var(--card); border: 1px solid var(--border); border-radius: 10px;
+  box-shadow: 0 6px 18px rgba(0,0,0,.28); padding: 4px; display: flex; flex-direction: column;
+  max-height: 60vh; overflow-y: auto;
+}
+.model-option {
+  text-align: left; background: transparent; border: 0; border-radius: 8px; color: var(--fg);
+  padding: 9px 10px; font-size: 13px; font-family: inherit;
+}
+.model-option.on { color: var(--primary); font-weight: 600; }
 .chat-top .top-btn { flex: none; display: inline-flex; align-items: center; justify-content: center; gap: 4px; white-space: nowrap; padding: 6px 10px; line-height: 1.2; }
 /* 裝置卡：名稱靠左、已安裝／可更新標籤貼最右 */
 .device-head { align-items: center; gap: 8px; }

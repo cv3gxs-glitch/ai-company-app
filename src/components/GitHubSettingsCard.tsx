@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { ensureRepo, getLogin, getRepo } from '../lib/githubBuild';
+import { deleteRepo, ensureRepo, getLogin, getRepo, listMyRepos, type GhRepoItem } from '../lib/githubBuild';
 import { clearRepoMemory, formatRepoMemory, getRepoMemory, type RepoMemory } from '../lib/ceoMemory';
 import { loadCeoRepo, loadGhConn, saveCeoRepo, saveGhConn } from '../lib/ceoStore';
 import { t } from '../lib/i18n';
@@ -18,6 +18,13 @@ export default function GitHubSettingsCard() {
   const [err, setErr] = useState('');
   const [mem, setMem] = useState<RepoMemory | null>(null);
   const [memMsg, setMemMsg] = useState('');
+  const [repos, setRepos] = useState<GhRepoItem[]>([]);
+  const [reposBusy, setReposBusy] = useState(false);
+  const [reposErr, setReposErr] = useState('');
+  const [reposMsg, setReposMsg] = useState('');
+  const [repoQuery, setRepoQuery] = useState('');
+  const [newRepoName, setNewRepoName] = useState('');
+  const [deleteConfirm, setDeleteConfirm] = useState('');
 
   useEffect(() => {
     void (async () => {
@@ -26,8 +33,90 @@ export default function GitHubSettingsCard() {
       setTokenInput(conn.token);
       setLogin(conn.login);
       setVisibility(conn.visibility);
+      if (conn.token) void refreshRepos(conn.token);
     })();
   }, []);
+
+  async function refreshRepos(rawToken?: string): Promise<void> {
+    const tk = (rawToken ?? tokenInput).trim();
+    if (!tk) {
+      setReposErr(t('ceo_token_needed'));
+      return;
+    }
+    setReposBusy(true);
+    setReposErr('');
+    setReposMsg('');
+    try {
+      const rows = await listMyRepos(tk);
+      setRepos(rows);
+    } catch (e) {
+      setReposErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setReposBusy(false);
+    }
+  }
+
+  async function pickRepo(full: string): Promise<void> {
+    setRepoInput(full);
+    setDeleteConfirm('');
+    try {
+      await saveCeoRepo(full);
+      setReposMsg(t('ceo_saved') + '：' + full);
+    } catch (e) {
+      setReposErr(e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  async function createFromList(): Promise<void> {
+    const tk = tokenInput.trim();
+    const name = newRepoName.trim();
+    setReposErr('');
+    setReposMsg('');
+    if (!tk) {
+      setReposErr(t('ceo_token_needed'));
+      return;
+    }
+    if (!/^[A-Za-z0-9_.-]+$/.test(name)) {
+      setReposErr(t('ceo_repo_invalid'));
+      return;
+    }
+    setReposBusy(true);
+    try {
+      const user = await getLogin(tk);
+      setLogin(user.login);
+      const r = await ensureRepo(tk, name, visibility === 'private');
+      const full = user.login + '/' + name;
+      setNewRepoName('');
+      setReposMsg(t(r.created ? 'ceo_repo_created' : 'ceo_repo_exists', { repo: full }));
+      await refreshRepos(tk);
+    } catch (e) {
+      setReposErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setReposBusy(false);
+    }
+  }
+
+  async function confirmDeleteRepo(r: GhRepoItem): Promise<void> {
+    const tk = tokenInput.trim();
+    setDeleteConfirm('');
+    setReposErr('');
+    setReposMsg('');
+    setReposBusy(true);
+    try {
+      await deleteRepo(tk, r.owner.login, r.name);
+      setReposMsg(t('repo_mgr_deleted', { repo: r.full_name }));
+      await refreshRepos(tk);
+    } catch (e) {
+      setReposErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setReposBusy(false);
+    }
+  }
+
+  const shownRepos = repos.filter((r) => {
+    const q = repoQuery.trim().toLowerCase();
+    return !q || r.full_name.toLowerCase().includes(q);
+  });
 
   useEffect(() => {
     let alive = true;
@@ -197,6 +286,115 @@ export default function GitHubSettingsCard() {
       </div>
       {msg ? <div className="muted" style={{ marginTop: 8 }}>{msg}</div> : null}
       {err ? <div className="err" style={{ marginTop: 8 }}>{err}</div> : null}
+
+      <div style={{ marginTop: 12, borderTop: '1px solid var(--border, #ddd)', paddingTop: 10 }}>
+        <div className="row" style={{ alignItems: 'center', gap: 8 }}>
+          <div style={{ fontWeight: 600, flex: 1 }}>{t('repo_mgr_title')}</div>
+          <button className="ghost small" disabled={reposBusy} onClick={() => void refreshRepos()}>
+            {reposBusy ? t('processing') : t('repo_mgr_refresh')}
+          </button>
+        </div>
+        <div className="row" style={{ marginTop: 8, gap: 6 }}>
+          <input
+            value={repoQuery}
+            onChange={(e) => setRepoQuery(e.target.value)}
+            placeholder={t('repo_mgr_search')}
+            style={{ flex: 1, marginBottom: 0 }}
+          />
+        </div>
+        <div className="row" style={{ marginTop: 6, gap: 6 }}>
+          <input
+            value={newRepoName}
+            onChange={(e) => setNewRepoName(e.target.value)}
+            placeholder={t('repo_mgr_new_ph')}
+            autoCapitalize="off"
+            autoCorrect="off"
+            spellCheck={false}
+            style={{ flex: 1, marginBottom: 0 }}
+          />
+          <button className="ghost small" disabled={reposBusy || !newRepoName.trim()} onClick={() => void createFromList()}>
+            {t('repo_mgr_create')}
+          </button>
+        </div>
+        {reposMsg ? <div className="muted" style={{ marginTop: 6, fontSize: 12.5 }}>{reposMsg}</div> : null}
+        {reposErr ? <div className="err" style={{ marginTop: 6 }}>{reposErr}</div> : null}
+        <div style={{ marginTop: 8, display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 320, overflowY: 'auto' }}>
+          {reposBusy && repos.length === 0 ? <div className="muted">{t('repo_mgr_loading')}</div> : null}
+          {!reposBusy && shownRepos.length === 0 ? (
+            <div className="muted">{t('repo_mgr_empty')}</div>
+          ) : null}
+          {shownRepos.map((r) => {
+            const isTarget = repoInput.trim().toLowerCase() === r.full_name.toLowerCase();
+            return (
+              <div
+                key={r.id}
+                className="card"
+                style={{
+                  padding: '8px 10px',
+                  margin: 0,
+                  borderColor: isTarget ? 'var(--primary)' : undefined,
+                }}
+              >
+                <div className="row" style={{ alignItems: 'center', gap: 6 }}>
+                  <button
+                    className="grow"
+                    style={{
+                      textAlign: 'left',
+                      background: 'transparent',
+                      border: 0,
+                      color: 'var(--fg)',
+                      padding: 0,
+                      fontFamily: 'inherit',
+                      fontSize: 13.5,
+                      wordBreak: 'break-all',
+                    }}
+                    onClick={() => void pickRepo(r.full_name)}
+                  >
+                    {r.full_name}
+                  </button>
+                  <span className="muted" style={{ fontSize: 11.5, flex: 'none' }}>
+                    {r.private ? '私有' : '公開'}
+                  </span>
+                  {isTarget ? (
+                    <span className="badge" style={{ flex: 'none', background: 'var(--primary)', color: '#fff' }}>
+                      {t('repo_mgr_current')}
+                    </span>
+                  ) : null}
+                </div>
+                <div className="row" style={{ alignItems: 'center', marginTop: 4, gap: 6 }}>
+                  <span className="muted grow" style={{ fontSize: 11.5 }}>
+                    {r.updated_at ? r.updated_at.slice(0, 10) : ''}
+                  </span>
+                  {!isTarget ? (
+                    <button className="ghost small" onClick={() => void pickRepo(r.full_name)}>
+                      {t('repo_mgr_set')}
+                    </button>
+                  ) : null}
+                  {deleteConfirm === r.full_name ? (
+                    <>
+                      <button className="danger small" disabled={reposBusy} onClick={() => void confirmDeleteRepo(r)}>
+                        {t('repo_mgr_delete_yes')}
+                      </button>
+                      <button className="ghost small" onClick={() => setDeleteConfirm('')}>
+                        {t('cancel')}
+                      </button>
+                    </>
+                  ) : (
+                    <button className="ghost small" onClick={() => setDeleteConfirm(r.full_name)}>
+                      {t('repo_mgr_delete')}
+                    </button>
+                  )}
+                </div>
+                {deleteConfirm === r.full_name ? (
+                  <div className="err" style={{ marginTop: 4, fontSize: 12.5 }}>
+                    {t('repo_mgr_confirm', { repo: r.full_name })}
+                  </div>
+                ) : null}
+              </div>
+            );
+          })}
+        </div>
+      </div>
 
       <div style={{ marginTop: 12, borderTop: '1px solid var(--border, #ddd)', paddingTop: 10 }}>
         <div className="row" style={{ alignItems: 'center', gap: 8 }}>

@@ -7,6 +7,7 @@ import { Markdown } from '../components/Markdown';
 import { downloadAndInstallApk } from '../lib/apk';
 import { readImageDataUrl } from '../lib/image';
 import { useStickToBottom } from '../lib/useStickToBottom';
+import { useDragOrder } from '../lib/useDragOrder';
 import { t } from '../lib/i18n';
 import { isNative, LocalModel } from '../lib/native';
 import { getModelNumber, getModelSetting } from '../lib/modelPrefs';
@@ -225,6 +226,8 @@ export default function CeoPage({ keys, settings, onOpenSettings }: Props) {
   const [revertConfirmId, setRevertConfirmId] = useState('');
   /** 模型列展開／收起（跟對談頁一樣） */
   const [headOpen, setHeadOpen] = useState(false);
+  const topLeftRef = useRef<HTMLDivElement>(null);
+  const ceoToolsDrag = useDragOrder('ceo_tools', ['attach', 'settings', 'trash']);
   /** 工具列展開／收起 */
   const [toolsOpen, setToolsOpen] = useState(true);
   /** 已完成的任務紀錄面板 */
@@ -255,6 +258,16 @@ export default function CeoPage({ keys, settings, onOpenSettings }: Props) {
   useEffect(() => {
     busyRef.current = state.busy;
   }, [state.busy]);
+  // 模型選單展開時，點左邊區塊以外的任何地方就收起
+  useEffect(() => {
+    if (!headOpen) return;
+    const onDown = (e: PointerEvent) => {
+      if (topLeftRef.current && !topLeftRef.current.contains(e.target as Node)) setHeadOpen(false);
+    };
+    document.addEventListener('pointerdown', onDown);
+    return () => document.removeEventListener('pointerdown', onDown);
+  }, [headOpen]);
+
 
   // 工具列跟底部工具列一樣會自己收起：沒在動就收起來，碰畫面或打字重新計時
   useEffect(() => {
@@ -820,34 +833,55 @@ export default function CeoPage({ keys, settings, onOpenSettings }: Props) {
   return (
     <div className="chat-wrap">
       <div className="chat-top">
-        <div className="top-left">
+        <div className="top-left" ref={topLeftRef}>
           {state.busy ? (
-            <span className="tps">
-              {state.stage || t('processing')}
-            </span>
-          ) : headOpen ? (
-            <div className="chat-head">
-              <select
-                value={state.modelChoice}
-                onChange={(e) => setCeoModelChoice(e.target.value)}
-                aria-label={t('ceo_model')}
-              >
-                <option value="">{t('auto_pick')}</option>
-                <option value="local">{t('local_gemma')}</option>
-                {keys.map((k) => (
-                  <option key={k.id} value={'key:' + k.id}>
-                    {k.label} · {k.model}
-                  </option>
-                ))}
-              </select>
-              <button className="ghost small top-btn" onClick={() => setHeadOpen(false)}>
-                {t('collapse')}
-              </button>
-            </div>
+            <span className="tps">{state.stage || t('processing')}</span>
           ) : (
-            <button className="bar-collapsed" onClick={() => setHeadOpen(true)}>
-              {modelLabel} ⌄
-            </button>
+            <>
+              <button
+                className="bar-collapsed model-toggle"
+                onClick={() => setHeadOpen((v) => !v)}
+                aria-expanded={headOpen}
+                title={t('ceo_model')}
+              >
+                <span className="model-toggle-text">{modelLabel}</span>
+                <span className="model-caret">{headOpen ? '▴' : '▾'}</span>
+              </button>
+              {headOpen ? (
+                <div className="model-menu">
+                  <button
+                    className={'model-option' + (state.modelChoice === '' ? ' on' : '')}
+                    onClick={() => {
+                      setCeoModelChoice('');
+                      setHeadOpen(false);
+                    }}
+                  >
+                    {t('auto_pick')}
+                  </button>
+                  <button
+                    className={'model-option' + (state.modelChoice === 'local' ? ' on' : '')}
+                    onClick={() => {
+                      setCeoModelChoice('local');
+                      setHeadOpen(false);
+                    }}
+                  >
+                    {t('local_gemma')}
+                  </button>
+                  {keys.map((k) => (
+                    <button
+                      key={k.id}
+                      className={'model-option' + (state.modelChoice === 'key:' + k.id ? ' on' : '')}
+                      onClick={() => {
+                        setCeoModelChoice('key:' + k.id);
+                        setHeadOpen(false);
+                      }}
+                    >
+                      {k.label} · {k.model}
+                    </button>
+                  ))}
+                </div>
+              ) : null}
+            </>
           )}
         </div>
         <button
@@ -1046,9 +1080,16 @@ export default function CeoPage({ keys, settings, onOpenSettings }: Props) {
         ) : null}
 
         {toolsOpen ? (
-          <div className="tools" onTouchStart={onBarTouchStart} onTouchEnd={onBarTouchEnd}>
+          <div
+            className={'tools' + ceoToolsDrag.dragClass}
+            {...ceoToolsDrag.bind}
+            onTouchStart={onBarTouchStart}
+            onTouchEnd={onBarTouchEnd}
+          >
             <button
               className="tool"
+              data-drag-id="attach"
+              style={ceoToolsDrag.styleFor('attach')}
               aria-label={t('ceo_attach_file')}
               title={t('ceo_attach_file')}
               onClick={() => fileRef.current?.click()}
@@ -1057,6 +1098,8 @@ export default function CeoPage({ keys, settings, onOpenSettings }: Props) {
             </button>
             <button
               className="tool"
+              data-drag-id="settings"
+              style={ceoToolsDrag.styleFor('settings')}
               aria-label={t('ceo_settings')}
               title={t('ceo_settings')}
               onClick={() => onOpenSettings?.()}
@@ -1065,6 +1108,8 @@ export default function CeoPage({ keys, settings, onOpenSettings }: Props) {
             </button>
             <button
               className="tool"
+              data-drag-id="trash"
+              style={ceoToolsDrag.styleFor('trash')}
               aria-label={t('clear_chat')}
               title={t('clear_chat')}
               disabled={state.busy || state.messages.length === 0}
