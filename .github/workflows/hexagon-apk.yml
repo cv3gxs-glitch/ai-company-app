@@ -12,8 +12,39 @@ on:
       - 'android/app/src/main/java/**'
       - 'src/**'
 
+permissions:
+  contents: read
+  actions: write
+
 jobs:
+  # 每次編譯開始前先刪掉之前留下的產物，只保留這次產生的（避免 GitHub Actions 儲存空間爆掉）
+  cleanup:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 清掉舊的編譯產物（只保留這次）
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            let removed = 0;
+            for (let round = 0; round < 60; round++) {
+              const { data } = await github.rest.actions.listArtifactsForRepo({ owner, repo, per_page: 100, page: 1 });
+              const arts = data.artifacts.filter((a) => a.workflow_run && a.workflow_run.id !== context.runId);
+              if (!arts.length) break;
+              for (const a of arts) {
+                try {
+                  await github.rest.actions.deleteArtifact({ owner, repo, artifact_id: a.id });
+                  removed++;
+                } catch (e) {
+                  core.warning(`無法刪除 ${a.id}: ${e.message}`);
+                }
+              }
+            }
+            core.info(`已刪除 ${removed} 個舊產物`);
+
   engine:
+    needs: cleanup
     runs-on: ubuntu-latest
     container:
       image: ghcr.io/snapdragon-toolchain/arm64-android:v0.8
