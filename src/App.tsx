@@ -95,6 +95,15 @@ export default function App() {
     document.documentElement.lang = locale;
   }, [locale]);
 
+  // 介面主題與字級：主題寫在 <html data-theme>，字級寫進 --fs 讓主要文字一起縮放
+  useEffect(() => {
+    const root = document.documentElement;
+    const theme = settings?.theme ?? 'system';
+    if (theme === 'light' || theme === 'dark') root.dataset.theme = theme;
+    else delete root.dataset.theme;
+    root.style.setProperty('--fs', String(settings?.fontScale ?? 1));
+  }, [settings?.theme, settings?.fontScale]);
+
   async function onKeys(next: KeyEntry[]) {
     setKeys(next);
     await saveKeys(next);
@@ -173,7 +182,7 @@ export default function App() {
             }}
           >
             <span className="ico">
-              <Icon name={b.icon} size={21} />
+              <Icon name={b.icon} size={26} />
             </span>
             <span>{t(b.key)}</span>
           </button>

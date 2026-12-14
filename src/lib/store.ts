@@ -192,6 +192,12 @@ export interface AppSettings extends WebToolSettings {
   liveFrom: 'auto' | 'en' | 'zh' | 'ja' | 'ko';
   /** 每次開啟 App 自動查有沒有新版本 */
   autoUpdateCheck: boolean;
+  /** 介面主題：跟隨系統、固定淺色、固定深色 */
+  theme: 'system' | 'light' | 'dark';
+  /** 介面字級倍率：0.92 小、1 中、1.08 大 */
+  fontScale: number;
+  /** 雲端生圖比例（1:1、4:3、3:4、16:9、9:16） */
+  imageRatio: string;
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -204,6 +210,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
   imageLocalFallback: true,
   liveFrom: 'auto',
   autoUpdateCheck: true,
+  theme: 'system',
+  fontScale: 1,
+  imageRatio: '1:1',
 };
 
 export async function loadSettings(): Promise<AppSettings> {

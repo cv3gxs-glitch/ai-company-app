@@ -21,21 +21,21 @@ import java.util.Random
  * LiteRT 圖、跑完就關掉（P1），所以一次只有一張圖的權重佔記憶體。
  *
  * 模型檔固定放在 models/（跟其他地端模型同一個資料夾），檔名不能改：
- * 設定檔 iris3b_config_dit_int8_fp16.json 指名 DiT 用 int8 版、文字編碼器與解碼器維持
- * fp16 權重配 fp32 運算（官方量過 fp16 運算會讓某些提示詞走鐘）。
+ * 設定檔 iris3b_config.json 指名 DiT 用 fp16 權重、文字編碼器與解碼器也是 fp16 權重配
+ * fp32 運算（官方量過 fp16 運算會讓某些提示詞走鐘）。
  */
 object IrisBridge {
 
-    /** 一套 int8 模型要的 24 個檔案（少一個就跑不起來）。 */
+    /** 一套 fp16 模型要的 24 個檔案（少一個就跑不起來）。 */
     val FILE_NAMES: List<String> = buildList {
-        add("iris3b_config_dit_int8_fp16.json")
+        add("iris3b_config.json")
         add("iris_tokenizer.json")
         add("iris_embed_bf16.f32")
         add("iris_host.f32")
         for (i in 0..11) add("iris_te_c%02d_f16w.tflite".format(i))
         add("iris_dit_adapter_f16w_dit.tflite")
-        for (i in 0..2) add("iris_dit_dual${i}_i8w_dit.tflite")
-        for (i in 0..2) add("iris_dit_single${i}_i8w_dit.tflite")
+        for (i in 0..2) add("iris_dit_dual${i}_f16w_dit.tflite")
+        for (i in 0..2) add("iris_dit_single${i}_f16w_dit.tflite")
         add("iris_dit_pixel_f16w_dit.tflite")
     }
 
@@ -85,9 +85,9 @@ object IrisBridge {
         val missing = missing(dir)
         require(missing.isEmpty()) { "還缺 ${missing.size} 個模型檔：${missing.take(3).joinToString("、")}" }
 
-        // 引擎照 rows 檔的 config 欄位去找設定檔；int8 版就寫 int8 設定檔的名字
+        // 引擎照 rows 檔的 config 欄位去找設定檔
         File(dir, "iris3b_rows.json").writeText(
-            """{"kind":"generic","config":"iris3b_config_dit_int8_fp16.json","inputs":[],"rows":[]}"""
+            """{"kind":"generic","config":"iris3b_config.json","inputs":[],"rows":[]}"""
         )
         val files = RunFiles(dir, "iris3b_rows.json")
         files.materializeTokenizer()

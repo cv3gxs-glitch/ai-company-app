@@ -521,6 +521,18 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
           {t('img_key_note')}
         </p>
 
+        <label style={{ marginTop: 12 }}>{t('set_image_ratio')}</label>
+        <select value={settings.imageRatio || '1:1'} onChange={(e) => void patchSettings({ imageRatio: e.target.value })}>
+          {['1:1', '4:3', '3:4', '16:9', '9:16'].map((v) => (
+            <option key={v} value={v}>
+              {v}
+            </option>
+          ))}
+        </select>
+        <p className="muted" style={{ marginTop: 6 }}>
+          {t('image_ratio_note')}
+        </p>
+
         <label style={{ marginTop: 12 }}>{t('search_source')}</label>
         <select
           value={settings.searchSource}
@@ -675,6 +687,40 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
       ) : null}
 
       {tab === 'app' ? (
+      <>
+      <div className="card">
+        <h3>{t('ui_title')}</h3>
+        <div className="muted" style={{ marginBottom: 6 }}>{t('ui_theme')}</div>
+        <div className="row">
+          {(['system', 'light', 'dark'] as const).map((v) => {
+            const on = (settings.theme ?? 'system') === v;
+            return (
+              <button
+                key={v}
+                className={(on ? 'primary' : 'ghost') + ' small'}
+                onClick={() => void patchSettings({ theme: v })}
+              >
+                {t(v === 'system' ? 'ui_theme_system' : v === 'light' ? 'ui_theme_light' : 'ui_theme_dark')}
+              </button>
+            );
+          })}
+        </div>
+        <div className="muted" style={{ margin: '10px 0 6px' }}>{t('ui_font')}</div>
+        <div className="row">
+          {([['small', 0.92], ['medium', 1], ['large', 1.08]] as const).map(([k, v]) => {
+            const on = Math.abs((settings.fontScale ?? 1) - v) < 0.01;
+            return (
+              <button
+                key={k}
+                className={(on ? 'primary' : 'ghost') + ' small'}
+                onClick={() => void patchSettings({ fontScale: v })}
+              >
+                {t('ui_font_' + k)}
+              </button>
+            );
+          })}
+        </div>
+      </div>
       <div className="card">
         <h3>{t('app_version')}</h3>
         <p className="muted" onClick={tapVersion} style={{ cursor: 'default' }}>
@@ -734,6 +780,7 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
         <h4 style={{ marginTop: 12 }}>{t('app_highlights_title')}</h4>
         <div className="muted" style={{ whiteSpace: 'pre-line' }}>{t('app_highlights')}</div>
       </div>
+      </>
       ) : null}
 
       {tab === 'ai' ? (

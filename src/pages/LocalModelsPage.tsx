@@ -20,7 +20,6 @@ import VoiceClonePanel from '../components/VoiceClonePanel';
 
 /** 畫面上顯示的短名字（規格名稱不翻譯） */
 const SHORT_NAME: Record<string, string> = {
-  modnet: 'Selfie Multiclass',
   gemma4e2b: 'Gemma 4 E2B',
   sensevoice: 'SenseVoice',
   zipvoice: 'ZipVoice',
@@ -51,28 +50,26 @@ const KIND_KEY: Record<string, string> = {
 
 /** 網頁預覽時沒有原生層，用這份固定清單讓畫面還是看得懂。 */
 const FALLBACK: ModelInfo[] = [
-  { id: 'modnet', name: 'Selfie Multiclass', kind: '去背', bytes: 0, hasSource: true, downloaded: false, downloadedBytes: 0 },
   { id: 'gemma4e2b', name: 'Gemma 4 E2B', kind: '離線聊天', bytes: 2588147712, hasSource: true, downloaded: false, downloadedBytes: 0 },
   { id: 'embed', name: 'EmbeddingGemma 2', kind: '語意搜尋', bytes: 164626432, hasSource: true, downloaded: false, downloadedBytes: 0 },
   { id: 'sensevoice', name: 'SenseVoice（中英日韓粵）', kind: '即時聽打（地端）', bytes: 239549735, hasSource: true, downloaded: false, downloadedBytes: 0 },
   { id: 'zipvoice', name: 'ZipVoice 聲音克隆（中英）', kind: '模仿聲音（地端）', bytes: 204152464, hasSource: true, downloaded: false, downloadedBytes: 0 },
   { id: 'ultrasharp', name: '4x-UltraSharp', kind: '放大', bytes: 67002795, hasSource: true, downloaded: false, downloadedBytes: 0 },
   { id: 'bonsai', name: 'Bonsai 4B', kind: '生圖', bytes: 4264287292, hasSource: true, downloaded: false, downloadedBytes: 0 },
-  { id: 'iris', name: 'iris-3b Turbo', kind: '生圖', bytes: 11308486792, hasSource: true, downloaded: false, downloadedBytes: 0 },
+  { id: 'iris', name: 'iris-3b Turbo', kind: '生圖', bytes: 14685590872, hasSource: true, downloaded: false, downloadedBytes: 0 },
   { id: 'ppocr', name: 'PP-OCRv5', kind: '掃描文字', bytes: 21469411, hasSource: true, downloaded: false, downloadedBytes: 0 },
   { id: 'wan13b', name: '地端影片 · Wan 2.1 T2V 1.3B（480p）', kind: '生影片', bytes: 4725021654, hasSource: true, downloaded: false, downloadedBytes: 0 },
   { id: 'wanvace', name: '圖片動畫 · Wan 2.1 VACE 1.3B（480p）', kind: '圖片動畫', bytes: 1471882016, hasSource: true, downloaded: false, downloadedBytes: 0 },
 ];
 
 /** 這幾顆目前手機上有原生推論可用；其餘仍列在清單、推論還沒接上。 */
-const READY_IDS = ['modnet', 'sensevoice', 'zipvoice', 'gemma4e2b', 'ultrasharp', 'ppocr', 'embed', 'wan13b', 'wanvace', 'bonsai', 'iris'];
+const READY_IDS = ['sensevoice', 'zipvoice', 'gemma4e2b', 'ultrasharp', 'ppocr', 'embed', 'wan13b', 'wanvace', 'bonsai', 'iris'];
 
 /** 先收起來的模型：Bonsai 下載一直不穩，等 0.16.0 換 iris-3b；另外兩顆沒有可用模型檔 */
 const HIDDEN_IDS = ['bonsai', 'z-image', 'ltx-video'];
 
 /** 每張卡「用途」那一行的對應字串（統一格式：用途一句，不混記憶體資訊） */
 const PURPOSE_KEY: Record<string, string> = {
-  modnet: 'purpose_modnet',
   gemma4e2b: 'purpose_gemma',
   embed: 'purpose_embed',
   sensevoice: 'purpose_sensevoice',
@@ -87,7 +84,6 @@ const PURPOSE_KEY: Record<string, string> = {
 
 /** 每顆模型跑得動的記憶體門檻（MB）與一行說明 */
 const NEEDS: Record<string, { ramMb: number; note: string }> = {
-  modnet: { ramMb: 1024, note: 'note_modnet' },
   ultrasharp: { ramMb: 2048, note: 'note_esrgan' },
   embed: { ramMb: 2048, note: 'note_embed' },
   gemma4e2b: { ramMb: 5120, note: 'note_gemma' },
@@ -106,7 +102,7 @@ const GROUPS: { key: string; title: string; ids: string[] }[] = [
   { key: 'image', title: 'grp_image', ids: ['iris', 'bonsai', 'z-image'] },
   { key: 'voice', title: 'grp_voice', ids: ['sensevoice', 'zipvoice', 'tts'] },
   { key: 'text', title: 'grp_text', ids: ['gemma4e2b', 'embed'] },
-  { key: 'tools', title: 'grp_tools', ids: ['modnet', 'ultrasharp', 'ppocr'] },
+  { key: 'tools', title: 'grp_tools', ids: ['ultrasharp', 'ppocr'] },
 ];
 
 /** 語音設定卡的虛擬 id（系統朗讀不用下載模型） */
@@ -247,12 +243,28 @@ const SETTINGS_DEF: Record<string, FieldDef[]> = {
   embed: [{ key: 'topk', label: '找幾段紀錄', type: 'select', options: ['3', '5', '8', '10'], def: '5' }],
   iris: [
     {
-      key: 'ratio',
-      label: '雲端生圖比例',
+      key: 'seed',
+      label: '種子',
       type: 'select',
-      options: ['1:1', '4:3', '3:4', '16:9', '9:16'],
-      def: '1:1',
-      hint: '對談頁的「雲端生圖」按鍵會照這個比例；「地端生圖」固定 768×768 正方形',
+      options: ['隨機', '固定上一次'],
+      def: '隨機',
+      hint: '固定上一次＝每次都用同一組起始雜訊，提示詞不變就能重現同一張，方便逐步微調；想換畫面就切回隨機',
+    },
+    {
+      key: 'free',
+      label: '生圖前釋放其他模型',
+      type: 'select',
+      options: ['開', '關'],
+      def: '開',
+      hint: '生圖很吃記憶體，先把聊天、聽譯那些模型放掉比較不會被系統中斷',
+    },
+    {
+      key: 'release',
+      label: '生完放掉生圖模型',
+      type: 'select',
+      options: ['關', '開'],
+      def: '關',
+      hint: '開＝生完就把 iris 從記憶體放掉、省 RAM，但下一張要重新載入（慢一些）',
     },
   ],
   bonsai: [{ key: 'steps', label: '生成步數', type: 'select', options: ['4', '6', '8'], def: '4', hint: '4 步就成形；多加步數會慢，細部不一定更好' }],

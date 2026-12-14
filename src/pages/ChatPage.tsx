@@ -52,7 +52,6 @@ function providerOf(entry: KeyEntry | null): GenProvider {
 }
 
 const TOOL_VIA: Record<ToolName, string> = {
-  bg: 'via_bg',
   upscale: 'via_up',
   translate: 'via_translate',
   listen: 'via_listen',
@@ -63,7 +62,6 @@ const TOOL_VIA: Record<ToolName, string> = {
 const BUSY_LABEL: Record<string, string> = {
   ocr: 'via_ocr',
   rag: 'via_rag',
-  bg: 'via_bg',
   upscale: 'via_up',
   translate: 'via_translate',
   'gen-cloud': 'via_genimage',
@@ -1010,7 +1008,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
       await startListening();
       return;
     }
-    if (!isNative() && (tool === 'bg' || tool === 'translate' || tool === 'upscale')) {
+    if (!isNative() && (tool === 'translate' || tool === 'upscale')) {
       setToolErr(t('tool_web_only'));
       return;
     }
@@ -1019,18 +1017,15 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
       await runGenerate(body);
       return;
     }
-    if ((tool === 'bg' || tool === 'upscale') && images.length === 0) {
-      setToolErr(t(tool === 'bg' ? 'need_image_bg' : 'need_image_up'));
+    if (tool === 'upscale' && images.length === 0) {
+      setToolErr(t('need_image_up'));
       return;
     }
     const b64 =
       images.length > 0 ? (images[0].includes(',') ? images[0].slice(images[0].indexOf(',') + 1) : images[0]) : '';
     setToolBusy(tool);
     try {
-      if (tool === 'bg') {
-        const r = await LocalModel.removeBackground({ imageBase64: b64 });
-        pushNote(t('bg_done'), ['data:image/png;base64,' + r.imageBase64], [], t(TOOL_VIA[tool]));
-      } else if (tool === 'upscale') {
+      if (tool === 'upscale') {
         setToolMsg(t('up_progress'));
         const tile = await getModelNumber('ultrasharp', 'tile', 128);
         const r = await LocalModel.upscale({ imageBase64: b64, tile });
@@ -1157,7 +1152,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
       setToolErr(t('need_image_key'));
       return;
     }
-    const ratio = await getModelSetting('iris', 'ratio', '1:1');
+    const ratio = settings.imageRatio || '1:1';
     setToolErr('');
     setToolBusy('gen-cloud');
     setToolMsg(t('gen_with', { n: useKey.label }));
@@ -1204,12 +1199,23 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
     setToolBusy('gen-local');
     setToolMsg('🖌 ' + t('iris_local_start'));
     try {
-      try {
-        await LocalModel.freeOtherModels({ keep: 'iris' });
-      } catch {
-        /* 釋放失敗照樣試 */
+      if ((await getModelSetting('iris', 'free', '開')) === '開') {
+        try {
+          await LocalModel.freeOtherModels({ keep: 'iris' });
+        } catch {
+          /* 釋放失敗照樣試 */
+        }
       }
-      const r = await LocalModel.irisGenerate({ prompt: p });
+      // 種子選「固定上一次」就沿用上次成功的種子，同一句提示詞能重現同一張
+      const fixedSeed = (await getModelSetting('iris', 'seed', '隨機')) === '固定上一次';
+      const lastSeed = Number(localStorage.getItem('iris.lastSeed') || '0');
+      const req = fixedSeed && lastSeed > 0 ? { prompt: p, seed: lastSeed } : { prompt: p };
+      const r = await LocalModel.irisGenerate(req);
+      try {
+        localStorage.setItem('iris.lastSeed', String(r.seed));
+      } catch {
+        // 記不了不影響生圖
+      }
       pushNote(
         t('kit_local_image_done', { p, s: Math.round(r.ms / 1000), seed: r.seed }),
         ['data:image/png;base64,' + r.imageBase64],
@@ -1217,6 +1223,13 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
       setActionNote(t('took_sec', { n: String(Math.round(r.ms / 1000)) }) + ' · ' + t('gen_label'));
       setInput('');
       setToolMsg('');
+      if ((await getModelSetting('iris', 'release', '關')) === '開') {
+        try {
+          await LocalModel.freeOtherModels({ keep: '' });
+        } catch {
+          /* 放不掉就算了 */
+        }
+      }
     } catch (e) {
       setToolErr(t('kit_local_image_fail') + (e instanceof Error ? e.message : String(e)));
     } finally {
@@ -2013,7 +2026,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
         {toolsOpen ? (
           <div className="tools" onTouchStart={onBarTouchStart} onTouchEnd={onBarTouchEnd}>
             <button className="tool" aria-label={t('attach_image')} title={t('attach_image')} onClick={() => fileRef.current?.click()}>
-              <Icon name="attach" size={22} />
+              <Icon name="attach" size={24} />
             </button>
             <button
               className={'tool' + (state.liveActive ? ' on' : '')}
@@ -2021,7 +2034,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
               title={state.liveActive ? t('live_stop') : t('via_listen')}
               onClick={() => (state.liveActive ? stopListening() : void startListening())}
             >
-              <Icon name={state.liveActive ? 'stop' : 'mic'} size={22} />
+              <Icon name={state.liveActive ? 'stop' : 'mic'} size={24} />
             </button>
             <button
               className={'tool' + (speakingText && speakingText === input.trim() ? ' on' : '')}
@@ -2038,9 +2051,9 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
               }}
             >
               {speakingText && speakingText === input.trim() ? (
-                <Icon name={speakPhase === 'playing' ? 'stop' : 'hourglass'} size={22} />
+                <Icon name={speakPhase === 'playing' ? 'stop' : 'hourglass'} size={24} />
               ) : (
-                <Icon name="speaker" size={22} />
+                <Icon name="speaker" size={24} />
               )}
             </button>
             <button
@@ -2050,7 +2063,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
               disabled={ocrBusy}
               onClick={() => ocrRef.current?.click()}
             >
-              <Icon name="ocr" size={22} />
+              <Icon name="ocr" size={24} />
             </button>
             <button
               className={'tool' + (toolBusy === 'rag' ? ' on' : '')}
@@ -2059,7 +2072,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
               disabled={toolBusy !== ''}
               onClick={() => void askRecords()}
             >
-              <Icon name="rag" size={22} />
+              <Icon name="rag" size={24} />
             </button>
             <button
               className={'tool' + (toolBusy === 'gen-cloud' ? ' on' : '')}
@@ -2068,7 +2081,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
               disabled={toolBusy !== ''}
               onClick={() => void runGenerateCloud(input)}
             >
-              <Icon name="genCloud" size={22} />
+              <Icon name="genCloud" size={24} />
             </button>
             <button
               className={'tool' + (toolBusy === 'gen-local' ? ' on' : '')}
@@ -2077,7 +2090,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
               disabled={toolBusy !== ''}
               onClick={() => void runGenerateLocal(input)}
             >
-              <Icon name="genLocal" size={22} />
+              <Icon name="genLocal" size={24} />
             </button>
             {/* 生影片與圖片動畫還沒調好，只給開發者解鎖的帳號看到 */}
             {dev ? (
@@ -2089,7 +2102,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
                   disabled={toolBusy !== ''}
                   onClick={() => void runGenerateVideo(input)}
                 >
-                  <Icon name="video" size={22} />
+                  <Icon name="video" size={24} />
                 </button>
                 <button
                   className={'tool' + (toolBusy === 'video' || toolBusy === 'anim' ? ' on' : '')}
@@ -2105,7 +2118,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
                     else void runGenerateVideo(input, true);
                   }}
                 >
-                  <Icon name="bolt" size={22} />
+                  <Icon name="bolt" size={24} />
                 </button>
                 <button
                   className={'tool' + (toolBusy === 'video' ? ' on' : '')}
@@ -2114,7 +2127,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
                   disabled={toolBusy !== ''}
                   onClick={() => void runBackendCompare()}
                 >
-                  <Icon name="balance" size={22} />
+                  <Icon name="balance" size={24} />
                 </button>
                 <button
                   className={'tool' + (animMode ? ' on' : '')}
@@ -2123,7 +2136,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
                   disabled={toolBusy !== ''}
                   onClick={() => animRef.current?.click()}
                 >
-                  <Icon name="anim" size={22} />
+                  <Icon name="anim" size={24} />
                 </button>
               </>
             ) : null}
@@ -2134,7 +2147,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
               disabled={toolBusy !== ''}
               onClick={() => upRef.current?.click()}
             >
-              <Icon name="upscale" size={22} />
+              <Icon name="upscale" size={24} />
             </button>
             <button
               className={'tool' + (toolBusy === 'search' ? ' on' : '')}
@@ -2143,7 +2156,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
               disabled={toolBusy !== ''}
               onClick={() => void runImageSearch(input)}
             >
-              <Icon name="searchImage" size={22} />
+              <Icon name="searchImage" size={24} />
             </button>
             <button
               className={'tool' + (useWeb ? ' on' : '')}
@@ -2151,7 +2164,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
               title={useWeb ? t('web_on') : t('web_off')}
               onClick={() => setUseWeb(!useWeb)}
             >
-              <Icon name="globe" size={22} />
+              <Icon name="globe" size={24} />
             </button>
             <button
               className="tool"
@@ -2160,7 +2173,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
               disabled={state.busy || state.messages.length === 0}
               onClick={() => setConfirmClear(true)}
             >
-              <Icon name="trash" size={22} />
+              <Icon name="trash" size={24} />
             </button>
           </div>
         ) : null}

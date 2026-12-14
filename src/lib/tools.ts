@@ -67,7 +67,6 @@ export function toolSpecs(opts: { localImage: boolean; video: boolean }): ToolSp
   });
 
   const list: ToolSpec[] = [
-    t('remove_background', '把使用者剛附上的圖片去背、背景變透明。只有附了圖片時才能用。'),
     t('upscale_image', '把使用者剛附上的圖片放大 4 倍、變清楚。只有附了圖片時才能用。'),
     t(
       'translate_text',
@@ -131,7 +130,6 @@ export function parseToolJson(raw: string): ToolCall | null {
 export function toolPrompt(opts: { localImage: boolean; video: boolean }): string {
   const lines = [
     '你可以呼叫這些工具（只在真的需要時用，一次最多一個）：',
-    '- remove_background：把使用者剛附的圖片去背（要附圖）',
     '- upscale_image：把使用者剛附的圖片放大 4 倍（要附圖）',
     '- translate_text：離線翻譯，參數 {"text":"…","to":"zh"}',
     '- web_search：上網查即時資料，參數 {"query":"…"}',
@@ -150,15 +148,6 @@ export function toolPrompt(opts: { localImage: boolean; video: boolean }): strin
 
 export async function runTool(name: string, rawArgs: Record<string, unknown>, ctx: ToolCtx): Promise<ToolResult> {
   const args = rawArgs ?? {};
-  if (name === 'remove_background') {
-    if (!ctx.image) return { text: t('need_image_bg'), via: t('via_bg') };
-    const r = await LocalModel.removeBackground({ imageBase64: stripDataUrl(ctx.image) });
-    return {
-      text: t('bg_done'),
-      images: ['data:image/png;base64,' + r.imageBase64],
-      via: t('via_bg'),
-    };
-  }
   if (name === 'upscale_image') {
     if (!ctx.image) return { text: t('need_image_up'), via: t('via_up') };
     const r = await LocalModel.upscale({ imageBase64: stripDataUrl(ctx.image) });
@@ -262,7 +251,7 @@ export async function runTool(name: string, rawArgs: Record<string, unknown>, ct
     const r = await generateImage(prompt, {
       provider: key.provider === 'agnes' ? 'agnes' : key.provider === 'gemini' ? 'gemini' : 'other',
       key: key.apiKey,
-      ratio: '1:1',
+      ratio: ctx.settings.imageRatio || '1:1',
     });
     return { text: t('kit_image_done', { p: prompt, via: r.via }), images: [r.url], via: t('via_genimage') + ' · ' + r.via };
   }
@@ -295,5 +284,5 @@ export async function runTool(name: string, rawArgs: Record<string, unknown>, ct
 /** 這句話看起來像要我們「動手」嗎？用來決定要不要花一次工具判斷。 */
 export function looksLikeAction(text: string, hasImage: boolean): boolean {
   if (hasImage) return true;
-  return /查|搜|新聞|股價|天氣|畫|生圖|生成圖片|影片|翻譯|翻成|放大|去背|幫我|上網|資料|聽譯|聽打|即時聽|停止/.test(text);
+  return /查|搜|新聞|股價|天氣|畫|生圖|生成圖片|影片|翻譯|翻成|放大|幫我|上網|資料|聽譯|聽打|即時聽|停止/.test(text);
 }

@@ -142,9 +142,11 @@ public class LocalModelPlugin extends Plugin {
     private static final String BONSAI_MIRROR = "https://hf-mirror.com/litert-community/Bonsai-Image-ternary-4B/resolve/main/";
 
     /**
-     * 本機生圖 iris-3b Turbo（3B、768×768、4 步）：文字編碼器 12 段、DiT 7 張圖、
-     * 主機端張量與 tokenizer。DiT 用 int8 權重，文字編碼器與解碼器維持官方的 fp16 權重、
-     * fp32 運算（官方實測 fp16 運算會讓某些提示詞走鐘）。
+     * 本機生圖 iris-3b Turbo（3B、768×768、4 步）：文字編碼器 12 段、DiT 8 張圖、
+     * 主機端張量與 tokenizer。
+     *
+     * 0.37.0 起 DiT 改用官方 fp16 權重（原本是 int8）：int8 在 4 步取樣下背景容易出現雜訊，
+     * fp16 多 3.3 GB 但畫質好很多。文字編碼器與解碼器本來就是 fp16 權重、fp32 運算不變。
      */
     private static final String IRIS_BASE =
             "https://huggingface.co/litert-community/iris-3b-Turbo-LiteRT/resolve/main/model/";
@@ -155,10 +157,10 @@ public class LocalModelPlugin extends Plugin {
         return new FileDef(name, IRIS_BASE + name, bytes, IRIS_MIRROR + name);
     }
 
-    /** int8 版需要的 24 個檔（大小照 HF 上的檔案清單）。 */
+    /** fp16 版需要的 24 個檔（大小照 HF 上的檔案清單）。 */
     private static FileDef[] irisFiles() {
         List<FileDef> f = new ArrayList<>();
-        f.add(irisFile("iris3b_config_dit_int8_fp16.json", 19044L));
+        f.add(irisFile("iris3b_config.json", 19020L));
         f.add(irisFile("iris_tokenizer.json", 6649288L));
         f.add(irisFile("iris_embed_bf16.f32", 777912320L));
         f.add(irisFile("iris_host.f32", 58658832L));
@@ -168,15 +170,26 @@ public class LocalModelPlugin extends Plugin {
             f.add(irisFile(String.format("iris_te_c%02d_f16w.tflite", i), teBytes[i]));
         }
         f.add(irisFile("iris_dit_adapter_f16w_dit.tflite", 500935504L));
-        f.add(irisFile("iris_dit_dual0_i8w_dit.tflite", 456478400L));
-        f.add(irisFile("iris_dit_dual1_i8w_dit.tflite", 454470624L));
-        f.add(irisFile("iris_dit_dual2_i8w_dit.tflite", 302981888L));
-        f.add(irisFile("iris_dit_single0_i8w_dit.tflite", 454493456L));
-        f.add(irisFile("iris_dit_single1_i8w_dit.tflite", 454493456L));
-        f.add(irisFile("iris_dit_single2_i8w_dit.tflite", 302996704L));
+        f.add(irisFile("iris_dit_dual0_f16w_dit.tflite", 908769344L));
+        f.add(irisFile("iris_dit_dual1_f16w_dit.tflite", 904826192L));
+        f.add(irisFile("iris_dit_dual2_f16w_dit.tflite", 603218928L));
+        f.add(irisFile("iris_dit_single0_f16w_dit.tflite", 904848944L));
+        f.add(irisFile("iris_dit_single1_f16w_dit.tflite", 904848944L));
+        f.add(irisFile("iris_dit_single2_f16w_dit.tflite", 603233696L));
         f.add(irisFile("iris_dit_pixel_f16w_dit.tflite", 472337056L));
         return f.toArray(new FileDef[0]);
     }
+
+    /** 換 fp16 之後不再用到的舊檔（int8 DiT 與舊設定檔）：下載完成時順手刪掉，不佔兩套空間。 */
+    private static final String[] IRIS_LEGACY_FILES = {
+            "iris3b_config_dit_int8_fp16.json",
+            "iris_dit_dual0_i8w_dit.tflite",
+            "iris_dit_dual1_i8w_dit.tflite",
+            "iris_dit_dual2_i8w_dit.tflite",
+            "iris_dit_single0_i8w_dit.tflite",
+            "iris_dit_single1_i8w_dit.tflite",
+            "iris_dit_single2_i8w_dit.tflite",
+    };
 
     /** App 與模型的版本清單（公開 gist，只放版號與檔案網址）。 */
     private static final String MODELS_JSON_URL =
@@ -267,10 +280,6 @@ public class LocalModelPlugin extends Plugin {
 
     /** 目前清單上的模型。ready 代表這個版本已經接上推論。 */
     private static final List<ModelDef> MODELS = Arrays.asList(
-            new ModelDef("modnet", "人像去背（Selfie Multiclass）", "去背",
-                    "selfie_multiclass.tflite",
-                    "https://huggingface.co/litert-community/MediaPipe-Selfie-Segmentation/resolve/main/selfie_multiclass.tflite",
-                    0L),
             new ModelDef("gemma4e2b", "Gemma 4 E2B（離線大腦）", "離線聊天",
                     "gemma-4-E2B-it.litertlm",
                     "https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/main/gemma-4-E2B-it.litertlm",
@@ -1156,6 +1165,8 @@ public class LocalModelPlugin extends Plugin {
                         unzipBundle(bundle);
                     }
                     setInstalledVersion(id, version);
+                    // 本機生圖換成 fp16 權重：新的下載完就把 int8 時期的舊檔刪掉
+                    if ("iris".equals(id)) deleteLegacyIrisFiles();
                     JSObject ret = new JSObject();
                     ret.put("ok", true);
                     ret.put("bytes", grand);
@@ -1168,6 +1179,15 @@ public class LocalModelPlugin extends Plugin {
                 }
             }
         }).start();
+    }
+
+    /** 把換 fp16 之後不再使用的舊模型檔清掉（見 IRIS_LEGACY_FILES）。 */
+    private void deleteLegacyIrisFiles() {
+        File dir = modelDir();
+        for (String name : IRIS_LEGACY_FILES) {
+            File f = new File(dir, name);
+            if (f.exists()) f.delete();
+        }
     }
 
     private long dirSize(File f) {
@@ -2959,82 +2979,6 @@ public class LocalModelPlugin extends Plugin {
         }
         if (call == null) return;
         startLiveNow(call, pendingFrom, pendingTo, pendingSpeak, pendingSilenceMs);
-    }
-
-    /** 去背：把人物留下來，背景變透明。同樣丟到背景執行緒。 */
-    @PluginMethod
-    public void removeBackground(final PluginCall call) {
-        final String b64 = call.getString("imageBase64", "");
-        new Thread(new Runnable() {
-            @Override
-            public void run() {
-                doRemoveBackground(call, b64);
-            }
-        }).start();
-    }
-
-    private void doRemoveBackground(PluginCall call, String b64) {
-        File modelFile = new File(modelDir(), "selfie_multiclass.tflite");
-        if (!modelFile.exists()) {
-            call.reject("還沒有下載去背的模型");
-            return;
-        }
-        try {
-            byte[] bytes = Base64.decode(b64, Base64.DEFAULT);
-            Bitmap src = BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
-            if (src == null) {
-                call.reject("這張圖讀不進來");
-                return;
-            }
-            int w = 256, h = 256;
-            Bitmap small = Bitmap.createScaledBitmap(src, w, h, true);
-            ByteBuffer input = ByteBuffer.allocateDirect(w * h * 3 * 4).order(ByteOrder.nativeOrder());
-            int[] px = new int[w * h];
-            small.getPixels(px, 0, w, 0, 0, w, h);
-            for (int p : px) {
-                input.putFloat(((p >> 16) & 0xFF) / 255f);
-                input.putFloat(((p >> 8) & 0xFF) / 255f);
-                input.putFloat((p & 0xFF) / 255f);
-            }
-            input.rewind();
-
-            float[][][][] out = new float[1][h][w][6];
-            Interpreter interp = new Interpreter(modelFile, new Interpreter.Options());
-            interp.run(input, out);
-            interp.close();
-
-            int ow = src.getWidth();
-            int oh = src.getHeight();
-            Bitmap outBmp = Bitmap.createBitmap(ow, oh, Bitmap.Config.ARGB_8888);
-            int[] srcPx = new int[ow * oh];
-            src.getPixels(srcPx, 0, ow, 0, 0, ow, oh);
-            int[] dstPx = new int[ow * oh];
-            for (int y = 0; y < oh; y++) {
-                int sy = Math.min(h - 1, y * h / oh);
-                for (int x = 0; x < ow; x++) {
-                    int sx = Math.min(w - 1, x * w / ow);
-                    float[] classes = out[0][sy][sx];
-                    int best = 0;
-                    for (int c = 1; c < classes.length; c++) {
-                        if (classes[c] > classes[best]) best = c;
-                    }
-                    int color = srcPx[y * ow + x];
-                    dstPx[y * ow + x] = best == 0 ? 0x00000000 : color;
-                }
-            }
-            outBmp.setPixels(dstPx, 0, ow, 0, 0, ow, oh);
-
-            ByteArrayOutputStream bos = new ByteArrayOutputStream();
-            outBmp.compress(Bitmap.CompressFormat.PNG, 100, bos);
-            String out64 = Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP);
-
-            JSObject ret = new JSObject();
-            ret.put("imageBase64", out64);
-            call.resolve(ret);
-        } catch (Exception e) {
-            Log.e("LocalModel", "removeBackground failed", e);
-            call.reject("去背失敗：" + (e.getMessage() == null ? "未知錯誤" : e.getMessage()));
-        }
     }
 
     /** 圖片放大：Real-ESRGAN x4plus，128×128 進、512×512 出，大圖切成有重疊的小塊跑。 */

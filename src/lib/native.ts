@@ -216,7 +216,6 @@ export interface LocalModelPlugin {
   }>;
   /** 打開系統的「文字轉語音」設定（換聲音、裝語音包） */
   openTtsSettings(): Promise<{ ok: boolean }>;
-  removeBackground(options: { imageBase64: string }): Promise<{ imageBase64: string }>;
   upscale(options: { imageBase64: string; tile?: number }): Promise<{ imageBase64: string; width: number; height: number }>;
   bonsaiStatus(): Promise<{ ready: boolean; running: boolean }>;
   bonsaiGenerate(options: {

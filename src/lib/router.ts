@@ -3,7 +3,7 @@
  * 全部是規則，不叫模型判斷，所以是毫秒級、也不會多花點數。
  */
 
-export type ToolName = 'bg' | 'upscale' | 'translate' | 'listen' | 'genimage';
+export type ToolName = 'upscale' | 'translate' | 'listen' | 'genimage';
 
 export interface RouteResult {
   tool: ToolName | null;
@@ -14,9 +14,6 @@ export interface RouteResult {
 }
 
 const COMMANDS: Record<string, ToolName | 'local' | 'cloud'> = {
-  去背: 'bg',
-  去背景: 'bg',
-  摳圖: 'bg',
   放大: 'upscale',
   翻譯: 'translate',
   聽: 'listen',
@@ -51,14 +48,12 @@ export function route(text: string, hasImage: boolean): RouteResult {
 
   // 2) 句子裡點名要用哪個能力
   if (!tool) {
-    if (/用\s*(去背|人像去背)|幫我(去背|去背景)|把背景(拿掉|去掉)|背景變透明/.test(raw)) tool = 'bg';
-    else if (/用\s*(放大|超解析)|提高解析度|變清楚一點/.test(raw)) tool = 'upscale';
+    if (/用\s*(放大|超解析)|提高解析度|變清楚一點/.test(raw)) tool = 'upscale';
   }
 
   // 3) 有附圖：只在沒有明確點名時，看字詞猜要做什麼
   if (!tool && hasImage) {
-    if (/去背|透明背景|摳圖|去背景|remove\s*background/i.test(raw)) tool = 'bg';
-    else if (/放大|提高解析度|解析度|變清楚/.test(raw)) tool = 'upscale';
+    if (/放大|提高解析度|解析度|變清楚/.test(raw)) tool = 'upscale';
   }
 
   // 4) 沒有附圖時的常用能力
@@ -76,7 +71,6 @@ export function route(text: string, hasImage: boolean): RouteResult {
 }
 
 export const TOOL_LABEL: Record<ToolName, string> = {
-  bg: '地端 · 人像去背',
   upscale: '地端 · 圖片放大',
   translate: '地端 · 離線翻譯',
   listen: '地端 · 即時聽翻譯',
