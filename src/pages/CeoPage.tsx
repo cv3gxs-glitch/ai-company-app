@@ -1,12 +1,16 @@
 import { useEffect, useRef, useState } from 'react';
 import { Capacitor } from '@capacitor/core';
+import { Browser } from '@capacitor/browser';
+import { Share } from '@capacitor/share';
 import { Icon } from '../components/icons';
 import { Markdown } from '../components/Markdown';
 import { downloadAndInstallApk } from '../lib/apk';
-import { ensureRepo, getLogin, getRepo } from '../lib/githubBuild';
 import { readImageDataUrl } from '../lib/image';
 import { useStickToBottom } from '../lib/useStickToBottom';
 import { t } from '../lib/i18n';
+import { isNative, LocalModel } from '../lib/native';
+import { getModelNumber, getModelSetting } from '../lib/modelPrefs';
+import { copyText, saveImage, shareAudio } from '../lib/save';
 import type { AppSettings, KeyEntry } from '../lib/store';
 import {
   approveCeoPlan,
@@ -18,14 +22,12 @@ import {
   sendCeoMessage,
   stopCeo,
 } from '../lib/ceoAgent';
-import { clearRepoMemory, formatRepoMemory, getRepoMemory, type RepoMemory } from '../lib/ceoMemory';
 import {
   clearCeoChat,
+  deleteCeoMessage,
   deleteCeoTask,
   loadCeoRepo,
   loadGhConn,
-  saveCeoRepo,
-  saveGhConn,
   setCeoModelChoice,
   useCeoState,
   type CeoPlan,
@@ -35,6 +37,8 @@ import {
 interface Props {
   keys: KeyEntry[];
   settings: AppSettings;
+  /** 到 App 設定的 GitHub／CEO 分頁 */
+  onOpenSettings?: () => void;
 }
 
 interface ApkState {
@@ -88,6 +92,26 @@ function mediaSrc(src: string): string {
   } catch {
     return src;
   }
+}
+
+function speakLangOf(text: string): string {
+  if (/[぀-ヿ]/.test(text)) return 'ja';
+  if (/[가-힯]/.test(text)) return 'ko';
+  if (/[一-鿿]/.test(text)) return 'zh';
+  if (/[฀-๿]/.test(text)) return 'th';
+  if (/[ăâđêôơưĂÂĐÊÔƠƯ]/.test(text)) return 'vi';
+  return 'en';
+}
+
+function speakRateOf(): number {
+  let raw = '3';
+  try {
+    raw = localStorage.getItem('tts.rate') || '3';
+  } catch {
+    /* 讀不到就用 3 */
+  }
+  const v = Number(raw);
+  return Number.isFinite(v) && v >= 1 && v <= 4 ? v : 3;
 }
 
 function PlanBlock({ plan }: { plan: CeoPlan }) {
@@ -190,38 +214,39 @@ function PlanBlock({ plan }: { plan: CeoPlan }) {
   );
 }
 
-export default function CeoPage({ keys, settings }: Props) {
+export default function CeoPage({ keys, settings, onOpenSettings }: Props) {
   const state = useCeoState();
   const [input, setInput] = useState('');
   const [pendingImages, setPendingImages] = useState<string[]>([]);
   const [pendingDocs, setPendingDocs] = useState<PendingDoc[]>([]);
-  const [settingsOpen, setSettingsOpen] = useState(false);
-  const [repoInput, setRepoInput] = useState('');
-  const [tokenInput, setTokenInput] = useState('');
-  const [login, setLogin] = useState('');
-  const [visibility, setVisibility] = useState<'public' | 'private'>('private');
-  const [cfgBusy, setCfgBusy] = useState('');
-  const [cfgMsg, setCfgMsg] = useState('');
-  const [cfgErr, setCfgErr] = useState('');
+  const [repoShown, setRepoShown] = useState('');
   const [apk, setApk] = useState<Record<string, ApkState>>({});
   const [confirmClear, setConfirmClear] = useState(false);
   const [revertConfirmId, setRevertConfirmId] = useState('');
-  const [mem, setMem] = useState<RepoMemory | null>(null);
-  const [memMsg, setMemMsg] = useState('');
+  /** 模型列展開／收起（跟對談頁一樣） */
+  const [headOpen, setHeadOpen] = useState(true);
+  /** 工具列展開／收起 */
+  const [toolsOpen, setToolsOpen] = useState(true);
+  const [flashMsg, setFlashMsg] = useState('');
+  const [speakErr, setSpeakErr] = useState('');
+  const [speakingText, setSpeakingText] = useState('');
+  const [speakPhase, setSpeakPhase] = useState<'idle' | 'preparing' | 'playing'>('idle');
+  const speakingIdRef = useRef('');
+  const cloneAudioRef = useRef<HTMLAudioElement | null>(null);
+  const touchY = useRef(0);
+  const swiped = useRef(false);
+  const toolsDelayRef = useRef(4000);
   const fileRef = useRef<HTMLInputElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   const busyRef = useRef(false);
+  const flashTimer = useRef<number | null>(null);
 
   useEffect(() => {
     void ensureCeoHydrated();
     void (async () => {
       const [repo, conn] = await Promise.all([loadCeoRepo(), loadGhConn()]);
-      setRepoInput(repo);
-      setTokenInput(conn.token);
-      setLogin(conn.login);
-      setVisibility(conn.visibility);
-      if (!repo || !conn.token) setSettingsOpen(true);
+      setRepoShown(repo || (conn.login ? 'GitHub 已連線 · ' + conn.login : ''));
     })();
   }, []);
 
@@ -229,21 +254,70 @@ export default function CeoPage({ keys, settings }: Props) {
     busyRef.current = state.busy;
   }, [state.busy]);
 
+  // 工具列跟底部工具列一樣會自己收起：沒在動就收起來，碰畫面或打字重新計時
   useEffect(() => {
-    if (!settingsOpen) return;
+    if (!toolsOpen || state.busy) return;
+    let delay = toolsDelayRef.current;
+    toolsDelayRef.current = 4000;
+    let timer = window.setTimeout(() => setToolsOpen(false), delay);
+    const wake = () => {
+      window.clearTimeout(timer);
+      delay = 4000;
+      timer = window.setTimeout(() => setToolsOpen(false), delay);
+    };
+    document.addEventListener('touchstart', wake, { passive: true });
+    document.addEventListener('focusin', wake);
+    document.addEventListener('input', wake);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener('touchstart', wake);
+      document.removeEventListener('focusin', wake);
+      document.removeEventListener('input', wake);
+    };
+  }, [toolsOpen, state.busy]);
+
+  // 朗讀唸完（或失敗）就把「停止」按鈕收回來
+  useEffect(() => {
+    if (!isNative()) return;
     let alive = true;
-    void (async () => {
-      try {
-        const m = await getRepoMemory(repoInput.trim() || '_assistant');
-        if (alive) setMem(m);
-      } catch {
-        if (alive) setMem(null);
+    let h: { remove: () => void } | null = null;
+    let errHandle: { remove: () => void } | null = null;
+    void LocalModel.addListener('ttsError', (d) => {
+      if (!alive) return;
+      speakingIdRef.current = '';
+      setSpeakingText('');
+      setSpeakPhase('idle');
+      if (d?.message) setSpeakErr(d.message);
+    }).then((handle) => {
+      if (alive) errHandle = handle;
+      else handle.remove();
+    });
+    void LocalModel.addListener('ttsState', (d) => {
+      if (!alive) return;
+      if (!d.id || d.id !== speakingIdRef.current) return;
+      if (d.state === 'start') {
+        setSpeakPhase('playing');
+      } else if (d.state === 'done') {
+        speakingIdRef.current = '';
+        setSpeakingText('');
+        setSpeakPhase('idle');
       }
-    })();
+    }).then((handle) => {
+      if (alive) h = handle;
+      else handle.remove();
+    });
     return () => {
       alive = false;
+      h?.remove();
+      errHandle?.remove();
     };
-  }, [settingsOpen, repoInput]);
+  }, []);
+
+  function flash(text: string): void {
+    setFlashMsg(text);
+    if (flashTimer.current) window.clearTimeout(flashTimer.current);
+    flashTimer.current = window.setTimeout(() => setFlashMsg(''), 1800);
+  }
 
   const stickKey =
     state.messages.length +
@@ -269,8 +343,191 @@ export default function CeoPage({ keys, settings }: Props) {
     '|' +
     Object.values(apk)
       .map((a) => a.pct + a.msg + (a.busy ? '1' : '0'))
-      .join(',');
+      .join(',') +
+    '|' +
+    (flashMsg || '');
   useStickToBottom(bottomRef, stickKey, true);
+
+  function stopCloneAudio(): void {
+    const a = cloneAudioRef.current;
+    cloneAudioRef.current = null;
+    if (a) {
+      try {
+        a.pause();
+      } catch {
+        /* 已經停了就算了 */
+      }
+    }
+  }
+
+  async function speakClone(text: string): Promise<void> {
+    let ref: { pcm: string; refText: string } | null = null;
+    try {
+      const raw = localStorage.getItem('voiceclone.ref.v1');
+      if (raw) ref = JSON.parse(raw) as { pcm: string; refText: string };
+    } catch {
+      ref = null;
+    }
+    if (!ref || !ref.pcm || !ref.refText) {
+      setSpeakingText('');
+      setSpeakPhase('idle');
+      setSpeakErr(t('voice_clone_need'));
+      return;
+    }
+    const token = 'clone-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6);
+    speakingIdRef.current = token;
+    setSpeakingText(text);
+    setSpeakPhase('preparing');
+    try {
+      const steps = await getModelNumber('zipvoice', 'steps', 8);
+      const r = await LocalModel.voiceClone({
+        text,
+        refText: ref.refText,
+        refPcm: ref.pcm,
+        refRate: 16000,
+        steps,
+      });
+      if (speakingIdRef.current !== token) return;
+      const audio = new Audio('data:audio/wav;base64,' + r.audioBase64);
+      cloneAudioRef.current = audio;
+      audio.onended = () => {
+        if (cloneAudioRef.current === audio) {
+          cloneAudioRef.current = null;
+          speakingIdRef.current = '';
+          setSpeakingText('');
+          setSpeakPhase('idle');
+        }
+      };
+      await audio.play();
+      setSpeakPhase('playing');
+    } catch (e) {
+      if (speakingIdRef.current === token) {
+        stopCloneAudio();
+        speakingIdRef.current = '';
+        setSpeakingText('');
+        setSpeakPhase('idle');
+        setSpeakErr(t('clone_fail') + (e instanceof Error ? e.message : String(e)));
+      }
+    }
+  }
+
+  /** 把這則回覆唸出來；正在唸或正在準備的這一則再按一次就是停止 */
+  async function speak(text: string): Promise<void> {
+    if (!isNative()) {
+      setSpeakErr(t('tool_web_only'));
+      return;
+    }
+    setSpeakErr('');
+    if (speakingText === text) {
+      speakingIdRef.current = '';
+      setSpeakingText('');
+      setSpeakPhase('idle');
+      stopCloneAudio();
+      await LocalModel.ttsStop().catch(() => undefined);
+      return;
+    }
+    speakingIdRef.current = '';
+    stopCloneAudio();
+    await LocalModel.ttsStop().catch(() => undefined);
+    const engine = await getModelSetting('tts', 'engine', 'system');
+    if (engine === 'clone') {
+      await speakClone(text);
+      return;
+    }
+    const id = 'manual-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
+    try {
+      setSpeakingText(text);
+      setSpeakPhase('preparing');
+      speakingIdRef.current = id;
+      const r = await LocalModel.ttsSpeak({ text, lang: speakLangOf(text), rate: speakRateOf(), id });
+      if (speakingIdRef.current !== id) return;
+      if (r.id && r.id !== id) speakingIdRef.current = r.id;
+      if (!r.lang) {
+        speakingIdRef.current = '';
+        setSpeakingText('');
+        setSpeakPhase('idle');
+        setSpeakErr(t('tts_missing_lang'));
+        return;
+      }
+      setTimeout(() => {
+        if (speakingIdRef.current === (r.id || id)) {
+          setSpeakPhase((ph) => (ph === 'preparing' ? 'playing' : ph));
+        }
+      }, 4000);
+    } catch (e) {
+      speakingIdRef.current = '';
+      setSpeakingText('');
+      setSpeakPhase('idle');
+      setSpeakErr(e instanceof Error ? e.message : t('processing'));
+    }
+  }
+
+  async function onCopy(text: string): Promise<void> {
+    try {
+      await copyText(text);
+      flash(t('copied'));
+    } catch {
+      setSpeakErr(t('copy_failed'));
+    }
+  }
+
+  async function onDownload(url: string): Promise<void> {
+    setSpeakErr('');
+    try {
+      const r = await saveImage(url);
+      flash(r.where);
+    } catch (e) {
+      setSpeakErr(e instanceof Error ? e.message : t('save_failed'));
+    }
+  }
+
+  async function onShareVideo(url: string): Promise<void> {
+    setSpeakErr('');
+    try {
+      await Share.share({ title: 'AI 影片', text: '', url, dialogTitle: t('download_video') });
+    } catch {
+      try {
+        await Browser.open({ url });
+      } catch {
+        setSpeakErr(t('save_failed'));
+      }
+    }
+  }
+
+  async function onShareAudio(uri: string): Promise<void> {
+    setSpeakErr('');
+    try {
+      await shareAudio(uri, t('voice_label'));
+    } catch {
+      setSpeakErr(t('save_failed'));
+    }
+  }
+
+  function onBarTouchStart(e: React.TouchEvent) {
+    touchY.current = e.touches[0]?.clientY ?? 0;
+    swiped.current = false;
+  }
+
+  function onBarTouchEnd(e: React.TouchEvent) {
+    const dy = (e.changedTouches[0]?.clientY ?? touchY.current) - touchY.current;
+    if (dy < -24) {
+      swiped.current = true;
+      toolsDelayRef.current = 8000;
+      setToolsOpen(true);
+    } else if (dy > 24) {
+      swiped.current = true;
+      setToolsOpen(false);
+    }
+  }
+
+  function onHandleClick() {
+    if (swiped.current) {
+      swiped.current = false;
+      return;
+    }
+    if (!toolsOpen) toolsDelayRef.current = 8000;
+    setToolsOpen((v) => !v);
+  }
 
   async function onPickFile(e: React.ChangeEvent<HTMLInputElement>): Promise<void> {
     const files = Array.from(e.target.files || []);
@@ -315,82 +572,6 @@ export default function CeoPage({ keys, settings }: Props) {
     }
   }
 
-  async function saveConfig(verifyOnly: boolean): Promise<void> {
-    const token = tokenInput.trim();
-    const repo = repoInput.trim();
-    setCfgMsg('');
-    setCfgErr('');
-    if (!token) {
-      setCfgErr(t('ceo_token_needed'));
-      return;
-    }
-    setCfgBusy(verifyOnly ? 'verify' : 'save');
-    try {
-      const user = await getLogin(token);
-      setLogin(user.login);
-      if (verifyOnly) {
-        if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) {
-          setCfgErr(t('ceo_repo_invalid'));
-          setCfgBusy('');
-          return;
-        }
-        const [owner, name] = repo.split('/');
-        const info = await getRepo(token, owner, name);
-        setCfgMsg(t('ceo_verified_repo', { repo: info.full_name, branch: info.default_branch }));
-        setCfgBusy('');
-        return;
-      }
-      await saveGhConn({ token, login: user.login, visibility });
-      await saveCeoRepo(repo);
-      setCfgMsg(t('ceo_saved'));
-      setSettingsOpen(false);
-    } catch (e) {
-      setCfgErr(e instanceof Error ? e.message : String(e));
-    } finally {
-      setCfgBusy('');
-    }
-  }
-
-  async function createRepo(): Promise<void> {
-    const token = tokenInput.trim();
-    const repo = repoInput.trim();
-    setCfgMsg('');
-    setCfgErr('');
-    if (!token || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) {
-      setCfgErr(t('ceo_repo_invalid'));
-      return;
-    }
-    setCfgBusy('create');
-    try {
-      const user = await getLogin(token);
-      setLogin(user.login);
-      const [owner, name] = repo.split('/');
-      if (owner !== user.login) {
-        setCfgErr(t('ceo_create_own_only', { login: user.login }));
-        setCfgBusy('');
-        return;
-      }
-      const r = await ensureRepo(token, name, visibility === 'private');
-      await saveGhConn({ token, login: user.login, visibility });
-      await saveCeoRepo(repo);
-      setCfgMsg(r.created ? t('ceo_repo_created', { repo }) : t('ceo_repo_exists', { repo }));
-    } catch (e) {
-      setCfgErr(e instanceof Error ? e.message : String(e));
-    } finally {
-      setCfgBusy('');
-    }
-  }
-
-  async function clearMemory(): Promise<void> {
-    try {
-      await clearRepoMemory(repoInput.trim() || '_assistant');
-      setMem(null);
-      setMemMsg(t('ceo_memory_cleared'));
-    } catch {
-      setMemMsg('');
-    }
-  }
-
   async function install(task: CeoTask): Promise<void> {
     if (!task.apkUrl) return;
     setApk((m) => ({ ...m, [task.id]: { busy: true, pct: -1, msg: '' } }));
@@ -421,115 +602,56 @@ export default function CeoPage({ keys, settings }: Props) {
     }));
   }
 
-  const repoShown = repoInput.trim();
   const waitingTask = state.tasks.find((x) => x.status === 'waiting' && !!x.plan);
+  const modelLabel =
+    state.modelChoice === ''
+      ? t('auto')
+      : state.modelChoice === 'local'
+        ? t('local_gemma')
+        : keys.find((k) => 'key:' + k.id === state.modelChoice)?.label ?? '';
 
   return (
     <div className="chat-wrap">
       <div className="chat-top">
-        <div
-          className="chat-head grow"
-          style={{ position: 'static', padding: 0, borderBottom: 0, background: 'transparent', zIndex: 'auto' }}
-        >
-          <select
-            value={state.modelChoice}
-            onChange={(e) => setCeoModelChoice(e.target.value)}
-            aria-label={t('ceo_model')}
-          >
-            <option value="">{t('auto_pick')}</option>
-            <option value="local">{t('local_gemma')}</option>
-            {keys.map((k) => (
-              <option key={k.id} value={'key:' + k.id}>
-                {k.label} · {k.model}
-              </option>
-            ))}
-          </select>
-          <button
-            className={'ghost small' + (settingsOpen ? ' on' : '')}
-            onClick={() => setSettingsOpen((v) => !v)}
-            aria-label={t('ceo_settings')}
-          >
-            <Icon name="settings" size={18} />
-          </button>
-        </div>
-        <span className="tps" style={{ maxWidth: '38%', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-          {state.busy ? state.stage : repoShown}
-        </span>
-      </div>
-
-      {settingsOpen ? (
-        <div className="card" style={{ margin: '10px 12px 0' }}>
-          <div style={{ fontWeight: 600, marginBottom: 8 }}>{t('ceo_settings')}</div>
-          <div className="muted" style={{ marginBottom: 8 }}>
-            {t('ceo_settings_hint')}
-          </div>
-          <label className="muted" style={{ display: 'block', marginBottom: 4 }}>
-            {t('ceo_repo')}
-          </label>
-          <input
-            type="text"
-            value={repoInput}
-            onChange={(e) => {
-              setRepoInput(e.target.value);
-              setMemMsg('');
-            }}
-            placeholder="owner/repo"
-            autoCapitalize="off"
-            autoCorrect="off"
-            spellCheck={false}
-            style={{ width: '100%', marginBottom: 8 }}
-          />
-          <label className="muted" style={{ display: 'block', marginBottom: 4 }}>
-            {t('ceo_token')}
-          </label>
-          <input
-            type="password"
-            value={tokenInput}
-            onChange={(e) => setTokenInput(e.target.value)}
-            placeholder="ghp_… / github_pat_…"
-            autoCapitalize="off"
-            autoCorrect="off"
-            spellCheck={false}
-            style={{ width: '100%', marginBottom: 8 }}
-          />
-          <div className="row" style={{ alignItems: 'center', marginBottom: 8, gap: 8 }}>
-            <span className="muted grow">{login ? t('ceo_login', { login }) : t('ceo_not_verified')}</span>
+        {headOpen ? (
+          <div className="chat-head grow">
             <select
-              value={visibility}
-              onChange={(e) => setVisibility(e.target.value === 'public' ? 'public' : 'private')}
-              style={{ width: 120 }}
+              value={state.modelChoice}
+              onChange={(e) => setCeoModelChoice(e.target.value)}
+              aria-label={t('ceo_model')}
             >
-              <option value="private">{t('ceo_private')}</option>
-              <option value="public">{t('ceo_public')}</option>
+              <option value="">{t('auto_pick')}</option>
+              <option value="local">{t('local_gemma')}</option>
+              {keys.map((k) => (
+                <option key={k.id} value={'key:' + k.id}>
+                  {k.label} · {k.model}
+                </option>
+              ))}
             </select>
-          </div>
-          <div className="row" style={{ flexWrap: 'wrap', gap: 8 }}>
-            <button className="primary small" disabled={!!cfgBusy} onClick={() => void saveConfig(false)}>
-              {cfgBusy === 'save' ? t('processing') : t('ceo_save')}
-            </button>
-            <button className="ghost small" disabled={!!cfgBusy} onClick={() => void saveConfig(true)}>
-              {cfgBusy === 'verify' ? t('processing') : t('ceo_verify')}
-            </button>
-            <button className="ghost small" disabled={!!cfgBusy} onClick={() => void createRepo()}>
-              {cfgBusy === 'create' ? t('processing') : t('ceo_create_repo')}
+            <button className="ghost small" onClick={() => setHeadOpen(false)}>
+              {t('collapse')}
             </button>
           </div>
-          {cfgMsg ? <div className="muted" style={{ marginTop: 8 }}>{cfgMsg}</div> : null}
-          {cfgErr ? <div className="err" style={{ marginTop: 8 }}>{cfgErr}</div> : null}
-          <div style={{ marginTop: 10, borderTop: '1px solid var(--border, #ddd)', paddingTop: 8 }}>
-            <div className="row" style={{ alignItems: 'center', gap: 8 }}>
-              <div style={{ fontWeight: 600, flex: 1 }}>{t('ceo_memory')}</div>
-              <button className="ghost small" disabled={!mem} onClick={() => void clearMemory()}>
-                {t('ceo_memory_clear')}
-              </button>
-            </div>
-            <div className="muted" style={{ whiteSpace: 'pre-wrap', fontSize: 12.5, marginTop: 4 }}>
-              {formatRepoMemory(mem)}
-            </div>
-            {memMsg ? <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>{memMsg}</div> : null}
-          </div>
-        </div>
-      ) : null}
+        ) : (
+          <button className="bar-collapsed grow" onClick={() => setHeadOpen(true)}>
+            {modelLabel} ⌄
+          </button>
+        )}
+        {state.busy ? (
+          <span className="tps" style={{ maxWidth: '42%', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+            {state.stage || t('processing')}
+          </span>
+        ) : (
+          <button
+            className="ghost small"
+            onClick={() => onOpenSettings?.()}
+            style={{ maxWidth: '42%', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+            title={t('ceo_settings')}
+          >
+            {repoShown || t('ceo_settings')}
+          </button>
+        )}
+      </div>
 
       <div className="thread">
         {state.messages.length === 0 ? (
@@ -548,11 +670,15 @@ export default function CeoPage({ keys, settings }: Props) {
                     {m.images.map((src, i) => (
                       <div className="msg-image" key={i}>
                         <img src={src} alt="image" />
+                        <button className="imgbtn" onClick={() => void onDownload(src)}>
+                          {t('download_img')}
+                        </button>
                       </div>
                     ))}
                   </div>
                 ) : null}
                 <div className="msg-text">{m.text}</div>
+                <div className="cite">{fmtAgo(m.at)}</div>
               </div>
             );
           }
@@ -577,30 +703,61 @@ export default function CeoPage({ keys, settings }: Props) {
                   {m.images.map((src, i) => (
                     <div className="msg-image" key={i}>
                       <img src={src} alt="image" />
+                      <button className="imgbtn" onClick={() => void onDownload(src)}>
+                        {t('download_img')}
+                      </button>
                     </div>
                   ))}
                 </div>
               ) : null}
-              {m.audios && m.audios.length > 0
-                ? m.audios.map((src, i) => (
-                    <audio key={i} controls src={mediaSrc(src)} style={{ width: '100%', marginTop: 4 }} />
-                  ))
-                : null}
-              {m.videos && m.videos.length > 0
-                ? m.videos.map((src, i) => (
-                    <video
-                      key={i}
-                      controls
-                      playsInline
-                      src={mediaSrc(src)}
-                      style={{ width: '100%', maxHeight: 300, borderRadius: 8, marginTop: 4, background: '#000' }}
-                    />
-                  ))
-                : null}
+              {m.videos && m.videos.length > 0 ? (
+                <div className="msg-images">
+                  {m.videos.map((src, i) => (
+                    <div className="msg-image" key={i} style={{ maxWidth: '100%', width: '100%' }}>
+                      <video
+                        key={i}
+                        controls
+                        playsInline
+                        preload="metadata"
+                        src={mediaSrc(src)}
+                        style={{ width: '100%', maxHeight: 300, borderRadius: 8, background: '#000' }}
+                      />
+                      <button className="imgbtn" onClick={() => void onShareVideo(src)}>
+                        {t('download_video')}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+              {m.audios && m.audios.length > 0 ? (
+                <div className="msg-images">
+                  {m.audios.map((src, i) => (
+                    <div className="msg-image" key={i} style={{ maxWidth: '100%', width: '100%' }}>
+                      <audio controls preload="metadata" src={mediaSrc(src)} style={{ width: '100%' }} />
+                      <button className="imgbtn" onClick={() => void onShareAudio(src)}>
+                        {t('download_audio')}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              ) : null}
               <div className="msg-text md">
                 <Markdown text={m.text} />
               </div>
               <div className="cite">{fmtAgo(m.at)}</div>
+              <div className="msg-actions">
+                <button onClick={() => void onCopy(m.text)}>{t('copy_msg')}</button>
+                {isNative() && m.text ? (
+                  <button onClick={() => void speak(m.text)}>
+                    {speakingText === m.text
+                      ? speakPhase === 'playing'
+                        ? `⏹ ${t('stop_speak')}`
+                        : `⏳ ${t('tts_preparing')}`
+                      : t('speak_msg')}
+                  </button>
+                ) : null}
+                <button onClick={() => deleteCeoMessage(m.id)}>{t('delete_msg')}</button>
+              </div>
             </div>
           );
         })}
@@ -813,6 +970,9 @@ export default function CeoPage({ keys, settings }: Props) {
             </div>
           );
         })}
+
+        {flashMsg ? <div className="muted center">{flashMsg}</div> : null}
+        {speakErr ? <div className="err">{speakErr}</div> : null}
         <div ref={bottomRef} />
       </div>
 
@@ -839,7 +999,7 @@ export default function CeoPage({ keys, settings }: Props) {
 
       <div className="composer">
         {confirmClear ? (
-          <div className="card confirm" style={{ margin: 0 }}>
+          <div className="card confirm">
             <div>{t('ceo_confirm_clear')}</div>
             <div className="row" style={{ marginTop: 8 }}>
               <button
@@ -857,44 +1017,58 @@ export default function CeoPage({ keys, settings }: Props) {
             </div>
           </div>
         ) : null}
-        <div className="row" style={{ alignItems: 'flex-end' }}>
-          <button
-            className="ghost"
-            style={{ flex: 'none', width: 42, padding: 0 }}
-            aria-label={t('attach_image')}
-            title={t('attach_image')}
-            onClick={() => fileRef.current?.click()}
-          >
-            <Icon name="attach" size={20} />
-          </button>
+
+        {toolsOpen ? (
+          <div className="tools" onTouchStart={onBarTouchStart} onTouchEnd={onBarTouchEnd}>
+            <button
+              className="tool"
+              aria-label={t('ceo_attach_file')}
+              title={t('ceo_attach_file')}
+              onClick={() => fileRef.current?.click()}
+            >
+              <Icon name="attach" size={24} />
+            </button>
+            <button
+              className="tool"
+              aria-label={t('ceo_settings')}
+              title={t('ceo_settings')}
+              onClick={() => onOpenSettings?.()}
+            >
+              <Icon name="settings" size={24} />
+            </button>
+            <button
+              className="tool"
+              aria-label={t('clear_chat')}
+              title={t('clear_chat')}
+              disabled={state.busy || state.messages.length === 0}
+              onClick={() => setConfirmClear(true)}
+            >
+              <Icon name="trash" size={24} />
+            </button>
+          </div>
+        ) : null}
+        <div
+          className="tools-handle"
+          onTouchStart={onBarTouchStart}
+          onTouchEnd={onBarTouchEnd}
+          onClick={onHandleClick}
+        />
+        <div className="row">
           <textarea
             ref={inputRef}
-            className="grow"
             value={input}
             onChange={(e) => setInput(e.target.value)}
             placeholder={waitingTask ? t('ceo_input_ph_revise') : t('ceo_input_ph')}
             rows={1}
           />
           {state.busy ? (
-            <button className="danger" style={{ flex: 'none' }} onClick={() => stopCeo()}>
+            <button className="danger" onClick={() => stopCeo()}>
               {t('stop')}
             </button>
           ) : (
-            <div className="row" style={{ flex: 'none', gap: 6 }}>
-              <button
-                className="ghost"
-                style={{ padding: '0 10px' }}
-                aria-label={t('clear_chat')}
-                title={t('clear_chat')}
-                disabled={state.messages.length === 0}
-                onClick={() => setConfirmClear(true)}
-              >
-                <Icon name="trash" size={18} />
-              </button>
-              <button className="primary" onClick={send} disabled={!input.trim()}>
-                {t('send')}
-              </button>
-            </div>
+            <button className="primary" onClick={send} disabled={!input.trim()}>
+              {t('send')}
+            </button>
           )}
         </div>
       </div>

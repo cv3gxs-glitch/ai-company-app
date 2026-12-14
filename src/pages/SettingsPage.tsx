@@ -28,6 +28,7 @@ import { brainList } from '../lib/brains';
 import { testKey } from '../lib/llm';
 import { LOCALES, setLocale, t, useLocale, type Locale } from '../lib/i18n';
 import { Icon, type IconName } from '../components/icons';
+import GitHubSettingsCard from '../components/GitHubSettingsCard';
 
 interface Props {
   keys: KeyEntry[];
@@ -37,6 +38,9 @@ interface Props {
   /** 使用權狀態（試用、付費、解鎖） */
   ent: ProStatus | null;
   onEnt: (e: Entitlement) => void;
+  /** 從編譯機或 CEO 頁跳過來時指定要開的分頁 */
+  initialTab?: SetTab;
+  onTabApplied?: () => void;
 }
 
 const PROVIDERS: Array<{ id: ProviderId; label: string }> = [
@@ -53,7 +57,7 @@ const PROVIDERS: Array<{ id: ProviderId; label: string }> = [
   { id: 'custom', label: 'Custom' },
 ];
 
-type SetTab = 'sub' | 'ai' | 'chat' | 'app' | 'guide';
+export type SetTab = 'sub' | 'ai' | 'chat' | 'app' | 'github' | 'guide';
 const SETTINGS_TAB_KEY = 'settings_tab_v1';
 
 /** 對談頁工具列每一顆按鈕的用途（跟 ChatPage 的順序一致；開發者專用的四顆不列） */
@@ -71,17 +75,32 @@ const TOOL_GUIDE: Array<{ icon: IconName; title: string; desc: string }> = [
   { icon: 'trash', title: 'guide_t11', desc: 'guide_d11' },
 ];
 
-export default function SettingsPage({ keys, onChange, settings, onSettings, ent, onEnt }: Props) {
+export default function SettingsPage({ keys, onChange, settings, onSettings, ent, onEnt, initialTab, onTabApplied }: Props) {
   const locale = useLocale();
-  /** 設定頁分五頁，記住上次看的那一頁 */
+  /** 設定頁分六頁，記住上次看的那一頁 */
   const [tab, setTab] = useState<SetTab>('ai');
 
   useEffect(() => {
+    if (initialTab) {
+      setTab(initialTab);
+      void Preferences.set({ key: SETTINGS_TAB_KEY, value: initialTab });
+      onTabApplied?.();
+      return;
+    }
     void Preferences.get({ key: SETTINGS_TAB_KEY }).then(({ value }) => {
-      if (value === 'sub' || value === 'ai' || value === 'chat' || value === 'app' || value === 'guide') {
+      if (
+        value === 'sub' ||
+        value === 'ai' ||
+        value === 'chat' ||
+        value === 'app' ||
+        value === 'github' ||
+        value === 'guide'
+      ) {
         setTab(value);
       }
     });
+    // 只在設定頁打開時讀一次；從別頁指定分頁在掛載時就處理好
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   function pickTab(next: SetTab) {
@@ -349,6 +368,9 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
           <button className={tab === 'app' ? 'primary small' : 'ghost small'} onClick={() => pickTab('app')}>
             {t('set_tab_app')}
           </button>
+          <button className={tab === 'github' ? 'primary small' : 'ghost small'} onClick={() => pickTab('github')}>
+            {t('set_tab_github')}
+          </button>
           <button className={tab === 'guide' ? 'primary small' : 'ghost small'} onClick={() => pickTab('guide')}>
             {t('set_tab_guide')}
           </button>
@@ -363,6 +385,8 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
                 : t('sub_expired')}
         </div>
       </div>
+
+      {tab === 'github' ? <GitHubSettingsCard /> : null}
 
       {tab === 'guide' ? (
       <div className="card">

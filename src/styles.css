@@ -55,12 +55,17 @@ body {
 .page { padding: calc(12px + env(safe-area-inset-top)) 12px 12px; display: flex; flex-direction: column; gap: 10px; }
 .tabbar {
   position: fixed; left: 0; right: 0; bottom: 0;
-  display: flex; border-top: 1px solid var(--border);
+  display: flex; flex-wrap: nowrap;
+  overflow-x: auto; overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+  border-top: 1px solid var(--border);
   background: var(--bg);
   padding-bottom: max(env(safe-area-inset-bottom), 10px);
   z-index: 20;
   transition: transform .25s ease;
 }
+.tabbar::-webkit-scrollbar { height: 0; display: none; }
 .app.tb-hidden .tabbar { transform: translateY(115%); pointer-events: none; }
 /* 分頁列收起後，最底下留一條細線，點一下或往上滑就叫回來 */
 .tabbar-handle {
@@ -77,9 +82,9 @@ body {
 }
 .tabbar-handle:active::after { opacity: .9; }
 .tabbar button {
-  flex: 1; border: 0; background: transparent; color: var(--muted);
-  padding: 8px 2px; font-size: 13px; display: flex; flex-direction: column;
-  align-items: center; gap: 3px; font-family: inherit;
+  flex: 0 0 auto; min-width: 72px; border: 0; background: transparent; color: var(--muted);
+  padding: 8px 10px; font-size: 13px; display: flex; flex-direction: column;
+  align-items: center; gap: 3px; font-family: inherit; white-space: nowrap;
 }
 .tabbar button.active { color: var(--primary); }
 .tabbar .ico { font-size: 18px; line-height: 0; display: inline-flex; align-items: center; justify-content: center; }

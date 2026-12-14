@@ -283,6 +283,11 @@ export function updateCeoMessage(id: string, patch: Partial<CeoMsg>): void {
   void persistMessages();
 }
 
+export function deleteCeoMessage(id: string): void {
+  set({ messages: state.messages.filter((m) => m.id !== id) });
+  void persistMessages();
+}
+
 export function appendMessageText(id: string, extra: string): void {
   const messages = state.messages.map((m) =>
     m.id === id ? { ...m, text: m.text ? m.text + '\n' + extra : extra } : m,

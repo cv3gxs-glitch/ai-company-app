@@ -12,7 +12,6 @@ import {
   billingActions,
   ensureRepo,
   fileToBase64,
-  getLogin,
   latestRelease,
   latestRun,
   pushFiles,
@@ -79,13 +78,10 @@ function loadBuilds(): BuildRecord[] {
   }
 }
 
-export default function BuildPage() {
+export default function BuildPage({ onOpenSettings }: { onOpenSettings?: () => void }) {
   const [token, setToken] = useState('');
-  const [tokenInput, setTokenInput] = useState('');
   const [login, setLogin] = useState('');
   const [visibility, setVisibility] = useState<Visibility>('private');
-  const [settingsOpen, setSettingsOpen] = useState(false);
-  const [connMsg, setConnMsg] = useState('');
   const [billing, setBilling] = useState<BillingActions | null>(null);
   const [billingNote, setBillingNote] = useState('');
 
@@ -132,34 +128,6 @@ export default function BuildPage() {
     const sec = builds.reduce((sum, b) => sum + (b.durationSec || 0), 0);
     return Math.round((sec / 60) * 10) / 10;
   }, [builds]);
-
-  async function saveConnection(nextToken: string, nextLogin: string, nextVis: Visibility) {
-    await Preferences.set({ key: K_TOKEN, value: nextToken });
-    await Preferences.set({ key: K_LOGIN, value: nextLogin });
-    await Preferences.set({ key: K_VIS, value: nextVis });
-    setToken(nextToken);
-    setLogin(nextLogin);
-    setVisibility(nextVis);
-  }
-
-  async function testConnection() {
-    setConnMsg('');
-    setErr('');
-    const raw = tokenInput.trim() || token;
-    if (!raw) {
-      setErr('先貼上 GitHub token');
-      return;
-    }
-    try {
-      const u = await getLogin(raw);
-      setTokenInput('');
-      await saveConnection(raw, u.login, visibility);
-      setConnMsg('已連上 ' + u.login);
-      void refreshBilling(raw, u.login);
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : '連不上 GitHub');
-    }
-  }
 
   async function refreshBilling(rawToken: string, who: string) {
     setBilling(null);
@@ -220,8 +188,8 @@ export default function BuildPage() {
       return;
     }
     if (!token) {
-      pushError('先在設定貼上 GitHub token');
-      setSettingsOpen(true);
+      pushError('先在設定頁的 GitHub／CEO 分頁貼上 GitHub token');
+      onOpenSettings?.();
       return;
     }
     if (!code.trim()) {
@@ -252,8 +220,8 @@ export default function BuildPage() {
       return;
     }
     if (!token) {
-      pushError('先在設定貼上 GitHub token');
-      setSettingsOpen(true);
+      pushError('先在設定頁的 GitHub／CEO 分頁貼上 GitHub token');
+      onOpenSettings?.();
       return;
     }
     if (!zipFile) {
@@ -443,7 +411,7 @@ export default function BuildPage() {
             <div className="grow" style={{ fontWeight: 600 }}>
               編譯機
             </div>
-            <button className="ghost small" onClick={() => setSettingsOpen((v) => !v)}>
+            <button className="ghost small" onClick={() => onOpenSettings?.()}>
               {token ? (login ? '已連線 ' + login : '設定') : '設定 GitHub'}
             </button>
           </div>
@@ -457,51 +425,6 @@ export default function BuildPage() {
             這個 App 累計編譯 {doneMinutes} 分鐘
           </div>
         </div>
-
-        {settingsOpen ? (
-          <div className="card">
-            <div className="muted">GitHub Personal Access Token（只存在這台手機）</div>
-            <textarea
-              value={tokenInput}
-              onChange={(e) => setTokenInput(e.target.value)}
-              placeholder={token ? '已儲存，要換一組再貼上來' : 'ghp_... 或 github_pat_...'}
-              rows={2}
-              style={{ marginTop: 6 }}
-            />
-            <div className="row" style={{ marginTop: 6 }}>
-              <button className="primary" onClick={() => void testConnection()}>
-                測試連線
-              </button>
-              {connMsg ? <span className="muted">{connMsg}</span> : null}
-            </div>
-            <div className="muted" style={{ marginTop: 8 }}>
-              token 要的權限：Contents（讀寫）、Actions（讀寫）、Workflows（讀寫）；
-              想顯示本月額度再加 classic token 的 user 權限。
-            </div>
-            <div className="row" style={{ marginTop: 8 }}>
-              <span className="muted">新建 repo：</span>
-              <button
-                className={'ghost small' + (visibility === 'public' ? ' on' : '')}
-                onClick={() => {
-                  void saveConnection(token, login, 'public');
-                }}
-              >
-                公開
-              </button>
-              <button
-                className={'ghost small' + (visibility === 'private' ? ' on' : '')}
-                onClick={() => {
-                  void saveConnection(token, login, 'private');
-                }}
-              >
-                私有
-              </button>
-            </div>
-            <div className="muted" style={{ marginTop: 6 }}>
-              公開：編譯不限次數、App 內可直接下載 APK。私有：程式碼不公開，下載改開 GitHub 頁面。
-            </div>
-          </div>
-        ) : null}
 
         <div className="sites">
           <button className={'site' + (mode === 'code' ? ' active' : '')} onClick={() => setMode('code')}>

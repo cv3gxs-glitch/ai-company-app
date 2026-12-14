@@ -4,7 +4,7 @@ import RoundtablePage from './pages/RoundtablePage';
 import LocalModelsPage from './pages/LocalModelsPage';
 import BrowserPage from './pages/BrowserPage';
 import RecordsPage from './pages/RecordsPage';
-import SettingsPage from './pages/SettingsPage';
+import SettingsPage, { type SetTab } from './pages/SettingsPage';
 import BuildPage from './pages/BuildPage';
 import CeoPage from './pages/CeoPage';
 import Onboarding, { onboardingDone } from './pages/Onboarding';
@@ -36,6 +36,8 @@ export default function App() {
   const [ready, setReady] = useState(false);
   const [onboard, setOnboard] = useState(false);
   const [barOpen, setBarOpen] = useState(true);
+  /** 從 CEO／編譯機跳去設定頁時要開的子分頁 */
+  const [settingsInitialTab, setSettingsInitialTab] = useState<SetTab | null>(null);
   const barTimer = useRef<number | null>(null);
   const locale = useLocale();
 
@@ -96,6 +98,12 @@ export default function App() {
     setEnt(toStatus(e));
   }
 
+  function openGithubSettings(): void {
+    setSettingsInitialTab('github');
+    setTab('settings');
+    armCollapse();
+  }
+
   // 換語言時把 <html lang> 一起換掉，系統選字與斷行才會跟著
   useEffect(() => {
     document.documentElement.lang = locale;
@@ -131,7 +139,7 @@ export default function App() {
             dev={!!ent?.dev}
           />
         ) : tab === 'ceo' ? (
-          <CeoPage keys={keys} settings={settings} />
+          <CeoPage keys={keys} settings={settings} onOpenSettings={openGithubSettings} />
         ) : tab === 'roundtable' ? (
           <RoundtablePage
             keys={keys}
@@ -149,7 +157,7 @@ export default function App() {
         ) : tab === 'records' ? (
           <RecordsPage />
         ) : tab === 'build' ? (
-          <BuildPage />
+          <BuildPage onOpenSettings={openGithubSettings} />
         ) : (
           <SettingsPage
             keys={keys}
@@ -158,6 +166,8 @@ export default function App() {
             onSettings={onSettings}
             ent={ent}
             onEnt={onEntitlement}
+            initialTab={settingsInitialTab || undefined}
+            onTabApplied={() => setSettingsInitialTab(null)}
           />
         )}
       </div>
