@@ -15,6 +15,14 @@ export interface AppRelease {
 export interface UpdateCheck {
   latest: AppRelease | null;
   hasUpdate: boolean;
+  /** 清單版號比目前 App 還舊：代表發布時沒把清單一起更新，要提醒 */
+  stale: boolean;
+  /** 檢查失敗的原因；成功時是空字串。錯誤要顯示給使用者，不能默默當成「已最新」 */
+  error: string;
+}
+
+function fail(error: string): UpdateCheck {
+  return { latest: null, hasUpdate: false, stale: false, error };
 }
 
 export async function checkAppUpdate(currentCode: number): Promise<UpdateCheck> {
@@ -25,10 +33,11 @@ export async function checkAppUpdate(currentCode: number): Promise<UpdateCheck> 
       cache: 'no-store',
       signal: ctrl.signal,
     });
-    if (!res.ok) return { latest: null, hasUpdate: false };
+    if (!res.ok) return fail('HTTP ' + res.status);
     const data = (await res.json()) as Partial<AppRelease>;
     const code = Number(data.versionCode ?? 0);
-    if (!code || !data.apkUrl) return { latest: null, hasUpdate: false };
+    if (!code || !data.apkUrl) return fail('清單格式不對');
+    if (!String(data.apkUrl).startsWith('https://')) return fail('安裝檔網址不對');
     const latest: AppRelease = {
       versionCode: code,
       versionName: String(data.versionName ?? ''),
@@ -36,9 +45,15 @@ export async function checkAppUpdate(currentCode: number): Promise<UpdateCheck> 
       notes: String(data.notes ?? ''),
       publishedAt: String(data.publishedAt ?? ''),
     };
-    return { latest, hasUpdate: code > currentCode };
-  } catch {
-    return { latest: null, hasUpdate: false };
+    return {
+      latest,
+      hasUpdate: code > currentCode,
+      stale: code < currentCode,
+      error: '',
+    };
+  } catch (e) {
+    if (ctrl.signal.aborted) return fail('連線逾時');
+    return fail(e instanceof Error ? e.message : '連不上更新清單');
   } finally {
     clearTimeout(timer);
   }

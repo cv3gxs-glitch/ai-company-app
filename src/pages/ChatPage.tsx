@@ -202,6 +202,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
   const [apkBusy, setApkBusy] = useState(false);
   const [apkPct, setApkPct] = useState(-1);
   const [apkMsg, setApkMsg] = useState('');
+  const [apkFail, setApkFail] = useState(false);
   const [liveSpeak, setLiveSpeak] = useState(false);
   /** 正在朗讀的那一則文字；空字串＝沒在唸 */
   const [speakingText, setSpeakingText] = useState('');
@@ -607,13 +608,17 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
     setApkBusy(true);
     setApkPct(-1);
     setApkMsg('');
+    setApkFail(false);
     try {
       const r = await downloadAndInstallApk(appUpdate.apkUrl, setApkPct);
       if (r.needPermission) {
         setApkMsg(t('update_need_permission'));
         return;
       }
-      if (!r.ok) setApkMsg(t('update_failed', { m: r.error || '' }));
+      if (!r.ok) {
+        setApkMsg(t('update_failed', { m: r.error || '' }));
+        setApkFail(true);
+      }
     } catch (e) {
       setApkMsg(t('update_failed', { m: e instanceof Error ? e.message : String(e) }));
     } finally {
@@ -1954,6 +1959,14 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
                 <div style={{ fontWeight: 600 }}>{t('update_available', { v: appUpdate.versionName })}</div>
                 {apkMsg ? <div className="muted">{apkMsg}</div> : null}
               </div>
+              {apkFail ? (
+                <button
+                  className="ghost small"
+                  onClick={() => void Browser.open({ url: appUpdate.apkUrl }).catch(() => undefined)}
+                >
+                  {t('open_in_browser')}
+                </button>
+              ) : null}
               <button className="ghost small" disabled={apkBusy} onClick={() => setAppUpdate(null)}>
                 {t('later')}
               </button>

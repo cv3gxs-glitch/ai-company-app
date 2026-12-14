@@ -7,12 +7,26 @@ export interface ApkInstallResult {
   error?: string;
 }
 
+/** 下載前先確認載點真的抓得到；回空字串代表可用 */
+export async function probeApk(url: string): Promise<string> {
+  if (!isNative()) return '';
+  try {
+    const r = await LocalModel.probeApk({ url });
+    if (r.ok) return '';
+    return r.error || 'HTTP ' + r.status;
+  } catch (e) {
+    return e instanceof Error ? e.message : '載點連不上';
+  }
+}
+
 /** 下載並安裝新版；onPct 收到 0～100，-1 代表還不知道總大小 */
 export async function downloadAndInstallApk(
   url: string,
   onPct?: (pct: number) => void,
 ): Promise<ApkInstallResult> {
   if (!isNative()) return { ok: false, error: 'web' };
+  const bad = await probeApk(url);
+  if (bad) return { ok: false, error: bad };
   const handle = await LocalModel.addListener('apkProgress', (d: { percent?: number }) => {
     onPct?.(typeof d.percent === 'number' ? d.percent : -1);
   });

@@ -1848,6 +1848,46 @@ public class LocalModelPlugin extends Plugin {
         call.resolve(ret);
     }
 
+    /** 下載前先確認安裝檔載點抓得到（只抓開頭一小段，不抓整個檔） */
+    @PluginMethod
+    public void probeApk(final PluginCall call) {
+        final String url = call.getString("url", "");
+        if (url == null || !url.startsWith("https://")) {
+            JSObject ret = new JSObject();
+            ret.put("ok", false);
+            ret.put("status", 0);
+            ret.put("error", "安裝檔網址不對");
+            call.resolve(ret);
+            return;
+        }
+        new Thread(() -> {
+            HttpURLConnection conn = null;
+            try {
+                conn = (HttpURLConnection) new URL(url).openConnection();
+                conn.setConnectTimeout(10000);
+                conn.setReadTimeout(15000);
+                conn.setInstanceFollowRedirects(true);
+                conn.setRequestProperty("User-Agent", "AICollegeApp");
+                conn.setRequestProperty("Range", "bytes=0-0");
+                conn.connect();
+                int code = conn.getResponseCode();
+                JSObject ret = new JSObject();
+                ret.put("ok", code >= 200 && code < 300);
+                ret.put("status", code);
+                if (code < 200 || code >= 300) ret.put("error", "HTTP " + code);
+                call.resolve(ret);
+            } catch (Exception e) {
+                JSObject ret = new JSObject();
+                ret.put("ok", false);
+                ret.put("status", 0);
+                ret.put("error", e.getMessage() == null ? e.toString() : e.getMessage());
+                call.resolve(ret);
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        }).start();
+    }
+
     /**
      * 下載新版 APK，下載完直接開系統安裝畫面。
      * 側載的 App 不能無聲安裝，最後一定要使用者按一次「安裝」。
@@ -3579,6 +3619,27 @@ public class LocalModelPlugin extends Plugin {
                     call.resolve(JSObject.fromJSONObject(q));
                 } catch (Exception e) {
                     call.reject(e.getMessage() == null ? "查詢失敗" : e.getMessage());
+                }
+            }
+        }).start();
+    }
+
+    /** 只重寫主席裁決：各角色發言不動，適合裁決太短或失敗時重跑 */
+    @PluginMethod
+    public void roundtableRewrite(final PluginCall call) {
+        final String id = call.getString("id", "");
+        if (id == null || id.isEmpty()) {
+            call.reject("沒有指定要重寫哪一場");
+            return;
+        }
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    JSONObject task = RoundtableEngine.get(getContext()).rewriteVerdict(id);
+                    call.resolve(sanitizeTask(task));
+                } catch (Exception e) {
+                    call.reject("重寫失敗：" + (e.getMessage() == null ? "請稍後再試" : e.getMessage()));
                 }
             }
         }).start();

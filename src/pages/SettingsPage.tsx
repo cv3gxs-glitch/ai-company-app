@@ -182,9 +182,11 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
   const [versionText, setVersionText] = useState('');
   const [latest, setLatest] = useState<AppRelease | null>(null);
   const [checking, setChecking] = useState(false);
+  const [updateMsg, setUpdateMsg] = useState('');
   const [apkBusy, setApkBusy] = useState(false);
   const [apkPct, setApkPct] = useState(-1);
   const [apkMsg, setApkMsg] = useState('');
+  const [apkFail, setApkFail] = useState(false);
   /** 「＋ 新增金鑰」按下去才列出 11 家，平常不佔版面 */
   const [addOpen, setAddOpen] = useState(false);
   const [finmind, setFinmind] = useState('');
@@ -223,13 +225,30 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
   async function checkUpdate() {
     if (!isNative()) return;
     setChecking(true);
+    setUpdateMsg('');
+    setApkMsg('');
+    setApkFail(false);
     try {
       const v = await LocalModel.appVersion();
       const r = await checkAppUpdate(Number(v.versionCode));
+      if (r.error) {
+        setLatest(null);
+        setUpdateMsg(t('check_update_failed', { m: r.error }));
+        return;
+      }
+      if (r.stale) {
+        setLatest(null);
+        setUpdateMsg(
+          t('update_stale', {
+            v: r.latest?.versionName || String(r.latest?.versionCode || ''),
+          }),
+        );
+        return;
+      }
       setLatest(r.hasUpdate ? r.latest : null);
-      if (!r.hasUpdate) setVersionText((x) => (x || '') + t('is_latest'));
-    } catch {
-      /* 檢查不到就算了 */
+      if (!r.hasUpdate) setUpdateMsg(t('is_latest'));
+    } catch (e) {
+      setUpdateMsg(t('check_update_failed', { m: e instanceof Error ? e.message : t('unknown') }));
     } finally {
       setChecking(false);
     }
@@ -244,6 +263,7 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
     setApkBusy(true);
     setApkPct(-1);
     setApkMsg('');
+    setApkFail(false);
     try {
       const r = await downloadAndInstallApk(latest.apkUrl, setApkPct);
       if (r.needPermission) {
@@ -252,6 +272,7 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
       }
       if (!r.ok) {
         setApkMsg(t('update_failed', { m: r.error || '' }));
+        setApkFail(true);
       }
     } catch (e) {
       setApkMsg(t('update_failed', { m: e instanceof Error ? e.message : String(e) }));
@@ -791,6 +812,7 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
             </div>
           </div>
         ) : null}
+        {updateMsg ? <div className="muted" style={{ marginTop: 4 }}>{updateMsg}</div> : null}
         {unlockMsg ? <div className="muted" style={{ marginTop: 6 }}>{unlockMsg}</div> : null}
         {latest ? (
           <>
@@ -803,6 +825,13 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
             {apkMsg ? (
               <div className="muted" style={{ marginTop: 6 }}>
                 {apkMsg}
+              </div>
+            ) : null}
+            {apkFail ? (
+              <div className="row" style={{ marginTop: 8 }}>
+                <button className="ghost small" onClick={() => void Browser.open({ url: latest.apkUrl })}>
+                  {t('open_in_browser')}
+                </button>
               </div>
             ) : null}
           </>

@@ -13,6 +13,7 @@ import java.util.Calendar;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -290,6 +291,8 @@ public class RoundtableEngine {
         JSONArray facts = new JSONArray();
         JSONArray sources = new JSONArray();
         String text = "";
+        /** 畫面顯示的乾淨卡片：只有五段內容，不含編號、來源名稱與日期 */
+        String card = "";
         String symbol = "";
         String topicType = "general";
         String specialist = "";
@@ -299,6 +302,7 @@ public class RoundtableEngine {
             o.put("facts", facts);
             o.put("sources", sources);
             o.put("text", text);
+            o.put("card", card);
             o.put("symbol", symbol);
             o.put("topicType", topicType);
             o.put("specialist", specialist);
@@ -387,7 +391,8 @@ public class RoundtableEngine {
                     .append(f.optString("date")).append("）\n");
         }
         String sys = "你是圓桌的研究員。只根據下面給的資料整理一張共同資訊卡，不要新增資料、不要評論。\n"
-                + "輸出五段，標題照抄：\n問題定義：\n範圍：\n時間基準：\n關鍵事實：（逐條保留資料的編號，例如 [網1]）\n資料缺口：\n"
+                + "輸出五段，標題照抄：\n問題定義：\n範圍：\n時間基準：\n關鍵事實：（逐條寫成完整句子）\n資料缺口：\n"
+                + "關鍵事實不要標編號、不要寫來源名稱與日期，直接寫事實本身。\n"
                 + "繁體中文，300 字內。";
         String user = "題目：" + topic + "\n\n資料：\n" + factText;
         String card = null;
@@ -395,12 +400,20 @@ public class RoundtableEngine {
             card = ask(t, sys, user, "research");
         } catch (Exception ignored) {
         }
+        StringBuilder plainFacts = new StringBuilder();
+        for (int i = 0; i < r.facts.length(); i++) {
+            JSONObject f = r.facts.optJSONObject(i);
+            if (f == null) continue;
+            plainFacts.append("- ").append(f.optString("text")).append("\n");
+        }
         if (card == null || card.trim().length() < 40) {
             card = "問題定義：" + topic + "\n範圍：只依下面列出的資料回答，資料以外不下判斷。\n時間基準："
-                    + RoundtableData.today() + "\n關鍵事實：\n" + factText + "資料缺口："
+                    + RoundtableData.today() + "\n關鍵事實：\n" + plainFacts + "資料缺口："
                     + (r.facts.length() == 0 ? "這次沒有抓到任何外部資料，結論只能當初步看法。" : "沒有抓到完整的一手資料，數字請以原始來源為準。");
         }
-        r.text = card + "\n\n資料清單：\n" + factText;
+        r.card = stripSources(card);
+        // 完整版（含來源與編號）只餵給各角色與主席核對，畫面不顯示
+        r.text = r.card + "\n\n資料清單：\n" + factText;
         return r;
     }
 
@@ -671,6 +684,10 @@ public class RoundtableEngine {
         return changed;
     }
 
+    /**
+     * 主席裁決：優先由排在最前面的模型寫，分兩段生成避免長文被截斷，
+     * 八段不全或不到 800 字就自動重寫，最多三次。
+     */
     private String verdict(JSONObject t, String card, String evidence) throws Exception {
         String topic = t.optString("topic", "");
         JSONArray turns = t.optJSONArray("turns");
@@ -679,26 +696,215 @@ public class RoundtableEngine {
         for (Map.Entry<String, String> e : finalView.entrySet()) {
             views.append("【").append(e.getKey()).append("】\n").append(cut(e.getValue(), 420)).append("\n\n");
         }
-        String sys = "你是這場圓桌的主席。根據資料卡、各角色的最終發言與證據整理，寫最終報告。\n"
-                + "必須照下面八段輸出，標題照抄，不要多也不要少：\n"
+        String base = "題目：" + topic + "\n\n共同資訊卡：\n" + card
+                + "\n\n各角色最終發言：\n" + views
+                + "\n\n證據整理：\n" + evidence;
+        String sysAE = "你是這場圓桌的主席。根據資料卡、各角色最終發言與證據整理，寫最終報告的前五段。\n"
+                + "只寫下面五段，標題照抄、依序輸出，不要寫 F、G、H：\n"
                 + "A. 已確認事實\nB. 共同觀點\nC. 分歧\nD. 尚未解決的問題\nE. 主要風險與不確定性\n"
-                + "F. 綜合結論\nG. 建議採取的行動\nH. 後續驗證方式\n"
                 + "規則：\n"
                 + "- 資料卡沒有的數字不要寫；需要的話寫「缺這個數字」。\n"
                 + "- C 段要寫出誰跟誰不同、不同在哪一句。\n"
+                + "- 每一段至少 120 字，A~E 合計至少 500 字。\n"
+                + "- 一律繁體中文，不要簡體字，不要前言與結尾客套。";
+        String sysFH = "你是這場圓桌的主席，正在延續同一份最終報告。這次只寫最後三段。\n"
+                + "只寫下面三段，標題照抄、依序輸出，前面的段不要再重寫：\n"
+                + "F. 綜合結論\nG. 建議採取的行動\nH. 後續驗證方式\n"
+                + "規則：\n"
+                + "- F 段要講清楚選這個結論、不選另一個的理由。\n"
                 + "- G 段要寫誰、什麼時候、做到什麼程度。\n"
                 + "- H 段要寫去哪裡查什麼、什麼結果算推翻這個結論。\n"
-                + "- 一律繁體中文，900 字以內。";
-        String user = "題目：" + topic + "\n\n共同資訊卡：\n" + card
-                + "\n\n各角色最終發言：\n" + views
-                + "\n\n證據整理：\n" + evidence;
-        try {
-            String out = ask(t, sys, user, "verdict");
-            if (out == null || out.trim().length() < 80) throw new Exception("裁決太短");
-            return out;
-        } catch (Exception e) {
-            return fallbackReport(t, finalView, e.getMessage());
+                + "- F 段至少 150 字，G 段至少 150 字，H 段至少 100 字。\n"
+                + "- 一律繁體中文，不要簡體字。";
+        String problem = "";
+        for (int attempt = 1; attempt <= 3; attempt++) {
+            try {
+                checkCancel(t.optString("id"));
+                String fix = attempt == 1 ? "" : "\n\n上一版不合格：" + problem
+                        + "。請補齊八段並寫長：每一段至少 120 字，全文至少 800 字。";
+                String ae = askStrong(t, sysAE, base + fix, "verdict", 2600);
+                String fh = askStrong(t, sysFH, base + fix
+                        + "\n\n前面已寫好的段落（不要重複，只要接著寫 F、G、H）：\n" + cut(ae, 1600), "verdict", 1800);
+                String out = joinReport(ae, fh);
+                problem = reportProblem(out);
+                if (problem.isEmpty()) return out;
+            } catch (Cancelled c) {
+                throw c;
+            } catch (Exception e) {
+                problem = "模型呼叫失敗：" + (e.getMessage() == null ? "" : e.getMessage());
+            }
         }
+        try {
+            meta(t).put("verdictFallback", problem);
+        } catch (Exception ignored) {
+        }
+        return fallbackReport(t, finalView, problem);
+    }
+
+    /** 把兩段輸出接起來：同一段重複出現時只留第一次，照 A~H 排好 */
+    private static String joinReport(String ae, String fh) {
+        String[] labels = {"A", "B", "C", "D", "E", "F", "G", "H"};
+        String all = ae + "\n\n" + fh;
+        Map<String, StringBuilder> map = new LinkedHashMap<>();
+        Set<String> seen = new HashSet<>();
+        String cur = null;
+        for (String line : all.split("\n")) {
+            String s = line.trim();
+            String head = null;
+            for (String L : labels) {
+                if (s.startsWith(L + ".") || s.startsWith(L + "．") || s.startsWith(L + "、")) {
+                    head = L;
+                    break;
+                }
+            }
+            if (head != null) {
+                if (seen.contains(head)) {
+                    cur = null;
+                    continue;
+                }
+                seen.add(head);
+                cur = head;
+                map.put(head, new StringBuilder());
+                String rest = s.substring(2).trim();
+                if (!rest.isEmpty()) map.get(head).append(rest).append("\n");
+            } else if (cur != null) {
+                map.get(cur).append(line).append("\n");
+            }
+        }
+        StringBuilder out = new StringBuilder();
+        for (String L : labels) {
+            StringBuilder b = map.get(L);
+            if (b == null || b.toString().trim().isEmpty()) continue;
+            out.append(L).append(". ").append(b.toString().trim()).append("\n\n");
+        }
+        return out.toString().trim();
+    }
+
+    /** 裁決驗收：八段齊全、每段至少 60 字、全文至少 800 字；回空字串代表過關 */
+    private static String reportProblem(String out) {
+        if (out == null || out.trim().isEmpty()) return "沒有輸出";
+        String[] labels = {"A", "B", "C", "D", "E", "F", "G", "H"};
+        Map<String, Integer> lens = new LinkedHashMap<>();
+        StringBuilder cur = null;
+        String curL = null;
+        for (String line : out.split("\n")) {
+            String s = line.trim();
+            String head = null;
+            for (String L : labels) {
+                if (s.startsWith(L + ".") || s.startsWith(L + "．") || s.startsWith(L + "、")) {
+                    head = L;
+                    break;
+                }
+            }
+            if (head != null) {
+                if (cur != null && curL != null) lens.put(curL, cur.toString().replaceAll("\\s", "").length());
+                cur = new StringBuilder();
+                curL = head;
+                cur.append(s.substring(2).trim());
+            } else if (cur != null) {
+                cur.append(s);
+            }
+        }
+        if (cur != null && curL != null) lens.put(curL, cur.toString().replaceAll("\\s", "").length());
+        List<String> missing = new ArrayList<>();
+        for (String L : labels) if (!lens.containsKey(L)) missing.add(L);
+        if (!missing.isEmpty()) return "缺少 " + join(missing) + " 段";
+        List<String> tooShort = new ArrayList<>();
+        int total = 0;
+        for (String L : labels) {
+            int n = lens.get(L);
+            total += n;
+            if (n < 60) tooShort.add(L + " 段（" + n + " 字）");
+        }
+        if (!tooShort.isEmpty()) return "這些段太短：" + join(tooShort);
+        if (total < 800) return "全文只有 " + total + " 字，未達 800 字";
+        return "";
+    }
+
+    /**
+     * 裁決專用的模型呼叫：照設定的順序優先，失敗才換下一顆；
+     * 全部都在冷卻時等到最早恢復再試，不直接放棄。
+     */
+    private String askStrong(JSONObject t, String sys, String user, String stage, int maxTokens) throws Exception {
+        JSONArray models = t.optJSONArray("models");
+        if (models == null || models.length() == 0) throw new Exception("沒有可用的模型，先到設定填金鑰");
+        int n = models.length();
+        Exception last = null;
+        long deadline = System.currentTimeMillis() + 90000;
+        while (System.currentTimeMillis() < deadline) {
+            checkCancel(t.optString("id"));
+            for (int i = 0; i < n; i++) {
+                JSONObject m = models.getJSONObject(i);
+                String key = m.optString("id", "");
+                Long cool = cooldown.get(key);
+                if (cool != null && cool > System.currentTimeMillis()) continue;
+                String label = m.optString("label", m.optString("model", "模型"));
+                try {
+                    String out;
+                    if ("local".equals(m.optString("provider"))) {
+                        out = localChat(sys, user);
+                        label = "地端 " + m.optString("model", "Gemma");
+                    } else {
+                        out = httpChat(m, sys, user, maxTokens);
+                    }
+                    if (out == null || out.trim().isEmpty()) throw new Exception("空回覆");
+                    lastModel = label;
+                    JSONObject meta = meta(t);
+                    meta.put("calls", meta.optInt("calls") + 1);
+                    save(t);
+                    Thread.sleep(700);
+                    return normalize(out);
+                } catch (Cancelled c) {
+                    throw c;
+                } catch (Exception e) {
+                    last = e;
+                    cooldown.put(key, System.currentTimeMillis() + 60000);
+                    logSwap(t, stage, label, e);
+                }
+            }
+            long soonest = Long.MAX_VALUE;
+            for (int i = 0; i < n; i++) {
+                Long cool = cooldown.get(models.getJSONObject(i).optString("id", ""));
+                if (cool != null) soonest = Math.min(soonest, cool);
+            }
+            long wait = soonest == Long.MAX_VALUE ? 5000 : Math.max(1500, soonest - System.currentTimeMillis() + 500);
+            Thread.sleep(Math.min(wait, 30000));
+        }
+        throw last == null ? new Exception("所有模型都在冷卻，裁決沒能完成") : last;
+    }
+
+    private void logSwap(JSONObject t, String stage, String label, Exception e) {
+        try {
+            JSONObject meta = meta(t);
+            meta.put("swaps", meta.optInt("swaps") + 1);
+            JSONArray log = meta.optJSONArray("swapLog");
+            if (log == null) log = new JSONArray();
+            JSONObject row = new JSONObject();
+            row.put("at", System.currentTimeMillis());
+            row.put("stage", stage);
+            row.put("model", label);
+            row.put("error", cut(e.getMessage(), 120));
+            log.put(row);
+            meta.put("swapLog", log);
+        } catch (Exception ignored) {
+        }
+    }
+
+    /** 只重寫主席裁決：各角色發言不動，適合裁決太短或失敗時重跑 */
+    public JSONObject rewriteVerdict(String id) throws Exception {
+        if (busy) throw new Exception("討論還在進行中，結束後再重寫裁決");
+        JSONObject t = store.load(id);
+        if (t == null) throw new Exception("找不到這場討論");
+        if (!terminal(t.optString("state", ""))) throw new Exception("這場還沒跑完，等它結束再重寫");
+        JSONObject research = t.optJSONObject("research");
+        String card = research == null ? "" : research.optString("card", research.optString("text", ""));
+        String evidence = t.optString("evidence", "");
+        String report = verdict(t, card, evidence);
+        t.put("verdict", report);
+        t.put("finishedAt", System.currentTimeMillis());
+        save(t);
+        emit(t);
+        return t;
     }
 
     private String fallbackReport(JSONObject t, Map<String, String> finalView, String why) throws Exception {
@@ -715,15 +921,16 @@ public class RoundtableEngine {
         } else {
             sb.append("- 這次沒有抓到外部資料。\n");
         }
-        sb.append("\nB. 共同觀點\n主席沒有完成統合（").append(why == null ? "模型都失敗" : why)
-                .append("），下面是各角色最後一次發言的核心觀點。\n\n");
+        sb.append("\nB. 共同觀點\n系統整合版：這次沒有取得合格的模型裁決（")
+                .append(why == null || why.isEmpty() ? "模型都失敗" : why)
+                .append("）。下面是各角色最後一次發言的核心觀點。\n\n");
         for (Map.Entry<String, String> e : finalView.entrySet()) {
             sb.append("【").append(e.getKey()).append("】").append(cut(e.getValue(), 300)).append("\n\n");
         }
-        sb.append("C. 分歧\n（主席未統合，請看上面各角色發言自行比對。）\n\n");
-        sb.append("D. 尚未解決的問題\n（同上。）\n\n");
-        sb.append("E. 主要風險與不確定性\n免費模型這次沒有完成裁決，結論請當參考。\n\n");
-        sb.append("F. 綜合結論\n（未統合。）\n\n");
+        sb.append("C. 分歧\n（系統整合版未涵蓋，請看上面各角色發言自行比對。）\n\n");
+        sb.append("D. 尚未解決的問題\n（系統整合版未涵蓋，請看上面各角色發言。）\n\n");
+        sb.append("E. 主要風險與不確定性\n這份是系統整合版，不是模型寫的裁決，結論請當參考。\n\n");
+        sb.append("F. 綜合結論\n（系統整合版未涵蓋，可稍後按「重寫裁決」再試一次。）\n\n");
         sb.append("G. 建議採取的行動\n把上面角色發言裡最具體的下一步挑出來做，先做代價最小的那一項。\n\n");
         sb.append("H. 後續驗證方式\n把關鍵數字回到原始來源核對，或再跑一次完整版圓桌。\n");
         return sb.toString();
@@ -1031,6 +1238,12 @@ public class RoundtableEngine {
         return s.length() <= n ? s : s.substring(0, n) + "…";
     }
 
+    /** 畫面上的共同資訊卡不顯示來源：拿掉 [網1]、[FM1]、[YH1] 這類編號 */
+    private static String stripSources(String text) {
+        if (text == null) return "";
+        return text.replaceAll("\\s*\\[(網|FM|YH)\\d+\\]", "").trim();
+    }
+
     private static String join(List<String> xs) {
         StringBuilder sb = new StringBuilder();
         for (int i = 0; i < xs.size(); i++) {
@@ -1153,15 +1366,9 @@ public class RoundtableEngine {
             if (!verdict.isEmpty()) tr.put("verdict", translateLong(t, verdict, name));
             JSONObject research = t.optJSONObject("research");
             if (research != null) {
-                String text = research.optString("text", "");
+                // 只翻畫面看得到的乾淨卡片；來源清單不顯示也不翻
+                String text = research.optString("card", research.optString("text", ""));
                 if (!text.isEmpty()) tr.put("researchText", translateLong(t, text, name));
-                JSONArray facts = research.optJSONArray("facts");
-                JSONArray tf = new JSONArray();
-                for (int i = 0; facts != null && i < facts.length(); i++) {
-                    JSONObject f = facts.optJSONObject(i);
-                    tf.put(f == null ? "" : translateChunk(t, f.optString("text", ""), name));
-                }
-                tr.put("facts", tf);
             }
             JSONArray turns = t.optJSONArray("turns");
             JSONArray tt = new JSONArray();

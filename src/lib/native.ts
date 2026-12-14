@@ -84,6 +84,8 @@ export interface RoundtableTask {
     facts?: RoundtableFact[];
     sources?: RoundtableFact[];
     text?: string;
+    /** 畫面顯示的乾淨卡片（不含來源與編號） */
+    card?: string;
     symbol?: string;
     topicType?: string;
     specialist?: string;
@@ -249,9 +251,13 @@ export interface LocalModelPlugin {
     }>;
   }): Promise<{ id: string }>;
   roundtableStatus(options: { id: string }): Promise<RoundtableTask>;
+  /** 只重寫主席裁決，不動各角色發言 */
+  roundtableRewrite(options: { id: string }): Promise<RoundtableTask>;
   /** 把一場討論翻成介面語系（翻過就存檔，第二次直接拿） */
   roundtableTranslate(options: { id: string; lang: string }): Promise<RoundtableTask>;
   roundtableHistory(): Promise<{ items: RoundtableRow[]; running: boolean; runningId: string }>;
+  /** 下載安裝檔前先確認載點抓得到（原生做，不受網頁跨域限制） */
+  probeApk(options: { url: string }): Promise<{ ok: boolean; status: number; error?: string }>;
   roundtableCancel(options: { id: string }): Promise<{ ok: boolean }>;
   roundtableDelete(options: { id: string }): Promise<{ ok: boolean }>;
   /** 測 FinMind token 能不能用（抓台積電最近兩週股價） */

@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Browser } from '@capacitor/browser';
 import {
   LocalModel,
   isNative,
@@ -17,6 +16,14 @@ interface Props {
   /** 全功能；false 時完整版與地端模型鎖住，快速版照常 */
   pro: boolean;
   onNeedPro: () => void;
+}
+
+/** 舊任務的資訊卡帶著資料清單與來源編號：畫面前把它們拿掉 */
+function cleanCard(s?: string): string {
+  if (!s) return '';
+  const at = s.indexOf('\n\n資料清單：');
+  const base = at >= 0 ? s.slice(0, at) : s;
+  return base.replace(/\s*\[(網|FM|YH)\d+\]/g, '').trim();
 }
 
 function stageLabel(stage: string): string {
@@ -63,6 +70,9 @@ export default function RoundtablePage({ keys, pro, onNeedPro }: Props) {
   const [transErr, setTransErr] = useState('');
   /** 最終報告剛複製完，按鈕文字先改成「已複製」 */
   const [copied, setCopied] = useState(false);
+  /** 只重寫裁決（各角色發言不動） */
+  const [rewriting, setRewriting] = useState(false);
+  const [rewriteMsg, setRewriteMsg] = useState('');
   const mounted = useRef(true);
 
   const usable = keys.filter((k) => k.apiKey && k.baseUrl && k.model);
@@ -272,6 +282,23 @@ export default function RoundtablePage({ keys, pro, onNeedPro }: Props) {
     }
   }
 
+  async function rewriteVerdict() {
+    if (!task || rewriting) return;
+    setRewriting(true);
+    setRewriteMsg('');
+    try {
+      const next = await LocalModel.roundtableRewrite({ id: task.id });
+      if (mounted.current) {
+        setTask(next);
+        setTrans(null);
+      }
+    } catch (e) {
+      setRewriteMsg(e instanceof Error ? e.message : t('rt_fail'));
+    } finally {
+      setRewriting(false);
+    }
+  }
+
   async function deleteTask(id: string) {
     try {
       await LocalModel.roundtableDelete({ id });
@@ -283,10 +310,11 @@ export default function RoundtablePage({ keys, pro, onNeedPro }: Props) {
   }
 
   const turns: RoundtableTurn[] = task?.turns ?? [];
-  const facts = task?.research?.facts ?? [];
-  /** 有原文網址的來源：集中放在參考資料最後，點一下就能開 */
-  const urlFacts = facts.filter((f) => !!f.url);
+  /** 共同資訊卡只顯示內容：來源編號、來源名稱與日期都不進畫面 */
+  const cardText = task?.research ? (task.research.card || cleanCard(task.research.text)) : '';
   const meta = task?.meta;
+  const verdictText = trans?.verdict || task?.verdict || '';
+  const wordCount = verdictText.replace(/\s/g, '').length;
   const live = task && (task.state === 'queued' || task.state === 'research' || task.state === 'independent'
     || task.state === 'debate' || task.state === 'reevaluate' || task.state === 'verdict');
 
@@ -477,13 +505,18 @@ export default function RoundtablePage({ keys, pro, onNeedPro }: Props) {
 
       {task?.verdict ? (
         <div className="card rt-verdict">
-          <div className="row">
+          <div className="row wrap">
             <h3 className="grow">{t('rt_verdict_title')}</h3>
+            <span className="muted">{t('rt_word_count', { n: String(wordCount) })}</span>
+            <button className="ghost small" disabled={rewriting} onClick={() => void rewriteVerdict()}>
+              {rewriting ? t('rt_rewriting') : t('rt_rewrite')}
+            </button>
             <button className="ghost small" onClick={() => void copyVerdict()}>
               {copied ? t('copied') : t('copy')}
             </button>
           </div>
-          <div className="rt-pre">{trans?.verdict || task.verdict}</div>
+          {rewriteMsg ? <div className="err" style={{ marginTop: 6 }}>{rewriteMsg}</div> : null}
+          <div className="rt-pre">{verdictText}</div>
         </div>
       ) : null}
 
@@ -493,41 +526,11 @@ export default function RoundtablePage({ keys, pro, onNeedPro }: Props) {
             <span className="grow">{t('rt_card_title')}</span>
             <span className="muted">{t('rt_refs_hint')}</span>
           </summary>
-          {task.research.text ? (
-            <div className="rt-pre">{trans?.researchText || task.research.text}</div>
+          {cardText ? (
+            <div className="rt-pre">{trans?.researchText || cardText}</div>
           ) : (
             <div className="muted">{t('processing')}</div>
           )}
-          {facts.length > 0 ? (
-            <>
-              <h4 style={{ marginTop: 12 }}>{t('rt_facts_title')}</h4>
-              <div className="rt-facts">
-                {facts.map((f, i) => (
-                  <div className="rt-fact" key={f.no + f.text.slice(0, 8)}>
-                    <span className="badge">[{f.no}]</span>
-                    <span className="grow">{trans?.facts?.[i] || f.text}</span>
-                  </div>
-                ))}
-              </div>
-            </>
-          ) : null}
-          {urlFacts.length > 0 ? (
-            <>
-              <h4 style={{ marginTop: 12 }}>{t('rt_urls_title')}</h4>
-              <div className="rt-urls">
-                {urlFacts.map((f) => (
-                  <button
-                    key={'u' + f.no}
-                    className="source"
-                    onClick={() => void Browser.open({ url: f.url as string }).catch(() => undefined)}
-                  >
-                    [{f.no}] {f.src} · {f.date}
-                    <span className="src-host">{f.text.slice(0, 60)}</span>
-                  </button>
-                ))}
-              </div>
-            </>
-          ) : null}
         </details>
       ) : null}
 
