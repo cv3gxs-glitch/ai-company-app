@@ -648,3 +648,123 @@ export async function getBranchHead(
   );
   return ref.object.sha;
 }
+
+/** 取消正在排隊或執行中的 workflow run（停止按鈕會用到） */
+export async function cancelWorkflowRun(
+  token: string,
+  owner: string,
+  repo: string,
+  runId: number,
+): Promise<boolean> {
+  try {
+    await gh<unknown>(token, `/repos/${owner}/${repo}/actions/runs/${runId}/cancel`, {
+      method: 'POST',
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export interface GhCommitFile {
+  filename: string;
+  status: string;
+  additions: number;
+  deletions: number;
+  changes: number;
+  patch?: string;
+}
+
+export interface GhCommitDetail {
+  sha: string;
+  html_url?: string;
+  message?: string;
+  stats?: { additions: number; deletions: number; total: number };
+  files?: GhCommitFile[];
+}
+
+/** 取 commit 的變更摘要（改了哪些檔、增刪幾行） */
+export async function getCommitDetail(
+  token: string,
+  owner: string,
+  repo: string,
+  sha: string,
+): Promise<GhCommitDetail | null> {
+  try {
+    const r = await gh<{
+      sha: string;
+      html_url?: string;
+      commit?: { message?: string };
+      stats?: { additions: number; deletions: number; total: number };
+      files?: GhCommitFile[];
+    }>(token, `/repos/${owner}/${repo}/commits/${encodeURIComponent(sha)}`);
+    return {
+      sha: r.sha,
+      html_url: r.html_url,
+      message: r.commit?.message,
+      stats: r.stats,
+      files: r.files,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** GitHub code search：找 repo 裡含關鍵字的檔案與片段（私有 repo 也可以） */
+export interface GhCodeSearchItem {
+  path: string;
+  name?: string;
+  text_matches?: Array<{ fragment?: string }>;
+}
+
+export async function searchCode(
+  token: string,
+  owner: string,
+  repo: string,
+  query: string,
+  perPage = 20,
+): Promise<GhCodeSearchItem[]> {
+  const q = encodeURIComponent(`${query} repo:${owner}/${repo}`);
+  const r = await gh<{ items?: GhCodeSearchItem[] }>(
+    token,
+    `/search/code?q=${q}&per_page=${perPage}`,
+    { headers: { Accept: 'application/vnd.github.text-match+json' } },
+  );
+  return r.items || [];
+}
+
+/**
+ * 用「新 commit」把分支內容還原成某個舊 commit 的狀態（tree 一樣），
+ * 不改寫歷史；建好後把分支 ref 移到新 commit。
+ */
+export async function revertToTree(
+  token: string,
+  owner: string,
+  repo: string,
+  branch: string,
+  targetSha: string,
+  message: string,
+): Promise<{ commit: string }> {
+  const target = await gh<{ tree: { sha: string } }>(
+    token,
+    `/repos/${owner}/${repo}/git/commits/${encodeURIComponent(targetSha)}`,
+  );
+  const ref = await gh<RefInfo>(
+    token,
+    `/repos/${owner}/${repo}/git/ref/heads/${encodeURIComponent(branch)}`,
+  );
+  const headSha = ref.object.sha;
+  const commit = await gh<{ sha: string }>(token, `/repos/${owner}/${repo}/git/commits`, {
+    method: 'POST',
+    body: JSON.stringify({
+      message,
+      tree: target.tree.sha,
+      parents: headSha ? [headSha] : [],
+    }),
+  });
+  await gh<unknown>(token, `/repos/${owner}/${repo}/git/refs/heads/${encodeURIComponent(branch)}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ sha: commit.sha, force: false }),
+  });
+  return { commit: commit.sha };
+}

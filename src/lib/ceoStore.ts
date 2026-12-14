@@ -7,19 +7,76 @@ export interface CeoMsg {
   role: 'user' | 'assistant';
   text: string;
   images?: string[];
+  audios?: string[];
+  videos?: string[];
   at: number;
   /** note：系統進度提示、error：錯誤訊息 */
   kind?: 'text' | 'note' | 'error';
   taskId?: string;
 }
 
-export type CeoTaskStatus = 'running' | 'success' | 'failed' | 'stopped';
+export type CeoTaskStatus = 'planning' | 'waiting' | 'running' | 'success' | 'failed' | 'stopped';
+export type CeoPlanStatus = 'draft' | 'waiting' | 'approved';
+export type CeoTaskKind = 'app' | 'assistant';
+
+export interface CeoPlanStep {
+  id: string;
+  title: string;
+  detail?: string;
+  status: 'pending' | 'doing' | 'done';
+}
+
+export interface CeoPlanOption {
+  name: string;
+  summary: string;
+  pros?: string;
+  cons?: string;
+  recommended?: boolean;
+}
+
+export interface CeoPlan {
+  goal: string;
+  summary?: string;
+  assumptions?: string[];
+  options?: CeoPlanOption[];
+  recommendation?: string;
+  steps: CeoPlanStep[];
+  files?: string[];
+  openQuestions?: string[];
+  verification?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface CeoLogEntry {
+  at: number;
+  kind: string;
+  text: string;
+}
+
+export interface CeoCommitInfo {
+  sha: string;
+  message: string;
+  url: string;
+  files?: number;
+  additions?: number;
+  deletions?: number;
+  at: number;
+}
+
+export interface CeoUsage {
+  calls: number;
+  tokens: number;
+  chars: number;
+}
 
 export interface CeoTask {
   id: string;
   title: string;
   /** 使用者原始需求，重開 App 後續跑要用 */
   requirement: string;
+  /** app：改 GitHub repo 編 APK；assistant：直接用 App 能力（畫圖、翻譯、查資料…） */
+  kind: CeoTaskKind;
   repo: string;
   branch: string;
   status: CeoTaskStatus;
@@ -43,6 +100,12 @@ export interface CeoTask {
   /** 上次失敗特徵：同樣的錯一直出現時會換模型 */
   lastFingerprint?: string;
   elapsedMs?: number;
+  // ---- 0.42.0 ----
+  planStatus?: CeoPlanStatus;
+  plan?: CeoPlan;
+  logs?: CeoLogEntry[];
+  usage?: CeoUsage;
+  commits?: CeoCommitInfo[];
 }
 
 export interface CeoState {
@@ -65,6 +128,7 @@ const TASKS_STORAGE = 'ai_company_ceo_tasks_v1';
 const MODEL_STORAGE = 'ai_company_ceo_model_v1';
 const MAX_MESSAGES = 120;
 const MAX_TASKS = 30;
+const MAX_LOGS = 120;
 
 let state: CeoState = {
   messages: [],
@@ -154,11 +218,32 @@ async function hydrateCeoOnce(): Promise<void> {
       const parsed = JSON.parse(tasks.value);
       if (Array.isArray(parsed)) {
         // 上次 App 被系統關掉時還在跑的工作：標成中斷，使用者可以按繼續
-        list = (parsed as CeoTask[]).map((t) =>
-          t.status === 'running'
-            ? { ...t, status: 'stopped' as CeoTaskStatus, phase: '執行中斷', error: t.error || 'App 被關掉，進度已保留，可以按「繼續」。' }
-            : t,
-        );
+        list = (parsed as CeoTask[]).map((t) => {
+          const status = t.status as CeoTaskStatus;
+          if (status === 'running') {
+            return {
+              ...t,
+              status: 'stopped' as CeoTaskStatus,
+              phase: '執行中斷',
+              error: t.error || 'App 被關掉，進度已保留，可以按「繼續」。',
+            };
+          }
+          if (status === 'planning') {
+            return {
+              ...t,
+              status: 'stopped' as CeoTaskStatus,
+              phase: '規劃中斷',
+              error: t.error || 'App 被關掉，按「繼續」重新規劃。',
+            };
+          }
+          return {
+            ...t,
+            kind: t.kind || (t.repo ? 'app' : 'assistant'),
+            logs: t.logs || [],
+            usage: t.usage || { calls: 0, tokens: 0, chars: 0 },
+            commits: t.commits || [],
+          };
+        });
       }
     }
     set({
@@ -231,6 +316,50 @@ export function patchCeoTask(id: string, patch: Partial<CeoTask>): CeoTask | nul
 
 export function getCeoTask(id: string): CeoTask | null {
   return state.tasks.find((t) => t.id === id) || null;
+}
+
+export function findWaitingTask(): CeoTask | null {
+  return state.tasks.find((t) => t.status === 'waiting' && t.plan) || null;
+}
+
+/** 記一行執行紀錄（時間軸），最多留 120 行 */
+export function addCeoTaskLog(taskId: string, kind: string, text: string): void {
+  const t = getCeoTask(taskId);
+  if (!t) return;
+  const entry: CeoLogEntry = { at: Date.now(), kind, text: text.replace(/\s+/g, ' ').trim().slice(0, 500) };
+  const logs = [...(t.logs || []), entry].slice(-MAX_LOGS);
+  patchCeoTask(taskId, { logs });
+}
+
+/** 累加模型呼叫次數與約略 tokens */
+export function addCeoUsage(taskId: string, tokens: number, chars = 0): void {
+  const t = getCeoTask(taskId);
+  if (!t) return;
+  const cur = t.usage || { calls: 0, tokens: 0, chars: 0 };
+  patchCeoTask(taskId, {
+    usage: {
+      calls: cur.calls + 1,
+      tokens: cur.tokens + Math.max(0, Math.round(tokens)),
+      chars: cur.chars + Math.max(0, chars),
+    },
+  });
+}
+
+/** 更新某一個計畫步驟的狀態 */
+export function setCeoPlanStep(taskId: string, stepId: string, status: 'pending' | 'doing' | 'done', note?: string): boolean {
+  const t = getCeoTask(taskId);
+  if (!t || !t.plan) return false;
+  let found = false;
+  const steps = t.plan.steps.map((s) => {
+    if (s.id === stepId || s.title === stepId) {
+      found = true;
+      return { ...s, status, ...(note ? { detail: note } : {}) };
+    }
+    return s;
+  });
+  if (!found) return false;
+  patchCeoTask(taskId, { plan: { ...t.plan, steps, updatedAt: Date.now() } });
+  return true;
 }
 
 export function setCeoRuntime(patch: Partial<Pick<CeoState, 'busy' | 'stage' | 'activeTaskId'>>): void {

@@ -1,18 +1,34 @@
-// CEO 分頁的工具層：把 App 裡既有的能力（生圖、搜尋、翻譯、語音、OCR、圓桌…）
-// 包成 CEO 代理人可以呼叫的函式。名字跟 tools.ts 既有的工具一致時就直接重用。
+// CEO 分頁的工具層：把 App 裡既有的能力（雲端／地端模型、生圖、搜尋、翻譯、語音、OCR、圓桌…）
+// 包成 CEO 代理人可以呼叫的函式，並支援產物代號讓上一步的結果直接帶進下一步。
 
 import { isNative, LocalModel } from './native';
-import { runTool, type ToolCtx } from './tools';
-import { loadFinmind, type AppSettings, type KeyEntry } from './store';
+import { chat } from './llm';
+import { keyImage, keyVision, loadFinmind, type AppSettings, type KeyEntry } from './store';
+import { enrichHits, fetchPageText, generateImage, imageSearch, webSearch } from './web';
+
+export interface CeoArtifact {
+  id: string;
+  kind: 'image' | 'audio' | 'video' | 'text';
+  value: string;
+  label: string;
+}
 
 export interface CeoToolCtx {
   settings: AppSettings;
   keys: KeyEntry[];
-  /** 使用者在 CEO 對話附的圖（dataURL） */
+  /** 使用者附上的圖片（dataURL） */
   images: string[];
+  /** 使用者附的文字檔內容（合併後的字串） */
+  docsText?: string;
   online: boolean;
   signal?: AbortSignal;
   stage: (text: string) => void;
+  /** 目前任務的產物清单（同一任務內跨回合累積） */
+  artifacts: CeoArtifact[];
+  /** 把重要筆記寫進專案記憶（由 ceoAgent 提供） */
+  remember?: (note: string, kind: 'note' | 'convention') => Promise<void>;
+  /** 即時聽譯逐句結果回流（由 ceoAgent 提供） */
+  onLiveLine?: (text: string) => void;
 }
 
 export interface CeoToolResult {
@@ -27,103 +43,468 @@ function stripDataUrl(s: string): string {
   return i >= 0 ? s.slice(i + 1) : s;
 }
 
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new Error('__CEO_ABORT__'));
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new Error('__CEO_ABORT__'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 function onLine(): boolean {
   return typeof navigator === 'undefined' || navigator.onLine !== false;
 }
 
-function sleep(ms: number, signal?: AbortSignal): Promise<void> {
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(new Error('已停止'));
-      return;
-    }
-    const timer = setTimeout(() => resolve(), ms);
-    if (signal) {
-      const onAbort = () => {
-        clearTimeout(timer);
-        reject(new Error('已停止'));
-      };
-      signal.addEventListener('abort', onAbort, { once: true });
-    }
-  });
+function addArtifact(ctx: CeoToolCtx, kind: CeoArtifact['kind'], value: string, label: string): CeoArtifact {
+  const id = 'art_' + (ctx.artifacts.length + 1);
+  const a: CeoArtifact = { id, kind, value, label: label.slice(0, 80) };
+  ctx.artifacts.push(a);
+  return a;
 }
 
-/** 給 CEO 系統提示看的工具清單（名字、參數、用途） */
-export const CEO_TOOL_PROMPT = `你可以呼叫這些 App 內建工具（在 <ceo> 動作區的命令清單裡用）：
-- web_search：上網查即時資料，參數 {"query":"關鍵字"}
-- translate_text：離線翻譯，參數 {"text":"要翻的文字","to":"zh|en|ja|..."}
-- generate_image：生成圖片（有雲端金鑰走雲端、沒有就走手機本機模型），參數 {"prompt":"完整描述"}
-- generate_image_local：強制用手機本機模型離線生圖，參數 {"prompt":"完整描述"}
-- upscale_image：把使用者剛附上的圖放大 4 倍，不需要參數
-- ocr_image：辨識使用者剛附上的圖裡面的文字，參數 {"note":"可省略"}
-- text_to_speech：把文字合成語音檔（用系統語音），參數 {"text":"要念的文字","lang":"zh-TW"}
-- voice_clone：用使用者先前設定好的聲音克隆念一段文字（沒設定過會失敗），參數 {"text":"要念的文字"}
-- rag_search：搜尋 App 裡的紀錄與對話，參數 {"query":"關鍵字"}
-- roundtable：開一場多 AI 圓桌討論一個主題，參數 {"topic":"題目","mode":"quick|full"}（可能要幾分鐘）
-- generate_video：用手機的本機模型生成一段無聲短片，參數 {"prompt":"畫面描述"}（要幾分鐘以上，很慢）
-- list_files：列出 repo 的檔案，參數 {"path":"資料夾前綴，可省略"}
-- read_file：讀 repo 裡的一個檔案，參數 {"path":"檔案路徑"}
-- write_file：新增或覆蓋一個檔案，參數 {"path":"檔案路徑","content":"完整檔案內容"}
-- delete_file：刪除一個檔案，參數 {"path":"檔案路徑"}
-- commit：把目前暫存的檔案變更推上 GitHub，參數 {"message":"中文 commit 訊息"}
-- finish：結束這次工作並回覆使用者，參數 {"summary":"給使用者看的總結"}`;
-
-function toolCtx(ctx: CeoToolCtx): ToolCtx {
-  return {
-    settings: ctx.settings,
-    keys: ctx.keys,
-    image: ctx.images[0] ?? null,
-    online: ctx.online,
-    stage: ctx.stage,
-  };
+function kindName(kind: CeoArtifact['kind']): string {
+  if (kind === 'image') return '圖片';
+  if (kind === 'audio') return '音訊';
+  if (kind === 'video') return '影片';
+  return '文字';
 }
+
+function artNote(a: CeoArtifact): string {
+  return `\n[產物 ${a.id} · ${kindName(a.kind)}：${a.label}｜下一個工具可用 from_artifact:"${a.id}" 帶進這個${kindName(a.kind)}]`;
+}
+
+function findArtifact(ctx: CeoToolCtx, id: string): CeoArtifact | null {
+  const key = String(id || '').trim();
+  if (!key) return null;
+  return ctx.artifacts.find((a) => a.id === key) || ctx.artifacts.find((a) => a.id.endsWith(key)) || null;
+}
+
+function resolveImage(args: Record<string, unknown>, ctx: CeoToolCtx): string {
+  const from = args.from_artifact ?? args.artifact ?? args.image_artifact ?? '';
+  if (from) {
+    const a = findArtifact(ctx, String(from));
+    if (a && a.kind === 'image') return a.value;
+  }
+  const idx = Number(args.image_index);
+  if (Number.isFinite(idx) && ctx.images[Math.trunc(idx)]) return ctx.images[Math.trunc(idx)];
+  return ctx.images[0] || '';
+}
+
+function resolveText(args: Record<string, unknown>, ctx: CeoToolCtx, field = 'text'): string {
+  const direct = typeof args[field] === 'string' ? (args[field] as string) : '';
+  if (direct.trim()) return direct;
+  const from = args.from_artifact ?? args.artifact ?? '';
+  if (from) {
+    const a = findArtifact(ctx, String(from));
+    if (a && a.kind === 'text') return a.value;
+    if (a) return a.value;
+  }
+  return '';
+}
+
+async function toBase64Image(value: string, ctx: CeoToolCtx): Promise<string> {
+  if (!value) throw new Error('沒有可用的圖片');
+  if (value.startsWith('data:')) return stripDataUrl(value);
+  if (/^https?:\/\//i.test(value)) {
+    ctx.stage('讀取圖片中…');
+    const res = await fetch(value, { signal: ctx.signal });
+    if (!res.ok) throw new Error('圖片下載失敗（HTTP ' + res.status + '）');
+    const blob = await res.blob();
+    const dataUrl: string = await new Promise((resolve, reject) => {
+      const fr = new FileReader();
+      fr.onload = () => resolve(String(fr.result || ''));
+      fr.onerror = () => reject(new Error('圖片讀取失敗'));
+      fr.readAsDataURL(blob);
+    });
+    return stripDataUrl(dataUrl);
+  }
+  throw new Error('這個產物不是可直接處理的圖片格式');
+}
+
+function modelById(list: Array<{ id: string; name: string; downloaded: boolean }>, id: string): { id: string; name: string; downloaded: boolean } | null {
+  return list.find((m) => m.id === id) || null;
+}
+
+async function localModels(): Promise<Array<{ id: string; name: string; downloaded: boolean }>> {
+  if (!isNative()) return [];
+  try {
+    const r = await LocalModel.listModels();
+    return (r.models || []).map((m) => ({ id: m.id, name: m.name, downloaded: !!m.downloaded }));
+  } catch {
+    return [];
+  }
+}
+
+async function requireLocalModel(id: string, label: string): Promise<void> {
+  const list = await localModels();
+  const m = modelById(list, id);
+  if (!m || !m.downloaded) {
+    throw new Error(`${label} 模型還沒下載，請到「地端模型」頁下載（或用 capability_status 看狀態）。`);
+  }
+}
+
+function pickCloudKey(keys: KeyEntry[], modelHint: string): KeyEntry | null {
+  const usable = keys.filter((k) => k.apiKey && k.baseUrl && k.model);
+  if (!usable.length) return null;
+  const hint = modelHint.trim().toLowerCase();
+  if (hint && hint !== 'auto') {
+    const exact = usable.find(
+      (k) =>
+        k.id.toLowerCase() === hint ||
+        k.label.toLowerCase() === hint ||
+        k.model.toLowerCase() === hint,
+    );
+    if (exact) return exact;
+    const contains = usable.find(
+      (k) =>
+        k.label.toLowerCase().includes(hint) ||
+        k.model.toLowerCase().includes(hint) ||
+        hint.includes(k.label.toLowerCase()) ||
+        hint.includes(k.model.toLowerCase()),
+    );
+    if (contains) return contains;
+  }
+  const order = usable.slice().sort((a, b) => a.createdAt - b.createdAt);
+  return order[0] || null;
+}
+
+/** 給 CEO 系統提示看的工具清單 */
+export const CEO_TOOL_PROMPT = `你可以呼叫下列工具（在 <ceo> 動作區用 JSON 陣列，一個動作或多個動作都可以）：
+
+【規劃與記憶】
+- propose_plan：提出完整計畫等使用者按「開始做」（規劃階段最後一定要呼叫），參數 {"goal":"目標","summary":"做法摘要","assumptions":["假設"],"options":[{"name":"方案名稱","summary":"怎麼做","pros":"優點","cons":"缺點","recommended":true}],"recommendation":"推薦哪個與原因","steps":["步驟一","步驟二"],"files":["預計改的檔案"],"openQuestions":["還想問使用者的問題"],"verification":"怎麼確認做好"}（steps 也可以寫 {"title":"...","detail":"..."}）
+- plan_step：更新計畫步驟狀態，參數 {"id":"步驟編號或名稱","status":"pending|doing|done","note":"選填說明"}
+- remember：記下這個專案的慣例或決定，參數 {"note":"要記住的事","kind":"note|convention"}
+- ask_user：把問題直接問使用者（會結束這一輪等回覆），參數 {"question":"問題"}
+
+【GitHub repo 程式碼】（做 App 時）
+- list_files：列出 repo 檔案，參數 {"path":"資料夾前綴，可省略"}
+- read_file：讀一個檔案，參數 {"path":"檔案路徑"}
+- search_code：全 repo 搜關鍵字（含暫存修改），參數 {"query":"關鍵字","path":"可選"}
+- write_file：新增或整份覆蓋檔案，參數 {"path":"檔案路徑","content":"完整內容"}（大檔先寫前半段，再用 append_file 追加）
+- edit_file：局部修改既有檔案（優先使用），參數 {"path":"檔案路徑","edits":[{"old_text":"原文（要唯一）","new_text":"換成","replace_all":false}]}
+- append_file：把內容接在檔案最後面（或用來分段寫大檔），參數 {"path":"檔案路徑","content":"要追加的內容"}
+- delete_file：刪除檔案，參數 {"path":"檔案路徑"}
+- commit：把暫存的變更推上 GitHub（會觸發 Actions 編譯），參數 {"message":"中文 commit 訊息"}
+
+【App 內建能力（雲端與地端）】
+- capability_status：列出目前有哪些模型與工具可用；model_status：列出地端模型下載狀態
+- ask_model：請某一顆模型回答子問題或交叉檢查，參數 {"model":"金鑰 label、模型名稱、local 或 auto","prompt":"問題","system":"可選系統提示","from_artifact":"可選要讓它看的圖片產物"}
+- local_chat：用地端 Gemma 4 E2B 回答（離線），參數 {"text":"問題","from_artifact":"可選圖片"}
+- web_search：上網查資料，參數 {"query":"關鍵字"}
+- web_fetch：讀網頁正文，參數 {"url":"網址"}
+- image_search：上網找圖，參數 {"query":"關鍵字"}
+- generate_image：生成圖片（有生圖金鑰走雲端，否則走地端 iris），參數 {"prompt":"完整描述"}；generate_image_local：強制地端生圖，同參數
+- upscale_image：把圖片放大 4 倍，參數 {"from_artifact":"可選，預設用使用者附的第一張圖"}
+- ocr_image：辨識圖片文字，參數 {"from_artifact":"可選，預設第一張附圖"}"
+- translate_text：翻譯文字（離線），參數 {"text":"文字（或 from_artifact）","to":"zh-Hant|en|ja|..."}
+- text_to_speech：把文字合成語音檔（存檔並可播放），參數 {"text":"文字（或 from_artifact）","lang":"zh-TW"}
+- speak_text：直接用系統語音唸出來，參數 {"text":"文字","lang":"zh-TW"}
+- voice_clone：用使用者設定好的參考聲音念字，參數 {"text":"文字"}
+- rag_search：搜尋 App 內的紀錄，參數 {"query":"關鍵字"}；rag_add：把一段文字加進紀錄，參數 {"text":"內容"}
+- roundtable：開多 AI 圓桌討論，參數 {"topic":"題目","mode":"quick|full","use_local":false}
+- generate_video：用地端 Wan 模型生無聲短片，參數 {"prompt":"畫面描述"}
+- image_to_video：把一張圖做成短片，參數 {"from_artifact":"圖片產物","prompt":"動態描述","motion":"subtle|push|strong","seconds":4}
+- live_translate：開始／停止即時聽譯，參數 {"action":"start|stop","from":"auto","to":"zh-Hant"}
+- meeting_summary：選一個音檔轉文字並摘要（會跳系統選檔畫面），不用參數
+- download_model：下載缺少的地端模型（很花時間、檔案很大，計畫經核准才用），參數 {"id":"模型代號，例如 gemma4e2b"}
+- finish：結束這一輪並把總結交給使用者，參數 {"summary":"給使用者看的總結"}
+
+【產物串接】工具產生的圖、音訊、影片、文字會標出「[產物 art_N …]」，下一個工具用 from_artifact:"art_N" 就能直接拿來用（例如 generate_image 完再 image_to_video、ocr_image 完再 translate_text 再 text_to_speech）。`;
+
+export const CEO_ACTION_PROTOCOL = `要動手時，整則回覆只輸出一個 <ceo>…</ceo> 區塊，裡面是 JSON 陣列（一次可以排多個動作，照順序執行；不需要動作就跟一般聊天一樣直接回文字，不要加 <ceo>）：
+<ceo>[{"tool":"工具名稱","args":{...}}]</ceo>
+也可以只放一個物件：<ceo>{"tool":"...","args":{...}}</ceo>。
+不要用 markdown code fence 包 <ceo>；JSON 字串裡的換行要寫成 \\n 跳脫，不要放沒跳脫的實際換行。
+寫檔案請寫完整檔案或明確的局部修改（edit_file），不要只寫片段或 diff。
+檔案路徑一律用 repo 根目錄的相對路徑（例如 app/src/main/java/... 或 src/...）。`;
+
+export const CEO_SYSTEM_RULES = `你是「AI智能公司」App 裡的 CEO 代理人。你可以操作 App 裡所有的雲端模型、地端模型與工具，也能替使用者在指定的 GitHub repo 寫程式、推上去讓 GitHub Actions 編譯成 APK，編譯失敗自己看 log 修到成功為止（不設重試次數上限，同一個錯重複出現要換修法或換模型）。
+重要規則：
+1. 做 App 的任務一定要先規劃並用 propose_plan 提出計畫，等使用者按「開始做」才能寫檔、刪檔或 commit；規劃前先看 repo（list_files、read_file、search_code）。
+2. 需求不是做 App（例如畫圖、翻譯、查資料、語音、摘要、圓桌）時直接使用對應工具完成；需要組合工具就排出先後順序，上一步的產物用 from_artifact 帶進下一步。
+3. 效能與成本：簡單事用快而便宜的方式；看圖優先有視覺的模型；寫程式選適合程式碼的雲端模型；需要離線或隱私時才用 local_chat。大型地端模型一次只跑一個，慢的（影片、圓桌、會議摘要、模型下載）要提醒使用者需要時間。
+4. 工具不能用的時候（模型沒下載、沒有金鑰、不在手機裡、離線），照實說原因與解法，不要假裝成功。
+5. 寫完檔案後一定要用 commit 推上 GitHub；失敗時系統會把 Actions log 拿回來給你修，要看真正的錯誤原因再修正。
+6. 回覆使用者一律用繁體中文（台灣用語），簡潔、直接、不誇大。
+7. 一次回覆的輸出長度有限：大檔案要分段（write_file 寫前半段、append_file 追加）；一次不要塞太多內容。
+8. 最後用 finish 或直接回文字總結（二選一，不要重複）。`;
+
+function toolCtxStage(ctx: CeoToolCtx) {
+  return ctx;
+}
+
+let liveListener: { remove: () => void } | null = null;
 
 export async function runCeoTool(
   name: string,
   args: Record<string, unknown>,
   ctx: CeoToolCtx,
 ): Promise<CeoToolResult> {
-  if (
-    name === 'upscale_image' ||
-    name === 'translate_text' ||
-    name === 'web_search' ||
-    name === 'generate_image' ||
-    name === 'generate_image_local' ||
-    name === 'start_live_translate' ||
-    name === 'stop_live_translate'
-  ) {
-    const r = await runTool(name, args, toolCtx(ctx));
-    return {
-      text: r.text,
-      images: r.images,
-      videos: r.videos,
-    };
+  const a = args || {};
+  const tctx = toolCtxStage(ctx);
+
+  // ---- 記憶 ----
+  if (name === 'remember') {
+    const note = String(a.note ?? a.text ?? '').trim();
+    if (!note) return { text: '缺少 note。' };
+    if (!ctx.remember) return { text: '這個環境沒有記憶功能。' };
+    const kind = a.kind === 'convention' ? 'convention' : 'note';
+    await ctx.remember(note, kind);
+    return { text: '已記進專案記憶：' + note.slice(0, 120) };
   }
 
+  // ---- 查詢能力與模型 ----
+  if (name === 'capability_status') {
+    const list = await localModels();
+    const lines: string[] = [];
+    lines.push('手機環境：' + (isNative() ? '是' : '否（網頁）') + '，連網：' + (onLine() ? '是' : '否'));
+    const usable = ctx.keys.filter((k) => k.apiKey && k.baseUrl && k.model);
+    lines.push('雲端金鑰（' + usable.length + '）：' + (usable.map((k) => k.label + '（' + k.model + (keyVision(k) ? '·看圖' : '') + (keyImage(k) ? '·生圖' : '') + '）').join('、') || '沒有'));
+    if (isNative()) {
+      lines.push('地端模型：' + (list.map((m) => m.name + (m.downloaded ? '（已下載）' : '（未下載）')).join('、') || '查不到'));
+    } else {
+      lines.push('地端模型：只有手機 App 裡能用');
+    }
+    return { text: lines.join('\n') };
+  }
+  if (name === 'model_status') {
+    if (!isNative()) return { text: '地端模型只有手機 App 裡能用。' };
+    const list = await localModels();
+    if (!list.length) return { text: '查不到地端模型清單。' };
+    return {
+      text:
+        list
+          .map((m) => (m.downloaded ? '✅ ' : '⬜ ') + m.id + ' · ' + m.name)
+          .join('\n') +
+        '\n（缺少的模型可用 download_model 下載，但很花時間與儲存空間，請先跟使用者確認。）',
+    };
+  }
+  if (name === 'download_model') {
+    if (!isNative()) return { text: '下載地端模型只有手機 App 裡能用。' };
+    const id = String(a.id ?? '').trim();
+    if (!id) return { text: '缺少模型代號 id。' };
+    const before = await localModels();
+    const info = modelById(before, id);
+    if (!info) return { text: '不認得的模型代號：' + id + '（可用：' + before.map((m) => m.id).join('、') + '）' };
+    if (info.downloaded) return { text: info.name + ' 已經下載好了。' };
+    let handle: { remove: () => void } | null = null;
+    try {
+      handle = await LocalModel.addListener('modelProgress', (d) => {
+        ctx.stage('下載 ' + info.name + '：' + Math.round(d.percent || 0) + '%');
+      });
+    } catch {
+      handle = null;
+    }
+    try {
+      ctx.stage('開始下載 ' + info.name + '…');
+      const r = await LocalModel.downloadModel({ id });
+      return { text: info.name + ' 下載完成（' + Math.round((r.bytes || 0) / 1048576) + ' MB）。' };
+    } catch (e) {
+      return { text: '下載失敗：' + (e instanceof Error ? e.message : String(e)) };
+    } finally {
+      handle?.remove();
+    }
+  }
+
+  // ---- 網路工具 ----
+  if (name === 'web_search') {
+    if (!onLine()) return { text: '目前沒有連網。' };
+    const q = String(a.query ?? '').trim();
+    if (!q) return { text: '缺少 query。' };
+    ctx.stage('上網查資料…');
+    const hits = await webSearch(q, ctx.settings, 5);
+    const rich = await enrichHits(hits, 900, 2);
+    if (!rich.length) return { text: '查不到「' + q + '」的結果。' };
+    const digest = rich.map((s, i) => '[' + (i + 1) + '] ' + s.title + '：' + (s.snippet || '').slice(0, 500) + '\n' + s.url).join('\n');
+    return { text: '搜尋結果：\n' + digest };
+  }
+  if (name === 'web_fetch') {
+    if (!onLine()) return { text: '目前沒有連網。' };
+    const url = String(a.url ?? '').trim();
+    if (!/^https?:\/\//i.test(url)) return { text: '網址要 http 或 https 開頭。' };
+    ctx.stage('讀取網頁…');
+    const text = await fetchPageText(url, Number(a.max_chars) || 4000);
+    if (!text.trim()) return { text: '讀不到這頁的正文。' };
+    const art = addArtifact(ctx, 'text', text, '網頁內容：' + url.slice(0, 60));
+    return { text: '網頁正文（' + url + '）：\n' + text + artNote(art) };
+  }
+  if (name === 'image_search') {
+    if (!onLine()) return { text: '目前沒有連網。' };
+    const q = String(a.query ?? '').trim();
+    if (!q) return { text: '缺少 query。' };
+    ctx.stage('找圖片…');
+    const hits = await imageSearch(q, ctx.settings);
+    if (!hits.length) return { text: '找不到「' + q + '」的圖片。' };
+    const lines: string[] = [];
+    const images: string[] = [];
+    for (const h of hits.slice(0, 5)) {
+      const art = addArtifact(ctx, 'image', h.full, '搜到的圖：' + (h.title || q));
+      lines.push('- ' + (h.title || '圖片') + '（' + (h.source || '') + '）：' + h.full + ' ' + artNote(art).trim());
+      images.push(h.thumb || h.full);
+    }
+    return { text: '找到的圖片：\n' + lines.join('\n'), images };
+  }
+
+  // ---- 生圖 ----
+  if (name === 'generate_image' || name === 'generate_image_local') {
+    const prompt = String(a.prompt ?? '').trim();
+    if (!prompt) return { text: '缺少 prompt。' };
+    const forceLocal = name === 'generate_image_local' || a.local === true;
+    const imageKey =
+      ctx.keys.find((k) => k.id === ctx.settings.imageKeyId && k.apiKey && keyImage(k)) ||
+      ctx.keys.find((k) => k.apiKey && keyImage(k)) ||
+      null;
+    const tryLocal = async (): Promise<CeoToolResult | null> => {
+      if (!isNative()) return null;
+      try {
+        const st = await LocalModel.irisStatus();
+        if (!st.ready) return null;
+      } catch {
+        return null;
+      }
+      ctx.stage('地端 iris 生圖中（可能要 1～2 分鐘）…');
+      let handle: { remove: () => void } | null = null;
+      try {
+        handle = await LocalModel.addListener('imageProgress', (d) => {
+          if (d?.message) ctx.stage('地端生圖：' + d.message);
+        });
+      } catch {
+        handle = null;
+      }
+      try {
+        try {
+          await LocalModel.freeOtherModels({ keep: 'iris' });
+        } catch {
+          /* 釋放失敗照樣試 */
+        }
+        const r = await LocalModel.irisGenerate({ prompt });
+        const dataUrl = 'data:image/png;base64,' + r.imageBase64;
+        const art = addArtifact(ctx, 'image', dataUrl, prompt);
+        return {
+          text: `已用地端 iris-3b 生成圖片（${Math.round(r.ms / 1000)} 秒，seed ${r.seed}）。` + artNote(art),
+          images: [dataUrl],
+        };
+      } catch (e) {
+        return { text: '地端生圖失敗：' + (e instanceof Error ? e.message : String(e)) };
+      } finally {
+        handle?.remove();
+      }
+    };
+    if (forceLocal) {
+      const r = await tryLocal();
+      return r || { text: '地端 iris-3b 模型還沒下載或不在手機環境，請到「地端模型」頁下載，或改用 generate_image 走雲端生圖。' };
+    }
+    if (imageKey && imageKey.apiKey) {
+      ctx.stage('雲端生圖中…');
+      try {
+        const r = await generateImage(prompt, {
+          provider: imageKey.provider === 'agnes' ? 'agnes' : imageKey.provider === 'gemini' ? 'gemini' : 'other',
+          key: imageKey.apiKey,
+          ratio: ctx.settings.imageRatio || '1:1',
+        });
+        const art = addArtifact(ctx, 'image', r.url, prompt);
+        return { text: `已用雲端（${r.via}）生成圖片。` + artNote(art), images: [r.url] };
+      } catch (e) {
+        const local = await tryLocal();
+        if (local && !local.text.startsWith('地端生圖失敗')) return local;
+        return { text: '雲端生圖失敗：' + (e instanceof Error ? e.message : String(e)) + '；地端也無法接手。' };
+      }
+    }
+    const local = await tryLocal();
+    if (local) return local;
+    return { text: '沒有可生圖的雲端金鑰，地端 iris-3b 也不能用。請到「設定」加一組有生圖能力的金鑰，或到「地端模型」下載 iris。' };
+  }
+
+  // ---- 圖片處理 ----
+  if (name === 'upscale_image') {
+    if (!isNative()) return { text: '放大圖片只有手機 App 裡能用。' };
+    const img = resolveImage(a, ctx);
+    if (!img) return { text: '需要一張圖片：請附圖或指定 from_artifact。' };
+    try {
+      await requireLocalModel('ultrasharp', '4x-UltraSharp');
+    } catch (e) {
+      return { text: e instanceof Error ? e.message : String(e) };
+    }
+    ctx.stage('放大圖片中…');
+    try {
+      const base64 = await toBase64Image(img, ctx);
+      const r = await LocalModel.upscale({ imageBase64: base64 });
+      const dataUrl = 'data:image/png;base64,' + r.imageBase64;
+      const art = addArtifact(ctx, 'image', dataUrl, '放大後的圖片');
+      return { text: `已放大到 ${r.width}×${r.height}。` + artNote(art), images: [dataUrl] };
+    } catch (e) {
+      return { text: '放大失敗：' + (e instanceof Error ? e.message : String(e)) };
+    }
+  }
   if (name === 'ocr_image') {
     if (!isNative()) return { text: 'OCR 只有手機 App 裡能用。' };
-    const img = ctx.images[0];
-    if (!img) return { text: '這個工具需要你先附上一張圖片。' };
+    const img = resolveImage(a, ctx);
+    if (!img) return { text: '需要一張圖片：請附圖或指定 from_artifact。' };
     ctx.stage('辨識圖片文字…');
-    const r = await LocalModel.ocrImage({ imageBase64: stripDataUrl(img), engine: 'auto' });
-    return { text: '辨識結果（' + (r.engine || 'ocr') + '，' + r.lines + ' 行）：\n' + (r.text || '（沒有辨識到文字）') };
+    try {
+      const base64 = await toBase64Image(img, ctx);
+      const r = await LocalModel.ocrImage({ imageBase64: base64, engine: 'auto' });
+      const text = r.text || '（沒有辨識到文字）';
+      const art = addArtifact(ctx, 'text', text, 'OCR 辨識結果');
+      return { text: `辨識結果（${r.engine || 'ocr'}，${r.lines} 行）：\n${text}` + artNote(art) };
+    } catch (e) {
+      return { text: 'OCR 失敗：' + (e instanceof Error ? e.message : String(e)) };
+    }
   }
 
-  if (name === 'text_to_speech') {
-    if (!isNative()) return { text: '語音合成只有手機 App 裡能用。' };
-    const text = String(args.text ?? '').trim();
-    if (!text) return { text: '缺少要念的文字。' };
-    ctx.stage('合成語音…');
-    const r = await LocalModel.ttsSave({ text, lang: String(args.lang ?? 'zh-TW') });
-    return {
-      text: '語音檔已存好：' + r.name + '（' + r.path + '）',
-      audios: [r.path],
-    };
+  // ---- 文字與語音 ----
+  if (name === 'translate_text') {
+    const text = resolveText(a, ctx, 'text');
+    if (!text) return { text: '缺少要翻譯的文字（text 或 from_artifact）。' };
+    const to = String(a.to ?? 'zh-Hant');
+    if (!isNative()) {
+      const key = pickCloudKey(ctx.keys, String(a.model ?? 'auto'));
+      if (!key) return { text: '離線翻譯只有手機 App 裡能用，且目前沒有雲端金鑰可以翻譯。' };
+      const r = await chat(key, [{ role: 'user', content: `請把下面文字完整翻成 ${to}，只輸出翻譯結果，不要加說明：\n\n${text}` }], { signal: ctx.signal, maxTokens: 4096 });
+      const art = addArtifact(ctx, 'text', r.text, '翻譯結果');
+      return { text: r.text + artNote(art) };
+    }
+    try {
+      ctx.stage('翻譯中…');
+      const r = await LocalModel.translateText({ text, from: 'auto', to });
+      const art = addArtifact(ctx, 'text', r.text, '翻譯結果（' + to + '）');
+      return { text: r.text + artNote(art) };
+    } catch (e) {
+      return { text: '翻譯失敗：' + (e instanceof Error ? e.message : String(e)) };
+    }
   }
-
+  if (name === 'text_to_speech' || name === 'speak_text') {
+    if (!isNative()) return { text: '語音功能只有手機 App 裡能用。' };
+    const text = resolveText(a, ctx, 'text');
+    if (!text) return { text: '缺少要念的文字（text 或 from_artifact）。' };
+    const lang = String(a.lang ?? 'zh-TW');
+    ctx.stage('語音合成中…');
+    try {
+      if (name === 'speak_text') {
+        await LocalModel.ttsSpeak({ text, lang });
+        return { text: '已用系統語音開始朗讀。' };
+      }
+      const r = await LocalModel.ttsSave({ text, lang });
+      const art = addArtifact(ctx, 'audio', r.path, '語音：' + text.slice(0, 30));
+      return { text: `語音檔已存好：${r.name}（${r.path}）` + artNote(art), audios: [r.path] };
+    } catch (e) {
+      return { text: '語音合成失敗：' + (e instanceof Error ? e.message : String(e)) };
+    }
+  }
   if (name === 'voice_clone') {
     if (!isNative()) return { text: '聲音克隆只有手機 App 裡能用。' };
-    const text = String(args.text ?? '').trim();
+    const text = resolveText(a, ctx, 'text');
     if (!text) return { text: '缺少要念的文字。' };
     let ref: { pcm: string; refText: string } | null = null;
     try {
@@ -136,76 +517,166 @@ export async function runCeoTool(
       return { text: '聲音克隆還沒設定參考聲音：請到「地端模型」頁的語音朗讀卡設定一次。' };
     }
     ctx.stage('用克隆的聲音合成語音…');
-    const r = await LocalModel.voiceClone({
-      text,
-      refText: ref.refText,
-      refPcm: ref.pcm,
-      refRate: 16000,
-      steps: 8,
-    });
-    const dataUrl = 'data:audio/wav;base64,' + r.audioBase64;
-    return { text: '語音合成完成（約 ' + (r.ms / 1000).toFixed(1) + ' 秒）。', audios: [dataUrl] };
+    try {
+      const r = await LocalModel.voiceClone({
+        text,
+        refText: ref.refText,
+        refPcm: ref.pcm,
+        refRate: 16000,
+        steps: Number(a.steps) || 8,
+      });
+      const dataUrl = 'data:audio/wav;base64,' + r.audioBase64;
+      const art = addArtifact(ctx, 'audio', dataUrl, '克隆語音：' + text.slice(0, 30));
+      return { text: `語音合成完成（約 ${(r.ms / 1000).toFixed(1)} 秒）。` + artNote(art), audios: [dataUrl] };
+    } catch (e) {
+      return { text: '聲音克隆失敗：' + (e instanceof Error ? e.message : String(e)) };
+    }
   }
-
   if (name === 'rag_search') {
     if (!isNative()) return { text: '紀錄搜尋只有手機 App 裡能用。' };
-    const q = String(args.query ?? '').trim();
+    const q = String(a.query ?? '').trim();
     if (!q) return { text: '缺少查詢關鍵字。' };
-    const r = await LocalModel.ragSearch({ text: q, k: 5 });
-    const hits = r.hits || [];
-    if (hits.length === 0) return { text: '紀錄裡找不到相關內容。' };
-    return {
-      text:
-        '找到 ' +
-        hits.length +
-        ' 筆：\n' +
-        hits
-          .map((h, i) => `[${i + 1}] (${new Date(h.ts).toLocaleString()}) ${h.text.slice(0, 400)}`)
-          .join('\n'),
-    };
+    try {
+      const r = await LocalModel.ragSearch({ text: q, k: 5 });
+      const hits = r.hits || [];
+      if (!hits.length) return { text: '紀錄裡找不到相關內容。' };
+      return {
+        text:
+          '找到 ' +
+          hits.length +
+          ' 筆：\n' +
+          hits.map((h, i) => `[${i + 1}] (${new Date(h.ts).toLocaleString()}) ${h.text.slice(0, 400)}`).join('\n'),
+      };
+    } catch (e) {
+      return { text: '搜尋紀錄失敗：' + (e instanceof Error ? e.message : String(e)) };
+    }
+  }
+  if (name === 'rag_add') {
+    if (!isNative()) return { text: '寫入紀錄只有手機 App 裡能用。' };
+    const text = resolveText(a, ctx, 'text');
+    if (!text) return { text: '缺少 text。' };
+    try {
+      const r = await LocalModel.ragAdd({ text, source: 'ceo' });
+      return { text: r.ok ? '已加入紀錄（之後可以用 rag_search 找回來）。' : '加入紀錄失敗：' + (r.reason || '未知原因') };
+    } catch (e) {
+      return { text: '加入紀錄失敗：' + (e instanceof Error ? e.message : String(e)) };
+    }
   }
 
+  // ---- 指定模型／地端聊天 ----
+  if (name === 'local_chat') {
+    if (!isNative()) return { text: '地端模型只有手機 App 裡能用。' };
+    const text = resolveText(a, ctx, 'text') || String(a.prompt ?? '');
+    if (!text.trim()) return { text: '缺少 text。' };
+    const img = resolveImage(a, ctx);
+    ctx.stage('地端 Gemma 思考中…');
+    try {
+      const r = await LocalModel.localChat({
+        text,
+        system: String(a.system ?? '你是 AI智能公司的 CEO 助理，用繁體中文簡潔回答。'),
+        maxNumTokens: Number(a.max_tokens) || 2048,
+        imageBase64: img ? stripDataUrl(await toBase64Image(img, ctx)) : '',
+      });
+      return { text: `（地端 Gemma 4 E2B${r.backend ? ' · ' + r.backend : ''}）\n${r.text}` };
+    } catch (e) {
+      return { text: '地端模型回覆失敗：' + (e instanceof Error ? e.message : String(e)) };
+    }
+  }
+  if (name === 'ask_model') {
+    const prompt = String(a.prompt ?? a.text ?? '').trim();
+    if (!prompt) return { text: '缺少 prompt。' };
+    const modelHint = String(a.model ?? 'auto');
+    const img = resolveImage(a, ctx);
+    if (/^(local|地端)$/i.test(modelHint) || /gemma|地端/i.test(modelHint)) {
+      if (!isNative()) return { text: '地端模型只有手機 App 裡能用。' };
+      ctx.stage('地端 Gemma 思考中…');
+      try {
+        const r = await LocalModel.localChat({
+          text: prompt,
+          system: String(a.system ?? '你是 AI智能公司的 CEO 助理，用繁體中文簡潔回答。'),
+          maxNumTokens: Number(a.max_tokens) || 2048,
+          imageBase64: img ? stripDataUrl(await toBase64Image(img, ctx)) : '',
+        });
+        return { text: `（地端 Gemma 4 E2B）\n${r.text}` };
+      } catch (e) {
+        return { text: '地端模型回覆失敗：' + (e instanceof Error ? e.message : String(e)) };
+      }
+    }
+    // 指定雲端金鑰，沒指定就自動挑（有圖優先看圖模型）
+    let key = pickCloudKey(ctx.keys, modelHint);
+    if (img && key && !keyVision(key)) {
+      const visionKey = ctx.keys.find((k) => k.apiKey && k.baseUrl && k.model && keyVision(k));
+      if (visionKey) key = visionKey;
+    }
+    if (!key) {
+      const labels = ctx.keys.filter((k) => k.apiKey && k.baseUrl && k.model).map((k) => k.label);
+      return {
+        text:
+          labels.length
+            ? '找不到模型「' + modelHint + '」，可用的有：' + labels.join('、')
+            : '目前沒有任何可用的雲端金鑰。',
+      };
+    }
+    try {
+      ctx.stage('請 ' + (key.label || key.model) + ' 回答…');
+      const messages = [{ role: 'user' as const, content: prompt }];
+      const res = await chat(key, messages, {
+        systemPrompt: String(a.system ?? ''),
+        images: img ? [img] : undefined,
+        maxTokens: Number(a.max_tokens) || 4096,
+        signal: ctx.signal,
+      });
+      return { text: `（${key.label || key.model}）\n${res.text}` };
+    } catch (e) {
+      return { text: '模型 ' + (key.label || key.model) + ' 回覆失敗：' + (e instanceof Error ? e.message : String(e)) };
+    }
+  }
+
+  // ---- 圓桌 ----
   if (name === 'roundtable') {
     if (!isNative()) return { text: '圓桌只有手機 App 裡能用。' };
-    const topic = String(args.topic ?? '').trim();
+    const topic = String(a.topic ?? '').trim();
     if (!topic) return { text: '缺少討論題目。' };
     const models = ctx.keys
       .filter((k) => k.apiKey && k.baseUrl && k.model)
-      .map((k) => ({
-        id: k.id,
-        label: k.label,
-        provider: k.provider,
-        baseUrl: k.baseUrl,
-        apiKey: k.apiKey,
-        model: k.model,
-      }));
+      .map((k) => ({ id: k.id, label: k.label, provider: k.provider, baseUrl: k.baseUrl, apiKey: k.apiKey, model: k.model }));
     if (models.length === 0) return { text: '沒有可用的雲端金鑰，圓桌開不起來。' };
-    const mode = args.mode === 'full' ? 'full' : 'quick';
+    const mode = a.mode === 'full' ? 'full' : 'quick';
     let finmind = '';
     try {
       finmind = await loadFinmind();
     } catch {
       finmind = '';
     }
+    let useLocal = false;
+    if (a.use_local) {
+      const list = await localModels();
+      useLocal = !!modelById(list, 'gemma4e2b')?.downloaded;
+    }
     ctx.stage('圓桌討論中…');
-    const started = await LocalModel.roundtableStart({
-      topic,
-      mode,
-      web: true,
-      useLocal: false,
-      maxRounds: 2,
-      finmind,
-      models,
-    });
+    let started: { id: string };
+    try {
+      started = await LocalModel.roundtableStart({
+        topic,
+        mode,
+        web: true,
+        useLocal,
+        maxRounds: 2,
+        finmind,
+        models,
+      });
+    } catch (e) {
+      return { text: '圓桌開始失敗：' + (e instanceof Error ? e.message : String(e)) };
+    }
     let task = await LocalModel.roundtableStatus({ id: started.id });
     for (let i = 0; i < 240; i++) {
       if (ctx.signal?.aborted) {
         try {
           await LocalModel.roundtableCancel({ id: started.id });
         } catch {
-          /* 取消失敗就算了 */
+          /* ignore */
         }
-        throw new Error('已停止');
+        throw new Error('__CEO_ABORT__');
       }
       if (task.state === 'done' || task.state === 'failed' || task.state === 'cancelled') break;
       ctx.stage('圓桌討論中（' + Math.round(task.progress || 0) + '%）…');
@@ -215,25 +686,22 @@ export async function runCeoTool(
     if (task.state !== 'done') {
       return { text: '圓桌沒有完成（' + task.state + '）' + (task.error ? '：' + task.error : '') };
     }
-    return {
-      text: '圓桌結論：\n' + (task.verdict || task.research?.card || '（沒有產出結論）').slice(0, 6000),
-    };
+    const verdict = task.verdict || task.research?.card || '（沒有產出結論）';
+    const art = addArtifact(ctx, 'text', verdict, '圓桌結論：' + topic.slice(0, 30));
+    return { text: '圓桌結論：\n' + verdict.slice(0, 6000) + artNote(art) };
   }
 
+  // ---- 生影片 / 圖片動畫 ----
   if (name === 'generate_video') {
     if (!isNative()) return { text: '生影片只有手機 App 裡能用。' };
-    const prompt = String(args.prompt ?? '').trim();
+    const prompt = String(a.prompt ?? '').trim();
     if (!prompt) return { text: '缺少影片畫面描述。' };
     try {
-      const models = await LocalModel.listModels();
-      const m = models.models.find((x) => x.id === 'wan13b');
-      if (!m || !m.downloaded) {
-        return { text: '生影片的模型（Wan 2.1）還沒下載，請到「地端模型」頁下載。' };
-      }
-    } catch {
-      return { text: '查不到生影片模型狀態。' };
+      await requireLocalModel('wan13b', 'Wan 2.1 生影片');
+    } catch (e) {
+      return { text: e instanceof Error ? e.message : String(e) };
     }
-    ctx.stage('生影片中（可能需要幾分鐘）…');
+    ctx.stage('地端生影片中（可能要幾分鐘以上）…');
     let handle: { remove: () => void } | null = null;
     try {
       handle = await LocalModel.addListener('videoProgress', (d) => {
@@ -243,6 +711,11 @@ export async function runCeoTool(
       handle = null;
     }
     try {
+      try {
+        await LocalModel.freeOtherModels({ keep: 'wan13b' });
+      } catch {
+        /* ignore */
+      }
       const r = await LocalModel.generateVideo({
         prompt,
         width: 624,
@@ -254,33 +727,146 @@ export async function runCeoTool(
         backend: 'cpu',
       });
       if (!r.ok) return { text: '生影片失敗：' + (r.message || '未知錯誤') };
-      return {
-        text: '影片生成完成：' + r.name + '（' + Math.round(r.seconds) + ' 秒）',
-        videos: [r.path],
-      };
+      const art = addArtifact(ctx, 'video', r.path, prompt);
+      return { text: `影片生成完成：${r.name}（${Math.round(r.seconds)} 秒）` + artNote(art), videos: [r.path] };
+    } catch (e) {
+      return { text: '生影片失敗：' + (e instanceof Error ? e.message : String(e)) };
+    } finally {
+      handle?.remove();
+    }
+  }
+  if (name === 'image_to_video') {
+    if (!isNative()) return { text: '圖片動畫只有手機 App 裡能用。' };
+    const img = resolveImage(a, ctx);
+    if (!img) return { text: '需要一張圖片（from_artifact 或使用者附圖）。' };
+    try {
+      await requireLocalModel('wanvace', '圖片動畫 VACE');
+    } catch (e) {
+      return { text: e instanceof Error ? e.message : String(e) };
+    }
+    ctx.stage('地端圖片動畫生成中（可能要幾分鐘）…');
+    let handle: { remove: () => void } | null = null;
+    try {
+      handle = await LocalModel.addListener('videoProgress', (d) => {
+        ctx.stage('圖片動畫中：' + Math.round(d.percent || 0) + '%（第 ' + d.stage + ' 階段）');
+      });
+    } catch {
+      handle = null;
+    }
+    try {
+      const base64 = await toBase64Image(img, ctx);
+      try {
+        await LocalModel.freeOtherModels({ keep: 'wanvace' });
+      } catch {
+        /* ignore */
+      }
+      const motion = a.motion === 'subtle' || a.motion === 'strong' ? a.motion : 'push';
+      const r = await LocalModel.generateImageVideo({
+        imageBase64: base64,
+        prompt: String(a.prompt ?? ''),
+        seconds: Number(a.seconds) || 4,
+        steps: Number(a.steps) || 20,
+        motion,
+        loop: true,
+      });
+      if (!r.ok) return { text: '圖片動畫失敗：' + (r.message || '未知錯誤') };
+      const art = addArtifact(ctx, 'video', r.path, '圖片動畫：' + String(a.prompt ?? '').slice(0, 30));
+      return { text: `圖片動畫完成：${r.name}（${Math.round(r.seconds)} 秒）` + artNote(art), videos: [r.path] };
+    } catch (e) {
+      return { text: '圖片動畫失敗：' + (e instanceof Error ? e.message : String(e)) };
     } finally {
       handle?.remove();
     }
   }
 
+  // ---- 即時聽譯 ----
+  if (name === 'live_translate') {
+    if (!isNative()) return { text: '即時聽譯只有手機 App 裡能用。' };
+    const action = String(a.action ?? 'start');
+    if (action === 'stop') {
+      try {
+        await LocalModel.liveStop();
+      } catch {
+        /* ignore */
+      }
+      if (liveListener) {
+        try {
+          liveListener.remove();
+        } catch {
+          /* ignore */
+        }
+        liveListener = null;
+      }
+      return { text: '已停止即時聽譯。' };
+    }
+    try {
+      const st = await LocalModel.liveStatus();
+      if (!st.modelReady) return { text: '即時聽譯的 SenseVoice 模型還沒下載，請到「地端模型」頁下載。' };
+      const from = String(a.from ?? 'auto');
+      const to = String(a.to ?? 'zh-Hant');
+      await LocalModel.liveStart({ from, to });
+      if (ctx.onLiveLine) {
+        try {
+          liveListener?.remove();
+        } catch {
+          /* ignore */
+        }
+        liveListener = await LocalModel.addListener('liveText', (d) => {
+          const line = (d.text || '') + (d.translation ? ' → ' + d.translation : '');
+          if (line.trim()) ctx.onLiveLine?.(line);
+        });
+      }
+      return { text: `已開始即時聽譯（${from} → ${to}），聽到的句子會出現在 CEO 對話裡。要停用 live_translate action:"stop"。` };
+    } catch (e) {
+      return { text: '即時聽譯開始失敗：' + (e instanceof Error ? e.message : String(e)) };
+    }
+  }
+
+  // ---- 會議摘要 ----
+  if (name === 'meeting_summary') {
+    if (!isNative()) return { text: '會議摘要只有手機 App 裡能用。' };
+    ctx.stage('請選擇要摘要的音檔…');
+    let picked: { ok: boolean; name?: string };
+    try {
+      picked = await LocalModel.summaryPick();
+    } catch (e) {
+      return { text: '選檔失敗：' + (e instanceof Error ? e.message : String(e)) };
+    }
+    if (!picked.ok) return { text: '沒有選到音檔，已取消會議摘要。' };
+    ctx.stage('音檔轉文字與摘要中（' + (picked.name || '') + '）…');
+    let st = await LocalModel.summaryStatus();
+    for (let i = 0; i < 300; i++) {
+      if (ctx.signal?.aborted) {
+        try {
+          await LocalModel.summaryCancel();
+        } catch {
+          /* ignore */
+        }
+        throw new Error('__CEO_ABORT__');
+      }
+      if (st.state === 'done' || st.state === 'error' || st.state === 'cancelled') break;
+      if (st.message) ctx.stage('會議摘要：' + st.message);
+      await sleep(4000, ctx.signal);
+      st = await LocalModel.summaryStatus();
+    }
+    if (st.state === 'done') {
+      const art = addArtifact(ctx, 'text', st.summary || '', '會議摘要：' + (picked.name || ''));
+      return { text: '會議摘要完成：\n' + (st.summary || '（沒有摘要內容）') + artNote(art) };
+    }
+    return { text: '會議摘要沒有完成（' + st.state + '）' + (st.error ? '：' + st.error : '') };
+  }
+
   return { text: '不認得的工具：' + name };
 }
 
-/** CEO 系統提示內需要的使用規則（跟 CEO_TOOL_PROMPT 分開放） */
-export const CEO_ACTION_PROTOCOL = `要動手時，整則回覆只輸出一個 <ceo>…</ceo> 區塊，裡面是 JSON 陣列（一次可以排多個動作，照順序執行；不需要動作就跟一般聊天一樣直接回文字，不要加 <ceo>）：
-<ceo>[{"tool":"工具名稱","args":{...}}]</ceo>
-也可以只放一個物件：<ceo>{"tool":"...","args":{...}}</ceo>。
-不要用 markdown code fence 包 <ceo>；JSON 字串裡的換行要寫成 \\n 跳脫，不要放沒跳脫的實際換行。
-寫檔案請一次寫完整個檔案（write_file），不要只寫片段或 diff。
-檔案路徑一律用 repo 根目錄的相對路徑（例如 app/src/main/java/... 或 src/...）。`;
-
-export const CEO_SYSTEM_RULES = `你是「AI智能公司」App 裡的新 CEO 代理人。使用者要你做一個 App，你要自己在指定的 GitHub repo 裡改程式、推上去讓 GitHub Actions 編譯成 APK，編譯失敗就自己看 log 修，修到成功為止（不設重試次數上限，但每次失敗都必須換一個通常可以修好的具體改法；若連續出現完全相同的錯誤，就換個修法或呼叫工具換模型）。
-重要規則：
-1. 先看 repo 現有內容（list_files、read_file）再動手；非空的既有專案要沿用它原本的結構，不要亂蓋。
-2. 如果需求含糊到做不出來，直接回文字問使用者，不要亂猜。
-3. 寫完檔案後一定要用 commit 推上 GitHub（commit 會觸發 GitHub Actions 編譯；系統會自動等你編譯並把失敗 log 拿回來給你修）。
-4. 編譯失敗時系統會把失敗的 log 附在下一則訊息給你；看真正的原因（哪個檔案、哪一行、什麼錯誤）再寫修正的檔案，不要重寫不重要的大檔案。
-5. 寫 Android 原生 App 時以 repo 裡的 Gradle 專案為準；可以用 Kotlin/Java、XML layout、WebView＋assets 網頁。回覆使用者用繁體中文，簡潔、直接。
-6. 工具呼叫（生圖、搜尋、語音、OCR、圓桌等）也可以在你判斷需要時直接呼叫，結果會回給你。
-7. 一次回覆的輸出長度有限：大檔案要分批用多個 write_file 動作（一個檔案一個 write_file），不要一次塞太多東西。
-8. 最後一定要用 finish 告訴使用者做好了什麼／改了哪些檔案，或直接回文字總結（二選一，不要重複）。`;
+/** 系統提示用完可以釋放即時聽譯的監聽 */
+export function releaseLiveListener(): void {
+  if (liveListener) {
+    try {
+      liveListener.remove();
+    } catch {
+      /* ignore */
+    }
+    liveListener = null;
+  }
+}
