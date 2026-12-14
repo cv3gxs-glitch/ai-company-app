@@ -9,15 +9,17 @@ import {
 } from '../lib/androidTemplate';
 import {
   billingActions,
+  cleanupArtifacts,
   ensureRepo,
   fileToBase64,
   latestRelease,
   latestRun,
+  listArtifacts,
   pushFiles,
   pushZip,
   type BillingActions,
 } from '../lib/githubBuild';
-import { loadGhConn, useCeoState, type CeoTask } from '../lib/ceoStore';
+import { loadCeoRepo, loadGhConn, useCeoState, type CeoTask } from '../lib/ceoStore';
 import { downloadAndInstallApk } from '../lib/apk';
 import { isNative } from '../lib/native';
 
@@ -52,6 +54,50 @@ const K_TOKEN = 'ai_company_gh_token_v1';
 const K_LOGIN = 'ai_company_gh_login_v1';
 const K_VIS = 'ai_company_gh_vis_v1';
 const K_BUILDS = 'ai_company_builds_v1';
+const K_ART_CLEAN = 'ai_company_artifact_clean_v1';
+
+type ArtInterval = 'daily' | '3d' | 'weekly';
+const ART_INTERVAL_MS: Record<ArtInterval, number> = {
+  daily: 24 * 3600 * 1000,
+  '3d': 3 * 24 * 3600 * 1000,
+  weekly: 7 * 24 * 3600 * 1000,
+};
+const ART_INTERVAL_TEXT: Record<ArtInterval, string> = {
+  daily: '每天',
+  '3d': '每 3 天',
+  weekly: '每週',
+};
+
+interface ArtCleanCfg {
+  auto: boolean;
+  every: ArtInterval;
+  keepLatest: boolean;
+  lastAt: number;
+}
+
+function loadArtCleanCfg(): ArtCleanCfg {
+  const def: ArtCleanCfg = { auto: false, every: 'daily', keepLatest: true, lastAt: 0 };
+  try {
+    const raw = localStorage.getItem(K_ART_CLEAN);
+    if (!raw) return def;
+    const p = JSON.parse(raw) as Partial<ArtCleanCfg>;
+    return {
+      auto: !!p.auto,
+      every: p.every === '3d' || p.every === 'weekly' ? p.every : 'daily',
+      keepLatest: p.keepLatest !== false,
+      lastAt: typeof p.lastAt === 'number' ? p.lastAt : 0,
+    };
+  } catch {
+    return def;
+  }
+}
+
+function fmtBytes(n: number): string {
+  if (n >= 1024 * 1024 * 1024) return (n / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
+  if (n >= 1024 * 1024) return (n / (1024 * 1024)).toFixed(1) + ' MB';
+  if (n >= 1024) return (n / 1024).toFixed(0) + ' KB';
+  return n + ' B';
+}
 
 const STATUS_TEXT: Record<BuildStatus, string> = {
   queued: '排隊中',
@@ -106,14 +152,171 @@ export default function BuildPage({ onOpenSettings }: { onOpenSettings?: () => v
   const fileRef = useRef<HTMLInputElement>(null);
   const polling = useRef(false);
 
+  // ---- GitHub 編譯產物清理 ----
+  const [ceoRepo, setCeoRepo] = useState('');
+  const [artInfo, setArtInfo] = useState<
+    Array<{ repo: string; count: number; bytes: number; error?: string }>
+  >([]);
+  const [artBusy, setArtBusy] = useState(false);
+  const [artMsg, setArtMsg] = useState('');
+  const [artErr, setArtErr] = useState('');
+  const [confirmClean, setConfirmClean] = useState(false);
+  const initClean = useMemo(() => loadArtCleanCfg(), []);
+  const [keepLatest, setKeepLatest] = useState(initClean.keepLatest);
+  const [autoClean, setAutoClean] = useState(initClean.auto);
+  const [autoEvery, setAutoEvery] = useState<ArtInterval>(initClean.every);
+  const [lastCleanAt, setLastCleanAt] = useState(initClean.lastAt);
+  const autoRan = useRef(false);
+
+  function saveCleanCfg(next: Partial<ArtCleanCfg>): void {
+    const cfg: ArtCleanCfg = {
+      auto: next.auto ?? autoClean,
+      every: next.every ?? autoEvery,
+      keepLatest: next.keepLatest ?? keepLatest,
+      lastAt: next.lastAt ?? lastCleanAt,
+    };
+    try {
+      localStorage.setItem(K_ART_CLEAN, JSON.stringify(cfg));
+    } catch {
+      /* 存不下就算了 */
+    }
+  }
+
   useEffect(() => {
     void (async () => {
       const conn = await loadGhConn();
       setToken(conn.token);
       setLogin(conn.login);
       setVisibility(conn.visibility);
+      try {
+        setCeoRepo(await loadCeoRepo());
+      } catch {
+        setCeoRepo('');
+      }
     })();
   }, []);
+
+  const cleanRepos = useMemo(() => {
+    const out: string[] = [];
+    const add = (full: string) => {
+      const [o, r] = full.split('/');
+      if (!o || !r) return;
+      const key = o + '/' + r;
+      if (!out.includes(key)) out.push(key);
+    };
+    if (ceoRepo) add(ceoRepo);
+    for (const b of builds) if (b.owner && b.repo) add(b.owner + '/' + b.repo);
+    return out;
+  }, [ceoRepo, builds]);
+  const cleanReposKey = cleanRepos.join(',');
+
+  const refreshArtifacts = useCallback(async () => {
+    const tk = token;
+    if (!tk) return;
+    const repos = cleanReposKey ? cleanReposKey.split(',') : [];
+    if (!repos.length) {
+      setArtInfo([]);
+      return;
+    }
+    setArtBusy(true);
+    setArtErr('');
+    try {
+      const rows: Array<{ repo: string; count: number; bytes: number; error?: string }> = [];
+      for (const full of repos) {
+        const [o, r] = full.split('/');
+        try {
+          const arts = await listArtifacts(tk, o, r);
+          rows.push({
+            repo: full,
+            count: arts.length,
+            bytes: arts.reduce((s, a) => s + (a.size_in_bytes || 0), 0),
+          });
+        } catch (e) {
+          rows.push({
+            repo: full,
+            count: 0,
+            bytes: 0,
+            error: e instanceof Error ? e.message : String(e),
+          });
+        }
+      }
+      setArtInfo(rows);
+    } finally {
+      setArtBusy(false);
+    }
+  }, [token, cleanReposKey]);
+
+  const runClean = useCallback(
+    async (silent: boolean) => {
+      const tk = token;
+      if (!tk) return;
+      const repos = cleanReposKey ? cleanReposKey.split(',') : [];
+      if (!repos.length) return;
+      setArtBusy(true);
+      if (!silent) {
+        setArtErr('');
+        setArtMsg('');
+      }
+      try {
+        let removed = 0;
+        let freed = 0;
+        let failed = 0;
+        let firstErr = '';
+        for (const full of repos) {
+          const [o, r] = full.split('/');
+          try {
+            const res = await cleanupArtifacts(tk, o, r, keepLatest);
+            removed += res.removed;
+            freed += res.freedBytes;
+            failed += res.failed;
+            if (res.error && !firstErr) firstErr = res.error;
+          } catch (e) {
+            failed++;
+            if (!firstErr) firstErr = e instanceof Error ? e.message : String(e);
+          }
+        }
+        const now = Date.now();
+        setLastCleanAt(now);
+        const cfg: ArtCleanCfg = {
+          auto: autoClean,
+          every: autoEvery,
+          keepLatest,
+          lastAt: now,
+        };
+        try {
+          localStorage.setItem(K_ART_CLEAN, JSON.stringify(cfg));
+        } catch {
+          /* ignore */
+        }
+        if (removed > 0 || failed > 0 || !silent) {
+          const text =
+            '已刪除 ' + removed + ' 個舊產物，釋放 ' + fmtBytes(freed) +
+            (failed > 0 ? '（有 ' + failed + ' 個刪不掉' + (firstErr ? '：' + firstErr : '') + '）' : '');
+          setArtMsg(text);
+        }
+        if (failed > 0 && firstErr) setArtErr(firstErr);
+      } finally {
+        setArtBusy(false);
+        void refreshArtifacts();
+      }
+    },
+    [token, cleanReposKey, keepLatest, autoClean, autoEvery, refreshArtifacts],
+  );
+
+  // 有 token、知道要清哪些 repo 時，先抓一次目前的產物數量與大小
+  useEffect(() => {
+    if (!token || !cleanReposKey) return;
+    void refreshArtifacts();
+  }, [token, cleanReposKey, refreshArtifacts]);
+
+  // 自動定時清除：打開頁面時檢查時間到了沒
+  useEffect(() => {
+    if (!token || !cleanReposKey || !autoClean || autoRan.current) return;
+    if (Date.now() - lastCleanAt >= ART_INTERVAL_MS[autoEvery]) {
+      autoRan.current = true;
+      void runClean(true);
+    }
+  }, [token, cleanReposKey, autoClean, autoEvery, lastCleanAt, runClean]);
 
   useEffect(() => {
     try {
@@ -451,6 +654,11 @@ export default function BuildPage({ onOpenSettings }: { onOpenSettings?: () => v
     });
   }, [myBuilds, buildQuery]);
 
+  const artTotals = useMemo(
+    () => artInfo.reduce((acc, x) => ({ count: acc.count + x.count, bytes: acc.bytes + x.bytes }), { count: 0, bytes: 0 }),
+    [artInfo],
+  );
+
   const billingText = useMemo(() => {
     if (visibility === 'public') return '公開 repo · 編譯次數不限';
     if (billing) {
@@ -483,6 +691,143 @@ export default function BuildPage({ onOpenSettings }: { onOpenSettings?: () => v
           <div className="muted" style={{ marginTop: 2 }}>
             這個 App 累計編譯 {doneMinutes} 分鐘
           </div>
+        </div>
+
+        <div className="card">
+          <div className="row" style={{ alignItems: 'center', gap: 8 }}>
+            <div className="grow" style={{ fontWeight: 600 }}>
+              GitHub 編譯產物清理
+            </div>
+            <button
+              className="ghost small"
+              disabled={artBusy || !token || cleanRepos.length === 0}
+              onClick={() => void refreshArtifacts()}
+            >
+              {artBusy ? '整理中…' : '重新整理'}
+            </button>
+          </div>
+          <div className="muted" style={{ marginTop: 4 }}>
+            每次編譯在 GitHub Actions 留下的產物會佔用空間（私有 repo 免費 500 MB），舊的清掉才不會爆掉。
+          </div>
+          <div className="muted" style={{ marginTop: 6, fontSize: 13 }}>
+            目前共 {artTotals.count} 個產物，佔 {fmtBytes(artTotals.bytes)}
+          </div>
+          {artInfo.map((x) => (
+            <div className="muted" key={x.repo} style={{ marginTop: 2, fontSize: 12 }}>
+              {x.repo}：{x.error ? '讀取失敗（' + x.error + '）' : x.count + ' 個 · ' + fmtBytes(x.bytes)}
+            </div>
+          ))}
+          {cleanRepos.length === 0 ? (
+            <div className="muted" style={{ marginTop: 4 }}>
+              還沒有可清理的 repo（請先在設定頁設定 GitHub token）
+            </div>
+          ) : null}
+
+          <label
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: 8,
+              marginTop: 10,
+              fontSize: 13,
+              color: 'var(--fg)',
+            }}
+          >
+            <input
+              type="checkbox"
+              checked={keepLatest}
+              style={{ width: 18, height: 18, margin: 0, flex: 'none' }}
+              onChange={(e) => {
+                const v = e.target.checked;
+                setKeepLatest(v);
+                saveCleanCfg({ keepLatest: v });
+              }}
+            />
+            保留最新一次編譯的產物（不勾就是全部清掉）
+          </label>
+
+          {confirmClean ? (
+            <div className="row" style={{ marginTop: 8, alignItems: 'center', gap: 8 }}>
+              <span className="muted grow" style={{ fontSize: 12.5 }}>
+                確定要清除 {cleanRepos.length} 個 repo 的舊產物嗎？
+              </span>
+              <button
+                className="danger small"
+                disabled={artBusy}
+                onClick={() => {
+                  setConfirmClean(false);
+                  void runClean(false);
+                }}
+              >
+                確定清除
+              </button>
+              <button className="ghost small" onClick={() => setConfirmClean(false)}>
+                取消
+              </button>
+            </div>
+          ) : (
+            <div className="row" style={{ marginTop: 8 }}>
+              <button
+                className="danger small"
+                disabled={artBusy || !token || cleanRepos.length === 0}
+                onClick={() => setConfirmClean(true)}
+              >
+                {artBusy ? '處理中…' : '一鍵清除'}
+              </button>
+            </div>
+          )}
+
+          <div style={{ marginTop: 12, borderTop: '1px solid var(--border, #ddd)', paddingTop: 10 }}>
+            <label
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 8,
+                fontSize: 13,
+                color: 'var(--fg)',
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={autoClean}
+                style={{ width: 18, height: 18, margin: 0, flex: 'none' }}
+                onChange={(e) => {
+                  const v = e.target.checked;
+                  setAutoClean(v);
+                  saveCleanCfg({ auto: v });
+                }}
+              />
+              自動定時清除
+            </label>
+            <div className="row" style={{ marginTop: 6, alignItems: 'center', gap: 8 }}>
+              <span className="muted" style={{ fontSize: 12.5 }}>
+                多久清一次
+              </span>
+              <select
+                value={autoEvery}
+                disabled={!autoClean}
+                onChange={(e) => {
+                  const v = (e.target.value === '3d' || e.target.value === 'weekly'
+                    ? e.target.value
+                    : 'daily') as ArtInterval;
+                  setAutoEvery(v);
+                  saveCleanCfg({ every: v });
+                }}
+                style={{ width: 120, padding: '6px 8px', fontSize: 13 }}
+              >
+                <option value="daily">{ART_INTERVAL_TEXT.daily}</option>
+                <option value="3d">{ART_INTERVAL_TEXT['3d']}</option>
+                <option value="weekly">{ART_INTERVAL_TEXT.weekly}</option>
+              </select>
+            </div>
+            <div className="muted" style={{ marginTop: 4, fontSize: 12 }}>
+              打開 App 時檢查，時間到了會自動照上面的「保留最新一次」設定清除。
+              {lastCleanAt > 0 ? '上次清除：' + fmtTime(lastCleanAt) : ''}
+            </div>
+          </div>
+
+          {artMsg ? <div className="muted" style={{ marginTop: 6 }}>{artMsg}</div> : null}
+          {artErr ? <div className="err" style={{ marginTop: 6 }}>{artErr}</div> : null}
         </div>
 
         <div className="sites">

@@ -800,3 +800,103 @@ export async function listMyRepos(token: string): Promise<GhRepoItem[]> {
 export async function deleteRepo(token: string, owner: string, repo: string): Promise<void> {
   await gh<unknown>(token, `/repos/${owner}/${repo}`, { method: 'DELETE' });
 }
+
+// ---------------------------------------------------------------------------
+// Actions 編譯產物（artifacts）：查詢大小與清除舊的，避免 GitHub 儲存空間爆掉
+// ---------------------------------------------------------------------------
+
+export interface GhArtifact {
+  id: number;
+  name: string;
+  size_in_bytes: number;
+  created_at: string;
+  expired: boolean;
+  workflow_run?: { id: number; head_branch?: string; head_sha?: string };
+}
+
+/** 列出一個 repo 的全部編譯產物 */
+export async function listArtifacts(
+  token: string,
+  owner: string,
+  repo: string,
+): Promise<GhArtifact[]> {
+  const out: GhArtifact[] = [];
+  for (let page = 1; page <= 20; page++) {
+    const r = await gh<{ total_count?: number; artifacts?: GhArtifact[] }>(
+      token,
+      `/repos/${owner}/${repo}/actions/artifacts?per_page=100&page=${page}`,
+    );
+    const rows = r.artifacts || [];
+    out.push(...rows);
+    if (rows.length < 100) break;
+  }
+  return out;
+}
+
+/** 刪除一個編譯產物 */
+export async function deleteArtifact(
+  token: string,
+  owner: string,
+  repo: string,
+  artifactId: number,
+): Promise<void> {
+  await gh<unknown>(token, `/repos/${owner}/${repo}/actions/artifacts/${artifactId}`, {
+    method: 'DELETE',
+  });
+}
+
+export interface CleanupArtifactsResult {
+  removed: number;
+  kept: number;
+  freedBytes: number;
+  failed: number;
+  error?: string;
+}
+
+/**
+ * 清掉一個 repo 舊的編譯產物。
+ * keepLatest = true 時保留最新一次編譯（同一個 run）的產物，其餘全刪。
+ */
+export async function cleanupArtifacts(
+  token: string,
+  owner: string,
+  repo: string,
+  keepLatest: boolean,
+): Promise<CleanupArtifactsResult> {
+  const arts = await listArtifacts(token, owner, repo);
+  let keepSet = new Set<number>();
+  if (keepLatest && arts.length > 0) {
+    // 最新一次編譯：建立時間最新的那個 run 的所有產物
+    let latestRunId = 0;
+    let latestTime = 0;
+    for (const a of arts) {
+      const runId = a.workflow_run?.id || 0;
+      const t = Date.parse(a.created_at || '') || 0;
+      if (runId && (t > latestTime || (t === latestTime && runId > latestRunId))) {
+        latestTime = t;
+        latestRunId = runId;
+      }
+    }
+    if (latestRunId) {
+      keepSet = new Set(
+        arts.filter((a) => (a.workflow_run?.id || 0) === latestRunId).map((a) => a.id),
+      );
+    }
+  }
+  let removed = 0;
+  let freedBytes = 0;
+  let failed = 0;
+  let firstErr = '';
+  for (const a of arts) {
+    if (keepSet.has(a.id)) continue;
+    try {
+      await deleteArtifact(token, owner, repo, a.id);
+      removed++;
+      freedBytes += a.size_in_bytes || 0;
+    } catch (e) {
+      failed++;
+      if (!firstErr) firstErr = e instanceof Error ? e.message : String(e);
+    }
+  }
+  return { removed, kept: keepSet.size, freedBytes, failed, error: firstErr || undefined };
+}

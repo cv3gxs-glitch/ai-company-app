@@ -55,9 +55,14 @@ interface PendingDoc {
 
 function fmtAgo(ts: number): string {
   const d = new Date(ts);
+  const now = new Date();
   const hh = String(d.getHours()).padStart(2, '0');
   const mm = String(d.getMinutes()).padStart(2, '0');
-  return hh + ':' + mm;
+  const sameDay =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+  return (sameDay ? '' : d.getMonth() + 1 + '/' + d.getDate() + ' ') + hh + ':' + mm;
 }
 
 function fmtTime(ts: number): string {

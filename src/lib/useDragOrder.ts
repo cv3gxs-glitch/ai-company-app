@@ -38,6 +38,7 @@ export function useDragOrder(key: string, ids: string[]) {
   const timer = useRef<number | null>(null);
   const startPos = useRef({ x: 0, y: 0 });
   const suppressClick = useRef(false);
+  const activePid = useRef<number | null>(null);
   const unblock = useRef<(() => void) | null>(null);
   const [draggingId, setDraggingId] = useState('');
 
@@ -89,6 +90,7 @@ export function useDragOrder(key: string, ids: string[]) {
     const id = el.getAttribute('data-drag-id') || '';
     if (!id) return;
     const pid = e.pointerId;
+    activePid.current = pid;
     startPos.current = { x: e.clientX, y: e.clientY };
     clearTimer();
     timer.current = window.setTimeout(() => {
@@ -98,8 +100,16 @@ export function useDragOrder(key: string, ids: string[]) {
       const block = (ev: TouchEvent) => {
         if (dragId.current) ev.preventDefault();
       };
+      const endDrag = () => finish();
       document.addEventListener('touchmove', block, { passive: false });
-      unblock.current = () => document.removeEventListener('touchmove', block);
+      // 手指放開的位置不一定在工具列裡，掛在整個畫面上才不會漏掉收尾與儲存
+      window.addEventListener('pointerup', endDrag);
+      window.addEventListener('pointercancel', endDrag);
+      unblock.current = () => {
+        document.removeEventListener('touchmove', block);
+        window.removeEventListener('pointerup', endDrag);
+        window.removeEventListener('pointercancel', endDrag);
+      };
       try {
         containerRef.current?.setPointerCapture?.(pid);
       } catch {
@@ -139,9 +149,11 @@ export function useDragOrder(key: string, ids: string[]) {
     next.splice(to, 0, cur);
     orderRef.current = next;
     setOrder(next);
+    // 每換一次位置就馬上存，就算 App 被關掉也不會不見
+    save(next);
   }
 
-  function finish(e: React.PointerEvent<HTMLDivElement>): void {
+  function finish(): void {
     clearTimer();
     releaseTouchBlock();
     if (dragId.current) {
@@ -153,10 +165,14 @@ export function useDragOrder(key: string, ids: string[]) {
       }, 80);
       save(orderRef.current);
       try {
-        containerRef.current?.releasePointerCapture?.(e.pointerId);
+        const pid = activePid.current;
+        if (pid != null && containerRef.current?.hasPointerCapture?.(pid)) {
+          containerRef.current.releasePointerCapture(pid);
+        }
       } catch {
         /* ignore */
       }
+      activePid.current = null;
     }
   }
 

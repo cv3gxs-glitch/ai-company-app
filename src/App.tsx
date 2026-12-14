@@ -42,7 +42,8 @@ export default function App() {
   const barTimer = useRef<number | null>(null);
   const locale = useLocale();
   const visibleTabs = ent?.dev ? TABS : TABS.filter((b) => b.id !== 'build' && b.id !== 'ceo');
-  const tabDrag = useDragOrder('tabs', visibleTabs.map((b) => b.id));
+  // 用完整清單當 id 來源，免得權限還沒讀到時把隱藏的「編譯機」「CEO」位置洗掉
+  const tabDrag = useDragOrder('tabs', TABS.map((b) => b.id));
 
   // 底部那一排分頁：每個分頁沒在用就自動收起，畫面留給內容。
   // 收起後最底部那一條細把手還在，點一下或往上滑就回來。

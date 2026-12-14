@@ -625,9 +625,39 @@ function stageOf(ctx: RunCtx, text: string): void {
   }
 }
 
+function taipeiNowLine(): string {
+  let text = '';
+  try {
+    text = new Intl.DateTimeFormat('zh-TW', {
+      timeZone: 'Asia/Taipei',
+      year: 'numeric',
+      month: 'long',
+      day: 'numeric',
+      weekday: 'long',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).format(new Date());
+  } catch {
+    const d = new Date(Date.now() + 8 * 3600 * 1000);
+    text =
+      d.getUTCFullYear() +
+      '年' +
+      (d.getUTCMonth() + 1) +
+      '月' +
+      d.getUTCDate() +
+      '日 ' +
+      String(d.getUTCHours()).padStart(2, '0') +
+      ':' +
+      String(d.getUTCMinutes()).padStart(2, '0');
+  }
+  return '【現在時間】' + text + '（台北時間）。提到今天日期、時間或「今天／昨天」時一律以這個時間為準，不要自己猜日期。';
+}
+
 function buildSystemPrompt(ctx: RunCtx): string {
   const lines: string[] = [];
   lines.push('請一律使用繁體中文（台灣用語）回覆與寫給使用者的說明。');
+  lines.push(taipeiNowLine());
   lines.push('你和使用者在同一段對話裡：請延續前文已經談過的內容，不要重複問使用者已經講過的事，也不要說自己沒有上下文。');
   lines.push(CEO_SYSTEM_RULES);
   lines.push(CEO_ACTION_PROTOCOL);
