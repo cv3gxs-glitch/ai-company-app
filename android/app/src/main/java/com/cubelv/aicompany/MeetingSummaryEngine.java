@@ -191,7 +191,7 @@ public final class MeetingSummaryEngine {
     private void decodeAndTranscribe(String uriStr, final String id, final StringBuilder transcript) throws Exception {
         Uri uri = Uri.parse(uriStr);
         MediaExtractor ex = new MediaExtractor();
-        ex.setDataSource(ctx, uri);
+        ex.setDataSource(ctx, uri, null);
         int track = -1;
         MediaFormat fmt = null;
         for (int i = 0; i < ex.getTrackCount(); i++) {
