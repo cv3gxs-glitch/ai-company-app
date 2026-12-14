@@ -198,7 +198,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
   const [meetingOpen, setMeetingOpen] = useState(false);
   const [headOpen, setHeadOpen] = useState(false);
   const [toolsOpen, setToolsOpen] = useState(true);
-  const chatToolsDrag = useDragOrder('chat_tools', ['attach', 'live', 'meeting', 'speak', 'ocr', 'rag', 'genCloud', 'genLocal', 'devVideo', 'devQuick', 'devCompare', 'devAnim', 'upscale', 'searchImage', 'web', 'trash']);
+  const chatToolsDrag = useDragOrder('chat_tools', ['attach', 'live', 'meeting', 'speak', 'ocr', 'rag', 'genCloud', 'genLocal', 'devVideo', 'devAnim', 'upscale', 'searchImage', 'web', 'trash']);
   const [online, setOnline] = useState(typeof navigator === 'undefined' ? true : navigator.onLine !== false);
   const [llmMsg, setLlmMsg] = useState('');
   const [choice, setChoice] = useState('');
@@ -2136,32 +2136,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
                 >
                   <Icon name="video" size={24} />
                 </button>
-                <button data-drag-id="devQuick" style={chatToolsDrag.styleFor('devQuick')}
-                  className={'tool' + (toolBusy === 'video' || toolBusy === 'anim' ? ' on' : '')}
-                  aria-label="快速測試"
-                  title={
-                    animMode && pendingImages.length > 0
-                      ? '快速測試圖片動畫：320×192、17 幀、4 步'
-                      : '快速測試生影片：320×192、17 幀、4 步，照地端模型頁選的後端跑'
-                  }
-                  disabled={toolBusy !== ''}
-                  onClick={() => {
-                    if (animMode && pendingImages.length > 0) void runAnimQuick(pendingImages[0]);
-                    else void runGenerateVideo(input, true);
-                  }}
-                >
-                  <Icon name="bolt" size={24} />
-                </button>
-                <button data-drag-id="devCompare" style={chatToolsDrag.styleFor('devCompare')}
-                  className={'tool' + (toolBusy === 'video' ? ' on' : '')}
-                  aria-label="後端對照"
-                  title="後端對照：用同一組小參數測目前選的後端（要加 CPU 基準在地端模型頁打開）"
-                  disabled={toolBusy !== ''}
-                  onClick={() => void runBackendCompare()}
-                >
-                  <Icon name="balance" size={24} />
-                </button>
-                <button data-drag-id="devAnim" style={chatToolsDrag.styleFor('devAnim')}
+                                                <button data-drag-id="devAnim" style={chatToolsDrag.styleFor('devAnim')}
                   className={'tool' + (animMode ? ' on' : '')}
                   aria-label="圖片動畫"
                   title="圖片動畫：選一張圖，打字描述畫面後按送出就開始"

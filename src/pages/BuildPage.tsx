@@ -17,7 +17,7 @@ import {
   pushZip,
   type BillingActions,
 } from '../lib/githubBuild';
-import { loadGhConn } from '../lib/ceoStore';
+import { loadGhConn, useCeoState, type CeoTask } from '../lib/ceoStore';
 import { downloadAndInstallApk } from '../lib/apk';
 import { isNative } from '../lib/native';
 
@@ -98,6 +98,7 @@ export default function BuildPage({ onOpenSettings }: { onOpenSettings?: () => v
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [confirmDeleteId, setConfirmDeleteId] = useState('');
   const [confirmBatch, setConfirmBatch] = useState(false);
+  const ceoState = useCeoState();
   const [sending, setSending] = useState(false);
   const [msg, setMsg] = useState('');
   const [err, setErr] = useState('');
@@ -318,6 +319,22 @@ export default function BuildPage({ onOpenSettings }: { onOpenSettings?: () => v
     }
   }
 
+  async function installCeoApk(task: CeoTask) {
+    if (!task.apkUrl) return;
+    setErr('');
+    setMsg('開始下載 ' + (task.apkName || 'APK'));
+    try {
+      const r = await downloadAndInstallApk(task.apkUrl, (pct) => {
+        if (pct >= 0) setMsg('下載中 ' + pct + '%');
+      });
+      if (r.ok) setMsg('下載完成，已開啟安裝畫面');
+      else if (r.needPermission) setErr('請先允許這個 App 安裝未知來源的應用程式，再按一次');
+      else setErr(r.error || '下載失敗');
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : '下載失敗');
+    }
+  }
+
   /** 輪詢：把還在跑的建置更新到最新狀態 */
   const pollOnce = useCallback(async () => {
     if (!token || !login || polling.current) return;
@@ -404,6 +421,22 @@ export default function BuildPage({ onOpenSettings }: { onOpenSettings?: () => v
     const timer = window.setInterval(() => void pollOnce(), 20000);
     return () => window.clearInterval(timer);
   }, [token, login, pollOnce]);
+
+  const ceoBuilds = useMemo(() => {
+    const list = ceoState.tasks.filter(
+      (t) =>
+        t.kind === 'app' &&
+        t.status === 'success' &&
+        (!!t.apkUrl || !!t.commitUrl || !!t.runUrl),
+    );
+    const q = buildQuery.trim().toLowerCase();
+    if (!q) return list;
+    return list.filter(
+      (t) =>
+        (t.title || '').toLowerCase().includes(q) ||
+        (t.repo || '').toLowerCase().includes(q),
+    );
+  }, [ceoState.tasks, buildQuery]);
 
   const filteredBuilds = useMemo(() => {
     const q = buildQuery.trim().toLowerCase();
@@ -705,6 +738,43 @@ export default function BuildPage({ onOpenSettings }: { onOpenSettings?: () => v
             ) : null}
           </div>
         ))}
+        {ceoBuilds.length > 0 ? (
+          <>
+            <div className="muted" style={{ marginTop: 8 }}>
+              CEO 對話完成的編譯（{ceoBuilds.length}）
+            </div>
+            {ceoBuilds.map((t) => (
+              <div className="card" key={t.id}>
+                <div className="row" style={{ alignItems: 'center', gap: 8 }}>
+                  <div className="grow">{t.title}</div>
+                  <span className="muted">完成</span>
+                </div>
+                <div className="muted" style={{ marginTop: 2, fontSize: 12 }}>
+                  {t.repo || ''} · {fmtTime(t.updatedAt)}
+                  {t.commitSha ? ' · ' + t.commitSha.slice(0, 7) : ''}
+                </div>
+                <div className="msg-actions">
+                  {t.apkUrl ? (
+                    <button onClick={() => void installCeoApk(t)}>重新下載 APK</button>
+                  ) : null}
+                  {t.runUrl ? (
+                    <button onClick={() => void openExternal(t.runUrl || '')}>GitHub Actions</button>
+                  ) : null}
+                  {t.commitUrl ? (
+                    <button onClick={() => void openExternal(t.commitUrl || '')}>GitHub commit</button>
+                  ) : null}
+                  {t.repo ? (
+                    <button
+                      onClick={() => void openExternal('https://github.com/' + t.repo)}
+                    >
+                      GitHub repo
+                    </button>
+                  ) : null}
+                </div>
+              </div>
+            ))}
+          </>
+        ) : null}
       </div>
 
       <input

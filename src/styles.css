@@ -163,7 +163,7 @@ label { font-size: 12px; color: var(--muted); display: block; margin-bottom: 4px
   border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; font-size: 13px;
   color: var(--fg); background: transparent; text-align: left;
 }
-.chat-top .top-left .model-toggle-text { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chat-top .top-left .model-toggle-text { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: center; }
 .chat-top .top-left .model-caret { flex: none; color: var(--muted); }
 .model-menu {
   position: absolute; left: 0; right: 0; top: calc(100% + 4px); z-index: 30;

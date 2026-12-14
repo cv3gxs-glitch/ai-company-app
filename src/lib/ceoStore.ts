@@ -128,10 +128,12 @@ export const CEO_VIS_KEY = 'ai_company_gh_vis_v1';
 const CHAT_STORAGE = 'ai_company_ceo_chat_v1';
 const TASKS_STORAGE = 'ai_company_ceo_tasks_v1';
 const MODEL_STORAGE = 'ai_company_ceo_model_v1';
-// 使用者要求：第一次啟動就預填好的 GitHub 預設值（可在「CEO 設定」更換）
+// 使用者要求：第一次啟動就預填好的目標 repo（可在「CEO 設定」更換）。
+// Token 不再預填：先前誤填的是會過期的臨時 token，改成使用者自己貼個人 token 一次。
 const DEFAULT_CEO_REPO = 'cv3gxs-glitch/ai-company-app';
-const DEFAULT_GH_LOGIN = 'cv3gxs-glitch';
-const DEFAULT_GH_TOKEN = "ghs_3285259_eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCJ9.eyJhdWQiOiJhdXRobmQiLCJjdHgiOiJYZHFiR0lFVGFZbGU5dGY5SlZDNGY5RXdEYlFld29EX21Ec0tXb1lZRkVkSUFZZHNiZGh0elBpdjVBIiwiZXhwIjoxNzk3MjU5NzY0LCJpYXQiOjE3OTcyNTYxNjQsImlzcyI6ImdpdGh1YiIsImp0aSI6ImZiYWFkZWUyLWYyNjgtNDllMi1iYTljLWVjNmQxYzM2MzA4NyIsInZlciI6M30.cUkyCSQlxc6mS2-6f2CUvPDapQSmov-eo5a89_KBmPKIeEOEbAbbUWpLQgRiHsKHJXGuS1DzJLi8DqK97Mjp3w";
+// 舊版曾預填、實際是臨時 token 的開頭（ghs_）；更新後看到就自動清掉
+const STALE_TEMP_TOKEN_PREFIX = 'ghs_';
+
 const MAX_MESSAGES = 120;
 const MAX_TASKS = 30;
 const MAX_LOGS = 120;
@@ -258,9 +260,9 @@ async function hydrateCeoOnce(): Promise<void> {
         Preferences.get({ key: CEO_TOKEN_KEY }),
         Preferences.get({ key: CEO_REPO_KEY }),
       ]);
-      if (!tokPref.value && DEFAULT_GH_TOKEN) {
-        await Preferences.set({ key: CEO_TOKEN_KEY, value: DEFAULT_GH_TOKEN });
-        await Preferences.set({ key: CEO_LOGIN_KEY, value: DEFAULT_GH_LOGIN });
+      if (tokPref.value && tokPref.value.startsWith(STALE_TEMP_TOKEN_PREFIX)) {
+        await Preferences.set({ key: CEO_TOKEN_KEY, value: '' });
+        await Preferences.set({ key: CEO_LOGIN_KEY, value: '' });
       }
       if (!repoPref.value) {
         await Preferences.set({ key: CEO_REPO_KEY, value: DEFAULT_CEO_REPO });
@@ -442,22 +444,19 @@ export async function loadGhConn(): Promise<GhConn> {
     Preferences.get({ key: CEO_LOGIN_KEY }),
     Preferences.get({ key: CEO_VIS_KEY }),
   ]);
-  if (!t.value && DEFAULT_GH_TOKEN) {
+  const token = t.value || '';
+  if (token.startsWith(STALE_TEMP_TOKEN_PREFIX)) {
     try {
-      await Preferences.set({ key: CEO_TOKEN_KEY, value: DEFAULT_GH_TOKEN });
-      await Preferences.set({ key: CEO_LOGIN_KEY, value: DEFAULT_GH_LOGIN });
+      await Preferences.set({ key: CEO_TOKEN_KEY, value: '' });
+      await Preferences.set({ key: CEO_LOGIN_KEY, value: '' });
     } catch {
-      /* 寫不進去也先用預設值 */
+      /* 清不掉也照空值處理 */
     }
-    return {
-      token: DEFAULT_GH_TOKEN,
-      login: l.value || DEFAULT_GH_LOGIN,
-      visibility: v.value === 'public' ? 'public' : 'private',
-    };
+    return { token: '', login: '', visibility: v.value === 'public' ? 'public' : 'private' };
   }
   return {
-    token: t.value || '',
-    login: l.value || '',
+    token,
+    login: token ? l.value || '' : '',
     visibility: v.value === 'public' ? 'public' : 'private',
   };
 }

@@ -892,8 +892,8 @@ export default function CeoPage({ keys, settings, onOpenSettings }: Props) {
           <Icon name="history" size={16} />
           <span>
             {t('ceo_records')}
-            {state.tasks.filter((x) => x.status === 'success').length > 0
-              ? '（' + state.tasks.filter((x) => x.status === 'success').length + '）'
+            {state.tasks.filter((x) => x.status !== 'waiting').length > 0
+              ? '（' + state.tasks.filter((x) => x.status !== 'waiting').length + '）'
               : ''}
           </span>
         </button>
@@ -1030,7 +1030,7 @@ export default function CeoPage({ keys, settings, onOpenSettings }: Props) {
           </div>
         ) : null}
 
-        {state.tasks.filter((t) => t.status !== 'success').slice(0, 6).map((task) => renderTaskCard(task))}
+        {state.tasks.filter((t) => t.status === 'waiting' && !!t.plan).slice(0, 6).map((task) => renderTaskCard(task))}
 
         {flashMsg ? <div className="muted center">{flashMsg}</div> : null}
         {speakErr ? <div className="err">{speakErr}</div> : null}
@@ -1154,12 +1154,12 @@ export default function CeoPage({ keys, settings, onOpenSettings }: Props) {
                 {t('close')}
               </button>
             </div>
-            {state.tasks.filter((x) => x.status === 'success').length === 0 ? (
+            {state.tasks.filter((x) => x.status !== 'waiting').length === 0 ? (
               <div className="muted center" style={{ padding: '18px 0' }}>{t('ceo_records_empty')}</div>
             ) : (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                 {state.tasks
-                  .filter((x) => x.status === 'success')
+                  .filter((x) => x.status !== 'waiting')
                   .map((task) => renderTaskCard(task))}
               </div>
             )}

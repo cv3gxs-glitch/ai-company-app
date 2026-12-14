@@ -12,6 +12,7 @@ export default function GitHubSettingsCard() {
   const [tokenInput, setTokenInput] = useState('');
   const [repoInput, setRepoInput] = useState('');
   const [login, setLogin] = useState('');
+  const [verified, setVerified] = useState(false);
   const [visibility, setVisibility] = useState<'public' | 'private'>('private');
   const [busy, setBusy] = useState('');
   const [msg, setMsg] = useState('');
@@ -31,9 +32,21 @@ export default function GitHubSettingsCard() {
       const [repo, conn] = await Promise.all([loadCeoRepo(), loadGhConn()]);
       setRepoInput(repo);
       setTokenInput(conn.token);
-      setLogin(conn.login);
+      setLogin('');
+      setVerified(false);
       setVisibility(conn.visibility);
-      if (conn.token) void refreshRepos(conn.token);
+      if (conn.token) {
+        try {
+          const user = await getLogin(conn.token);
+          setLogin(user.login);
+          setVerified(true);
+          void refreshRepos(conn.token);
+        } catch (e) {
+          setVerified(false);
+          setReposErr(t('gh_token_invalid'));
+          void e;
+        }
+      }
     })();
   }, []);
 
@@ -84,6 +97,7 @@ export default function GitHubSettingsCard() {
     try {
       const user = await getLogin(tk);
       setLogin(user.login);
+      setVerified(true);
       const r = await ensureRepo(tk, name, visibility === 'private');
       const full = user.login + '/' + name;
       setNewRepoName('');
@@ -151,6 +165,7 @@ export default function GitHubSettingsCard() {
     try {
       const user = await getLogin(token);
       setLogin(user.login);
+      setVerified(true);
       if (verifyOnly) {
         if (!repo) {
           setErr(t('ceo_repo_invalid'));
@@ -184,6 +199,7 @@ export default function GitHubSettingsCard() {
     try {
       const user = await getLogin(token);
       setLogin(user.login);
+      setVerified(true);
       const [owner, name] = repo.split('/');
       if (owner !== user.login) {
         setErr(t('ceo_create_own_only', { login: user.login }));
@@ -244,7 +260,7 @@ export default function GitHubSettingsCard() {
       </div>
 
       <div className="row" style={{ alignItems: 'center', marginBottom: 10, gap: 8 }}>
-        <span className="muted grow">{login ? t('ceo_login', { login }) : t('ceo_not_verified')}</span>
+        <span className="muted grow">{verified && login ? t('ceo_login', { login }) : t('ceo_not_verified')}</span>
         <select
           value={visibility}
           onChange={(e) => void changeVisibility(e.target.value === 'public' ? 'public' : 'private')}
