@@ -143,6 +143,14 @@ const NPU_DIAG_FIELDS: FieldDef[] = [
     hint: 'CPU 用幾條執行緒跑；6 條吃大核與中核，8 條會用到省電小核，有時反而變慢',
   },
   {
+    key: 'mmap',
+    label: '權重載入',
+    type: 'select',
+    options: ['關', '開'],
+    def: '關',
+    hint: '開＝直接映射模型檔，不在記憶體裡再複製一份，載入較快、較省記憶體；少數手機會因此變慢，覺得怪就切回關',
+  },
+  {
     key: 'attn',
     label: 'flash attention',
     type: 'select',
@@ -251,7 +259,14 @@ const SETTINGS_DEF: Record<string, FieldDef[]> = {
   wan13b: [
     { key: 'seconds', label: '片長', type: 'select', options: ['2', '4', '6'], def: '2', hint: '手機 CPU 上 2 秒最實用；4、6 秒的幀數更多，去噪與解碼都會久很多' },
     { key: 'steps', label: '生成步數', type: 'select', options: ['10', '15', '20', '30'], def: '15', hint: '手機 CPU 上 15 步是平衡點；10 步最快但動作較粗，30 步細節多但久很多' },
-    { key: 'height', label: '解析度', type: 'select', options: ['360', '480'], def: '360', hint: '360 是手機 CPU 的實用尺寸；480 是這支模型的原生尺寸，慢約一半' },
+    {
+      key: 'height',
+      label: '解析度',
+      type: 'select',
+      options: ['192', '288', '360', '384', '480'],
+      def: '360',
+      hint: '192（320×192）最快，適合先試提示詞效果；360／384 是日常尺寸；480 是模型原生尺寸，慢約一半',
+    },
     ...NPU_DIAG_FIELDS,
   ],
   wanvace: [
@@ -1092,17 +1107,29 @@ export default function LocalModelsPage({
       <div className="card">
         <h3>生成與錯誤紀錄</h3>
         <p className="muted">
-          每次生影片、快速測試、後端對照的結果都記在這（最多 30 筆）；下面是上次閃退的原因。
-          閃退、被系統砍掉或切頁後，回來照樣看得到上一次跑到哪、成功還是失敗。
+          每次生影片、快速測試、後端對照的結果都記在這（最多 30 筆），閃退的原因接在下面。
+          切頁、被系統砍掉後回來，照樣看得到上一次跑到哪、成功還是失敗。
         </p>
         <div className="row wrap" style={{ marginTop: 8 }}>
-          <button className="ghost small" onClick={() => void loadVideoLog().then(setVideoLog)}>
+          <button
+            className="ghost small"
+            onClick={() => {
+              void loadVideoLog().then(setVideoLog);
+              void refreshErrLog();
+            }}
+          >
             {t('refresh')}
           </button>
           <button
             className="ghost small"
-            disabled={!videoLog.length}
-            onClick={() => void copyText(videoLog.map(formatVideoLogEntry).join('\n'))}
+            disabled={!videoLog.length && !errLog}
+            onClick={() =>
+              void copyText(
+                [videoLog.map(formatVideoLogEntry).join('\n'), errLog ? '== 錯誤 ==\n' + errLog : '']
+                  .filter(Boolean)
+                  .join('\n\n'),
+              )
+            }
           >
             {t('copy')}
           </button>
@@ -1127,32 +1154,26 @@ export default function LocalModelsPage({
           </div>
         )}
 
-        <div style={{ marginTop: 14, borderTop: '1px solid var(--border)', paddingTop: 10 }}>
-          <h3 style={{ margin: 0 }}>{t('errlog')}</h3>
+        <details style={{ marginTop: 12, borderTop: '1px solid var(--border)', paddingTop: 8 }}>
+          <summary style={{ cursor: 'pointer', fontWeight: 600, fontSize: 14 }}>
+            最近一次錯誤{errLog ? '（有）' : '（目前沒有）'}
+          </summary>
           <p className="muted" style={{ marginTop: 4 }}>{t('errlog_body')}</p>
-          <div className="row wrap" style={{ marginTop: 8 }}>
-            <button className="ghost small" disabled={!isNative()} onClick={() => void refreshErrLog()}>
-              {t('refresh')}
-            </button>
-            <button className="ghost small" disabled={!errLog} onClick={() => void clearErrLog()}>
-              {t('clear')}
-            </button>
-            {errLog ? (
-              <button className="ghost small" onClick={() => void copyText(errLog)}>
-                {t('copy')}
-              </button>
-            ) : null}
-          </div>
           {errLog ? (
-            <pre className="mono" style={{ marginTop: 8, maxHeight: 220, overflow: 'auto', whiteSpace: 'pre-wrap', fontSize: 11 }}>
-              {errLog}
-            </pre>
+            <>
+              <pre className="mono" style={{ marginTop: 6, maxHeight: 220, overflow: 'auto', whiteSpace: 'pre-wrap', fontSize: 11 }}>
+                {errLog}
+              </pre>
+              <button className="ghost small" style={{ marginTop: 6 }} onClick={() => void clearErrLog()}>
+                清除錯誤
+              </button>
+            </>
           ) : (
-            <div className="muted" style={{ marginTop: 6 }}>
+            <div className="muted" style={{ marginTop: 4 }}>
               {t('no_errlog')}（被系統直接關掉時不會留下）
             </div>
           )}
-        </div>
+        </details>
       </div>
 
       <div className="card">

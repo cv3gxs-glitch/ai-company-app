@@ -6,6 +6,7 @@ import BrowserPage from './pages/BrowserPage';
 import RecordsPage from './pages/RecordsPage';
 import SettingsPage from './pages/SettingsPage';
 import Onboarding, { onboardingDone } from './pages/Onboarding';
+import { Icon, type IconName } from './components/icons';
 import { hydrateChat } from './lib/chatStore';
 import { initLocale, t, useLocale } from './lib/i18n';
 import { loadEntitlement, toStatus, type Entitlement, type ProStatus } from './lib/entitle';
@@ -13,13 +14,13 @@ import { loadKeys, loadSettings, saveKeys, saveSettings, type AppSettings, type 
 
 type Tab = 'chat' | 'roundtable' | 'local' | 'browser' | 'records' | 'settings';
 
-const TABS: Array<{ id: Tab; key: string; icon: string }> = [
-  { id: 'chat', key: 'tab_chat', icon: '💬' },
-  { id: 'roundtable', key: 'tab_roundtable', icon: '🗣' },
-  { id: 'local', key: 'tab_local', icon: '📱' },
-  { id: 'records', key: 'tab_records', icon: '🎧' },
-  { id: 'browser', key: 'tab_browser', icon: '🌐' },
-  { id: 'settings', key: 'tab_settings', icon: '⚙️' },
+const TABS: Array<{ id: Tab; key: string; icon: IconName }> = [
+  { id: 'chat', key: 'tab_chat', icon: 'chat' },
+  { id: 'roundtable', key: 'tab_roundtable', icon: 'roundtable' },
+  { id: 'local', key: 'tab_local', icon: 'local' },
+  { id: 'records', key: 'tab_records', icon: 'history' },
+  { id: 'browser', key: 'tab_browser', icon: 'browser' },
+  { id: 'settings', key: 'tab_settings', icon: 'settings' },
 ];
 
 export default function App() {
@@ -162,7 +163,9 @@ export default function App() {
               armCollapse();
             }}
           >
-            <span className="ico">{b.icon}</span>
+            <span className="ico">
+              <Icon name={b.icon} size={21} />
+            </span>
             <span>{t(b.key)}</span>
           </button>
         ))}

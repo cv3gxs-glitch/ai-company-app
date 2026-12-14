@@ -67,7 +67,14 @@ body {
   align-items: center; gap: 2px; font-family: inherit;
 }
 .tabbar button.active { color: var(--primary); }
-.tabbar .ico { font-size: 18px; line-height: 1; }
+.tabbar .ico { font-size: 18px; line-height: 0; display: inline-flex; align-items: center; justify-content: center; }
+
+/* 介面圖示：主輪廓跟文字色走，細節走主色，深淺介面自動切 */
+.app-icon { display: block; flex: none; }
+.app-icon .m { fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+.app-icon .d { fill: none; stroke: var(--primary); stroke-width: 1.25; stroke-linecap: round; stroke-linejoin: round; }
+.app-icon .ms { fill: currentColor; stroke: none; }
+.app-icon .ds { fill: var(--primary); stroke: none; }
 .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 12px; }
 .card h3 { margin: 0 0 6px; font-size: 14px; font-weight: 600; }
 .muted { color: var(--muted); font-size: 12px; }

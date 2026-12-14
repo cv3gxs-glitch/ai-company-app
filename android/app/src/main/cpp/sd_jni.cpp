@@ -427,6 +427,12 @@ Java_com_cubelv_aicompany_SdVideoEngine_nativeCreate(
     sd_opt_set_string(opt, "t5xxl_path", t5.c_str());
     sd_opt_set_string(opt, "vae_path", vae.c_str());
     sd_opt_set_int(opt, "n_threads", threads > 0 ? threads : 4);
+    // 權重直接用檔案映射，省掉「整份複製進記憶體」那一步；設定頁可切。
+    const char* mmap_env = std::getenv("SD_ENABLE_MMAP");
+    if (mmap_env != nullptr && mmap_env[0] == '1') {
+        sd_opt_set_bool(opt, "enable_mmap", true);
+        append_log_file("-- enable_mmap = 1 --");
+    }
     if (!bk.empty()) {
         sd_opt_set_string(opt, "backend", bk.c_str());
     }

@@ -25,7 +25,7 @@ import { isNative, LocalModel, type LlmStateEvent, type LlmStatus } from '../lib
 import { keyImage, type AppSettings, type KeyEntry } from '../lib/store';
 import { checkAppUpdate, type AppRelease } from '../lib/updates';
 import { downloadAndInstallApk } from '../lib/apk';
-import { PaintToolIcon } from '../components/PaintToolIcon';
+import { Icon } from '../components/icons';
 import { Markdown } from '../components/Markdown';
 import { useStickToBottom } from '../lib/useStickToBottom';
 import { getModelNumber, getModelSetting } from '../lib/modelPrefs';
@@ -109,12 +109,14 @@ function phaseText(p?: { load?: number; prep?: number; sample?: number; encode?:
  * MBUF 的 total 只是回報給記憶體規劃用；沒設時引擎會看到 0，
  * 把模型權重全擺回 CPU，跟 DGL 指定的 HTP 後端互相矛盾。
  */
-function npuEnvOf(repack: string, batch: string, mbuf: string, vmem: string): string {
+function npuEnvOf(repack: string, batch: string, mbuf: string, vmem: string, mmap: string): string {
   return [
     'GGML_HEXAGON_MBUF=' + (mbuf || '2048,2048,6144'),
     'GGML_HEXAGON_RT_REPACK=' + (repack === '關' ? '0' : '1'),
     'GGML_HEXAGON_OPBATCH=' + (batch || '2048'),
     'GGML_HEXAGON_VMEM=' + (vmem && vmem !== '預設' ? vmem : '3200'),
+    // 1＝模型檔直接映射，不在記憶體裡再複製一份
+    'SD_ENABLE_MMAP=' + (mmap === '開' ? '1' : '0'),
   ].join(';');
 }
 
@@ -188,6 +190,9 @@ export default function ChatPage({ keys, settings, pro }: Props) {
   const [, setGenTick] = useState(0);
   /** 最後一次收到進度訊息的時間：太久沒變就提示可能卡住 */
   const [toolMsgAt, setToolMsgAt] = useState(0);
+  /** 生成中的階段文字與百分比：放在頂欄，工具列收起、換頁回來也看得到 */
+  const [genStageText, setGenStageText] = useState('');
+  const [genPct, setGenPct] = useState(-1);
   /** 按了停止、還在等引擎跑到下一個檢查點 */
   const [stopping, setStopping] = useState(false);
   const stoppingRef = useRef(false);
@@ -207,6 +212,13 @@ export default function ChatPage({ keys, settings, pro }: Props) {
   useEffect(() => {
     if (!generating) {
       setGenStartAt(0);
+      setGenStageText('');
+      setGenPct(-1);
+      try {
+        localStorage.removeItem('ai_company_video_progress_v1');
+      } catch {
+        // 記不了不影響生成
+      }
       return;
     }
     // 從別頁回來時，開始時間由共用狀態帶進來，不要覆蓋成現在
@@ -231,6 +243,19 @@ export default function ChatPage({ keys, settings, pro }: Props) {
         setToolBusy(g.kind === 'anim' ? 'anim' : 'video');
         setGenStartAt(g.startedAt);
         compareRef.current = g.cmp;
+        // 換頁或重開 App 回來：把最後一次存下的階段接回頂欄
+        try {
+          const raw = localStorage.getItem('ai_company_video_progress_v1');
+          if (raw) {
+            const saved = JSON.parse(raw) as { at?: number; text?: string; pct?: number };
+            if (typeof saved.at === 'number' && Date.now() - saved.at < 12 * 3600_000) {
+              setGenStageText(saved.text ?? '');
+              setGenPct(typeof saved.pct === 'number' ? saved.pct : -1);
+            }
+          }
+        } catch {
+          // 存檔壞掉就只顯示已跑時間
+        }
       })
       .catch(() => undefined);
     return () => {
@@ -437,6 +462,17 @@ export default function ChatPage({ keys, settings, pro }: Props) {
         + (stoppingRef.current ? '停止中（等這一步算完） · ' : '');
       setToolMsg('🎬 ' + prefix + what);
       setToolMsgAt(Date.now());
+      setGenStageText(prefix + what);
+      setGenPct(d.stage === 2 || d.stage === 1 || d.stage === 4 ? d.percent : -1);
+      // 換頁、重開 App 之後，進度事件不會補發；存一份讓回來時看得到上次跑到哪
+      try {
+        localStorage.setItem(
+          'ai_company_video_progress_v1',
+          JSON.stringify({ at: Date.now(), text: prefix + what, pct: d.percent }),
+        );
+      } catch {
+        // 記不了不影響生成
+      }
     }).then((handle) => {
       if (alive) h = handle;
       else handle.remove();
@@ -1152,11 +1188,22 @@ export default function ChatPage({ keys, settings, pro }: Props) {
       await getModelSetting('wan13b', 'opbatch', '2048'),
       await getModelSetting('wan13b', 'mbuf', '2048,2048,6144'),
       await getModelSetting('wan13b', 'vmem', '預設'),
+      await getModelSetting('wan13b', 'mmap', '關'),
     );
     const steps = quick ? 4 : await getModelNumber('wan13b', 'steps', 15);
     const height = quick ? 192 : await getModelNumber('wan13b', 'height', 360);
-    // 832×480 是這支模型的原生比例；降到 360 時維持同一個比例
-    const width = quick ? 320 : height >= 480 ? 832 : height >= 360 ? 624 : 416;
+    // 832×480 是這支模型的原生尺寸；小尺寸維持大致相同的寬高比
+    const width = quick
+      ? 320
+      : height >= 480
+        ? 832
+        : height === 384
+          ? 640
+          : height === 288
+            ? 480
+            : height >= 360
+              ? 624
+              : 320;
     // Wan 的 VAE 在時間軸壓 4 倍，幀數要是 4 的倍數加 1（33、65、97），
     // 換算跟圖片動畫同一套：秒數 × 16fps。
     const seconds = quick ? 0 : await getModelNumber('wan13b', 'seconds', 2);
@@ -1265,6 +1312,7 @@ export default function ChatPage({ keys, settings, pro }: Props) {
       await getModelSetting('wan13b', 'opbatch', '2048'),
       await getModelSetting('wan13b', 'mbuf', '2048,2048,6144'),
       await getModelSetting('wan13b', 'vmem', '預設'),
+      await getModelSetting('wan13b', 'mmap', '關'),
     );
     // 預設只跑「選的後端」；要 CPU 基準時在地端模型頁把開關打開
     const compareCpu = (await getModelSetting('wan13b', 'compareCpu', '關')) === '開';
@@ -1407,6 +1455,7 @@ export default function ChatPage({ keys, settings, pro }: Props) {
       await getModelSetting('wanvace', 'opbatch', '2048'),
       await getModelSetting('wanvace', 'mbuf', '2048,2048,6144'),
       await getModelSetting('wanvace', 'vmem', '預設'),
+      await getModelSetting('wanvace', 'mmap', '關'),
     );
     const [w, h] = sizeRaw.split('x').map((n) => Number(n));
     const b64 = src.includes(',') ? src.slice(src.indexOf(',') + 1) : src;
@@ -1492,6 +1541,7 @@ export default function ChatPage({ keys, settings, pro }: Props) {
       await getModelSetting('wanvace', 'opbatch', '2048'),
       await getModelSetting('wanvace', 'mbuf', '2048,2048,6144'),
       await getModelSetting('wanvace', 'vmem', '預設'),
+      await getModelSetting('wanvace', 'mmap', '關'),
     );
     const b64 = src.includes(',') ? src.slice(src.indexOf(',') + 1) : src;
     setToolErr('');
@@ -1650,6 +1700,7 @@ export default function ChatPage({ keys, settings, pro }: Props) {
         {generating ? (
           <div className="row" style={{ alignItems: 'center', gap: 6 }}>
             <span className="tps">
+              {genStageText ? genStageText + (genPct >= 0 ? ' ' + genPct + '%' : '') + ' · ' : ''}
               {t('elapsed_mmss', { t: fmtElapsed(genStartAt ? Date.now() - genStartAt : 0) })}
               {stopping ? ' · 停止中…' : ''}
               {genStuck ? '（可能卡住了，可以按停止）' : ''}
@@ -1873,7 +1924,7 @@ export default function ChatPage({ keys, settings, pro }: Props) {
         {toolsOpen ? (
           <div className="tools" onTouchStart={onBarTouchStart} onTouchEnd={onBarTouchEnd}>
             <button className="tool" aria-label={t('attach_image')} title={t('attach_image')} onClick={() => fileRef.current?.click()}>
-              📎
+              <Icon name="attach" size={22} />
             </button>
             <button
               className={'tool' + (state.liveActive ? ' on' : '')}
@@ -1881,7 +1932,7 @@ export default function ChatPage({ keys, settings, pro }: Props) {
               title={state.liveActive ? t('live_stop') : t('via_listen')}
               onClick={() => (state.liveActive ? stopListening() : void startListening())}
             >
-              🎙
+              <Icon name={state.liveActive ? 'stop' : 'mic'} size={22} />
             </button>
             <button
               className={'tool' + (speakingText && speakingText === input.trim() ? ' on' : '')}
@@ -1897,11 +1948,11 @@ export default function ChatPage({ keys, settings, pro }: Props) {
                 void speak(text);
               }}
             >
-              {speakingText && speakingText === input.trim()
-                ? speakPhase === 'playing'
-                  ? '⏹'
-                  : '⏳'
-                : '🔊'}
+              {speakingText && speakingText === input.trim() ? (
+                <Icon name={speakPhase === 'playing' ? 'stop' : 'hourglass'} size={22} />
+              ) : (
+                <Icon name="speaker" size={22} />
+              )}
             </button>
             <button
               className={'tool' + (ocrBusy ? ' on' : '')}
@@ -1910,7 +1961,7 @@ export default function ChatPage({ keys, settings, pro }: Props) {
               disabled={ocrBusy}
               onClick={() => ocrRef.current?.click()}
             >
-              🔤
+              <Icon name="ocr" size={22} />
             </button>
             <button
               className={'tool' + (toolBusy === 'rag' ? ' on' : '')}
@@ -1919,7 +1970,7 @@ export default function ChatPage({ keys, settings, pro }: Props) {
               disabled={toolBusy !== ''}
               onClick={() => void askRecords()}
             >
-              🧠
+              <Icon name="rag" size={22} />
             </button>
             <button
               className={'tool' + (toolBusy === 'gen-cloud' ? ' on' : '')}
@@ -1928,7 +1979,7 @@ export default function ChatPage({ keys, settings, pro }: Props) {
               disabled={toolBusy !== ''}
               onClick={() => void runGenerateCloud(input)}
             >
-              <PaintToolIcon cloud />
+              <Icon name="genCloud" size={22} />
             </button>
             <button
               className={'tool' + (toolBusy === 'gen-local' ? ' on' : '')}
@@ -1937,7 +1988,7 @@ export default function ChatPage({ keys, settings, pro }: Props) {
               disabled={toolBusy !== ''}
               onClick={() => void runGenerateLocal(input)}
             >
-              <PaintToolIcon />
+              <Icon name="genLocal" size={22} />
             </button>
             <button
               className={'tool' + (toolBusy === 'video' ? ' on' : '')}
@@ -1946,7 +1997,7 @@ export default function ChatPage({ keys, settings, pro }: Props) {
               disabled={toolBusy !== ''}
               onClick={() => void runGenerateVideo(input)}
             >
-              🎬
+              <Icon name="video" size={22} />
             </button>
             <button
               className={'tool' + (toolBusy === 'video' || toolBusy === 'anim' ? ' on' : '')}
@@ -1962,7 +2013,7 @@ export default function ChatPage({ keys, settings, pro }: Props) {
                 else void runGenerateVideo(input, true);
               }}
             >
-              ⚡
+              <Icon name="bolt" size={22} />
             </button>
             <button
               className={'tool' + (toolBusy === 'video' ? ' on' : '')}
@@ -1971,7 +2022,7 @@ export default function ChatPage({ keys, settings, pro }: Props) {
               disabled={toolBusy !== ''}
               onClick={() => void runBackendCompare()}
             >
-              🔬
+              <Icon name="balance" size={22} />
             </button>
             <button
               className={'tool' + (animMode ? ' on' : '')}
@@ -1980,7 +2031,7 @@ export default function ChatPage({ keys, settings, pro }: Props) {
               disabled={toolBusy !== ''}
               onClick={() => animRef.current?.click()}
             >
-              🎞
+              <Icon name="anim" size={22} />
             </button>
             <button
               className={'tool' + (toolBusy === 'upscale' ? ' on' : '')}
@@ -1989,7 +2040,7 @@ export default function ChatPage({ keys, settings, pro }: Props) {
               disabled={toolBusy !== ''}
               onClick={() => upRef.current?.click()}
             >
-              🖼
+              <Icon name="upscale" size={22} />
             </button>
             <button
               className={'tool' + (toolBusy === 'search' ? ' on' : '')}
@@ -1998,7 +2049,7 @@ export default function ChatPage({ keys, settings, pro }: Props) {
               disabled={toolBusy !== ''}
               onClick={() => void runImageSearch(input)}
             >
-              🔍
+              <Icon name="searchImage" size={22} />
             </button>
             <button
               className={'tool' + (useWeb ? ' on' : '')}
@@ -2006,7 +2057,7 @@ export default function ChatPage({ keys, settings, pro }: Props) {
               title={useWeb ? t('web_on') : t('web_off')}
               onClick={() => setUseWeb(!useWeb)}
             >
-              🌐
+              <Icon name="globe" size={22} />
             </button>
             <button
               className="tool"
@@ -2015,7 +2066,7 @@ export default function ChatPage({ keys, settings, pro }: Props) {
               disabled={state.busy || state.messages.length === 0}
               onClick={() => setConfirmClear(true)}
             >
-              🗑
+              <Icon name="trash" size={22} />
             </button>
           </div>
         ) : null}
