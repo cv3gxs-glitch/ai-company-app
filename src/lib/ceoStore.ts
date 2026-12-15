@@ -401,8 +401,10 @@ export function setCeoModelChoice(id: string): void {
 export function addCeoMessage(msg: Omit<CeoMsg, 'id' | 'at'> & { id?: string; at?: number }): CeoMsg {
   let gid = msg.groupId;
   if (!gid) {
-    if (state.busy && state.activeTaskId) {
-      const t = state.tasks.find((x) => x.id === state.activeTaskId);
+    // 任務的訊息跟著那件任務的組別走；使用者自己打的訊息一律進目前打開的這一組，
+    // 不再因為別組有任務在跑就被歸到那一組去。
+    if (msg.taskId) {
+      const t = state.tasks.find((x) => x.id === msg.taskId);
       gid = t?.groupId;
     }
     gid = gid || state.activeGroupId || state.groups[0]?.id || DEFAULT_GROUP.id;
@@ -576,6 +578,17 @@ export function addCeoGroup(): CeoMetaGroup {
   return g;
 }
 
+/** 幫某一組改名（空字串或全空白不改）。 */
+export function renameCeoGroup(id: string, name: string): boolean {
+  const nm = name.trim().slice(0, 16);
+  if (!nm) return false;
+  if (!state.groups.some((g) => g.id === id)) return false;
+  if (state.groups.find((g) => g.id === id)?.name === nm) return true;
+  set({ groups: state.groups.map((g) => (g.id === id ? { ...g, name: nm } : g)) });
+  void persistGroups();
+  return true;
+}
+
 /** 刪除整組（含該組訊息、任務、佇列）；最後一組不能刪。 */
 export function deleteCeoGroup(id: string): boolean {
   if (state.groups.length <= 1) return false;
@@ -649,8 +662,9 @@ export function removeCeoQueued(id: string): void {
   void persistQueue();
 }
 
-export function clearCeoQueue(): void {
-  set({ queue: [] });
+/** 清除佇列：有給 groupId 只清那一組，沒給才全部清空。 */
+export function clearCeoQueue(groupId?: string): void {
+  set({ queue: groupId ? state.queue.filter((q) => q.groupId !== groupId) : [] });
   void persistQueue();
 }
 

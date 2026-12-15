@@ -990,6 +990,15 @@ public class LocalModelPlugin extends Plugin {
         call.resolve(ret);
     }
 
+    /** 清空生影片的引擎紀錄與原生崩潰紀錄。 */
+    @PluginMethod
+    public void videoClearLogs(PluginCall call) {
+        SdVideoEngine.clearLogs(getContext().getFilesDir().getAbsolutePath());
+        JSObject ret = new JSObject();
+        ret.put("ok", true);
+        call.resolve(ret);
+    }
+
     /** 上次生影片的中繼狀態：正在跑、開始時間、最後階段與步數（重開 App 時判斷是不是中斷）。 */
     @PluginMethod
     public void videoRunState(PluginCall call) {

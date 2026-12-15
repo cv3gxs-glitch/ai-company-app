@@ -55,7 +55,7 @@ export default function RecordsPage() {
       setOpenDoc({ summary: data.summary, kind: data.kind, name: data.name, status: data.status });
       setOpenId(id);
     } catch {
-      setErr(t('records_export_fail'));
+      setErr(t('records_load_fail'));
     }
   }
 
@@ -86,7 +86,7 @@ export default function RecordsPage() {
       });
       await load();
     } catch {
-      setErr(t('records_export_fail'));
+      setErr(t('records_delete_fail'));
     }
   }
 
@@ -119,7 +119,7 @@ export default function RecordsPage() {
       setSelectMode(false);
       await load();
     } catch {
-      setErr(t('records_export_fail'));
+      setErr(t('records_delete_fail'));
     } finally {
       setBusy(false);
     }

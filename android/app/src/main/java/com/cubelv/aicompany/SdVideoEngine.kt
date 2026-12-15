@@ -82,6 +82,7 @@ object SdVideoEngine {
     private external fun nativeSetLogDir(dir: String)
     private external fun nativeReadCrashLog(dir: String): String?
     private external fun nativeReadEngineLog(dir: String, maxBytes: Int): String?
+    private external fun nativeClearLogs(dir: String)
     private external fun nativeLogLine(line: String)
     private external fun nativeSetInitImage(
         handle: Long,
@@ -111,6 +112,12 @@ object SdVideoEngine {
     @JvmStatic
     fun readEngineLog(dir: String, maxBytes: Int = 65536): String? =
         runCatching { nativeReadEngineLog(dir, maxBytes) }.getOrNull()
+
+    /** 清空引擎紀錄與崩潰紀錄。 */
+    @JvmStatic
+    fun clearLogs(dir: String) {
+        runCatching { nativeClearLogs(dir) }
+    }
 
     // ── 對外 ───────────────────────────────────────────────
 

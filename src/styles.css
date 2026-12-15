@@ -766,3 +766,11 @@ button.source {
   border: 0;
   background: #fff;
 }
+
+/* 搜尋跳轉後暫時高亮那一則訊息 */
+.msg-hit {
+  outline: 2px solid var(--primary, #2563eb);
+  outline-offset: 2px;
+  border-radius: 8px;
+  transition: outline-color 0.4s ease;
+}

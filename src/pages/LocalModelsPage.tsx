@@ -143,8 +143,8 @@ const NPU_DIAG_FIELDS: FieldDef[] = [
     label: '權重載入',
     type: 'select',
     options: ['關', '開'],
-    def: '關',
-    hint: '開＝直接映射模型檔，不在記憶體裡再複製一份，載入較快、較省記憶體；少數手機會因此變慢，覺得怪就切回關',
+    def: '開',
+    hint: '預設開：直接映射模型檔，不在記憶體裡再複製一份，載入較快、較省記憶體；少數手機會因此變慢，覺得怪就切回關',
   },
   {
     key: 'attn',
@@ -358,6 +358,7 @@ export default function LocalModelsPage({
   const [engineLog, setEngineLog] = useState('');
   const [crashLog, setCrashLog] = useState('');
   const [logBusy, setLogBusy] = useState(false);
+  const [logClearAsk, setLogClearAsk] = useState('');
   const [updates, setUpdates] = useState<Record<string, boolean>>({});
   const [autoMsg, setAutoMsg] = useState('');
   const [sel, setSel] = useState<string[]>([]);
@@ -397,7 +398,7 @@ export default function LocalModelsPage({
     });
     void LocalModel.storageInfo().then(setStorage).catch(() => {});
     void LocalModel.liveErrorLog().then((r) => setErrLog(r.text)).catch(() => {});
-    void LocalModel.videoEngineLog({ maxBytes: 65536 }).then((r) => setEngineLog(r.text || '')).catch(() => {});
+    void refreshVideoDiag();
     return () => {
       handle?.remove();
     };
@@ -464,7 +465,7 @@ export default function LocalModelsPage({
         LocalModel.videoCrashLog().catch(() => ({ text: '' })),
       ]);
       setEngineLog(e.text || '');
-      if (c.text) setCrashLog(c.text);
+      setCrashLog(c.text || '');
     } finally {
       setLogBusy(false);
     }
@@ -478,6 +479,48 @@ export default function LocalModelsPage({
     } catch {
       /* 清不掉就算了 */
     }
+  }
+
+  /** 清空引擎與崩潰紀錄（生影片中不允許清，免得把現況洗掉） */
+  async function clearEngineLogs() {
+    if (!isNative()) return;
+    try {
+      const st = await LocalModel.videoRunState();
+      if (st.busy) {
+        setAutoMsg('生影片進行中，請等生成結束後再清除紀錄');
+        return;
+      }
+    } catch {
+      /* 查不到狀態就照樣清 */
+    }
+    try {
+      await LocalModel.videoClearLogs();
+    } catch {
+      /* 清不掉就算了 */
+    }
+    setEngineLog('');
+    setCrashLog('');
+    setLogClearAsk('');
+  }
+
+  /** 清空這個分頁的全部紀錄：生成紀錄、引擎／崩潰紀錄、最近一次錯誤 */
+  async function clearAllLogs() {
+    await clearVideoLog();
+    setVideoLog([]);
+    await clearEngineLogs();
+    await clearErrLog();
+    setLogClearAsk('');
+  }
+
+  /** 複製最近一次：最後一段引擎紀錄（最後一個 == env == 起）＋最新一筆生成紀錄 */
+  async function copyLatest() {
+    const i = engineLog.lastIndexOf('== env ==');
+    const seg = i >= 0 ? engineLog.slice(i) : engineLog;
+    const parts = [
+      videoLog[0] ? '== 生成紀錄 ==\n' + formatVideoLogEntry(videoLog[0]) + (videoLog[0].detail ? '\n' + videoLog[0].detail : '') : '',
+      seg ? '== 最近一次引擎紀錄 ==\n' + seg : '',
+    ].filter(Boolean);
+    if (parts.length) await copyText(parts.join('\n\n'));
   }
 
   async function saveModelSetting(id: string, key: string, value: string) {
@@ -1174,18 +1217,40 @@ export default function LocalModelsPage({
             {t('copy')}
           </button>
           <button
-            className="danger small"
-            disabled={!videoLog.length}
-            onClick={() => {
-              void clearVideoLog();
-              setVideoLog([]);
-            }}
+            className="ghost small"
+            disabled={!engineLog && !videoLog.length}
+            onClick={() => void copyLatest()}
           >
-            {t('clear')}
+            複製最近一次
+          </button>
+          <button
+            className="danger small"
+            disabled={!videoLog.length && !errLog && !engineLog && !crashLog}
+            onClick={() => setLogClearAsk('all')}
+          >
+            清除全部紀錄
           </button>
         </div>
+        {logClearAsk === 'all' ? (
+          <div className="card" style={{ marginTop: 8, padding: 10, borderColor: 'var(--danger, #dc2626)' }}>
+            <div style={{ fontSize: 13 }}>要清空全部的生成紀錄、引擎紀錄、崩潰紀錄與錯誤紀錄嗎？清除後無法復原。</div>
+            <div className="row wrap" style={{ marginTop: 8 }}>
+              <button className="danger small" onClick={() => void clearAllLogs()}>
+                確定清除
+              </button>
+              <button className="ghost small" onClick={() => setLogClearAsk('')}>
+                取消
+              </button>
+            </div>
+          </div>
+        ) : null}
         {videoLog.length ? (
-          <div style={{ marginTop: 8, display: 'flex', flexDirection: 'column', gap: 6 }}>
+          <div className="muted" style={{ marginTop: 8, fontSize: 12 }}>
+            共 {videoLog.length} 筆，顯示最近 {Math.min(10, videoLog.length)} 筆
+          </div>
+        ) : null}
+        {videoLog.length ? (
+          <div style={{ marginTop: 6, display: 'flex', flexDirection: 'column', gap: 6 }}>
             {videoLog.slice(0, 10).map((e) => (
               <details key={(e.id || '') + e.at} className="card" style={{ margin: 0, padding: 8 }}>
                 <summary style={{ cursor: 'pointer', fontSize: 12.5 }}>
@@ -1232,7 +1297,21 @@ export default function LocalModelsPage({
             <button className="ghost small" disabled={!engineLog} onClick={() => void copyText(engineLog)}>
               {t('copy')}
             </button>
+            <button className="ghost small" disabled={!engineLog && !crashLog} onClick={() => setLogClearAsk('engine')}>
+              清除引擎紀錄
+            </button>
           </div>
+          {logClearAsk === 'engine' ? (
+            <div className="row wrap" style={{ marginTop: 6 }}>
+              <span className="muted" style={{ fontSize: 12.5 }}>要清空引擎紀錄與崩潰紀錄嗎？</span>
+              <button className="danger small" onClick={() => void clearEngineLogs()}>
+                確定清除
+              </button>
+              <button className="ghost small" onClick={() => setLogClearAsk('')}>
+                取消
+              </button>
+            </div>
+          ) : null}
           {crashLog ? (
             <>
               <div style={{ marginTop: 8, fontWeight: 600, fontSize: 13 }}>最後一次原生崩潰紀錄</div>

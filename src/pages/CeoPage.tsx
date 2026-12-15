@@ -36,6 +36,8 @@ import {
   groupOf,
   loadGhConn,
   markCeoSeen,
+  removeCeoQueued,
+  renameCeoGroup,
   setActiveCeoGroup,
   setCeoModelChoice,
   useCeoState,
@@ -257,6 +259,9 @@ export default function CeoPage({ keys, settings }: Props) {
   const [micAvail, setMicAvail] = useState(false);
   const [groupMenuOpen, setGroupMenuOpen] = useState(false);
   const [groupDelId, setGroupDelId] = useState('');
+  const [groupRenameId, setGroupRenameId] = useState('');
+  const [groupRenameText, setGroupRenameText] = useState('');
+  const [jumpId, setJumpId] = useState('');
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [recordFilter, setRecordFilter] = useState<'all' | 'success' | 'failed' | 'stopped'>('all');
@@ -307,6 +312,15 @@ export default function CeoPage({ keys, settings }: Props) {
     document.addEventListener('pointerdown', onDown);
     return () => document.removeEventListener('pointerdown', onDown);
   }, [groupMenuOpen]);
+
+  // 從搜尋結果跳到的那則訊息：捲到畫面中間並高亮一下
+  useEffect(() => {
+    if (!jumpId) return;
+    const el = document.getElementById('mid-' + jumpId);
+    if (el) el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    const timer = window.setTimeout(() => setJumpId(''), 2200);
+    return () => window.clearTimeout(timer);
+  }, [jumpId, state.activeGroupId]);
 
   useEffect(() => {
     if (!headOpen) return;
@@ -792,12 +806,35 @@ export default function CeoPage({ keys, settings }: Props) {
     if (nextDocs.length) setPendingDocs((prev) => [...prev, ...nextDocs].slice(0, 4));
   }
 
+  function growTextarea(el: HTMLTextAreaElement): void {
+    el.style.height = 'auto';
+    const max = 120;
+    el.style.height = Math.min(max, Math.max(38, el.scrollHeight)) + 'px';
+    el.style.overflowY = el.scrollHeight > max ? 'auto' : 'hidden';
+  }
+
+  function stopMic(): void {
+    if (!listening) return;
+    setListening(false);
+    try {
+      if (isNative()) void SystemSpeech.stop();
+      else micRef.current?.stop();
+    } catch {
+      /* ignore */
+    }
+  }
+
   function send(): void {
     const text = input.trim();
     if (!text) return;
+    stopMic();
     const images = pendingImages;
     const docsText = pendingDocs.map((d) => '【' + d.name + '】\n' + d.text).join('\n\n');
     setInput('');
+    if (inputRef.current) {
+      inputRef.current.style.height = 'auto';
+      inputRef.current.style.overflowY = 'hidden';
+    }
     setPendingImages([]);
     setPendingDocs([]);
     const waiting = curTasks.find((x) => x.status === 'waiting' && !!x.plan);
@@ -1051,6 +1088,28 @@ export default function CeoPage({ keys, settings }: Props) {
                 {t('ceo_revert')}
               </button>
             ) : null}
+            {!running ? (
+              <button
+                className="ghost small"
+                onClick={() =>
+                  void onCopy(
+                    [
+                      '「' + task.title + '」' + statusLabel(task.status),
+                      task.summary || '',
+                      task.error ? '錯誤：' + task.error : '',
+                      task.commitUrl ? 'Commit：' + task.commitUrl : '',
+                      task.runUrl ? 'GitHub Actions：' + task.runUrl : '',
+                      task.releaseUrl ? '安裝包：' + task.releaseUrl : '',
+                      task.apkUrl ? 'APK：' + task.apkUrl : '',
+                    ]
+                      .filter(Boolean)
+                      .join('\n'),
+                  )
+                }
+              >
+                複製結果
+              </button>
+            ) : null}
             {!running && !waiting ? (
               <button className="ghost small" onClick={() => deleteCeoTask(task.id)}>
                 {t('delete')}
@@ -1104,6 +1163,30 @@ export default function CeoPage({ keys, settings }: Props) {
     }
     setGroupMenuOpen(false);
   }
+
+  function groupSummary(gid: string): string {
+    const parts: string[] = [];
+    const nm = state.messages.filter((m) => (m.groupId || state.groups[0]?.id) === gid).length;
+    parts.push(nm + ' 則');
+    const tks = state.tasks.filter((x) => (x.groupId || state.groups[0]?.id) === gid);
+    if (state.busy && tks.some((x) => x.status === 'running' || x.status === 'planning')) parts.push('⏳ 執行中');
+    if (tks.some((x) => x.status === 'waiting' && !!x.plan)) parts.push('💬 待確認');
+    const qn = state.queue.filter((q) => (q.groupId || state.groups[0]?.id) === gid).length;
+    if (qn > 0) parts.push('佇列 ' + qn);
+    return parts.join(' · ');
+  }
+
+  const runningOtherTask = state.busy
+    ? state.tasks.find(
+        (x) =>
+          (x.groupId || state.groups[0]?.id) !== state.activeGroupId &&
+          (x.status === 'running' || x.status === 'planning') &&
+          (!state.activeTaskId || x.id === state.activeTaskId),
+      )
+    : undefined;
+  const runningOtherGroup = runningOtherTask
+    ? state.groups.find((g) => g.id === (runningOtherTask.groupId || state.groups[0]?.id))
+    : undefined;
 
   return (
     <div className="chat-wrap">
@@ -1178,14 +1261,27 @@ export default function CeoPage({ keys, settings }: Props) {
                 <div key={g.id} style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
                   <button
                     className={'model-option' + (g.id === state.activeGroupId ? ' on' : '')}
-                    style={{ flex: 1, textAlign: 'left' }}
+                    style={{ flex: 1, textAlign: 'left', minWidth: 0 }}
                     onClick={() => {
                       setActiveCeoGroup(g.id);
                       setGroupMenuOpen(false);
                       flash('已切到第 ' + g.name + ' 組');
                     }}
                   >
-                    第 {g.name} 組{g.id === state.activeGroupId ? ' ✓' : ''}
+                    <div style={{ fontWeight: 600, wordBreak: 'break-word' }}>
+                      第 {g.name} 組{g.id === state.activeGroupId ? ' ✓' : ''}
+                    </div>
+                    <div className="muted" style={{ fontSize: 11.5 }}>{groupSummary(g.id)}</div>
+                  </button>
+                  <button
+                    className="ghost small"
+                    onClick={() => {
+                      setGroupRenameId(g.id);
+                      setGroupRenameText(g.name);
+                      setGroupMenuOpen(false);
+                    }}
+                  >
+                    改名
                   </button>
                   {state.groups.length > 1 ? (
                     <button
@@ -1236,6 +1332,12 @@ export default function CeoPage({ keys, settings }: Props) {
         </button>
       </div>
 
+      {runningOtherTask && runningOtherGroup ? (
+        <div className="muted" style={{ padding: '2px 10px', fontSize: 12.5 }}>
+          第 {runningOtherGroup.name} 組的任務正在執行（{runningOtherTask.phase || '處理中'}），可在上方「對話紀錄」切過去查看。
+        </div>
+      ) : null}
+
       <div className="thread" onTouchStart={onThreadTouchStart} onTouchEnd={onThreadTouchEnd}>
         {curMessages.length === 0 ? (
           <div className="empty">
@@ -1247,7 +1349,7 @@ export default function CeoPage({ keys, settings }: Props) {
         {curMessages.map((m) => {
           if (m.role === 'user') {
             return (
-              <div key={m.id} className="msg user">
+              <div key={m.id} id={'mid-' + m.id} className={'msg user' + (m.id === jumpId ? ' msg-hit' : '')}>
                 {m.images && m.images.length > 0 ? (
                   <div className="msg-images">
                     {m.images.map((src, i) => (
@@ -1266,31 +1368,39 @@ export default function CeoPage({ keys, settings }: Props) {
                   <button
                     onClick={() => {
                       setInput(m.text);
+                      if (m.images?.length) setPendingImages(m.images.slice(0, 4));
                       inputRef.current?.focus();
                     }}
                   >
                     重新帶入
                   </button>
+                  <button onClick={() => void onCopy(m.text)}>{t('copy_msg')}</button>
+                  <button onClick={() => deleteCeoMessage(m.id)}>{t('delete_msg')}</button>
                 </div>
               </div>
             );
           }
           if (m.kind === 'error') {
             return (
-              <div key={m.id} className="err">
+              <div key={m.id} id={'mid-' + m.id} className={'err' + (m.id === jumpId ? ' msg-hit' : '')}>
                 {m.text}
               </div>
             );
           }
           if (m.kind === 'note') {
             return (
-              <div key={m.id} className="muted" style={{ padding: '0 4px' }}>
+              <div
+                key={m.id}
+                id={'mid-' + m.id}
+                className={'muted' + (m.id === jumpId ? ' msg-hit' : '')}
+                style={{ padding: '0 4px' }}
+              >
                 {m.text}
               </div>
             );
           }
           return (
-            <div key={m.id} className="msg ai plain">
+            <div key={m.id} id={'mid-' + m.id} className={'msg ai plain' + (m.id === jumpId ? ' msg-hit' : '')}>
               {m.images && m.images.length > 0 ? (
                 <div className="msg-images">
                   {m.images.map((src, i) => (
@@ -1399,13 +1509,29 @@ export default function CeoPage({ keys, settings }: Props) {
       ) : null}
 
       {curQueue.length > 0 ? (
-        <div className="ceo-queue">
-          <div className="muted grow" style={{ fontSize: 12.5 }}>
-            有 {curQueue.length} 則訊息排隊中，上一個做完會自動接著處理
+        <div className="ceo-queue" style={{ display: 'block' }}>
+          <div className="row" style={{ alignItems: 'center' }}>
+            <div className="muted grow" style={{ fontSize: 12.5 }}>
+              有 {curQueue.length} 則訊息排隊中，上一個做完會自動接著處理
+            </div>
+            <button className="ghost small" onClick={() => clearCeoQueue(state.activeGroupId)}>
+              清除佇列
+            </button>
           </div>
-          <button className="ghost small" onClick={() => clearCeoQueue()}>
-            清除佇列
-          </button>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 2, marginTop: 4 }}>
+            {curQueue.map((q) => (
+              <div key={q.id} className="row" style={{ alignItems: 'center', gap: 6 }}>
+                <span className="muted grow" style={{ fontSize: 12, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                  {(q.text || '').slice(0, 40)}
+                  {(q.text || '').length > 40 ? '…' : ''}
+                  {q.images?.length ? '（附 ' + q.images.length + ' 張圖）' : ''}
+                </span>
+                <button className="ghost small" onClick={() => removeCeoQueued(q.id)} title="移除這一則">
+                  ✕
+                </button>
+              </div>
+            ))}
+          </div>
         </div>
       ) : null}
       {docBusy ? <div className="muted" style={{ padding: '2px 10px', fontSize: 12.5 }}>{docBusy}</div> : null}
@@ -1481,9 +1607,20 @@ export default function CeoPage({ keys, settings }: Props) {
           <textarea
             ref={inputRef}
             value={input}
-            onChange={(e) => setInput(e.target.value)}
+            maxLength={6000}
+            onChange={(e) => {
+              setInput(e.target.value);
+              growTextarea(e.currentTarget);
+            }}
+            onKeyDown={(e) => {
+              if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                e.preventDefault();
+                send();
+              }
+            }}
             placeholder={waitingTask ? t('ceo_input_ph_revise') : t('ceo_input_ph')}
             rows={1}
+            style={{ resize: 'none', maxHeight: 120, overflowY: 'hidden' }}
           />
           {state.busy ? (
             <>
@@ -1536,6 +1673,45 @@ export default function CeoPage({ keys, settings }: Props) {
                   .map((task) => renderTaskCard(task))}
               </div>
             )}
+          </div>
+        </div>
+      ) : null}
+
+      {groupRenameId ? (
+        <div className="lightbox" onClick={() => setGroupRenameId('')}>
+          <div className="lightbox-box" style={{ maxWidth: 360, padding: 16 }} onClick={(e) => e.stopPropagation()}>
+            <div style={{ fontWeight: 600, marginBottom: 8 }}>幫這一組改名</div>
+            <input
+              autoFocus
+              value={groupRenameText}
+              maxLength={16}
+              onChange={(e) => setGroupRenameText(e.target.value)}
+              placeholder="例：App 開發"
+              style={{ width: '100%' }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  if (renameCeoGroup(groupRenameId, groupRenameText)) flash('已改名');
+                  else flash('名稱不能空白');
+                  setGroupRenameId('');
+                }
+              }}
+            />
+            <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>最多 16 個字；不填就維持原本的名稱。</div>
+            <div className="row" style={{ marginTop: 10, gap: 8 }}>
+              <button
+                className="primary small"
+                onClick={() => {
+                  if (renameCeoGroup(groupRenameId, groupRenameText)) flash('已改名');
+                  else flash('名稱不能空白');
+                  setGroupRenameId('');
+                }}
+              >
+                儲存
+              </button>
+              <button className="ghost small" onClick={() => setGroupRenameId('')}>
+                {t('cancel')}
+              </button>
+            </div>
           </div>
         </div>
       ) : null}
@@ -1612,6 +1788,7 @@ export default function CeoPage({ keys, settings }: Props) {
                           style={{ textAlign: 'left', margin: 0, padding: 8, cursor: 'pointer' }}
                           onClick={() => {
                             if (g) setActiveCeoGroup(g.id);
+                            setJumpId(m.id);
                             setSearchOpen(false);
                           }}
                         >

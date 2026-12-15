@@ -416,7 +416,7 @@ Java_com_cubelv_aicompany_SdVideoEngine_nativeSetInitImage(
     return 0;
 }
 
-/** 讀出上次崩潰的紀錄（讀完就刪，避免下次重複顯示）。 */
+/** 讀出上次崩潰的紀錄（保留到使用者按清除紀錄才刪）。 */
 JNIEXPORT jstring JNICALL
 Java_com_cubelv_aicompany_SdVideoEngine_nativeReadCrashLog(
         JNIEnv* env, jobject /*thiz*/, jstring dir) {
@@ -430,7 +430,7 @@ Java_com_cubelv_aicompany_SdVideoEngine_nativeReadCrashLog(
     size_t n;
     while ((n = fread(buf, 1, sizeof(buf), f)) > 0) out.append(buf, n);
     fclose(f);
-    unlink(path.c_str());
+    // 崩潰紀錄保留到使用者按「清除紀錄」再刪：以前讀一次就刪，重開頁面就再也看不到。
     if (out.empty()) return nullptr;
     // 只有堆疊看不出「崩在哪一步」：把引擎紀錄的尾段一起帶上，
     // 裡面有裝置資訊、後端、NPU 環境變數、最後一個階段與相關警告。
@@ -440,6 +440,27 @@ Java_com_cubelv_aicompany_SdVideoEngine_nativeReadCrashLog(
         out += engine_tail;
     }
     return env->NewStringUTF(out.c_str());
+}
+
+/** 清空引擎紀錄與崩潰紀錄（使用者按清除時呼叫）。 */
+JNIEXPORT jint JNICALL
+Java_com_cubelv_aicompany_SdVideoEngine_nativeClearLogs(
+        JNIEnv* env, jobject /*thiz*/, jstring dir) {
+    const std::string d = jstr(env, dir);
+    if (d.empty()) return -1;
+    {
+        std::lock_guard<std::mutex> lock(g_log_file_mutex);
+        if (g_log_fd >= 0) {
+            (void) ftruncate(g_log_fd, 0);
+            (void) lseek(g_log_fd, 0, SEEK_END);
+        } else {
+            const std::string logPath = d + "/npu_engine.log";
+            FILE* f = fopen(logPath.c_str(), "wb");
+            if (f != nullptr) fclose(f);
+        }
+    }
+    unlink((d + "/npu_crash.log").c_str());
+    return 0;
 }
 
 /** 讀出引擎紀錄的尾段（最多 maxBytes bytes）；不管有沒有崩潰都能看。 */

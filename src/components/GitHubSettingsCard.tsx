@@ -27,6 +27,7 @@ export default function GitHubSettingsCard() {
   const [mem, setMem] = useState<RepoMemory | null>(null);
   const [memMsg, setMemMsg] = useState('');
   const [memEdit, setMemEdit] = useState<{ kind: 'notes' | 'conventions' | 'history'; index: number; text: string } | null>(null);
+  const [summaryEditing, setSummaryEditing] = useState<string | null>(null);
   const [memAddKind, setMemAddKind] = useState<'notes' | 'conventions'>('notes');
   const [memAdd, setMemAdd] = useState('');
   const [repos, setRepos] = useState<GhRepoItem[]>([]);
@@ -196,36 +197,6 @@ export default function GitHubSettingsCard() {
     }
   }
 
-  async function createRepo(): Promise<void> {
-    const token = tokenInput.trim();
-    const repo = repoInput.trim();
-    setMsg('');
-    setErr('');
-    if (!token || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) {
-      setErr(t('ceo_repo_invalid'));
-      return;
-    }
-    setBusy('create');
-    try {
-      const user = await getLogin(token);
-      setLogin(user.login);
-      setVerified(true);
-      const [owner, name] = repo.split('/');
-      if (owner !== user.login) {
-        setErr(t('ceo_create_own_only', { login: user.login }));
-        return;
-      }
-      const r = await ensureRepo(token, name, visibility === 'private');
-      await saveGhConn({ token, login: user.login, visibility });
-      await saveCeoRepo(repo);
-      setMsg(r.created ? t('ceo_repo_created', { repo }) : t('ceo_repo_exists', { repo }));
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : String(e));
-    } finally {
-      setBusy('');
-    }
-  }
-
   async function changeVisibility(v: 'public' | 'private'): Promise<void> {
     setVisibility(v);
     if (tokenInput.trim() && login) {
@@ -290,12 +261,12 @@ export default function GitHubSettingsCard() {
     }
   }
 
-  async function editLastSummary(): Promise<void> {
+  async function saveLastSummary(): Promise<void> {
+    if (summaryEditing === null) return;
     const repo = repoInput.trim() || '_assistant';
-    const next = window.prompt('上次成果（清空就是刪掉）', mem?.lastSummary || '');
-    if (next === null) return;
     try {
-      await setRepoLastSummary(repo, next);
+      await setRepoLastSummary(repo, summaryEditing);
+      setSummaryEditing(null);
       setMemMsg('已更新上次成果');
       await reloadMemory();
     } catch (e) {
@@ -371,9 +342,6 @@ export default function GitHubSettingsCard() {
         </button>
         <button className="ghost small" disabled={!!busy} onClick={() => void save(true)}>
           {busy === 'verify' ? t('processing') : t('ceo_verify')}
-        </button>
-        <button className="ghost small" disabled={!!busy} onClick={() => void createRepo()}>
-          {busy === 'create' ? t('processing') : t('ceo_create_repo')}
         </button>
       </div>
       {msg ? <div className="muted" style={{ marginTop: 8 }}>{msg}</div> : null}
@@ -498,13 +466,33 @@ export default function GitHubSettingsCard() {
         {!mem ? (
           <div className="muted" style={{ fontSize: 12.5, marginTop: 4 }}>（這個 repo 還沒有記憶）</div>
         ) : null}
-        {mem?.lastSummary ? (
+        {mem ? (
           <div style={{ marginTop: 8, fontSize: 12.5 }}>
             <div className="row" style={{ alignItems: 'center', gap: 6 }}>
               <span className="muted grow">上次成果</span>
-              <button className="ghost small" onClick={() => void editLastSummary()}>編輯</button>
+              {summaryEditing === null ? (
+                <button className="ghost small" onClick={() => setSummaryEditing(mem.lastSummary || '')}>編輯</button>
+              ) : null}
             </div>
-            <div style={{ whiteSpace: 'pre-wrap' }}>{mem.lastSummary}</div>
+            {summaryEditing !== null ? (
+              <>
+                <textarea
+                  value={summaryEditing}
+                  onChange={(e) => setSummaryEditing(e.target.value)}
+                  rows={3}
+                  placeholder="上次成果（清空就是刪掉）"
+                  style={{ width: '100%', fontSize: 12.5 }}
+                />
+                <div className="row" style={{ gap: 6, marginTop: 4 }}>
+                  <button className="primary small" onClick={() => void saveLastSummary()}>儲存</button>
+                  <button className="ghost small" onClick={() => setSummaryEditing(null)}>取消</button>
+                </div>
+              </>
+            ) : mem.lastSummary ? (
+              <div style={{ whiteSpace: 'pre-wrap' }}>{mem.lastSummary}</div>
+            ) : (
+              <div className="muted" style={{ fontSize: 12 }}>（還沒有上次成果）</div>
+            )}
           </div>
         ) : null}
         {memGroups.map((g) =>

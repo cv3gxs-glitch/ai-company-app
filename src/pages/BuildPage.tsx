@@ -502,12 +502,12 @@ export default function BuildPage({ onOpenSettings }: { onOpenSettings?: () => v
     }
   }
 
-  async function installApk(rec: BuildRecord) {
-    if (!rec.apkUrl) return;
+  async function installApkUrl(apkUrl: string | undefined, apkName: string | undefined) {
+    if (!apkUrl) return;
     setErr('');
-    setMsg('開始下載 ' + (rec.apkName || 'APK'));
+    setMsg('開始下載 ' + (apkName || 'APK'));
     try {
-      const r = await downloadAndInstallApk(rec.apkUrl, (pct) => {
+      const r = await downloadAndInstallApk(apkUrl, (pct) => {
         if (pct >= 0) setMsg('下載中 ' + pct + '%');
       });
       if (r.ok) {
@@ -517,22 +517,6 @@ export default function BuildPage({ onOpenSettings }: { onOpenSettings?: () => v
       } else {
         setErr(r.error || '下載失敗');
       }
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : '下載失敗');
-    }
-  }
-
-  async function installCeoApk(task: CeoTask) {
-    if (!task.apkUrl) return;
-    setErr('');
-    setMsg('開始下載 ' + (task.apkName || 'APK'));
-    try {
-      const r = await downloadAndInstallApk(task.apkUrl, (pct) => {
-        if (pct >= 0) setMsg('下載中 ' + pct + '%');
-      });
-      if (r.ok) setMsg('下載完成，已開啟安裝畫面');
-      else if (r.needPermission) setErr('請先允許這個 App 安裝未知來源的應用程式，再按一次');
-      else setErr(r.error || '下載失敗');
     } catch (e) {
       setErr(e instanceof Error ? e.message : '下載失敗');
     }
@@ -1033,7 +1017,7 @@ export default function BuildPage({ onOpenSettings }: { onOpenSettings?: () => v
             <div className="msg-actions">
               {b.status === 'success' && b.apkUrl ? (
                 <>
-                  <button onClick={() => void installApk(b)}>重新下載 APK</button>
+                  <button onClick={() => void installApkUrl(b.apkUrl, b.apkName)}>重新下載 APK</button>
                   <button onClick={() => void openExternal(b.releaseUrl || b.runUrl || '')}>
                     開啟 Release
                   </button>
@@ -1100,7 +1084,7 @@ export default function BuildPage({ onOpenSettings }: { onOpenSettings?: () => v
                 </div>
                 <div className="msg-actions">
                   {t.apkUrl ? (
-                    <button onClick={() => void installCeoApk(t)}>重新下載 APK</button>
+                    <button onClick={() => void installApkUrl(t.apkUrl, t.apkName)}>重新下載 APK</button>
                   ) : null}
                   {t.runUrl ? (
                     <button onClick={() => void openExternal(t.runUrl || '')}>GitHub Actions</button>

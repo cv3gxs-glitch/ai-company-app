@@ -2382,7 +2382,7 @@ export async function sendCeoMessage(text: string, input: CeoRunInput): Promise<
     if (!conn.token) {
       addCeoMessage({
         role: 'assistant',
-        text: '還沒有 GitHub token。請點右上角「設定」，貼上 GitHub Personal Access Token（需要 Contents、Actions、Workflows 的讀寫權限），跟填目標 repo（owner/repo）。',
+        text: '還沒有 GitHub token。請到「設定」分頁的 GitHub 區塊，貼上 GitHub Personal Access Token（需要 Contents、Actions、Workflows 的讀寫權限），再填或選目標 repo（owner/repo）。',
         kind: 'error',
       });
       return;
@@ -2391,7 +2391,7 @@ export async function sendCeoMessage(text: string, input: CeoRunInput): Promise<
     if (!repoSlug || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repoSlug)) {
       addCeoMessage({
         role: 'assistant',
-        text: '還沒有指定要丟哪個 GitHub repo。請點右上角「設定」填目標 repo（owner/repo），或在訊息裡寫「丟到 owner/repo」。',
+        text: '還沒有指定要丟哪個 GitHub repo。請到「設定」分頁的 GitHub 區塊選目標 repo（owner/repo），或在訊息裡寫「丟到 owner/repo」。',
         kind: 'error',
       });
       return;
@@ -2502,7 +2502,7 @@ export async function approveCeoPlan(taskId: string, input: CeoRunInput): Promis
   if (task.kind === 'app') {
     const conn = await loadGhConn();
     if (!conn.token) {
-      addCeoMessage({ role: 'assistant', text: '還沒有 GitHub token，請點右上角「設定」貼上。', kind: 'error' });
+      addCeoMessage({ role: 'assistant', text: '還沒有 GitHub token，請到「設定」分頁的 GitHub 區塊貼上。', kind: 'error' });
       return;
     }
     patchCeoTask(taskId, { planStatus: 'approved', status: 'running', phase: '開始執行…', error: undefined });
@@ -2710,7 +2710,7 @@ export async function resumeCeoTask(taskId: string, input: CeoRunInput): Promise
   // 已核准計畫（或舊版已推 commit）的任務：接續執行
   const conn = await loadGhConn();
   if (!conn.token) {
-    addCeoMessage({ role: 'assistant', text: '還沒有 GitHub token，請先到右上角「設定」貼上。', kind: 'error' });
+    addCeoMessage({ role: 'assistant', text: '還沒有 GitHub token，請先到「設定」分頁的 GitHub 區塊貼上。', kind: 'error' });
     return;
   }
   patchCeoTask(taskId, { status: 'running', phase: '接續上次進度…', error: undefined });
