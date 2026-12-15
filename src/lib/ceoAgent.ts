@@ -61,6 +61,7 @@ import {
   loadGhConn,
   patchCeoTask,
   setCeoPlanStep,
+  setActiveCeoGroup,
   setCeoRuntime,
   setCeoStreaming,
   upsertCeoTask,
@@ -423,9 +424,20 @@ function createStreamUpdater(): (text: string) => void {
   };
 }
 
+/** 目前跑任務所屬的分組：分組之間各談各的，不把別組的內容帶進來 */
+function historyGroupId(): string {
+  const st = getCeoState();
+  if (st.busy && st.activeTaskId) {
+    const t = st.tasks.find((x) => x.id === st.activeTaskId);
+    if (t?.groupId) return t.groupId;
+  }
+  return st.activeGroupId || st.groups[0]?.id || '';
+}
+
 /** 同一段對話前面的往來內容：重開 App 也接得上，CEO 不會忘記剛才談過什麼 */
 function conversationHistory(limit = 40, maxChars = 48000): ChatMessage[] {
-  const all = getCeoState().messages;
+  const gid = historyGroupId();
+  const all = getCeoState().messages.filter((m) => !gid || !m.groupId || m.groupId === gid);
   const out: ChatMessage[] = [];
   for (let i = all.length - 1; i >= 0 && out.length < limit; i--) {
     const m = all[i];
@@ -445,7 +457,8 @@ function conversationHistory(limit = 40, maxChars = 48000): ChatMessage[] {
 
 /** 比最近 40 則更早的對話，用精簡摘要帶進系統提示，不佔用太多上下文又能接上前文 */
 function earlierDigest(limit = 40): string {
-  const all = getCeoState().messages;
+  const gid = historyGroupId();
+  const all = getCeoState().messages.filter((m) => !gid || !m.groupId || m.groupId === gid);
   const usable = all.filter((m) => m.kind !== 'error' && m.kind !== 'note' && (m.text || '').trim());
   const older = usable.slice(0, Math.max(0, usable.length - limit));
   if (older.length === 0) return '';
@@ -2265,6 +2278,7 @@ async function pumpQueue(): Promise<void> {
   try {
     const next = shiftCeoQueue();
     if (!next) return;
+    if (next.groupId) setActiveCeoGroup(next.groupId);
     const input: CeoRunInput = lastRunInput
       ? { ...lastRunInput, images: next.images, docsText: next.docsText }
       : { keys: [], settings: {} as AppSettings, images: next.images, docsText: next.docsText };

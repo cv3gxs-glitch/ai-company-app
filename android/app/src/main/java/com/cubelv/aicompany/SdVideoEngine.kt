@@ -81,6 +81,7 @@ object SdVideoEngine {
     private external fun nativeFree(handle: Long)
     private external fun nativeSetLogDir(dir: String)
     private external fun nativeReadCrashLog(dir: String): String?
+    private external fun nativeReadEngineLog(dir: String, maxBytes: Int): String?
     private external fun nativeLogLine(line: String)
     private external fun nativeSetInitImage(
         handle: Long,
@@ -105,6 +106,11 @@ object SdVideoEngine {
     /** 讀出上次崩潰的紀錄（讀完就刪）；沒有就回 null。 */
     @JvmStatic
     fun readCrashLog(dir: String): String? = runCatching { nativeReadCrashLog(dir) }.getOrNull()
+
+    /** 讀出引擎紀錄的尾段（不管是成功、失敗或中斷都能看）。 */
+    @JvmStatic
+    fun readEngineLog(dir: String, maxBytes: Int = 65536): String? =
+        runCatching { nativeReadEngineLog(dir, maxBytes) }.getOrNull()
 
     // ── 對外 ───────────────────────────────────────────────
 

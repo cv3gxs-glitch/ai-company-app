@@ -355,6 +355,9 @@ export default function LocalModelsPage({
   const [clearAsk, setClearAsk] = useState(false);
   const [errLog, setErrLog] = useState('');
   const [videoLog, setVideoLog] = useState<VideoLogEntry[]>([]);
+  const [engineLog, setEngineLog] = useState('');
+  const [crashLog, setCrashLog] = useState('');
+  const [logBusy, setLogBusy] = useState(false);
   const [updates, setUpdates] = useState<Record<string, boolean>>({});
   const [autoMsg, setAutoMsg] = useState('');
   const [sel, setSel] = useState<string[]>([]);
@@ -394,6 +397,7 @@ export default function LocalModelsPage({
     });
     void LocalModel.storageInfo().then(setStorage).catch(() => {});
     void LocalModel.liveErrorLog().then((r) => setErrLog(r.text)).catch(() => {});
+    void LocalModel.videoEngineLog({ maxBytes: 65536 }).then((r) => setEngineLog(r.text || '')).catch(() => {});
     return () => {
       handle?.remove();
     };
@@ -448,6 +452,21 @@ export default function LocalModelsPage({
       setErrLog(r.text);
     } catch {
       /* 讀不到就不顯示 */
+    }
+  }
+
+  async function refreshVideoDiag() {
+    if (!isNative()) return;
+    setLogBusy(true);
+    try {
+      const [e, c] = await Promise.all([
+        LocalModel.videoEngineLog({ maxBytes: 65536 }).catch(() => ({ text: '' })),
+        LocalModel.videoCrashLog().catch(() => ({ text: '' })),
+      ]);
+      setEngineLog(e.text || '');
+      if (c.text) setCrashLog(c.text);
+    } finally {
+      setLogBusy(false);
     }
   }
 
@@ -1132,16 +1151,21 @@ export default function LocalModelsPage({
             onClick={() => {
               void loadVideoLog().then(setVideoLog);
               void refreshErrLog();
+              void refreshVideoDiag();
             }}
           >
             {t('refresh')}
           </button>
           <button
             className="ghost small"
-            disabled={!videoLog.length && !errLog}
+            disabled={!videoLog.length && !errLog && !engineLog}
             onClick={() =>
               void copyText(
-                [videoLog.map(formatVideoLogEntry).join('\n'), errLog ? '== 錯誤 ==\n' + errLog : '']
+                [
+                  videoLog.map(formatVideoLogEntry).join('\n'),
+                  errLog ? '== 錯誤 ==\n' + errLog : '',
+                  engineLog ? '== 生影片引擎與心跳紀錄 ==\n' + engineLog : '',
+                ]
                   .filter(Boolean)
                   .join('\n\n'),
               )
@@ -1161,14 +1185,63 @@ export default function LocalModelsPage({
           </button>
         </div>
         {videoLog.length ? (
-          <pre className="mono" style={{ marginTop: 8, maxHeight: 220, overflow: 'auto', whiteSpace: 'pre-wrap', fontSize: 11 }}>
-            {videoLog.slice(0, 10).map(formatVideoLogEntry).join('\n')}
-          </pre>
+          <div style={{ marginTop: 8, display: 'flex', flexDirection: 'column', gap: 6 }}>
+            {videoLog.slice(0, 10).map((e) => (
+              <details key={(e.id || '') + e.at} className="card" style={{ margin: 0, padding: 8 }}>
+                <summary style={{ cursor: 'pointer', fontSize: 12.5 }}>
+                  {formatVideoLogEntry(e)}
+                </summary>
+                <div className="muted" style={{ fontSize: 11.5, marginTop: 4, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
+                  {e.stage ? '最後階段：' + e.stage + (e.step ? '（' + e.step + '）' : '') + '\n' : ''}
+                  {e.detail ? '最後紀錄：\n' + e.detail : '沒有更多細節'}
+                </div>
+                <button
+                  className="ghost small"
+                  style={{ marginTop: 4 }}
+                  onClick={() => void copyText(formatVideoLogEntry(e) + '\n' + (e.detail || ''))}
+                >
+                  {t('copy')}
+                </button>
+              </details>
+            ))}
+          </div>
         ) : (
           <div className="muted" style={{ marginTop: 6 }}>
             還沒有影片生成紀錄
           </div>
         )}
+
+        <details style={{ marginTop: 12, borderTop: '1px solid var(--border)', paddingTop: 8 }}>
+          <summary style={{ cursor: 'pointer', fontWeight: 600, fontSize: 14 }}>
+            生影片引擎與心跳紀錄{engineLog ? '（有）' : '（目前沒有）'}
+          </summary>
+          <p className="muted" style={{ marginTop: 4 }}>
+            引擎的階段、每一步降噪、記憶體用量與錯誤都在這裡；生影片中若被系統中止，最後一行就是停在的地方。
+          </p>
+          {engineLog ? (
+            <pre className="mono" style={{ marginTop: 6, maxHeight: 260, overflow: 'auto', whiteSpace: 'pre-wrap', fontSize: 11 }}>
+              {engineLog}
+            </pre>
+          ) : (
+            <div className="muted" style={{ marginTop: 4 }}>{logBusy ? '讀取中…' : '目前沒有引擎紀錄'}</div>
+          )}
+          <div className="row wrap" style={{ marginTop: 6 }}>
+            <button className="ghost small" disabled={logBusy} onClick={() => void refreshVideoDiag()}>
+              {logBusy ? '讀取中…' : '重新讀取引擎紀錄'}
+            </button>
+            <button className="ghost small" disabled={!engineLog} onClick={() => void copyText(engineLog)}>
+              {t('copy')}
+            </button>
+          </div>
+          {crashLog ? (
+            <>
+              <div style={{ marginTop: 8, fontWeight: 600, fontSize: 13 }}>最後一次原生崩潰紀錄</div>
+              <pre className="mono" style={{ marginTop: 4, maxHeight: 220, overflow: 'auto', whiteSpace: 'pre-wrap', fontSize: 11 }}>
+                {crashLog}
+              </pre>
+            </>
+          ) : null}
+        </details>
 
         <details style={{ marginTop: 12, borderTop: '1px solid var(--border)', paddingTop: 8 }}>
           <summary style={{ cursor: 'pointer', fontWeight: 600, fontSize: 14 }}>

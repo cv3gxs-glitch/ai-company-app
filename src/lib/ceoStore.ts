@@ -2,8 +2,16 @@ import { useSyncExternalStore } from 'react';
 import { Preferences } from '@capacitor/preferences';
 
 /** CEO 分頁的對話訊息 */
+export interface CeoMetaGroup {
+  id: string;
+  name: string;
+  createdAt: number;
+}
+
 export interface CeoMsg {
   id: string;
+  /** 屬於哪一個對話分組（舊資料沒有，hydration 時歸到第 1 組） */
+  groupId?: string;
   role: 'user' | 'assistant';
   text: string;
   images?: string[];
@@ -72,6 +80,8 @@ export interface CeoUsage {
 
 export interface CeoTask {
   id: string;
+  /** 屬於哪一個對話分組 */
+  groupId?: string;
   title: string;
   /** 使用者原始需求，重開 App 後續跑要用 */
   requirement: string;
@@ -110,6 +120,7 @@ export interface CeoTask {
 
 export interface CeoQueueItem {
   id: string;
+  groupId?: string;
   text: string;
   images?: string[];
   docsText?: string;
@@ -117,6 +128,11 @@ export interface CeoQueueItem {
 }
 
 export interface CeoState {
+  /** 對話分組：每一組各自有訊息、任務與佇列 */
+  groups: CeoMetaGroup[];
+  activeGroupId: string;
+  /** 有任務完成／失敗而使用者還沒打開 CEO 頁看的提示 */
+  unread: boolean;
   messages: CeoMsg[];
   tasks: CeoTask[];
   busy: boolean;
@@ -140,6 +156,9 @@ const TASKS_STORAGE = 'ai_company_ceo_tasks_v1';
 const MODEL_STORAGE = 'ai_company_ceo_model_v1';
 const QUEUE_STORAGE = 'ai_company_ceo_queue_v1';
 const CHECKPOINT_STORAGE = 'ai_company_ceo_checkpoints_v1';
+const GROUPS_STORAGE = 'ai_company_ceo_groups_v1';
+const ACTIVE_GROUP_STORAGE = 'ai_company_ceo_active_group_v1';
+const DEFAULT_GROUP: CeoMetaGroup = { id: 'g1', name: '1', createdAt: 0 };
 // 使用者要求：第一次啟動就預填好的目標 repo（可在「CEO 設定」更換）。
 // Token 不再預填：先前誤填的是會過期的臨時 token，改成使用者自己貼個人 token 一次。
 const DEFAULT_CEO_REPO = 'cv3gxs-glitch/ai-company-app';
@@ -151,6 +170,9 @@ const MAX_TASKS = 30;
 const MAX_LOGS = 120;
 
 let state: CeoState = {
+  groups: [DEFAULT_GROUP],
+  activeGroupId: DEFAULT_GROUP.id,
+  unread: false,
   messages: [],
   tasks: [],
   busy: false,
@@ -189,11 +211,43 @@ function makeId(prefix = 'c_'): string {
   return prefix + Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
 }
 
+function trimMessages(list: CeoMsg[]): CeoMsg[] {
+  const by: Record<string, CeoMsg[]> = {};
+  const order: string[] = [];
+  for (const m of list) {
+    const g = m.groupId || state.activeGroupId || DEFAULT_GROUP.id;
+    if (!by[g]) { by[g] = []; order.push(g); }
+    by[g].push(m);
+  }
+  const kept: CeoMsg[] = [];
+  for (const g of order) {
+    const arr = by[g];
+    for (const m of arr.slice(-MAX_MESSAGES)) kept.push(m);
+  }
+  kept.sort((a, b) => (a.at || 0) - (b.at || 0));
+  return kept;
+}
+
+function trimTasks(list: CeoTask[]): CeoTask[] {
+  const by: Record<string, CeoTask[]> = {};
+  const order: string[] = [];
+  for (const t of list) {
+    const g = t.groupId || state.activeGroupId || DEFAULT_GROUP.id;
+    if (!by[g]) { by[g] = []; order.push(g); }
+    by[g].push(t);
+  }
+  const kept: CeoTask[] = [];
+  for (const g of order) {
+    for (const t of by[g].slice(0, MAX_TASKS)) kept.push(t);
+  }
+  return kept;
+}
+
 async function persistMessages(): Promise<void> {
   try {
     await Preferences.set({
       key: CHAT_STORAGE,
-      value: JSON.stringify(state.messages.slice(-MAX_MESSAGES)),
+      value: JSON.stringify(state.messages),
     });
   } catch {
     /* 存不下就算了 */
@@ -204,7 +258,7 @@ async function persistTasks(): Promise<void> {
   try {
     await Preferences.set({
       key: TASKS_STORAGE,
-      value: JSON.stringify(state.tasks.slice(0, MAX_TASKS)),
+      value: JSON.stringify(state.tasks),
     });
   } catch {
     /* 存不下就算了 */
@@ -225,17 +279,36 @@ export async function hydrateCeo(): Promise<void> {
 
 async function hydrateCeoOnce(): Promise<void> {
   try {
-    const [chat, tasks, model, queued] = await Promise.all([
+    const [chat, tasks, model, queued, groupsPref, activePref] = await Promise.all([
       Preferences.get({ key: CHAT_STORAGE }),
       Preferences.get({ key: TASKS_STORAGE }),
       Preferences.get({ key: MODEL_STORAGE }),
       Preferences.get({ key: QUEUE_STORAGE }),
+      Preferences.get({ key: GROUPS_STORAGE }),
+      Preferences.get({ key: ACTIVE_GROUP_STORAGE }),
     ]);
+    let groups: CeoMetaGroup[] = [];
+    if (groupsPref.value) {
+      try {
+        const g = JSON.parse(groupsPref.value);
+        if (Array.isArray(g)) {
+          groups = (g as CeoMetaGroup[])
+            .filter((x) => x && typeof x.id === 'string' && x.id)
+            .map((x) => ({ id: x.id, name: String(x.name || '1'), createdAt: Number(x.createdAt) || 0 }));
+        }
+      } catch {
+        groups = [];
+      }
+    }
+    if (!groups.length) groups = [{ ...DEFAULT_GROUP, createdAt: Date.now() }];
+    let activeGroupId = activePref.value && groups.some((g) => g.id === activePref.value)
+      ? activePref.value
+      : groups[0].id;
     let queue: CeoQueueItem[] = [];
     if (queued.value) {
       try {
         const q = JSON.parse(queued.value);
-        if (Array.isArray(q)) queue = q as CeoQueueItem[];
+        if (Array.isArray(q)) queue = (q as CeoQueueItem[]).map((x) => ({ ...x, groupId: x.groupId || groups[0].id }));
       } catch {
         queue = [];
       }
@@ -244,7 +317,9 @@ async function hydrateCeoOnce(): Promise<void> {
     let list: CeoTask[] = [];
     if (chat.value) {
       const parsed = JSON.parse(chat.value);
-      if (Array.isArray(parsed)) messages = parsed as CeoMsg[];
+      if (Array.isArray(parsed)) {
+        messages = (parsed as CeoMsg[]).map((m) => ({ ...m, groupId: m.groupId && groups.some((g) => g.id === m.groupId) ? m.groupId : groups[0].id }));
+      }
     }
     if (tasks.value) {
       const parsed = JSON.parse(tasks.value);
@@ -270,6 +345,7 @@ async function hydrateCeoOnce(): Promise<void> {
           }
           return {
             ...t,
+            groupId: t.groupId && groups.some((g) => g.id === t.groupId) ? t.groupId : groups[0].id,
             kind: t.kind || (t.repo ? 'app' : 'assistant'),
             logs: t.logs || [],
             usage: t.usage || { calls: 0, tokens: 0, chars: 0 },
@@ -293,15 +369,23 @@ async function hydrateCeoOnce(): Promise<void> {
     } catch {
       /* 預填失敗不影響啟動 */
     }
+    // 舊版沒有分組：把沒有 groupId 的任務也歸到第一組
+    const fixedTasks = list.map((t) => ({
+      ...t,
+      groupId: t.groupId && groups.some((g) => g.id === t.groupId) ? t.groupId : groups[0].id,
+    }));
     set({
+      groups,
+      activeGroupId,
+      unread: false,
       messages,
-      tasks: list,
+      tasks: fixedTasks,
       modelChoice: model.value || '',
       busy: false,
       stage: '',
       activeTaskId: '',
       streamingText: '',
-      queue,
+      queue: queue.map((q) => ({ ...q, groupId: q.groupId || groups[0].id })),
     });
     hydrated = true;
   } catch {
@@ -315,12 +399,21 @@ export function setCeoModelChoice(id: string): void {
 }
 
 export function addCeoMessage(msg: Omit<CeoMsg, 'id' | 'at'> & { id?: string; at?: number }): CeoMsg {
+  let gid = msg.groupId;
+  if (!gid) {
+    if (state.busy && state.activeTaskId) {
+      const t = state.tasks.find((x) => x.id === state.activeTaskId);
+      gid = t?.groupId;
+    }
+    gid = gid || state.activeGroupId || state.groups[0]?.id || DEFAULT_GROUP.id;
+  }
   const full: CeoMsg = {
     id: msg.id || makeId('m_'),
     at: msg.at || Date.now(),
     ...msg,
+    groupId: gid,
   };
-  const messages = [...state.messages, full].slice(-MAX_MESSAGES);
+  const messages = trimMessages([...state.messages, full]);
   set({ messages });
   void persistMessages();
   return full;
@@ -346,23 +439,31 @@ export function appendMessageText(id: string, extra: string): void {
 }
 
 export function upsertCeoTask(task: CeoTask): void {
-  const exists = state.tasks.some((t) => t.id === task.id);
-  const tasks = exists
-    ? state.tasks.map((t) => (t.id === task.id ? { ...task, updatedAt: Date.now() } : t))
-    : [{ ...task, updatedAt: Date.now() }, ...state.tasks];
-  set({ tasks: tasks.slice(0, MAX_TASKS) });
+  const existsTask = state.tasks.find((t) => t.id === task.id);
+  const resolved: CeoTask = {
+    ...task,
+    groupId: task.groupId || existsTask?.groupId || state.activeGroupId || state.groups[0]?.id || DEFAULT_GROUP.id,
+  };
+  const tasks = existsTask
+    ? state.tasks.map((t) => (t.id === task.id ? { ...resolved, updatedAt: Date.now() } : t))
+    : [{ ...resolved, updatedAt: Date.now() }, ...state.tasks];
+  set({ tasks: trimTasks(tasks) });
   void persistTasks();
 }
 
 export function patchCeoTask(id: string, patch: Partial<CeoTask>): CeoTask | null {
   let found: CeoTask | null = null;
+  let becameFinal = false;
   const tasks = state.tasks.map((t) => {
     if (t.id !== id) return t;
     found = { ...t, ...patch, updatedAt: Date.now() };
+    if (patch.status && patch.status !== t.status && (patch.status === 'success' || patch.status === 'failed' || patch.status === 'stopped')) {
+      becameFinal = true;
+    }
     return found;
   });
   if (found) {
-    set({ tasks });
+    set({ tasks, unread: becameFinal ? true : state.unread });
     void persistTasks();
   }
   return found;
@@ -372,8 +473,9 @@ export function getCeoTask(id: string): CeoTask | null {
   return state.tasks.find((t) => t.id === id) || null;
 }
 
-export function findWaitingTask(): CeoTask | null {
-  return state.tasks.find((t) => t.status === 'waiting' && t.plan) || null;
+export function findWaitingTask(groupId?: string): CeoTask | null {
+  const gid = groupId || state.activeGroupId;
+  return state.tasks.find((t) => t.status === 'waiting' && t.plan && (!gid || !t.groupId || t.groupId === gid)) || null;
 }
 
 /** 記一行執行紀錄（時間軸），最多留 120 行 */
@@ -431,10 +533,83 @@ export function clearCeoStreaming(): void {
 
 export function clearCeoChat(): void {
   if (state.busy) return;
-  set({ messages: [], tasks: [], stage: '', activeTaskId: '', streamingText: '', queue: [] });
+  const gid = state.activeGroupId;
+  set({
+    messages: state.messages.filter((m) => m.groupId !== gid),
+    tasks: state.tasks.filter((t) => t.groupId !== gid),
+    queue: state.queue.filter((q) => q.groupId !== gid),
+    stage: '',
+    activeTaskId: '',
+    streamingText: '',
+  });
   void persistMessages();
   void persistTasks();
   void persistQueue();
+}
+
+// ---- 對話分組 ----
+
+async function persistGroups(): Promise<void> {
+  try {
+    await Promise.all([
+      Preferences.set({ key: GROUPS_STORAGE, value: JSON.stringify(state.groups) }),
+      Preferences.set({ key: ACTIVE_GROUP_STORAGE, value: state.activeGroupId }),
+    ]);
+  } catch {
+    /* 存不下就算了 */
+  }
+}
+
+export function setActiveCeoGroup(id: string): void {
+  if (!state.groups.some((g) => g.id === id) || state.activeGroupId === id) return;
+  set({ activeGroupId: id });
+  void persistGroups();
+}
+
+export function addCeoGroup(): CeoMetaGroup {
+  const used = new Set(state.groups.map((g) => g.name));
+  let n = state.groups.length + 1;
+  while (used.has(String(n))) n++;
+  const g: CeoMetaGroup = { id: makeId('g_'), name: String(n), createdAt: Date.now() };
+  set({ groups: [...state.groups, g], activeGroupId: g.id });
+  void persistGroups();
+  return g;
+}
+
+/** 刪除整組（含該組訊息、任務、佇列）；最後一組不能刪。 */
+export function deleteCeoGroup(id: string): boolean {
+  if (state.groups.length <= 1) return false;
+  const groups = state.groups.filter((g) => g.id !== id);
+  if (groups.length === state.groups.length) return false;
+  const activeGroupId = state.activeGroupId === id ? groups[0].id : state.activeGroupId;
+  set({
+    groups,
+    activeGroupId,
+    messages: state.messages.filter((m) => m.groupId !== id),
+    tasks: state.tasks.filter((t) => t.groupId !== id),
+    queue: state.queue.filter((q) => q.groupId !== id),
+  });
+  void persistGroups();
+  void persistMessages();
+  void persistTasks();
+  void persistQueue();
+  return true;
+}
+
+/** 打開 CEO 頁時把完成／失敗未讀提示清掉。 */
+export function markCeoSeen(): void {
+  if (state.unread) set({ unread: false });
+}
+
+/** 這一組的訊息與任務（畫面用）。 */
+export function groupOf(stateNow: CeoState, groupId?: string): { messages: CeoMsg[]; tasks: CeoTask[]; index: number } {
+  const gid = groupId || stateNow.activeGroupId;
+  const index = Math.max(0, stateNow.groups.findIndex((g) => g.id === gid));
+  return {
+    messages: stateNow.messages.filter((m) => (m.groupId || stateNow.groups[0]?.id) === gid),
+    tasks: stateNow.tasks.filter((t) => (t.groupId || stateNow.groups[0]?.id) === gid),
+    index,
+  };
 }
 
 // ---- 訊息佇列：任務還在跑時先排隊，做完自動接著處理 ----
@@ -450,6 +625,7 @@ async function persistQueue(): Promise<void> {
 export function enqueueCeoMessage(item: Omit<CeoQueueItem, 'id' | 'at'>): CeoQueueItem {
   const full: CeoQueueItem = {
     id: makeId('q_'),
+    groupId: state.activeGroupId,
     at: Date.now(),
     text: item.text,
     images: item.images,

@@ -429,6 +429,10 @@ export interface LocalModelPlugin {
   videoStatus(): Promise<{ busy: boolean }>;
   /** 上次生影片在原生層崩潰的原因（沒有就回空字串）；讀完會清掉 */
   videoCrashLog(): Promise<{ text: string }>;
+  /** 引擎紀錄尾段（含心跳、每步、記憶體與錯誤），可指定最多讀多少 bytes */
+  videoEngineLog(options?: { maxBytes?: number }): Promise<{ text: string }>;
+  /** 原生端目前的生成狀態：是否在跑、開始時間、最後階段與步數 */
+  videoRunState(): Promise<{ busy: boolean; startedAt: number; stage: number; step: number; run: string }>;
   /** 會議摘要：選一個音檔（上限 300MB）就開始轉文字與摘要，背景服務跑完 */
   summaryPick(): Promise<{ ok: boolean; name?: string; size?: number }>;
   summaryStatus(): Promise<MeetingSummaryStatus>;

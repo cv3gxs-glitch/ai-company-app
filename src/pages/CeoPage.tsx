@@ -27,12 +27,16 @@ import {
   stopCeo,
 } from '../lib/ceoAgent';
 import {
+  addCeoGroup,
   clearCeoChat,
   clearCeoQueue,
+  deleteCeoGroup,
   deleteCeoMessage,
   deleteCeoTask,
-  loadCeoRepo,
+  groupOf,
   loadGhConn,
+  markCeoSeen,
+  setActiveCeoGroup,
   setCeoModelChoice,
   useCeoState,
   type CeoPlan,
@@ -42,8 +46,6 @@ import {
 interface Props {
   keys: KeyEntry[];
   settings: AppSettings;
-  /** 到 App 設定的 GitHub／CEO 分頁 */
-  onOpenSettings?: () => void;
 }
 
 interface ApkState {
@@ -234,20 +236,31 @@ function PlanBlock({ plan }: { plan: CeoPlan }) {
   );
 }
 
-export default function CeoPage({ keys, settings, onOpenSettings }: Props) {
+export default function CeoPage({ keys, settings }: Props) {
   const state = useCeoState();
+  const cur = groupOf(state);
+  const curMessages = cur.messages;
+  const curTasks = cur.tasks;
+  const curGroup = state.groups[cur.index] || state.groups[0];
+  const curQueue = state.queue.filter((q) => !q.groupId || q.groupId === state.activeGroupId);
   const [input, setInput] = useState('');
   const [pendingImages, setPendingImages] = useState<string[]>([]);
   const [pendingDocs, setPendingDocs] = useState<PendingDoc[]>([]);
-  const [repoShown, setRepoShown] = useState('');
   const [apk, setApk] = useState<Record<string, ApkState>>({});
   const [confirmClear, setConfirmClear] = useState(false);
   const [revertConfirmId, setRevertConfirmId] = useState('');
   /** 模型列展開／收起（跟對談頁一樣） */
   const [headOpen, setHeadOpen] = useState(false);
   const topLeftRef = useRef<HTMLDivElement>(null);
-  const ceoToolsDrag = useDragOrder('ceo_tools', ['attach', 'mic', 'settings', 'trash']);
+  const groupMenuRef = useRef<HTMLDivElement>(null);
+  const ceoToolsDrag = useDragOrder('ceo_tools', ['attach', 'mic', 'trash']);
   const [micAvail, setMicAvail] = useState(false);
+  const [groupMenuOpen, setGroupMenuOpen] = useState(false);
+  const [groupDelId, setGroupDelId] = useState('');
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [recordFilter, setRecordFilter] = useState<'all' | 'success' | 'failed' | 'stopped'>('all');
+  const swipeStart = useRef<{ x: number; y: number; at: number } | null>(null);
   const [listening, setListening] = useState(false);
   const micBaseRef = useRef('');
   const micRef = useRef<{ stop: () => void } | null>(null);
@@ -273,17 +286,28 @@ export default function CeoPage({ keys, settings, onOpenSettings }: Props) {
   const flashTimer = useRef<number | null>(null);
 
   useEffect(() => {
+    markCeoSeen();
     void ensureCeoHydrated();
-    void (async () => {
-      const [repo, conn] = await Promise.all([loadCeoRepo(), loadGhConn()]);
-      setRepoShown(repo || (conn.login ? 'GitHub 已連線 · ' + conn.login : ''));
-    })();
+    void loadGhConn();
   }, []);
 
   useEffect(() => {
     busyRef.current = state.busy;
   }, [state.busy]);
   // 模型選單展開時，點左邊區塊以外的任何地方就收起
+  useEffect(() => {
+    markCeoSeen();
+  }, [state.tasks.length, state.busy, state.unread]);
+
+  useEffect(() => {
+    if (!groupMenuOpen) return;
+    const onDown = (e: PointerEvent) => {
+      if (groupMenuRef.current && !groupMenuRef.current.contains(e.target as Node)) setGroupMenuOpen(false);
+    };
+    document.addEventListener('pointerdown', onDown);
+    return () => document.removeEventListener('pointerdown', onDown);
+  }, [groupMenuOpen]);
+
   useEffect(() => {
     if (!headOpen) return;
     const onDown = (e: PointerEvent) => {
@@ -353,16 +377,13 @@ export default function CeoPage({ keys, settings, onOpenSettings }: Props) {
     };
   }, []);
 
-  // 麥克風：手機 App 走 Android 內建的語音辨識（免下載模型），網頁退回瀏覽器的 Web Speech API
+  // 麥克風：手機 App 走 Android 內建的語音辨識（免下載模型），失敗或網頁環境退回瀏覽器的 Web Speech API
   useEffect(() => {
     let alive = true;
     const handles: Array<{ remove: () => void }> = [];
     void (async () => {
       if (isNative()) {
         try {
-          const r = await SystemSpeech.isAvailable();
-          if (!alive || !r.available) return;
-          setMicAvail(true);
           const h1 = await SystemSpeech.addListener('partial', (d) => {
             if (!alive) return;
             setInput((micBaseRef.current + (d.text || '')).slice(0, 6000));
@@ -378,8 +399,10 @@ export default function CeoPage({ keys, settings, onOpenSettings }: Props) {
             setListening(false);
             if (d && d.code !== 7) flash(d.message || '語音辨識失敗');
           });
-          handles.push(h1, h2, h3);
-          if (!alive) handles.forEach((h) => h.remove());
+          if (alive) handles.push(h1, h2, h3);
+          else [h1, h2, h3].forEach((h) => h.remove());
+          const r = await SystemSpeech.isAvailable();
+          if (alive) setMicAvail(!!r.available);
         } catch {
           if (alive) setMicAvail(false);
         }
@@ -395,55 +418,24 @@ export default function CeoPage({ keys, settings, onOpenSettings }: Props) {
     };
   }, []);
 
-  async function toggleMic(): Promise<void> {
-    if (listening) {
-      setListening(false);
-      try {
-        if (isNative()) await SystemSpeech.stop();
-        else micRef.current?.stop();
-      } catch {
-        /* ignore */
-      }
-      return;
-    }
-    const cur = input.replace(/\s+$/, '');
-    micBaseRef.current = cur ? cur + ' ' : '';
-    if (isNative()) {
-      try {
-        await SystemSpeech.start({ lang: 'zh-TW' });
-        setListening(true);
-      } catch (e) {
-        flash(e instanceof Error ? e.message : '麥克風打不開');
-      }
-      return;
-    }
+  type SpeechRecLike = {
+    lang: string;
+    interimResults: boolean;
+    continuous: boolean;
+    onresult: (ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void;
+    onerror: (ev: { error?: string }) => void;
+    onend: () => void;
+    start: () => void;
+    stop: () => void;
+  };
+
+  function startWebSpeech(): boolean {
     const w = window as unknown as {
-      SpeechRecognition?: new () => {
-        lang: string;
-        interimResults: boolean;
-        continuous: boolean;
-        onresult: (ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void;
-        onerror: (ev: { error?: string }) => void;
-        onend: () => void;
-        start: () => void;
-        stop: () => void;
-      };
-      webkitSpeechRecognition?: new () => {
-        lang: string;
-        interimResults: boolean;
-        continuous: boolean;
-        onresult: (ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void;
-        onerror: (ev: { error?: string }) => void;
-        onend: () => void;
-        start: () => void;
-        stop: () => void;
-      };
+      SpeechRecognition?: new () => SpeechRecLike;
+      webkitSpeechRecognition?: new () => SpeechRecLike;
     };
     const SR = w.SpeechRecognition || w.webkitSpeechRecognition;
-    if (!SR) {
-      flash('這台裝置不支援語音辨識');
-      return;
-    }
+    if (!SR) return false;
     try {
       const rec = new SR();
       rec.lang = 'zh-TW';
@@ -463,9 +455,38 @@ export default function CeoPage({ keys, settings, onOpenSettings }: Props) {
       micRef.current = rec;
       rec.start();
       setListening(true);
+      return true;
     } catch {
-      flash('麥克風打不開');
+      return false;
     }
+  }
+
+  async function toggleMic(): Promise<void> {
+    if (listening) {
+      setListening(false);
+      try {
+        if (isNative()) await SystemSpeech.stop();
+        else micRef.current?.stop();
+      } catch {
+        /* ignore */
+      }
+      return;
+    }
+    const cur = input.replace(/\s+$/, '');
+    micBaseRef.current = cur ? cur + ' ' : '';
+    if (isNative()) {
+      try {
+        await SystemSpeech.start({ lang: 'zh-TW' });
+        setListening(true);
+        return;
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        if (startWebSpeech()) return;
+        flash('語音輸入打不開：' + msg + '（若手機沒有內建語音辨識服務，可改用鍵盤輸入）');
+        return;
+      }
+    }
+    if (!startWebSpeech()) flash('這台裝置不支援語音辨識');
   }
 
   async function openDiff(task: CeoTask): Promise<void> {
@@ -748,6 +769,10 @@ export default function CeoPage({ keys, settings, onOpenSettings }: Props) {
         }
         continue;
       }
+      if (/\.(doc|xls|ppt)$/i.test(f.name || '')) {
+        flash(f.name + ' 是舊版 Office 格式，請另存為 .docx／.xlsx／.pptx 再附上');
+        continue;
+      }
       try {
         if (f.size <= 1024 * 1024) {
           const raw = await f.text();
@@ -775,7 +800,7 @@ export default function CeoPage({ keys, settings, onOpenSettings }: Props) {
     setInput('');
     setPendingImages([]);
     setPendingDocs([]);
-    const waiting = state.tasks.find((x) => x.status === 'waiting' && !!x.plan);
+    const waiting = curTasks.find((x) => x.status === 'waiting' && !!x.plan);
     if (waiting) {
       void reviseCeoPlan(waiting.id, text, { keys, settings, images, docsText });
     } else {
@@ -813,7 +838,7 @@ export default function CeoPage({ keys, settings, onOpenSettings }: Props) {
     }));
   }
 
-  const waitingTask = state.tasks.find((x) => x.status === 'waiting' && !!x.plan);
+  const waitingTask = curTasks.find((x) => x.status === 'waiting' && !!x.plan);
   const modelLabel =
     state.modelChoice === ''
       ? t('auto')
@@ -1036,6 +1061,50 @@ export default function CeoPage({ keys, settings, onOpenSettings }: Props) {
       );
   };
 
+  function stepGroup(delta: number): void {
+    const idx = state.groups.findIndex((g) => g.id === state.activeGroupId);
+    const next = idx + delta;
+    if (next < 0 || next >= state.groups.length) {
+      flash(delta > 0 ? '已經是最後一組' : '已經是第 1 組');
+      return;
+    }
+    const g = state.groups[next];
+    setActiveCeoGroup(g.id);
+    flash('已切到第 ' + g.name + ' 組');
+  }
+
+  function onThreadTouchStart(e: React.TouchEvent) {
+    const t0 = e.touches[0];
+    if (!t0) return;
+    swipeStart.current = { x: t0.clientX, y: t0.clientY, at: Date.now() };
+  }
+
+  function onThreadTouchEnd(e: React.TouchEvent) {
+    const st = swipeStart.current;
+    swipeStart.current = null;
+    const t0 = e.changedTouches[0];
+    if (!st || !t0) return;
+    const dx = t0.clientX - st.x;
+    const dy = t0.clientY - st.y;
+    if (Math.abs(dx) < 70 || Math.abs(dx) < Math.abs(dy) * 1.5) return;
+    if (Date.now() - st.at > 900) return;
+    stepGroup(dx < 0 ? 1 : -1);
+  }
+
+  async function copyCurrentGroup(): Promise<void> {
+    const lines = curMessages.map((m) => {
+      const who = m.role === 'user' ? '我' : m.kind === 'note' ? '系統' : m.kind === 'error' ? '錯誤' : 'CEO';
+      return '【' + who + '】 ' + fmtAgo(m.at) + '\n' + m.text;
+    });
+    try {
+      await copyText('CEO 對話 第 ' + (curGroup?.name || '1') + ' 組\n\n' + lines.join('\n\n'));
+      flash('已複製這組對話');
+    } catch {
+      flash(t('copy_failed'));
+    }
+    setGroupMenuOpen(false);
+  }
+
   return (
     <div className="chat-wrap">
       <div className="chat-top">
@@ -1090,37 +1159,92 @@ export default function CeoPage({ keys, settings, onOpenSettings }: Props) {
             </>
           )}
         </div>
+        <div style={{ position: 'relative' }} ref={groupMenuRef}>
+          <button
+            className="ghost small top-btn"
+            onClick={() => setGroupMenuOpen((v) => !v)}
+            title="切換對話分組、新增或刪除組別"
+          >
+            對話紀錄 {curGroup?.name || '1'} ▾
+          </button>
+          {groupMenuOpen ? (
+            <div
+              className="model-menu"
+              style={{ right: 0, left: 'auto', minWidth: 220, maxHeight: '65vh', overflowY: 'auto' }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="muted" style={{ padding: '4px 8px', fontSize: 12 }}>切換組別（左右滑對話框也可換組）</div>
+              {state.groups.map((g) => (
+                <div key={g.id} style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                  <button
+                    className={'model-option' + (g.id === state.activeGroupId ? ' on' : '')}
+                    style={{ flex: 1, textAlign: 'left' }}
+                    onClick={() => {
+                      setActiveCeoGroup(g.id);
+                      setGroupMenuOpen(false);
+                      flash('已切到第 ' + g.name + ' 組');
+                    }}
+                  >
+                    第 {g.name} 組{g.id === state.activeGroupId ? ' ✓' : ''}
+                  </button>
+                  {state.groups.length > 1 ? (
+                    <button
+                      className="ghost small"
+                      onClick={() => {
+                        setGroupDelId(g.id);
+                        setGroupMenuOpen(false);
+                      }}
+                    >
+                      刪除
+                    </button>
+                  ) : null}
+                </div>
+              ))}
+              <button
+                className="model-option"
+                onClick={() => {
+                  const g = addCeoGroup();
+                  setGroupMenuOpen(false);
+                  flash('已新增第 ' + g.name + ' 組');
+                }}
+              >
+                ＋ 新增組別
+              </button>
+              <div style={{ borderTop: '1px solid var(--border, #ddd)', margin: '4px 0' }} />
+              <button
+                className="model-option"
+                onClick={() => {
+                  setGroupMenuOpen(false);
+                  setSearchOpen(true);
+                }}
+              >
+                🔍 搜尋對話
+              </button>
+              <button className="model-option" onClick={() => void copyCurrentGroup()}>
+                複製這組對話
+              </button>
+            </div>
+          ) : null}
+        </div>
         <button
           className="ghost small top-btn"
           onClick={() => setRecordsOpen(true)}
           title={t('ceo_records')}
         >
           <Icon name="history" size={16} />
-          <span>
-            {t('ceo_records')}
-            {state.tasks.filter((x) => x.status !== 'waiting').length > 0
-              ? '（' + state.tasks.filter((x) => x.status !== 'waiting').length + '）'
-              : ''}
-          </span>
-        </button>
-        <button
-          className="ghost small top-btn"
-          onClick={() => onOpenSettings?.()}
-          title={repoShown || t('ceo_settings')}
-        >
-          {t('ceo_settings')}
+          <span>{t('ceo_records')}</span>
         </button>
       </div>
 
-      <div className="thread">
-        {state.messages.length === 0 ? (
+      <div className="thread" onTouchStart={onThreadTouchStart} onTouchEnd={onThreadTouchEnd}>
+        {curMessages.length === 0 ? (
           <div className="empty">
             <div style={{ fontWeight: 600, marginBottom: 6 }}>{t('ceo_empty_title')}</div>
             <div>{t('ceo_empty')}</div>
           </div>
         ) : null}
 
-        {state.messages.map((m) => {
+        {curMessages.map((m) => {
           if (m.role === 'user') {
             return (
               <div key={m.id} className="msg user">
@@ -1138,6 +1262,16 @@ export default function CeoPage({ keys, settings, onOpenSettings }: Props) {
                 ) : null}
                 <div className="msg-text">{m.text}</div>
                 <div className="cite">{fmtAgo(m.at)}</div>
+                <div className="msg-actions">
+                  <button
+                    onClick={() => {
+                      setInput(m.text);
+                      inputRef.current?.focus();
+                    }}
+                  >
+                    重新帶入
+                  </button>
+                </div>
               </div>
             );
           }
@@ -1236,7 +1370,7 @@ export default function CeoPage({ keys, settings, onOpenSettings }: Props) {
           </div>
         ) : null}
 
-        {state.tasks.filter((t) => t.status === 'waiting' && !!t.plan).slice(0, 6).map((task) => renderTaskCard(task))}
+        {curTasks.filter((t) => t.status === 'waiting' && !!t.plan).slice(0, 6).map((task) => renderTaskCard(task))}
 
         {flashMsg ? <div className="muted center">{flashMsg}</div> : null}
         {speakErr ? <div className="err">{speakErr}</div> : null}
@@ -1264,10 +1398,10 @@ export default function CeoPage({ keys, settings, onOpenSettings }: Props) {
         </div>
       ) : null}
 
-      {state.queue.length > 0 ? (
+      {curQueue.length > 0 ? (
         <div className="ceo-queue">
           <div className="muted grow" style={{ fontSize: 12.5 }}>
-            有 {state.queue.length} 則訊息排隊中，上一個做完會自動接著處理
+            有 {curQueue.length} 則訊息排隊中，上一個做完會自動接著處理
           </div>
           <button className="ghost small" onClick={() => clearCeoQueue()}>
             清除佇列
@@ -1279,7 +1413,7 @@ export default function CeoPage({ keys, settings, onOpenSettings }: Props) {
       <div className="composer">
         {confirmClear ? (
           <div className="card confirm">
-            <div>{t('ceo_confirm_clear')}</div>
+            <div>{t('ceo_confirm_clear')}（只會清掉第 {curGroup?.name || '1'} 組的對話與任務）</div>
             <div className="row" style={{ marginTop: 8 }}>
               <button
                 className="danger"
@@ -1314,27 +1448,15 @@ export default function CeoPage({ keys, settings, onOpenSettings }: Props) {
             >
               <Icon name="attach" size={24} />
             </button>
-            {micAvail ? (
-              <button
-                className={'tool' + (listening ? ' mic-on' : '')}
-                data-drag-id="mic"
-                style={ceoToolsDrag.styleFor('mic')}
-                aria-label={listening ? '停止語音輸入' : '語音輸入'}
-                title={listening ? '停止語音輸入' : '語音輸入'}
-                onClick={() => void toggleMic()}
-              >
-                <Icon name="mic" size={24} />
-              </button>
-            ) : null}
             <button
-              className="tool"
-              data-drag-id="settings"
-              style={ceoToolsDrag.styleFor('settings')}
-              aria-label={t('ceo_settings')}
-              title={t('ceo_settings')}
-              onClick={() => onOpenSettings?.()}
+              className={'tool' + (listening ? ' mic-on' : '')}
+              data-drag-id="mic"
+              style={ceoToolsDrag.styleFor('mic')}
+              aria-label={listening ? '停止語音輸入' : '語音輸入'}
+              title={listening ? '停止語音輸入' : (micAvail ? '語音輸入' : '語音輸入（這台若沒有系統語音辨識會提示）')}
+              onClick={() => void toggleMic()}
             >
-              <Icon name="settings" size={24} />
+              <Icon name="mic" size={24} />
             </button>
             <button
               className="tool"
@@ -1342,7 +1464,7 @@ export default function CeoPage({ keys, settings, onOpenSettings }: Props) {
               style={ceoToolsDrag.styleFor('trash')}
               aria-label={t('clear_chat')}
               title={t('clear_chat')}
-              disabled={state.busy || state.messages.length === 0}
+              disabled={state.busy || curMessages.length === 0}
               onClick={() => setConfirmClear(true)}
             >
               <Icon name="trash" size={24} />
@@ -1389,15 +1511,125 @@ export default function CeoPage({ keys, settings, onOpenSettings }: Props) {
                 {t('close')}
               </button>
             </div>
-            {state.tasks.filter((x) => x.status !== 'waiting').length === 0 ? (
+            <div className="row wrap" style={{ gap: 4, marginBottom: 8 }}>
+              {([
+                ['all', '全部'],
+                ['success', '成功'],
+                ['failed', '失敗'],
+                ['stopped', '已停止'],
+              ] as const).map(([k, label]) => (
+                <button
+                  key={k}
+                  className={(recordFilter === k ? 'primary' : 'ghost') + ' small'}
+                  onClick={() => setRecordFilter(k)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            {curTasks.filter((x) => x.status !== 'waiting' && (recordFilter === 'all' || x.status === recordFilter)).length === 0 ? (
               <div className="muted center" style={{ padding: '18px 0' }}>{t('ceo_records_empty')}</div>
             ) : (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                {state.tasks
-                  .filter((x) => x.status !== 'waiting')
+                {curTasks
+                  .filter((x) => x.status !== 'waiting' && (recordFilter === 'all' || x.status === recordFilter))
                   .map((task) => renderTaskCard(task))}
               </div>
             )}
+          </div>
+        </div>
+      ) : null}
+
+      {groupDelId ? (
+        <div className="lightbox" onClick={() => setGroupDelId('')}>
+          <div className="lightbox-box" style={{ maxWidth: 360, padding: 16 }} onClick={(e) => e.stopPropagation()}>
+            {(() => {
+              const g = state.groups.find((x) => x.id === groupDelId);
+              if (!g) return null;
+              const msgs = state.messages.filter((m) => m.groupId === g.id).length;
+              const tks = state.tasks.filter((t) => t.groupId === g.id).length;
+              const runningHere = state.busy && state.tasks.some((t) => t.groupId === g.id && (t.status === 'running' || t.status === 'planning'));
+              return (
+                <>
+                  <div style={{ fontWeight: 600, marginBottom: 8 }}>刪除第 {g.name} 組？</div>
+                  <div className="muted" style={{ fontSize: 13 }}>
+                    這一組有 {msgs} 則訊息、{tks} 筆任務紀錄，確認後會一起刪除，無法復原。
+                  </div>
+                  {runningHere ? (
+                    <div className="err" style={{ marginTop: 6 }}>這一組有任務正在執行，請先停止或等它完成再刪除。</div>
+                  ) : null}
+                  <div className="row" style={{ marginTop: 10, gap: 8 }}>
+                    <button
+                      className="danger small"
+                      disabled={runningHere}
+                      onClick={() => {
+                        deleteCeoGroup(g.id);
+                        setGroupDelId('');
+                        flash('已刪除第 ' + g.name + ' 組');
+                      }}
+                    >
+                      刪除整組
+                    </button>
+                    <button className="ghost small" onClick={() => setGroupDelId('')}>
+                      {t('cancel')}
+                    </button>
+                  </div>
+                </>
+              );
+            })()}
+          </div>
+        </div>
+      ) : null}
+
+      {searchOpen ? (
+        <div className="lightbox" onClick={() => setSearchOpen(false)}>
+          <div className="lightbox-box diff-box" onClick={(e) => e.stopPropagation()}>
+            <div className="row" style={{ alignItems: 'center', marginBottom: 8 }}>
+              <div className="grow" style={{ fontWeight: 600 }}>搜尋對話</div>
+              <button className="ghost small" onClick={() => setSearchOpen(false)}>
+                {t('close')}
+              </button>
+            </div>
+            <input
+              autoFocus
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="輸入關鍵字，跨所有組別找訊息"
+              style={{ width: '100%', marginBottom: 8 }}
+            />
+            <div style={{ maxHeight: '55vh', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 6 }}>
+              {searchQuery.trim()
+                ? state.messages
+                    .filter((m) => (m.text || '').toLowerCase().includes(searchQuery.trim().toLowerCase()))
+                    .slice(-60)
+                    .reverse()
+                    .map((m) => {
+                      const g = state.groups.find((x) => x.id === (m.groupId || state.groups[0]?.id));
+                      return (
+                        <button
+                          key={m.id}
+                          className="card"
+                          style={{ textAlign: 'left', margin: 0, padding: 8, cursor: 'pointer' }}
+                          onClick={() => {
+                            if (g) setActiveCeoGroup(g.id);
+                            setSearchOpen(false);
+                          }}
+                        >
+                          <div className="muted" style={{ fontSize: 11.5 }}>
+                            第 {g?.name || '1'} 組 · {m.role === 'user' ? '我' : 'CEO'} · {fmtAgo(m.at)}
+                          </div>
+                          <div style={{ fontSize: 13, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
+                            {(m.text || '').slice(0, 180)}
+                          </div>
+                        </button>
+                      );
+                    })
+                : null}
+              {searchQuery.trim() &&
+              !state.messages.some((m) => (m.text || '').toLowerCase().includes(searchQuery.trim().toLowerCase())) ? (
+                <div className="muted" style={{ padding: 8 }}>找不到符合的訊息</div>
+              ) : null}
+            </div>
           </div>
         </div>
       ) : null}
@@ -1455,7 +1687,11 @@ export default function CeoPage({ keys, settings, onOpenSettings }: Props) {
       <input
         ref={fileRef}
         type="file"
-        accept="image/*,.pdf,.docx,.xlsx,.pptx,.txt,.md,.json,.csv,.log,.js,.ts,.tsx,.py,.java,.kt,.xml,.yml,.yaml,.html,.css"
+        accept={
+          isNative()
+            ? '*/*'
+            : 'image/*,.pdf,.docx,.xlsx,.pptx,.txt,.md,.json,.csv,.log,.js,.ts,.tsx,.py,.java,.kt,.xml,.yml,.yaml,.html,.css'
+        }
         multiple
         style={{ display: 'none' }}
         onChange={(e) => void onPickFile(e)}

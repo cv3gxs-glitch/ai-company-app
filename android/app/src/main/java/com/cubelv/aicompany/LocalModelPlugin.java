@@ -744,9 +744,11 @@ public class LocalModelPlugin extends Plugin {
         SdVideoEngine.setLogDir(getContext().getFilesDir().getAbsolutePath());
         SdVideoEngine.logLine(videoEnvInfo(backend, attnMode, width, height, frames, fps, steps, cfg, seed)
                 + "\nnpuEnv=" + (envSpec.isEmpty() ? "(default)" : envSpec));
-        DownloadService.start(getContext(), "AI 影片");
+        releaseOthers("");
+        VideoGenService.start(getContext(), "正在生影片 · Wan 2.1");
         videoStartedAt = System.currentTimeMillis();
         resetPhases();
+        videoLogReset();
         call.setKeepAlive(true);
         new Thread(() -> {
             try {
@@ -772,6 +774,8 @@ public class LocalModelPlugin extends Plugin {
                             SdVideoEngine.DIFFUSION_FILE, null, 0, 0, 1.0f, false, envSpec);
                 }
                 if (!r.ok) {
+                    SdVideoEngine.logLine("-- pipeline: failed: " + r.message + " --");
+                    videoLogFinish("失敗：" + r.message);
                     call.reject("生成失敗：" + r.message);
                     return;
                 }
@@ -786,11 +790,14 @@ public class LocalModelPlugin extends Plugin {
                 ret.put("phaseMs", phaseSummary());
                 ret.put("message", usedFallback ? fallbackMessage(usedBackend) : r.message);
                 call.resolve(ret);
+                videoLogFinish("完成");
             } catch (Throwable e) {
                 String msg = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+                SdVideoEngine.logLine("-- pipeline: java exception: " + msg + " --");
+                videoLogFinish("失敗：" + msg);
                 call.reject("生成失敗：" + msg);
             } finally {
-                DownloadService.stop(getContext());
+                VideoGenService.stop(getContext());
             }
         }, "wan-video").start();
     }
@@ -856,9 +863,11 @@ public class LocalModelPlugin extends Plugin {
         SdVideoEngine.logLine(videoEnvInfo(backend, attnMode, width, height, frames, fps, steps, cfg, seed)
                 + "\nmode=image_to_video motion=" + motion + " vaceStrength=" + vaceStrength
                 + "\nnpuEnv=" + (envSpec.isEmpty() ? "(default)" : envSpec));
-        DownloadService.start(getContext(), "圖片動畫");
+        releaseOthers("");
+        VideoGenService.start(getContext(), "正在生圖片動畫 · VACE");
         videoStartedAt = System.currentTimeMillis();
         resetPhases();
+        videoLogReset();
         call.setKeepAlive(true);
         new Thread(() -> {
             try {
@@ -882,6 +891,8 @@ public class LocalModelPlugin extends Plugin {
                             SdVideoEngine.VACE_FILE, rgb, width, height, vaceStrength, loop, envSpec);
                 }
                 if (!r.ok) {
+                    SdVideoEngine.logLine("-- pipeline: failed: " + r.message + " --");
+                    videoLogFinish("失敗：" + r.message);
                     call.reject("生成失敗：" + r.message);
                     return;
                 }
@@ -896,11 +907,14 @@ public class LocalModelPlugin extends Plugin {
                 ret.put("phaseMs", phaseSummary());
                 ret.put("message", usedFallback ? fallbackMessage(usedBackend) : r.message);
                 call.resolve(ret);
+                videoLogFinish("完成");
             } catch (Throwable e) {
                 String msg = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+                SdVideoEngine.logLine("-- pipeline: java exception: " + msg + " --");
+                videoLogFinish("失敗：" + msg);
                 call.reject("生成失敗：" + msg);
             } finally {
-                DownloadService.stop(getContext());
+                VideoGenService.stop(getContext());
             }
         }, "cover-video").start();
     }
@@ -966,6 +980,28 @@ public class LocalModelPlugin extends Plugin {
         call.resolve(ret);
     }
 
+    /** 引擎紀錄尾段（生成中、中斷或失敗都能看）：包含心跳、每一步、記憶體與錯誤。 */
+    @PluginMethod
+    public void videoEngineLog(PluginCall call) {
+        int max = call.getInt("maxBytes", 65536);
+        String text = SdVideoEngine.readEngineLog(getContext().getFilesDir().getAbsolutePath(), max);
+        JSObject ret = new JSObject();
+        ret.put("text", text == null ? "" : text);
+        call.resolve(ret);
+    }
+
+    /** 上次生影片的中繼狀態：正在跑、開始時間、最後階段與步數（重開 App 時判斷是不是中斷）。 */
+    @PluginMethod
+    public void videoRunState(PluginCall call) {
+        JSObject ret = new JSObject();
+        ret.put("busy", SdVideoEngine.isBusy());
+        ret.put("startedAt", videoStartedAt);
+        ret.put("stage", videoLastStage);
+        ret.put("step", videoLastStep);
+        ret.put("run", videoRunTitle);
+        call.resolve(ret);
+    }
+
     /** 生成進度：最多每 400 毫秒推一次，編碼階段每一幀都推（那時很快）。 */
     /** 這次生成開始的時間：狀態訊息加上「已跑」時間，階段沒變也看得出還活著 */
     private volatile long videoStartedAt = 0;
@@ -1026,9 +1062,70 @@ public class LocalModelPlugin extends Plugin {
         return (s / 60) + ":" + (s % 60 < 10 ? "0" : "") + (s % 60);
     }
 
+    private volatile int videoLastStage = -1;
+    private volatile int videoLastStep = -1;
+    private volatile long videoLastHb = 0;
+    private volatile String videoRunTitle = "";
+
+    private void videoLogReset() {
+        videoLastStage = -1;
+        videoLastStep = -1;
+        videoLastHb = 0;
+        videoRunTitle = "run-" + System.currentTimeMillis();
+        SdVideoEngine.logLine("-- pipeline: java run " + videoRunTitle + " --");
+    }
+
+    private void videoLogFinish(String why) {
+        SdVideoEngine.logLine("-- pipeline: java finish " + videoRunTitle + " " + why + " --");
+    }
+
+    private String videoMemSummary() {
+        long availMb = 0, lowMb = 0, totalMb = 0;
+        boolean low = false;
+        try {
+            ActivityManager am = (ActivityManager) getContext().getSystemService(Context.ACTIVITY_SERVICE);
+            if (am != null) {
+                ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
+                am.getMemoryInfo(mi);
+                totalMb = mi.totalMem / (1024 * 1024);
+                availMb = mi.availMem / (1024 * 1024);
+                lowMb = mi.threshold / (1024 * 1024);
+                low = mi.lowMemory;
+            }
+        } catch (Throwable ignored) {
+        }
+        long pssKb = 0;
+        try { pssKb = android.os.Debug.getPss(); } catch (Throwable ignored) {}
+        Runtime rt = Runtime.getRuntime();
+        return "availMb=" + availMb + " totalMb=" + totalMb + " lowThresholdMb=" + lowMb
+                + " lowMemory=" + low + " appPssMb=" + (pssKb / 1024)
+                + " javaUsedMb=" + ((rt.totalMemory() - rt.freeMemory()) / (1024 * 1024));
+    }
+
+    private void videoLogProgress(int stage, int step, int total) {
+        final long now = System.currentTimeMillis();
+        final long elapsed = videoStartedAt > 0 ? now - videoStartedAt : 0;
+        if (stage != videoLastStage || step != videoLastStep) {
+            final boolean stepDone = stage == 2 && step != videoLastStep;
+            videoLastStage = stage;
+            videoLastStep = step;
+            if (stepDone || stage != 2) {
+                SdVideoEngine.logLine("-- progress stage=" + stage + " step=" + step + "/" + total
+                        + " elapsed=" + elapsedText(elapsed) + " " + videoMemSummary() + " --");
+                videoLastHb = now;
+            }
+        }
+        if (videoLastHb == 0 || now - videoLastHb >= 10000) {
+            videoLastHb = now;
+            SdVideoEngine.logLine("-- heartbeat stage=" + stage + " step=" + step + "/" + total
+                    + " elapsed=" + elapsedText(elapsed) + " " + videoMemSummary() + " --");
+        }
+    }
+
     private void pushVideoProgress(long[] lastPush, int stage, int step, int total) {
         long now = System.currentTimeMillis();
         trackPhase(stage);
+        try { videoLogProgress(stage, step, total); } catch (Throwable ignored) {}
         if (now - lastPush[0] < 400 && stage != 4) return;
         lastPush[0] = now;
         int pct = total > 0 ? Math.min(100, (int) (step * 100L / total)) : 0;
@@ -1054,7 +1151,7 @@ public class LocalModelPlugin extends Plugin {
             default: text = "準備中"; break;
         }
         // 通知列也帶上已跑時間：同樣的階段文字每幾秒會變一次，不會像卡住
-        DownloadService.update(getContext(), text + " · 已跑 " + elapsedText(elapsed), pct);
+        VideoGenService.update(getContext(), text + " · 已跑 " + elapsedText(elapsed), pct);
     }
 
     /**

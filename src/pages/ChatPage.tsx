@@ -31,7 +31,7 @@ import { Markdown } from '../components/Markdown';
 import MeetingSummaryPanel from '../components/MeetingSummaryPanel';
 import { useStickToBottom } from '../lib/useStickToBottom';
 import { getModelNumber, getModelSetting } from '../lib/modelPrefs';
-import { addVideoLog } from '../lib/videoLog';
+import { addVideoLog, loadVideoLog, updateVideoLog } from '../lib/videoLog';
 import { localeName, t, translateTarget, useLocale } from '../lib/i18n';
 import { chat } from '../lib/llm';
 
@@ -156,7 +156,7 @@ async function wanRunConfig(
     getModelSetting(id, 'opbatch', '2048'),
     getModelSetting(id, 'mbuf', '2048,2048,6144'),
     getModelSetting(id, 'vmem', '預設'),
-    getModelSetting(id, 'mmap', '關'),
+    getModelSetting(id, 'mmap', '開'),
   ]);
   return {
     backend,
@@ -176,6 +176,9 @@ type ActiveVideoGen = {
   cmp: { i: number; n: number; label: string } | null;
 };
 let activeVideoGen: ActiveVideoGen | null = null;
+/** 正在進行中的影片紀錄 id：進度事件會更新同一筆，App 被關掉也留得住「進行中」 */
+let activeVideoLogId: string | null = null;
+let lastVideoLogWrite = 0;
 
 function videoGen(kind: 'video' | 'anim'): ActiveVideoGen {
   activeVideoGen = { kind, startedAt: Date.now(), cmp: null };
@@ -504,6 +507,46 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
     };
   }, []);
 
+  // 上次生成如果還停在「進行中」但原生端已經沒在跑，代表 App 被系統中止或當掉：
+  // 改標成「已中斷」，附上引擎日誌尾段與最後進度，讓下次打開看得到原因。
+  useEffect(() => {
+    if (!isNative()) return;
+    let alive = true;
+    void (async () => {
+      try {
+        const log = await loadVideoLog();
+        const stale = log.filter((e) => (e.status || (e.ok ? 'done' : 'failed')) === 'running');
+        if (!stale.length) return;
+        const st = await LocalModel.videoRunState().catch(() => ({ busy: false }));
+        if (!alive || st.busy) return;
+        let engineTail = '';
+        try {
+          const r = await LocalModel.videoEngineLog({ maxBytes: 65536 });
+          engineTail = (r.text || '').trim();
+        } catch {
+          engineTail = '';
+        }
+        const tailLines = engineTail.split('\n').slice(-8).join('\n');
+        for (const e of stale) {
+          const why = '上次生成沒有正常結束（可能是 App 被系統中止或當掉）'
+            + (e.stage ? '，最後停在：' + e.stage : '');
+          await updateVideoLog(e.id || '', {
+            status: 'interrupted',
+            ok: false,
+            message: why,
+            detail: (e.detail ? e.detail + '\n' : '') + tailLines,
+          }).catch(() => undefined);
+        }
+        if (alive) setToolErr('上次生影片中斷了，原因與最後紀錄已放在「地端模型 → 生成與錯誤紀錄」');
+      } catch {
+        // 讀不到就算了
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, []);
+
   // 地端生影片的進度：一支要跑很久，把「讀模型／去噪第幾步／編碼第幾幀」寫在工具列那一行
   useEffect(() => {
     if (!isNative()) return;
@@ -530,6 +573,15 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
       setToolMsgAt(Date.now());
       setGenStageText(prefix + what);
       setGenPct(d.stage === 2 || d.stage === 1 || d.stage === 4 ? d.percent : -1);
+      // 把「進行中」紀錄的階段與步數寫進本機，程序被砍時至少知道停在哪裡
+      if (activeVideoLogId && Date.now() - lastVideoLogWrite > 5000) {
+        lastVideoLogWrite = Date.now();
+        void updateVideoLog(activeVideoLogId, {
+          status: 'running',
+          stage: what,
+          step: d.total > 0 ? d.step + ' / ' + d.total : '',
+        }).catch(() => undefined);
+      }
       // 換頁、重開 App 之後，進度事件不會補發；存一份讓回來時看得到上次跑到哪
       try {
         localStorage.setItem(
@@ -1311,6 +1363,24 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
         : t('video_local_start') + ' · ' + backendLabel(backendChoice),
     );
     setToolMsgAt(Date.now());
+    const runId = 'v_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6);
+    activeVideoLogId = runId;
+    lastVideoLogWrite = Date.now();
+    await addVideoLog({
+      id: runId,
+      at: Date.now(),
+      updatedAt: Date.now(),
+      kind: quick ? '快速測試' : '生影片',
+      backend: backendActualLabel(backendOf(backendChoice), backendChoice),
+      size: width + '×' + height,
+      frames,
+      steps,
+      ok: false,
+      status: 'running',
+      stage: '準備中',
+      seconds: 0,
+      message: '進行中…',
+    });
     try {
       const r = await LocalModel.generateVideo({
         prompt: p,
@@ -1326,14 +1396,12 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
         env,
       });
       const src = Capacitor.convertFileSrc(r.path);
-      void addVideoLog({
-        at: Date.now() - Math.round(r.seconds * 1000),
-        kind: quick ? '快速測試' : '生影片',
-        backend: backendActualLabel(r.backend, backendChoice),
-        size: width + '×' + height,
-        frames,
-        steps,
+      await updateVideoLog(runId, {
         ok: true,
+        status: 'done',
+        backend: backendActualLabel(r.backend, backendChoice),
+        stage: '',
+        step: '',
         seconds: r.seconds,
         message: (r.message || '') + phaseText(r.phaseMs),
       });
@@ -1354,19 +1422,26 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
       setToolMsg('');
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
-      void addVideoLog({
-        at: Date.now(),
-        kind: quick ? '快速測試' : '生影片',
-        backend: backendLabel(backendChoice),
-        size: width + '×' + height,
-        frames,
-        steps,
+      let tail = '';
+      try {
+        const lg = await LocalModel.videoEngineLog({ maxBytes: 16384 });
+        tail = (lg.text || '').split('\n').slice(-6).join('\n');
+      } catch {
+        tail = '';
+      }
+      await updateVideoLog(runId, {
         ok: false,
+        status: 'failed',
+        backend: backendLabel(backendChoice),
+        stage: '',
+        step: '',
         seconds: 0,
         message: msg,
+        detail: tail,
       });
       setToolErr(t('video_fail') + msg);
     } finally {
+      activeVideoLogId = null;
       activeVideoGen = null;
       setToolBusy('');
       setToolMsg('');
@@ -1429,6 +1504,22 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
       pushNote('▶ 第 ' + (i + 1) + '/' + n + ' 輪 · ' + run.label + '：開始（320×192、17 幀、4 步）', [], [], 'NPU 診斷');
       setToolMsg('第 ' + (i + 1) + '/' + n + ' 輪 · ' + run.label + '：讀取模型…');
       setToolMsgAt(Date.now());
+      const cmpLogId = 'v_' + Date.now().toString(36) + '_' + Math.floor(Math.random() * 1e4).toString(36);
+      await addVideoLog({
+        id: cmpLogId,
+        at: Date.now(),
+        updatedAt: Date.now(),
+        kind: '後端對照 · ' + run.label,
+        backend: run.label,
+        size: '320×192',
+        frames: 17,
+        steps: 4,
+        ok: false,
+        status: 'running',
+        stage: '準備中',
+        seconds: 0,
+        message: '進行中…',
+      });
       try {
         const r = await LocalModel.generateVideo({
           prompt,
@@ -1452,29 +1543,22 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
           [],
           'NPU 診斷',
         );
-        void addVideoLog({
-          at: Date.now() - Math.round(r.seconds * 1000),
-          kind: '後端對照 · ' + run.label,
-          backend: run.label,
-          size: '320×192',
-          frames: 17,
-          steps: 4,
+        await updateVideoLog(cmpLogId, {
+          updatedAt: Date.now(),
           ok: true,
+          status: 'done',
+          stage: '',
           seconds: r.seconds,
           message: (r.message || '') + phaseText(r.phaseMs),
         });
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
         pushNote('❌ 第 ' + (i + 1) + '/' + n + ' 輪 · ' + run.label + '：失敗 — ' + msg, [], [], 'NPU 診斷');
-        void addVideoLog({
-          at: Date.now(),
-          kind: '後端對照 · ' + run.label,
-          backend: run.label,
-          size: '320×192',
-          frames: 17,
-          steps: 4,
+        await updateVideoLog(cmpLogId, {
+          updatedAt: Date.now(),
           ok: false,
-          seconds: 0,
+          status: 'failed',
+          stage: '',
           message: msg,
         });
       }
@@ -1549,6 +1633,23 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
     setToolMsg('圖片動畫：' + w + '×' + h + '、' + seconds + ' 秒 · ' + backendLabel(backendChoice) + '，讀取模型…');
     setToolMsgAt(Date.now());
     pushUser(prompt, [src]);
+    const animFrames = Math.min(121, 1 + 4 * Math.max(2, Math.round((seconds * 16) / 4)));
+    const animLogId = 'v_' + Date.now().toString(36) + '_' + Math.floor(Math.random() * 1e4).toString(36);
+    await addVideoLog({
+      id: animLogId,
+      at: Date.now(),
+      updatedAt: Date.now(),
+      kind: '圖片動畫',
+      backend: backendLabel(backendChoice),
+      size: w + '×' + h,
+      frames: animFrames,
+      steps,
+      ok: false,
+      status: 'running',
+      stage: '準備中',
+      seconds: 0,
+      message: '進行中…',
+    });
     try {
       const r = await LocalModel.generateImageVideo({
         imageBase64: b64,
@@ -1565,30 +1666,31 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
         env,
       });
       const out = Capacitor.convertFileSrc(r.path);
-      void addVideoLog({
-        at: Date.now() - Math.round(r.seconds * 1000),
-        kind: '圖片動畫',
+      await updateVideoLog(animLogId, {
+        updatedAt: Date.now(),
         backend: backendActualLabel(r.backend, backendChoice),
-        size: w + '×' + h,
-        frames: Math.min(121, 1 + 4 * Math.max(2, Math.round((seconds * 16) / 4))),
-        steps,
         ok: true,
+        status: 'done',
+        stage: '',
         seconds: r.seconds,
         message: (r.message || '') + phaseText(r.phaseMs),
       });
       pushNote('圖片動畫完成（' + (r.seconds > 0 ? r.seconds + ' 秒' : seconds + ' 秒') + '）', [], [], '地端 · 圖片動畫', [out]);
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
-      void addVideoLog({
-        at: Date.now(),
-        kind: '圖片動畫',
+      let tail = '';
+      try {
+        const eLog = await LocalModel.videoEngineLog({ maxBytes: 16384 });
+        tail = (eLog?.text || '').split('\n').filter(Boolean).slice(-6).join('\n');
+      } catch { /* 取不到引擎日誌不影響錯誤回報 */ }
+      await updateVideoLog(animLogId, {
+        updatedAt: Date.now(),
         backend: backendLabel(backendChoice),
-        size: w + '×' + h,
-        frames: Math.min(121, 1 + 4 * Math.max(2, Math.round((seconds * 16) / 4))),
-        steps,
         ok: false,
-        seconds: 0,
+        status: 'failed',
+        stage: '',
         message: msg,
+        detail: tail || undefined,
       });
       setToolErr('圖片動畫失敗：' + msg);
     } finally {
@@ -1629,6 +1731,22 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
     setToolMsg('⚡ 圖片動畫快速測試：320×192、17 幀、4 步 · ' + backendLabel(backendChoice));
     setToolMsgAt(Date.now());
     pushUser(p, [src]);
+    const quickLogId = 'v_' + Date.now().toString(36) + '_' + Math.floor(Math.random() * 1e4).toString(36);
+    await addVideoLog({
+      id: quickLogId,
+      at: Date.now(),
+      updatedAt: Date.now(),
+      kind: '圖片動畫快速測試',
+      backend: backendLabel(backendChoice),
+      size: '320×192',
+      frames: 17,
+      steps: 4,
+      ok: false,
+      status: 'running',
+      stage: '準備中',
+      seconds: 0,
+      message: '進行中…',
+    });
     try {
       const r = await LocalModel.generateImageVideo({
         imageBase64: b64,
@@ -1647,14 +1765,12 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
         env,
       });
       const out = Capacitor.convertFileSrc(r.path);
-      void addVideoLog({
-        at: Date.now() - Math.round(r.seconds * 1000),
-        kind: '圖片動畫快速測試',
+      await updateVideoLog(quickLogId, {
+        updatedAt: Date.now(),
         backend: backendActualLabel(r.backend, backendChoice),
-        size: '320×192',
-        frames: 17,
-        steps: 4,
         ok: true,
+        status: 'done',
+        stage: '',
         seconds: r.seconds,
         message: (r.message || '') + phaseText(r.phaseMs),
       });
@@ -1669,16 +1785,19 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
       setAnimMode(false);
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
-      void addVideoLog({
-        at: Date.now(),
-        kind: '圖片動畫快速測試',
+      let tail = '';
+      try {
+        const eLog = await LocalModel.videoEngineLog({ maxBytes: 16384 });
+        tail = (eLog?.text || '').split('\n').filter(Boolean).slice(-6).join('\n');
+      } catch { /* 取不到引擎日誌不影響錯誤回報 */ }
+      await updateVideoLog(quickLogId, {
+        updatedAt: Date.now(),
         backend: backendLabel(backendChoice),
-        size: '320×192',
-        frames: 17,
-        steps: 4,
         ok: false,
-        seconds: 0,
+        status: 'failed',
+        stage: '',
         message: msg,
+        detail: tail || undefined,
       });
       setToolErr('圖片動畫快速測試失敗：' + msg);
     } finally {

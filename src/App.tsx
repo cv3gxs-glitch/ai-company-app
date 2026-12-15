@@ -10,7 +10,7 @@ import CeoPage from './pages/CeoPage';
 import Onboarding, { onboardingDone } from './pages/Onboarding';
 import { Icon, type IconName } from './components/icons';
 import { hydrateChat } from './lib/chatStore';
-import { hydrateCeo } from './lib/ceoStore';
+import { hydrateCeo, useCeoState } from './lib/ceoStore';
 import { useDragOrder } from './lib/useDragOrder';
 import { initLocale, t, useLocale } from './lib/i18n';
 import { loadEntitlement, toStatus, type Entitlement, type ProStatus } from './lib/entitle';
@@ -41,6 +41,7 @@ export default function App() {
   const [settingsInitialTab, setSettingsInitialTab] = useState<SetTab | null>(null);
   const barTimer = useRef<number | null>(null);
   const locale = useLocale();
+  const ceoState = useCeoState();
   const visibleTabs = ent?.dev ? TABS : TABS.filter((b) => b.id !== 'build' && b.id !== 'ceo');
   // 用完整清單當 id 來源，免得權限還沒讀到時把隱藏的「編譯機」「CEO」位置洗掉
   const tabDrag = useDragOrder('tabs', TABS.map((b) => b.id));
@@ -143,7 +144,7 @@ export default function App() {
             dev={!!ent?.dev}
           />
         ) : tab === 'ceo' ? (
-          <CeoPage keys={keys} settings={settings} onOpenSettings={openGithubSettings} />
+          <CeoPage keys={keys} settings={settings} />
         ) : tab === 'roundtable' ? (
           <RoundtablePage
             keys={keys}
@@ -207,8 +208,22 @@ export default function App() {
               armCollapse();
             }}
           >
-            <span className="ico">
+            <span className="ico" style={{ position: 'relative' }}>
               <Icon name={b.icon} size={26} />
+              {b.id === 'ceo' && (ceoState.busy || ceoState.unread) ? (
+                <span
+                  className="tab-dot"
+                  style={{
+                    position: 'absolute',
+                    top: 0,
+                    right: 2,
+                    width: 8,
+                    height: 8,
+                    borderRadius: '50%',
+                    background: ceoState.busy ? 'var(--primary)' : 'var(--danger, #dc2626)',
+                  }}
+                />
+              ) : null}
             </span>
             <span>{t(b.key)}</span>
           </button>

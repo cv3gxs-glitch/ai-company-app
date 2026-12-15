@@ -1,6 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
+    <!-- Android 11 以後要宣告才查得到系統語音辨識服務，否則 isRecognitionAvailable 一律回 false -->
+    <queries>
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
+        </intent>
+        <intent>
+            <action android:name="android.speech.action.RECOGNIZE_SPEECH" />
+        </intent>
+    </queries>
+
     <application
         android:allowBackup="true"
         android:extractNativeLibs="true"
@@ -62,6 +72,12 @@
             android:exported="false"
             android:foregroundServiceType="dataSync" />
 
+        <!-- 地端生影片（Wan 2.1）長時間高負載：專用前景服務＋通知列進度與取消 -->
+        <service
+            android:name=".VideoGenService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
         <!-- 會議摘要（音檔轉文字＋摘要）也要在背景跑完 -->
         <service
             android:name=".MeetingSummaryService"
@@ -88,6 +104,8 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <!-- 生影片時保持 CPU 運轉，避免長時間降噪被省電機制打斷 -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- 即時聽翻譯、聲音克隆錄音要收音 -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <!-- 網頁裡的麥克風（getUserMedia）會連同這個權限一起檢查，少它會被直接拒絕 -->

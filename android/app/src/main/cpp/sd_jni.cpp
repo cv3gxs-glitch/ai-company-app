@@ -19,9 +19,12 @@
 #include <deque>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <time.h>
 #include <mutex>
 #include <string>
 #include <unistd.h>
+#include <signal.h>
+#include <sys/mman.h>
 #include <unwind.h>
 #include <vector>
 
@@ -35,6 +38,12 @@ namespace {
 
 // 引擎自己的紀錄（模型辨識、載入、每一步的警告）。失敗時把最後幾行一起回給 App，
 // 否則畫面上永遠只有一句「prompt encoding failed」，看不出是哪個檔案出問題。
+long long time_unix_ms() {
+    struct timespec ts {};
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return static_cast<long long>(ts.tv_sec) * 1000LL + ts.tv_nsec / 1000000LL;
+}
+
 std::mutex g_log_mutex;
 std::deque<std::string> g_log_lines;
 
@@ -55,6 +64,23 @@ void append_log_file(const char* text) {
         (void) w;
     }
     (void) !write(g_log_fd, "\n", 1);
+    // 進度／階段這類標記立即寫到磁碟：程序被系統砍掉時最後一行才留得住
+    if (n >= 2 && text[0] == '-' && text[1] == '-') {
+        (void) fsync(g_log_fd);
+    }
+}
+
+// 訊號處理用的替代堆疊（每個執行緒各一份）：SA_ONSTACK 沒有真的配置時，
+// 堆疊溢位類崩潰會救不起來。生成在獨立的 wan-video 執行緒跑，所以 nativeGenerate 開頭也要裝。
+static thread_local char g_alt_stack[65536];
+static thread_local bool g_alt_stack_ready = false;
+static void ensure_alt_stack() {
+    if (g_alt_stack_ready) return;
+    stack_t ss {};
+    ss.ss_sp = g_alt_stack;
+    ss.ss_size = sizeof(g_alt_stack);
+    ss.ss_flags = 0;
+    if (sigaltstack(&ss, nullptr) == 0) g_alt_stack_ready = true;
 }
 
 // NPU 診斷用的環境變數（GGML_HEXAGON_*）。格式固定是「KEY=VALUE;KEY=VALUE」，
@@ -136,31 +162,47 @@ void write_unwind(int fd) {
 }
 
 void crash_handler(int sig, siginfo_t* info, void* /*uc*/) {
+    // 訊號處理內只用 async-signal-safe 的 open/write/close，不要呼叫 snprintf、
+    // dladdr 或 unwind：記憶體配置失敗（abort）時那些函式可能卡死，紀錄就寫不出來。
     int fd = g_crash_path[0] ? open(g_crash_path, O_WRONLY | O_CREAT | O_APPEND, 0600) : -1;
     if (fd >= 0) {
+        char buf[160];
+        size_t pos = 0;
         const char* name = sig == SIGSEGV ? "SIGSEGV" : sig == SIGABRT ? "SIGABRT"
                          : sig == SIGBUS  ? "SIGBUS"  : sig == SIGILL  ? "SIGILL" : "SIGFPE";
-        char buf[256];
-        const int n = snprintf(buf, sizeof(buf), "signal %d (%s) addr=%p\n", sig, name,
-                               info ? info->si_addr : nullptr);
-        if (n > 0) {
-            const ssize_t w = write(fd, buf, static_cast<size_t>(n));
-            (void) w;
-        }
-        write_unwind(fd);
+        const char* pfx = "signal ";
+        while (*pfx) buf[pos++] = *pfx++;
+        // 訊號數字（0~99）
+        if (sig >= 10) buf[pos++] = (char)('0' + (sig / 10) % 10);
+        buf[pos++] = (char)('0' + sig % 10);
+        buf[pos++] = ' ';
+        buf[pos++] = '(';
+        for (const char* c = name; *c && pos < sizeof(buf) - 120; ++c) buf[pos++] = *c;
+        buf[pos++] = ')';
+        buf[pos++] = ' ';
+        buf[pos++] = 'a'; buf[pos++] = 'd'; buf[pos++] = 'd'; buf[pos++] = 'r'; buf[pos++] = '=';
+        buf[pos++] = '0'; buf[pos++] = 'x';
+        unsigned long long addr = static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(
+                info ? info->si_addr : nullptr));
+        char hex[16];
+        int hn = 0;
+        if (addr == 0) hex[hn++] = '0';
+        while (addr > 0 && hn < 16) { int d = (int)(addr & 0xF); hex[hn++] = (char)(d < 10 ? '0' + d : 'a' + d - 10); addr >>= 4; }
+        while (hn > 0 && pos < sizeof(buf) - 4) buf[pos++] = hex[--hn];
+        buf[pos++] = '\n';
+        (void) write(fd, buf, pos);
         if (g_log_path[0]) {
             const int lf = open(g_log_path, O_RDONLY);
             if (lf >= 0) {
                 const off_t end = lseek(lf, 0, SEEK_END);
-                const off_t start = end > 16384 ? end - 16384 : 0;
+                const off_t start = end > 32768 ? end - 32768 : 0;
                 lseek(lf, start, SEEK_SET);
                 const char marker[] = "\n-- engine log tail --\n";
                 (void) !write(fd, marker, sizeof(marker) - 1);
                 char chunk[4096];
                 ssize_t r;
                 while ((r = read(lf, chunk, sizeof(chunk))) > 0) {
-                    const ssize_t w = write(fd, chunk, static_cast<size_t>(r));
-                    (void) w;
+                    (void) !write(fd, chunk, static_cast<size_t>(r));
                 }
                 close(lf);
             }
@@ -174,6 +216,7 @@ void crash_handler(int sig, siginfo_t* info, void* /*uc*/) {
 void install_crash_handler() {
     if (g_crash_installed) return;
     g_crash_installed = true;
+    ensure_alt_stack();
     struct sigaction sa {};
     sa.sa_sigaction = crash_handler;
     sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
@@ -244,6 +287,7 @@ struct Session {
     std::string loggedStageName;
     std::atomic<int> step{0};
     std::atomic<int> total{0};
+    std::atomic<int> loggedStep{-1};
     std::atomic<bool> cancelRequested{false};
 
     int fps = 16;
@@ -282,17 +326,30 @@ void progress_cb(const sd_generation_progress_t* p, void* userdata) {
     const int now = s->stage.load();
     if (now != s->loggedStage.load()) {
         s->loggedStage.store(now);
-        char line[96];
-        const int n = snprintf(line, sizeof(line), "-- stage %d (%.48s) --", now, stage);
+        char line[128];
+        const long long ts = static_cast<long long>(time_unix_ms());
+        const int n = snprintf(line, sizeof(line), "-- stage %d (%.48s) at %lld --", now, stage, ts);
         if (n > 0) append_log_file(line);
     }
     // 引擎的階段名一換也留一行（切詞、文字編碼、去噪、解碼、存檔…），
     // 光看粗階段分不出是「文字編碼」還是「VAE 解碼」出的錯。
     if (stage[0] != '\0' && s->loggedStageName != stage) {
         s->loggedStageName = stage;
-        char line[128];
+        char line[160];
         const int n = snprintf(line, sizeof(line), "-- engine stage: %.64s --", stage);
         if (n > 0) append_log_file(line);
+    }
+    // 去噪每完成一步就寫一行（以前只在階段變化時寫，第一步卡住時完全看不出進度）。
+    if (std::strcmp(stage, "sampling") == 0) {
+        const int curStep = static_cast<int>(p->completed);
+        if (curStep != s->loggedStep.load()) {
+            s->loggedStep.store(curStep);
+            char line[160];
+            const int n = snprintf(line, sizeof(line), "-- sampling step %d/%d at %lld --",
+                                   curStep, static_cast<int>(p->total),
+                                   static_cast<long long>(time_unix_ms()));
+            if (n > 0) append_log_file(line);
+        }
     }
 }
 
@@ -385,6 +442,18 @@ Java_com_cubelv_aicompany_SdVideoEngine_nativeReadCrashLog(
     return env->NewStringUTF(out.c_str());
 }
 
+/** 讀出引擎紀錄的尾段（最多 maxBytes bytes）；不管有沒有崩潰都能看。 */
+JNIEXPORT jstring JNICALL
+Java_com_cubelv_aicompany_SdVideoEngine_nativeReadEngineLog(
+        JNIEnv* env, jobject /*thiz*/, jstring dir, jint maxBytes) {
+    const std::string d = jstr(env, dir);
+    if (d.empty()) return nullptr;
+    const size_t cap = maxBytes > 0 ? static_cast<size_t>(maxBytes) : 32768;
+    const std::string tail = read_file_tail(d + "/npu_engine.log", cap);
+    if (tail.empty()) return nullptr;
+    return env->NewStringUTF(tail.c_str());
+}
+
 /**
  * 建立一個生成工作階段。模型採延遲載入：這裡只記設定，第一次生成才真正讀權重，
  * 所以載入失敗會發生在 nativeGenerate 的回傳碼，不在這裡。
@@ -470,6 +539,7 @@ Java_com_cubelv_aicompany_SdVideoEngine_nativeGenerate(
         jint steps, jfloat cfg, jlong seed) {
     Session* s = from_handle(handle);
     if (s == nullptr || s->ctx == nullptr) return -1;
+    ensure_alt_stack();
 
     if (s->result != nullptr) {
         sd_result_free(s->result);
@@ -484,6 +554,7 @@ Java_com_cubelv_aicompany_SdVideoEngine_nativeGenerate(
     s->loggedStageName.clear();
     s->step.store(0);
     s->total.store(0);
+    s->loggedStep.store(-1);
 
     sd_ctx_set_progress_callback(s->ctx, progress_cb, s, nullptr);
 
