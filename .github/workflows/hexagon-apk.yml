@@ -42,6 +42,21 @@ jobs:
               }
             }
             core.info(`已刪除 ${removed} 個舊產物`);
+            // GitHub Actions 的 500MB 儲存額度是「產物＋快取」一起算，快取也要清
+            let caches = 0;
+            for (let round = 0; round < 30; round++) {
+              const { data } = await github.rest.actions.getActionsCacheList({ owner, repo, per_page: 100 });
+              if (!data.actions_caches || !data.actions_caches.length) break;
+              for (const c of data.actions_caches) {
+                try {
+                  await github.rest.actions.deleteActionsCacheById({ owner, repo, cache_id: c.id });
+                  caches++;
+                } catch (e) {
+                  core.warning(`無法刪除快取 ${c.id}: ${e.message}`);
+                }
+              }
+            }
+            core.info(`已刪除 ${caches} 份舊快取`);
 
   engine:
     needs: cleanup
@@ -87,10 +102,7 @@ jobs:
         with:
           name: npu-engine
           path: /tmp/stage/*.so
-      - uses: actions/upload-artifact@v4
-        with:
-          name: npu-engine-symbols
-          path: /tmp/stage-symbols/*.so
+      # 除錯符號檔不進 App，上傳只會多佔一份產物額度，所以不上傳
 
   apk:
     needs: engine
@@ -100,7 +112,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
-          cache: npm
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
@@ -130,3 +141,5 @@ jobs:
 # 重新觸發 0.49.0 編譯（2026-12-15 13:55）
 
 # 重新觸發 0.49.0 編譯（2026-12-15 17:14）
+
+# 清掉快取與符號檔，避開 500MB 儲存額度（2026-12-15 17:48）
