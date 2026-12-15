@@ -623,6 +623,7 @@ public class LocalModelPlugin extends Plugin {
             boolean downloaded = !m.fileName.isEmpty() && f.exists() && f.length() > 0;
             o.put("downloaded", downloaded);
             o.put("downloadedBytes", downloaded ? f.length() : 0);
+            o.put("missingBytes", downloaded ? 0L : m.bytes);
             o.put("version", remoteVersion(m.id));
             o.put("installedVersion", installedVersion(m.id));
             arr.put(o);
@@ -636,22 +637,29 @@ public class LocalModelPlugin extends Plugin {
             o.put("hasSource", true);
             boolean all = true;
             long got = 0;
+            long missing = 0;
             if (b.unzip) {
                 // 解壓型的模型：看解開後的關鍵檔案在不在，zip 本身下載完就刪掉
                 File dec = new File(new File(modelDir(), b.id), "decoder.int8.onnx");
                 boolean done = dec.exists() && dec.length() > 100L * 1024 * 1024;
                 all = done;
                 got = done ? b.totalBytes() : 0;
+                missing = done ? 0L : b.totalBytes();
             } else {
                 for (FileDef f : b.files) {
                     File file = new File(modelDir(), f.name);
                     long len = file.exists() ? file.length() : 0;
                     got += len;
-                    if (len <= 0) all = false;
+                    if (len <= 0) {
+                        all = false;
+                        // 共用檔（umt5、VAE）已經在手機裡就不算要再下載的空間
+                        missing += f.bytes;
+                    }
                 }
             }
             o.put("downloaded", all);
             o.put("downloadedBytes", got);
+            o.put("missingBytes", missing);
             o.put("version", remoteVersion(b.id));
             o.put("installedVersion", installedVersion(b.id));
             arr.put(o);
@@ -690,6 +698,25 @@ public class LocalModelPlugin extends Plugin {
         if ("cpu".equals(usedBackend)) return "這個運算後端跑不動這顆模型，已改用 CPU 完成";
         if (usedBackend.startsWith("vulkan")) return "NPU 跑不動這顆模型，已改用 GPU（Vulkan）完成";
         return "已改用 " + usedBackend + " 完成";
+    }
+
+    /** 生影片結束（成功／失敗／取消）都通知網頁，切頁回來也能收掉「生成中」狀態 */
+    private void emitVideoDone(String kind, boolean ok, String message, String path, String name,
+                               double seconds, String backend, JSObject phaseMs, boolean cancelled) {
+        try {
+            JSObject o = new JSObject();
+            o.put("kind", kind);
+            o.put("ok", ok);
+            o.put("cancelled", cancelled);
+            o.put("message", message == null ? "" : message);
+            if (path != null) o.put("path", path);
+            if (name != null) o.put("name", name);
+            o.put("seconds", seconds);
+            o.put("backend", backend == null ? "" : backend);
+            if (phaseMs != null) o.put("phaseMs", phaseMs);
+            notifyListeners("videoDone", o);
+        } catch (Throwable ignored) {
+        }
     }
 
     /**
@@ -774,12 +801,15 @@ public class LocalModelPlugin extends Plugin {
                             SdVideoEngine.DIFFUSION_FILE, null, 0, 0, 1.0f, false, envSpec);
                 }
                 if (!r.ok) {
+                    boolean cancelled = "已取消".equals(r.message);
                     SdVideoEngine.logLine("-- pipeline: failed: " + r.message + " --");
-                    videoLogFinish("失敗：" + r.message);
-                    call.reject("生成失敗：" + r.message);
+                    videoLogFinish((cancelled ? "已停止：" : "失敗：") + r.message);
+                    emitVideoDone("video", false, r.message, null, null, 0, usedBackend, phaseSummary(), cancelled);
+                    call.reject(cancelled ? "已取消" : "生成失敗：" + r.message);
                     return;
                 }
                 final boolean usedFallback = !chain[0].equals(usedBackend);
+                JSObject phase = phaseSummary();
                 JSObject ret = new JSObject();
                 ret.put("ok", true);
                 ret.put("path", out.getAbsolutePath());
@@ -787,14 +817,17 @@ public class LocalModelPlugin extends Plugin {
                 ret.put("seconds", r.seconds);
                 ret.put("cpuFallback", usedFallback);
                 ret.put("backend", usedBackend);
-                ret.put("phaseMs", phaseSummary());
+                ret.put("phaseMs", phase);
                 ret.put("message", usedFallback ? fallbackMessage(usedBackend) : r.message);
+                emitVideoDone("video", true, usedFallback ? fallbackMessage(usedBackend) : r.message,
+                        out.getAbsolutePath(), out.getName(), r.seconds, usedBackend, phase, false);
                 call.resolve(ret);
                 videoLogFinish("完成");
             } catch (Throwable e) {
                 String msg = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
                 SdVideoEngine.logLine("-- pipeline: java exception: " + msg + " --");
                 videoLogFinish("失敗：" + msg);
+                emitVideoDone("video", false, msg, null, null, 0, backend, phaseSummary(), false);
                 call.reject("生成失敗：" + msg);
             } finally {
                 VideoGenService.stop(getContext());
@@ -891,12 +924,15 @@ public class LocalModelPlugin extends Plugin {
                             SdVideoEngine.VACE_FILE, rgb, width, height, vaceStrength, loop, envSpec);
                 }
                 if (!r.ok) {
+                    boolean cancelled = "已取消".equals(r.message);
                     SdVideoEngine.logLine("-- pipeline: failed: " + r.message + " --");
-                    videoLogFinish("失敗：" + r.message);
-                    call.reject("生成失敗：" + r.message);
+                    videoLogFinish((cancelled ? "已停止：" : "失敗：") + r.message);
+                    emitVideoDone("anim", false, r.message, null, null, 0, usedBackend, phaseSummary(), cancelled);
+                    call.reject(cancelled ? "已取消" : "生成失敗：" + r.message);
                     return;
                 }
                 final boolean usedFallback = !chain[0].equals(usedBackend);
+                JSObject phase = phaseSummary();
                 JSObject ret = new JSObject();
                 ret.put("ok", true);
                 ret.put("path", out.getAbsolutePath());
@@ -904,14 +940,17 @@ public class LocalModelPlugin extends Plugin {
                 ret.put("seconds", r.seconds);
                 ret.put("cpuFallback", usedFallback);
                 ret.put("backend", usedBackend);
-                ret.put("phaseMs", phaseSummary());
+                ret.put("phaseMs", phase);
                 ret.put("message", usedFallback ? fallbackMessage(usedBackend) : r.message);
+                emitVideoDone("anim", true, usedFallback ? fallbackMessage(usedBackend) : r.message,
+                        out.getAbsolutePath(), out.getName(), r.seconds, usedBackend, phase, false);
                 call.resolve(ret);
                 videoLogFinish("完成");
             } catch (Throwable e) {
                 String msg = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
                 SdVideoEngine.logLine("-- pipeline: java exception: " + msg + " --");
                 videoLogFinish("失敗：" + msg);
+                emitVideoDone("anim", false, msg, null, null, 0, backend, phaseSummary(), false);
                 call.reject("生成失敗：" + msg);
             } finally {
                 VideoGenService.stop(getContext());
@@ -1569,7 +1608,7 @@ public class LocalModelPlugin extends Plugin {
         File[] files = modelDir().listFiles();
         if (files != null) {
             for (File f : files) {
-                if (f.isFile()) used += f.length();
+                used += f.isDirectory() ? dirSize(f) : f.length();
             }
         }
         long free;
@@ -2061,20 +2100,30 @@ public class LocalModelPlugin extends Plugin {
             return;
         }
         final Context ctx = getContext();
-        if (Build.VERSION.SDK_INT >= 26 && !ctx.getPackageManager().canRequestPackageInstalls()) {
-            JSObject ret = new JSObject();
-            ret.put("ok", false);
-            ret.put("needPermission", true);
-            call.resolve(ret);
-            try {
-                Intent i = new Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                        android.net.Uri.parse("package:" + ctx.getPackageName()));
-                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                ctx.startActivity(i);
-            } catch (Exception ignored) {
-                // 有些機型沒有這個設定頁，就讓使用者自己到設定開
+        // 上次已經下載好、只是還沒給安裝權限：同一載點直接沿用，不用重新下載
+        final String pendingPath = prefs().getString("pending_apk_path", "");
+        final String pendingUrl = prefs().getString("pending_apk_url", "");
+        if (pendingPath != null && !pendingPath.isEmpty() && url.equals(pendingUrl)) {
+            final File apk = new File(pendingPath);
+            if (apk.exists() && apk.length() > 0) {
+                if (Build.VERSION.SDK_INT >= 26 && !ctx.getPackageManager().canRequestPackageInstalls()) {
+                    JSObject ret = new JSObject();
+                    ret.put("ok", false);
+                    ret.put("needPermission", true);
+                    ret.put("path", apk.getAbsolutePath());
+                    call.resolve(ret);
+                    try {
+                        Intent i = new Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                android.net.Uri.parse("package:" + ctx.getPackageName()));
+                        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        ctx.startActivity(i);
+                    } catch (Exception ignored) {
+                    }
+                    return;
+                }
+                runOnUiThreadSafe(() -> installApk(ctx, apk, call));
+                return;
             }
-            return;
         }
         new Thread(() -> {
             HttpURLConnection conn = null;
@@ -2111,12 +2160,27 @@ public class LocalModelPlugin extends Plugin {
                 fos.flush();
                 fos.close();
                 in.close();
-                JSObject ret = new JSObject();
-                ret.put("ok", true);
-                ret.put("path", out.getAbsolutePath());
-                call.resolve(ret);
                 final File apk = out;
-                getActivity().runOnUiThread(() -> installApk(ctx, apk));
+                // 沒有「安裝未知來源」權限時，安裝檔先留在手機裡，使用者去設定允許後回來直接安裝
+                if (Build.VERSION.SDK_INT >= 26 && !ctx.getPackageManager().canRequestPackageInstalls()) {
+                    prefs().edit().putString("pending_apk_path", apk.getAbsolutePath())
+                            .putString("pending_apk_url", url).apply();
+                    JSObject ret = new JSObject();
+                    ret.put("ok", false);
+                    ret.put("needPermission", true);
+                    ret.put("path", apk.getAbsolutePath());
+                    call.resolve(ret);
+                    try {
+                        Intent i = new Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                android.net.Uri.parse("package:" + ctx.getPackageName()));
+                        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        ctx.startActivity(i);
+                    } catch (Exception ignored) {
+                        // 有些機型沒有這個設定頁，就讓使用者自己到設定開
+                    }
+                    return;
+                }
+                runOnUiThreadSafe(() -> installApk(ctx, apk, call));
             } catch (Exception e) {
                 if (out != null && out.exists()) out.delete();
                 JSObject ret = new JSObject();
@@ -2129,8 +2193,50 @@ public class LocalModelPlugin extends Plugin {
         }).start();
     }
 
-    /** 用 FileProvider 把下載好的 APK 交給系統安裝程式 */
-    private void installApk(Context ctx, File apk) {
+    /** 使用者從「允許安裝未知來源」回來後，直接安裝剛才下載好的那包，不用重新下載 */
+    @PluginMethod
+    public void installPendingApk(final PluginCall call) {
+        final Context ctx = getContext();
+        String path = prefs().getString("pending_apk_path", "");
+        if (path == null || path.isEmpty()) {
+            JSObject ret = new JSObject();
+            ret.put("ok", false);
+            ret.put("error", "找不到已下載的安裝檔，請重新下載");
+            call.resolve(ret);
+            return;
+        }
+        final File apk = new File(path);
+        if (!apk.exists() || apk.length() <= 0) {
+            JSObject ret = new JSObject();
+            ret.put("ok", false);
+            ret.put("error", "安裝檔不見了，請重新下載");
+            call.resolve(ret);
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= 26 && !ctx.getPackageManager().canRequestPackageInstalls()) {
+            // 權限還沒允許：不再重複跳設定頁，交回網頁顯示提示；使用者按再次安裝時會直接沿用這個檔
+            JSObject ret = new JSObject();
+            ret.put("ok", false);
+            ret.put("needPermission", true);
+            call.resolve(ret);
+            return;
+        }
+        runOnUiThreadSafe(() -> installApk(ctx, apk, call));
+    }
+
+    private void runOnUiThreadSafe(Runnable r) {
+        try {
+            android.app.Activity a = getActivity();
+            if (a != null) a.runOnUiThread(r);
+            else new android.os.Handler(android.os.Looper.getMainLooper()).post(r);
+        } catch (Throwable t) {
+            new android.os.Handler(android.os.Looper.getMainLooper()).post(r);
+        }
+    }
+
+    /** 用 FileProvider 把下載好的 APK 交給系統安裝程式，並把實際結果回給網頁 */
+    private void installApk(Context ctx, File apk, final PluginCall call) {
+        JSObject ret = new JSObject();
         try {
             android.net.Uri uri = androidx.core.content.FileProvider.getUriForFile(
                     ctx, ctx.getPackageName() + ".fileprovider", apk);
@@ -2138,9 +2244,55 @@ public class LocalModelPlugin extends Plugin {
             i.setDataAndType(uri, "application/vnd.android.package-archive");
             i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
             ctx.startActivity(i);
+            prefs().edit().remove("pending_apk_path").remove("pending_apk_url").apply();
+            ret.put("ok", true);
+            ret.put("installing", true);
+            ret.put("path", apk.getAbsolutePath());
+            call.resolve(ret);
         } catch (Exception e) {
             Log.w("AIC", "install apk failed", e);
+            String msg = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+            ret.put("ok", false);
+            ret.put("error", "開不起系統安裝畫面：" + msg);
+            call.resolve(ret);
         }
+    }
+
+    /** 生影片背景執行保護：目前有沒有被排除在電池最佳化之外 */
+    @PluginMethod
+    public void videoBgStatus(PluginCall call) {
+        boolean ignoring = true;
+        try {
+            android.os.PowerManager pm = (android.os.PowerManager) getContext().getSystemService(Context.POWER_SERVICE);
+            ignoring = pm != null && pm.isIgnoringBatteryOptimizations(getContext().getPackageName());
+        } catch (Throwable ignored) {
+        }
+        JSObject ret = new JSObject();
+        ret.put("ignoring", ignoring);
+        call.resolve(ret);
+    }
+
+    /** 請系統跳出「允許背景執行／不受電池最佳化限制」的設定 */
+    @PluginMethod
+    public void videoBgRequest(PluginCall call) {
+        boolean ok = true;
+        try {
+            Intent i = new Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+            i.setData(Uri.parse("package:" + getContext().getPackageName()));
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            getContext().startActivity(i);
+        } catch (Exception e) {
+            try {
+                Intent i = new Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS);
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                getContext().startActivity(i);
+            } catch (Exception e2) {
+                ok = false;
+            }
+        }
+        JSObject ret = new JSObject();
+        ret.put("ok", ok);
+        call.resolve(ret);
     }
 
     @PluginMethod
@@ -2172,6 +2324,19 @@ public class LocalModelPlugin extends Plugin {
         boolean ok = true;
         if (bundle != null) {
             for (FileDef fd : bundle.files) {
+                // 跟其他模型共用的檔（例如 Wan 的 umt5、VAE）不能跟著刪掉
+                boolean shared = false;
+                for (BundleDef other : BUNDLES) {
+                    if (other == bundle || other.id.equals(bundle.id)) continue;
+                    for (FileDef of : other.files) {
+                        if (of.name.equals(fd.name)) {
+                            shared = true;
+                            break;
+                        }
+                    }
+                    if (shared) break;
+                }
+                if (shared) continue;
                 File f = new File(modelDir(), fd.name);
                 if (f.exists() && !f.delete()) ok = false;
                 File part = new File(modelDir(), fd.name + ".part");

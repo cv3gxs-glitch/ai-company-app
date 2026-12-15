@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   LocalModel,
   isNative,
@@ -357,6 +357,7 @@ export default function LocalModelsPage({
   const [videoLog, setVideoLog] = useState<VideoLogEntry[]>([]);
   const [engineLog, setEngineLog] = useState('');
   const [crashLog, setCrashLog] = useState('');
+  const [bgIgnoring, setBgIgnoring] = useState<boolean | null>(null);
   const [logBusy, setLogBusy] = useState(false);
   const [logClearAsk, setLogClearAsk] = useState('');
   const [updates, setUpdates] = useState<Record<string, boolean>>({});
@@ -397,6 +398,7 @@ export default function LocalModelsPage({
       handle = h;
     });
     void LocalModel.storageInfo().then(setStorage).catch(() => {});
+    void LocalModel.videoBgStatus().then((r) => setBgIgnoring(!!r.ignoring)).catch(() => {});
     void LocalModel.liveErrorLog().then((r) => setErrLog(r.text)).catch(() => {});
     void refreshVideoDiag();
     return () => {
@@ -460,14 +462,36 @@ export default function LocalModelsPage({
     if (!isNative()) return;
     setLogBusy(true);
     try {
-      const [e, c] = await Promise.all([
+      const [e, c, bg] = await Promise.all([
         LocalModel.videoEngineLog({ maxBytes: 65536 }).catch(() => ({ text: '' })),
         LocalModel.videoCrashLog().catch(() => ({ text: '' })),
+        LocalModel.videoBgStatus().catch(() => null),
       ]);
       setEngineLog(e.text || '');
       setCrashLog(c.text || '');
+      if (bg) setBgIgnoring(!!bg.ignoring);
     } finally {
       setLogBusy(false);
+    }
+  }
+
+  async function refreshBgStatus() {
+    if (!isNative()) return;
+    try {
+      const r = await LocalModel.videoBgStatus();
+      setBgIgnoring(!!r.ignoring);
+    } catch {
+      /* 查不到就不顯示 */
+    }
+  }
+
+  async function requestBgAllow() {
+    try {
+      const r = await LocalModel.videoBgRequest();
+      if (!r.ok) setAutoMsg('這台手機沒有背景執行設定頁，請到系統設定 → 應用程式 → AI智能公司 → 電池，選「不受限制」');
+      else setAutoMsg('允許之後回到這個頁面，再按一次「重新檢查」');
+    } catch {
+      setAutoMsg('開不起系統設定頁，請到系統設定 → 應用程式 → AI智能公司 → 電池，選「不受限制」');
     }
   }
 
@@ -482,13 +506,13 @@ export default function LocalModelsPage({
   }
 
   /** 清空引擎與崩潰紀錄（生影片中不允許清，免得把現況洗掉） */
-  async function clearEngineLogs() {
-    if (!isNative()) return;
+  async function clearEngineLogs(): Promise<boolean> {
+    if (!isNative()) return false;
     try {
       const st = await LocalModel.videoRunState();
       if (st.busy) {
         setAutoMsg('生影片進行中，請等生成結束後再清除紀錄');
-        return;
+        return false;
       }
     } catch {
       /* 查不到狀態就照樣清 */
@@ -501,13 +525,31 @@ export default function LocalModelsPage({
     setEngineLog('');
     setCrashLog('');
     setLogClearAsk('');
+    try {
+      localStorage.removeItem('ai_company_video_crash_seen_v1');
+    } catch {
+      /* ignore */
+    }
+    return true;
   }
 
-  /** 清空這個分頁的全部紀錄：生成紀錄、引擎／崩潰紀錄、最近一次錯誤 */
+  /** 清空這個分頁的全部紀錄：先確認沒在生影片，再一起清掉生成、引擎／崩潰與錯誤紀錄 */
   async function clearAllLogs() {
+    if (isNative()) {
+      try {
+        const st = await LocalModel.videoRunState();
+        if (st.busy) {
+          setAutoMsg('生影片進行中，請等生成結束後再清除紀錄');
+          setLogClearAsk('');
+          return;
+        }
+      } catch {
+        /* 查不到狀態就照樣清 */
+      }
+    }
     await clearVideoLog();
     setVideoLog([]);
-    await clearEngineLogs();
+    if (isNative()) await clearEngineLogs();
     await clearErrLog();
     setLogClearAsk('');
   }
@@ -519,6 +561,7 @@ export default function LocalModelsPage({
     const parts = [
       videoLog[0] ? '== 生成紀錄 ==\n' + formatVideoLogEntry(videoLog[0]) + (videoLog[0].detail ? '\n' + videoLog[0].detail : '') : '',
       seg ? '== 最近一次引擎紀錄 ==\n' + seg : '',
+      crashLog.trim() ? '== 原生崩潰紀錄 ==\n' + crashLog.trim() : '',
     ].filter(Boolean);
     if (parts.length) await copyText(parts.join('\n\n'));
   }
@@ -589,7 +632,7 @@ export default function LocalModelsPage({
     let need = 0;
     for (const id of ids) {
       const m = models.find((x) => x.id === id);
-      if (m?.bytes) need += m.bytes;
+      if (m) need += typeof m.missingBytes === 'number' ? m.missingBytes : m.bytes;
     }
     if (storage && storage.freeBytes >= 0 && storage.freeBytes < need * 1.1) {
       setErr(t('space_need', { x: formatSize(Math.ceil(need * 1.1)), y: formatSize(storage.freeBytes) }));
@@ -743,24 +786,29 @@ export default function LocalModelsPage({
     setSel((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
   }
 
+  const visibleModels = useMemo(
+    () => models.filter((m) => dev || (m.id !== 'wan13b' && m.id !== 'wanvace')),
+    [models, dev],
+  );
+
   function selectAll() {
-    const ids = models
+    const ids = visibleModels
       .filter((m) => m.hasSource && (!m.downloaded || hasUpdate(m)))
       .map((m) => m.id);
     setSel(ids);
   }
 
-  const installedN = models.filter((m) => m.downloaded).length;
-  const updN = models.filter((m) => hasUpdate(m)).length;
+  const installedN = visibleModels.filter((m) => m.downloaded).length;
+  const updN = visibleModels.filter((m) => hasUpdate(m)).length;
   const dlSel = sel.filter((id) => {
-    const m = models.find((x) => x.id === id);
+    const m = visibleModels.find((x) => x.id === id);
     return !!m && m.hasSource && (!m.downloaded || hasUpdate(m));
   });
   const updSel = sel.filter((id) => {
-    const m = models.find((x) => x.id === id);
+    const m = visibleModels.find((x) => x.id === id);
     return !!m && hasUpdate(m);
   });
-  const delSel = sel.filter((id) => !!models.find((x) => x.id === id)?.downloaded);
+  const delSel = sel.filter((id) => !!visibleModels.find((x) => x.id === id)?.downloaded);
   const bonsai = models.find((m) => m.id === 'bonsai');
   const labelOf = (id: string) => SHORT_NAME[id] ?? models.find((m) => m.id === id)?.name ?? id;
 
@@ -1188,6 +1236,27 @@ export default function LocalModelsPage({
           每次生影片、快速測試、後端對照的結果都記在這（最多 30 筆），閃退的原因接在下面。
           切頁、被系統砍掉後回來，照樣看得到上一次跑到哪、成功還是失敗。
         </p>
+        {isNative() ? (
+          <div className="row wrap" style={{ marginTop: 8, alignItems: 'center' }}>
+            <span className="muted" style={{ fontSize: 12.5 }}>
+              生影片背景執行保護：
+              {bgIgnoring === null ? '檢查中…' : bgIgnoring ? '✅ 已不受電池限制' : '⚠ 受電池限制（長時間生成可能被系統中止）'}
+            </span>
+            {bgIgnoring === false ? (
+              <button className="ghost small" onClick={() => void requestBgAllow()}>
+                允許背景執行
+              </button>
+            ) : null}
+            <button className="ghost small" onClick={() => void refreshBgStatus()}>
+              重新檢查
+            </button>
+          </div>
+        ) : null}
+        {bgIgnoring === false ? (
+          <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
+            系統可能在長時間降噪時把 App 收掉。按「允許背景執行」後選「允許／不受限制」，回來再按「重新檢查」。
+          </div>
+        ) : null}
         <div className="row wrap" style={{ marginTop: 8 }}>
           <button
             className="ghost small"
@@ -1218,7 +1287,7 @@ export default function LocalModelsPage({
           </button>
           <button
             className="ghost small"
-            disabled={!engineLog && !videoLog.length}
+            disabled={!engineLog && !videoLog.length && !crashLog.trim()}
             onClick={() => void copyLatest()}
           >
             複製最近一次

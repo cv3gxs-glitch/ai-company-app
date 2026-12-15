@@ -34,6 +34,16 @@ public class MainActivity extends BridgeActivity {
         });
     }
 
+    /** 系統記憶體吃緊或 App 退到背景時記一筆，下次回來可分辨是不是被系統收掉 */
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        try {
+            SdVideoEngine.logLine("-- app onTrimMemory level=" + level + " --");
+        } catch (Throwable ignored) {
+        }
+    }
+
     /**
      * 網頁裡按附加檔案時，系統選擇器選完的結果要先交回給我們的網頁外掛。
      * 沒接住的話，網站那邊的檔案欄位會一直卡在「等選擇」的狀態。

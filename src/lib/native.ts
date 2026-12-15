@@ -20,6 +20,8 @@ export interface ModelInfo {
   hasSource: boolean;
   downloaded: boolean;
   downloadedBytes: number;
+  /** 還需要下載的位元組（共用檔已存在就不算） */
+  missingBytes?: number;
   version?: number;
   installedVersion?: number;
 }
@@ -237,6 +239,8 @@ export interface LocalModelPlugin {
     path?: string;
     error?: string;
   }>;
+  /** 允許「安裝未知來源」後回來，安裝剛才下載好的安裝檔 */
+  installPendingApk(): Promise<{ ok: boolean; needPermission?: boolean; installing?: boolean; error?: string }>;
   deleteModel(options: { id: string }): Promise<{ ok: boolean }>;
   storageInfo(): Promise<{ usedBytes: number; freeBytes: number }>;
   clearAllModels(): Promise<{ freed: number }>;
@@ -433,6 +437,10 @@ export interface LocalModelPlugin {
   videoEngineLog(options?: { maxBytes?: number }): Promise<{ text: string }>;
   /** 清空生影片的引擎紀錄與原生崩潰紀錄 */
   videoClearLogs(): Promise<{ ok: boolean }>;
+  /** 生影片背景執行保護：目前有沒有被排除在電池最佳化之外 */
+  videoBgStatus(): Promise<{ ignoring: boolean }>;
+  /** 請系統跳出允許背景執行的設定 */
+  videoBgRequest(): Promise<{ ok: boolean }>;
   /** 原生端目前的生成狀態：是否在跑、開始時間、最後階段與步數 */
   videoRunState(): Promise<{ busy: boolean; startedAt: number; stage: number; step: number; run: string }>;
   /** 會議摘要：選一個音檔（上限 300MB）就開始轉文字與摘要，背景服務跑完 */
@@ -491,6 +499,21 @@ export interface LocalModelPlugin {
   addListener(
     eventName: 'videoProgress',
     listener: (data: { stage: number; step: number; total: number; percent: number }) => void,
+  ): Promise<PluginListenerHandle>;
+  /** 生影片結束（成功／失敗／取消）事件：切頁重掛後靠它收掉生成中狀態 */
+  addListener(
+    eventName: 'videoDone',
+    listener: (data: {
+      kind: 'video' | 'anim';
+      ok: boolean;
+      cancelled: boolean;
+      message: string;
+      path?: string;
+      name?: string;
+      seconds: number;
+      backend?: string;
+      phaseMs?: { load?: number; prep?: number; sample?: number; encode?: number; text?: number; vae?: number };
+    }) => void,
   ): Promise<PluginListenerHandle>;
   /** 朗讀狀態：start 開始唸、done 唸完或失敗 */
   addListener(

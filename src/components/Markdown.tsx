@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { beautifyPlain } from '../lib/plainLayout';
 
 /**
@@ -349,7 +349,7 @@ function CodeBlock({ text, lang }: { text: string; lang?: string }) {
   );
 }
 
-export function Markdown({ text }: { text: string }) {
+function MarkdownImpl({ text }: { text: string }) {
   // 沒有格式的純文字（網站抓回來的、地端小模型寫的）先整理成段落與清單
   const blocks = useMemo(() => parse(beautifyPlain(text)), [text]);
 
@@ -404,3 +404,5 @@ export function Markdown({ text }: { text: string }) {
     </div>
   );
 }
+
+export const Markdown = memo(MarkdownImpl);

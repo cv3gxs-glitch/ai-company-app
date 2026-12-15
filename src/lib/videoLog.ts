@@ -13,7 +13,7 @@ import { Preferences } from '@capacitor/preferences';
 const VIDEO_LOG_KEY = 'ai_company_video_log_v1';
 const MAX_ENTRIES = 30;
 
-export type VideoLogStatus = 'running' | 'done' | 'failed' | 'interrupted';
+export type VideoLogStatus = 'running' | 'done' | 'failed' | 'interrupted' | 'stopped';
 
 export interface VideoLogEntry {
   /** 這一輪的識別碼（更新同一筆用） */
@@ -43,7 +43,9 @@ export interface VideoLogEntry {
 
 function normalize(e: VideoLogEntry): VideoLogEntry {
   const status: VideoLogStatus = e.status || (e.ok ? 'done' : 'failed');
-  return { ...e, status };
+  // 舊版紀錄沒有 id：用開始時間產生固定 id，進行中的舊紀錄才標得到「已中斷」
+  const id = e.id || 'legacy_' + e.at + '_' + (e.kind || '');
+  return { ...e, status, id };
 }
 
 export async function loadVideoLog(): Promise<VideoLogEntry[]> {
@@ -101,6 +103,8 @@ export function formatVideoLogEntry(e: VideoLogEntry): string {
     result = '⏳ 進行中 · ' + (e.stage ? e.stage + (e.step ? '（' + e.step + '）' : '') : '準備中');
   } else if (status === 'interrupted') {
     result = '⚠ 已中斷（沒有正常結束，可能是 App 被系統中止或當掉）' + (e.message ? ' · ' + e.message : '');
+  } else if (status === 'stopped') {
+    result = '⏹ 已停止' + (e.message ? ' · ' + e.message : '');
   } else if (e.ok) {
     result = '✅ 成功 ' + Math.round(e.seconds) + ' 秒';
   } else {

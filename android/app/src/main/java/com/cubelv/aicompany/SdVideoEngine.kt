@@ -163,6 +163,7 @@ object SdVideoEngine {
         if (!running.compareAndSet(false, true)) {
             return Result(false, "已經有一支影片在生成了", null, 0)
         }
+        cancelRequested.set(false)
         val started = System.currentTimeMillis()
         val diffusion = File(modelDir, diffusionFile)
         val t5 = File(modelDir, T5_FILE)
@@ -185,6 +186,11 @@ object SdVideoEngine {
             if (handle == 0L) {
                 logLine("-- pipeline: create engine failed --")
                 return Result(false, "引擎建立失敗", null, 0)
+            }
+            // 載入模型期間按了取消：不再開始去噪（載入本身中斷不了，但也不會多跑一輪）
+            if (cancelRequested.get()) {
+                logLine("-- pipeline: cancelled after engine create --")
+                return Result(false, "已取消", null, 0)
             }
 
             if (initImage != null && initWidth > 0 && initHeight > 0) {
@@ -234,16 +240,34 @@ object SdVideoEngine {
                         frames[i]
                     }
                     if (f.isEmpty()) continue
+                    if (cancelRequested.get()) {
+                        encoder.release()
+                        outFile.delete()
+                        logLine("-- pipeline: cancelled during encode --")
+                        return Result(false, "已取消", null, 0)
+                    }
                     if (!encoder.writeFrame(f)) break
                     onProgress.onProgress(4, i + 1, outCount)
                 }
                 frames.clear()
             } else {
                 for (i in 0 until count) {
+                    if (cancelRequested.get()) {
+                        encoder.release()
+                        outFile.delete()
+                        logLine("-- pipeline: cancelled during encode --")
+                        return Result(false, "已取消", null, 0)
+                    }
                     val rgb = nativeFrame(handle, i) ?: continue
                     if (!encoder.writeFrame(rgb)) break
                     onProgress.onProgress(4, i + 1, count)
                 }
+            }
+            if (cancelRequested.get()) {
+                encoder.release()
+                outFile.delete()
+                logLine("-- pipeline: cancelled after encode loop --")
+                return Result(false, "已取消", null, 0)
             }
             encoder.finish()
 
@@ -273,7 +297,6 @@ object SdVideoEngine {
         handle: Long,
         onProgress: ProgressListener,
     ): Watcher {
-        cancelRequested.set(false)
         val w = Watcher()
         Thread({
             while (!w.stopped.get()) {

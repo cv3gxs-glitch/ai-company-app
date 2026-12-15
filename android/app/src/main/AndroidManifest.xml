@@ -76,7 +76,7 @@
         <service
             android:name=".VideoGenService"
             android:exported="false"
-            android:foregroundServiceType="dataSync" />
+            android:foregroundServiceType="dataSync|mediaProcessing" />
 
         <!-- 會議摘要（音檔轉文字＋摘要）也要在背景跑完 -->
         <service
@@ -104,6 +104,10 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <!-- Android 15 起生影片走 mediaProcessing 前景服務 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROCESSING" />
+    <!-- 引導使用者把 App 加入電池最佳化白名單，長時間生影片較不會被系統收掉 -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <!-- 生影片時保持 CPU 運轉，避免長時間降噪被省電機制打斷 -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- 即時聽翻譯、聲音克隆錄音要收音 -->

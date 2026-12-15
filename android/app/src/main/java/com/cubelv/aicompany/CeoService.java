@@ -26,6 +26,7 @@ public class CeoService extends Service {
     private static final int DONE_ID = 4713;
 
     private static volatile boolean running = false;
+    private static volatile boolean stopRequested = false;
     private static volatile String title = "CEO 工作中";
     private static volatile String text = "";
 
@@ -46,6 +47,7 @@ public class CeoService extends Service {
     }
 
     public static synchronized void startOrUpdate(Context ctx, String t, String x) {
+        stopRequested = false;
         if (t != null && !t.isEmpty()) title = t;
         if (x != null) text = x;
         ensureChannels(ctx);
@@ -72,6 +74,7 @@ public class CeoService extends Service {
 
     public static synchronized void stop(Context ctx, String notifyTitle, String notifyText) {
         running = false;
+        stopRequested = true;
         try {
             NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
             if (nm != null) nm.cancel(NOTI_ID);
@@ -129,6 +132,13 @@ public class CeoService extends Service {
             startForeground(NOTI_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
         } else {
             startForeground(NOTI_ID, n);
+        }
+        if (stopRequested) {
+            // 已被要求停止後服務才晚一步建立：收掉，不要留下常駐通知
+            running = false;
+            stopForeground(STOP_FOREGROUND_REMOVE);
+            stopSelf();
+            return;
         }
         running = true;
     }

@@ -392,7 +392,7 @@ export default function BuildPage({ onOpenSettings }: { onOpenSettings?: () => v
       return;
     }
     if (!token) {
-      pushError('先在設定頁的 GitHub／CEO 分頁貼上 GitHub token');
+      pushError('先在設定頁的 GitHub 分頁貼上 GitHub token');
       onOpenSettings?.();
       return;
     }
@@ -424,7 +424,7 @@ export default function BuildPage({ onOpenSettings }: { onOpenSettings?: () => v
       return;
     }
     if (!token) {
-      pushError('先在設定頁的 GitHub／CEO 分頁貼上 GitHub token');
+      pushError('先在設定頁的 GitHub 分頁貼上 GitHub token');
       onOpenSettings?.();
       return;
     }
@@ -507,9 +507,13 @@ export default function BuildPage({ onOpenSettings }: { onOpenSettings?: () => v
     setErr('');
     setMsg('開始下載 ' + (apkName || 'APK'));
     try {
-      const r = await downloadAndInstallApk(apkUrl, (pct) => {
-        if (pct >= 0) setMsg('下載中 ' + pct + '%');
-      });
+      const r = await downloadAndInstallApk(
+        apkUrl,
+        (pct) => {
+          if (pct >= 0) setMsg('下載中 ' + pct + '%');
+        },
+        token || undefined,
+      );
       if (r.ok) {
         setMsg('下載完成，已開啟安裝畫面');
       } else if (r.needPermission) {
@@ -523,74 +527,92 @@ export default function BuildPage({ onOpenSettings }: { onOpenSettings?: () => v
   }
 
   /** 輪詢：把還在跑的建置更新到最新狀態 */
+  const buildsRef = useRef<BuildRecord[]>(builds);
+  useEffect(() => {
+    buildsRef.current = builds;
+  }, [builds]);
+
   const pollOnce = useCallback(async () => {
-    if (!token || !login || polling.current) return;
-    const active = builds.filter((b) => b.status === 'queued' || b.status === 'running');
+    const tk = token;
+    const lg = login;
+    if (!tk || !lg || polling.current) return;
+    const active = buildsRef.current.filter((b) => b.status === 'queued' || b.status === 'running');
     if (!active.length) return;
     polling.current = true;
     try {
       for (const rec of active) {
-        const run = await latestRun(token, rec.owner, rec.repo);
+        const run = await latestRun(tk, rec.owner, rec.repo);
         if (!run) {
           if (Date.now() - rec.createdAt > 10 * 60 * 1000) {
-            setBuilds((prev) =>
-              prev.map((b) =>
-                b.id === rec.id
-                  ? { ...b, status: 'failed', error: 'GitHub 一直沒有開始編譯，請看 repo 的 Actions' }
-                  : b,
-              ),
-            );
+            setBuilds((prev) => {
+              let changed = false;
+              const next = prev.map((b) => {
+                if (b.id !== rec.id || b.status === 'failed') return b;
+                changed = true;
+                return { ...b, status: 'failed' as const, error: 'GitHub 一直沒有開始編譯，請看 repo 的 Actions' };
+              });
+              return changed ? next : prev;
+            });
           }
           continue;
         }
         if (run.status !== 'completed') {
-          setBuilds((prev) =>
-            prev.map((b) =>
-              b.id === rec.id && b.status !== 'running'
-                ? { ...b, status: 'running', runId: run.id, runUrl: run.html_url, runNumber: run.run_number }
-                : b,
-            ),
-          );
+          setBuilds((prev) => {
+            let changed = false;
+            const next = prev.map((b) => {
+              if (b.id !== rec.id) return b;
+              if (b.status === 'running' && b.runId === run.id && b.runUrl === run.html_url && b.runNumber === run.run_number) {
+                return b;
+              }
+              changed = true;
+              return { ...b, status: 'running' as const, runId: run.id, runUrl: run.html_url, runNumber: run.run_number };
+            });
+            return changed ? next : prev;
+          });
           continue;
         }
         if (run.conclusion === 'success') {
-          const rel = await latestRelease(token, rec.owner, rec.repo);
+          const rel = await latestRelease(tk, rec.owner, rec.repo);
           const asset = rel?.assets?.find((a) => /\.apk$/i.test(a.name)) || rel?.assets?.[0];
-          setBuilds((prev) =>
-            prev.map((b) =>
-              b.id === rec.id
-                ? {
-                    ...b,
-                    status: 'success',
-                    runUrl: run.html_url,
-                    runNumber: run.run_number,
-                    releaseUrl: rel?.html_url,
-                    apkUrl: asset?.browser_download_url,
-                    apkName: asset?.name,
-                    finishedAt: Date.now(),
-                    durationSec: Math.max(
-                      1,
-                      Math.round((Date.now() - new Date(run.created_at).getTime()) / 1000),
-                    ),
-                  }
-                : b,
-            ),
-          );
+          setBuilds((prev) => {
+            let changed = false;
+            const next = prev.map((b) => {
+              if (b.id !== rec.id || b.status === 'success') return b;
+              changed = true;
+              return {
+                ...b,
+                status: 'success' as const,
+                runUrl: run.html_url,
+                runNumber: run.run_number,
+                releaseUrl: rel?.html_url,
+                apkUrl: asset?.browser_download_url,
+                apkName: asset?.name,
+                finishedAt: Date.now(),
+                durationSec: Math.max(
+                  1,
+                  Math.round((Date.now() - new Date(run.created_at).getTime()) / 1000),
+                ),
+              };
+            });
+            return changed ? next : prev;
+          });
           setMsg('「' + rec.name + '」編譯完成了');
         } else {
-          setBuilds((prev) =>
-            prev.map((b) =>
-              b.id === rec.id
-                ? {
-                    ...b,
-                    status: 'failed',
-                    runUrl: run.html_url,
-                    error: '編譯失敗（' + (run.conclusion || '未知原因') + '），點開看 GitHub 上的錯誤',
-                    finishedAt: Date.now(),
-                  }
-                : b,
-            ),
-          );
+          setBuilds((prev) => {
+            let changed = false;
+            const next = prev.map((b) => {
+              if (b.id !== rec.id || b.status === 'failed') return b;
+              changed = true;
+              return {
+                ...b,
+                status: 'failed' as const,
+                runUrl: run.html_url,
+                error: '編譯失敗（' + (run.conclusion || '未知原因') + '），點開看 GitHub 上的錯誤',
+                finishedAt: Date.now(),
+              };
+            });
+            return changed ? next : prev;
+          });
           setErr('「' + rec.name + '」編譯失敗，點建置紀錄的「看錯誤」');
         }
       }
@@ -600,7 +622,7 @@ export default function BuildPage({ onOpenSettings }: { onOpenSettings?: () => v
     } finally {
       polling.current = false;
     }
-  }, [token, login, builds]);
+  }, [token, login]);
 
   useEffect(() => {
     if (!token || !login) return;

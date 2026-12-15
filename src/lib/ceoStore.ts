@@ -15,6 +15,8 @@ export interface CeoMsg {
   role: 'user' | 'assistant';
   text: string;
   images?: string[];
+  /** 當時附上的文件名稱（檔案內容不存進對話紀錄，只留名字讓使用者知道附過什麼） */
+  docNames?: string[];
   audios?: string[];
   videos?: string[];
   at: number;
@@ -124,6 +126,7 @@ export interface CeoQueueItem {
   text: string;
   images?: string[];
   docsText?: string;
+  docNames?: string[];
   at: number;
 }
 
@@ -398,16 +401,25 @@ export function setCeoModelChoice(id: string): void {
   void Preferences.set({ key: MODEL_STORAGE, value: id }).catch(() => undefined);
 }
 
+/** 佇列在背景替某一組執行時的組別（不改動使用者畫面正在看的組） */
+let runGroup = '';
+export function setCeoRunGroup(id: string): void {
+  runGroup = id || '';
+}
+export function getCeoRunGroup(): string {
+  return runGroup;
+}
+
 export function addCeoMessage(msg: Omit<CeoMsg, 'id' | 'at'> & { id?: string; at?: number }): CeoMsg {
   let gid = msg.groupId;
   if (!gid) {
     // 任務的訊息跟著那件任務的組別走；使用者自己打的訊息一律進目前打開的這一組，
-    // 不再因為別組有任務在跑就被歸到那一組去。
+    // 不在背景替別組跑佇列時也不污染那一組。
     if (msg.taskId) {
       const t = state.tasks.find((x) => x.id === msg.taskId);
       gid = t?.groupId;
     }
-    gid = gid || state.activeGroupId || state.groups[0]?.id || DEFAULT_GROUP.id;
+    gid = gid || runGroup || state.activeGroupId || state.groups[0]?.id || DEFAULT_GROUP.id;
   }
   const full: CeoMsg = {
     id: msg.id || makeId('m_'),
@@ -444,7 +456,7 @@ export function upsertCeoTask(task: CeoTask): void {
   const existsTask = state.tasks.find((t) => t.id === task.id);
   const resolved: CeoTask = {
     ...task,
-    groupId: task.groupId || existsTask?.groupId || state.activeGroupId || state.groups[0]?.id || DEFAULT_GROUP.id,
+    groupId: task.groupId || existsTask?.groupId || runGroup || state.activeGroupId || state.groups[0]?.id || DEFAULT_GROUP.id,
   };
   const tasks = existsTask
     ? state.tasks.map((t) => (t.id === task.id ? { ...resolved, updatedAt: Date.now() } : t))
@@ -476,7 +488,7 @@ export function getCeoTask(id: string): CeoTask | null {
 }
 
 export function findWaitingTask(groupId?: string): CeoTask | null {
-  const gid = groupId || state.activeGroupId;
+  const gid = groupId || runGroup || state.activeGroupId;
   return state.tasks.find((t) => t.status === 'waiting' && t.plan && (!gid || !t.groupId || t.groupId === gid)) || null;
 }
 
@@ -536,6 +548,8 @@ export function clearCeoStreaming(): void {
 export function clearCeoChat(): void {
   if (state.busy) return;
   const gid = state.activeGroupId;
+  const gone = state.tasks.filter((t) => t.groupId === gid).map((t) => t.id);
+  for (const id of gone) void clearCeoCheckpoint(id);
   set({
     messages: state.messages.filter((m) => m.groupId !== gid),
     tasks: state.tasks.filter((t) => t.groupId !== gid),
@@ -592,8 +606,11 @@ export function renameCeoGroup(id: string, name: string): boolean {
 /** 刪除整組（含該組訊息、任務、佇列）；最後一組不能刪。 */
 export function deleteCeoGroup(id: string): boolean {
   if (state.groups.length <= 1) return false;
+  if (state.busy && state.tasks.some((t) => t.groupId === id && (t.status === 'running' || t.status === 'planning' || t.id === state.activeTaskId))) return false;
   const groups = state.groups.filter((g) => g.id !== id);
   if (groups.length === state.groups.length) return false;
+  const gone = state.tasks.filter((t) => t.groupId === id).map((t) => t.id);
+  for (const tid of gone) void clearCeoCheckpoint(tid);
   const activeGroupId = state.activeGroupId === id ? groups[0].id : state.activeGroupId;
   set({
     groups,
@@ -635,14 +652,15 @@ async function persistQueue(): Promise<void> {
   }
 }
 
-export function enqueueCeoMessage(item: Omit<CeoQueueItem, 'id' | 'at'>): CeoQueueItem {
+export function enqueueCeoMessage(item: Omit<CeoQueueItem, 'id' | 'at'> & { groupId?: string }): CeoQueueItem {
   const full: CeoQueueItem = {
     id: makeId('q_'),
-    groupId: state.activeGroupId,
+    groupId: item.groupId || state.activeGroupId,
     at: Date.now(),
     text: item.text,
     images: item.images,
     docsText: item.docsText,
+    docNames: item.docNames,
   };
   set({ queue: [...state.queue, full] });
   void persistQueue();
@@ -727,8 +745,10 @@ export async function clearCeoCheckpoint(taskId: string): Promise<void> {
 }
 
 export function deleteCeoTask(id: string): void {
+  if (state.busy && state.activeTaskId === id) return;
   set({ tasks: state.tasks.filter((t) => t.id !== id) });
   void persistTasks();
+  void clearCeoCheckpoint(id);
 }
 
 // ---- 設定讀寫（repo、GitHub 連線沿用編譯機的 key） ----

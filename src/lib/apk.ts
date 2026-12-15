@@ -32,8 +32,43 @@ export async function downloadAndInstallApk(
     onPct?.(typeof d.percent === 'number' ? d.percent : -1);
   });
   try {
-    return await LocalModel.downloadApk({ url, token });
+    let r = await LocalModel.downloadApk({ url, token });
+    // 需要「安裝未知來源」權限：安裝檔已下載好，等使用者允許後回來直接開安裝畫面
+    if (r.needPermission) r = await waitForInstallPermission();
+    return r;
   } finally {
     await handle.remove().catch(() => undefined);
   }
+}
+
+function waitForInstallPermission(): Promise<ApkInstallResult> {
+  return new Promise((resolve) => {
+    let done = false;
+    let trying = false;
+    let timer = 0;
+    const finish = (r: ApkInstallResult) => {
+      if (done) return;
+      done = true;
+      document.removeEventListener('visibilitychange', onVis);
+      window.clearTimeout(timer);
+      resolve(r);
+    };
+    const tryInstall = async () => {
+      if (trying || done || document.visibilityState !== 'visible') return;
+      trying = true;
+      try {
+        const r = await LocalModel.installPendingApk();
+        if (r.needPermission) finish({ ok: false, needPermission: true, error: '尚未允許安裝未知來源，允許後再按一次安裝' });
+        else finish(r);
+      } catch (e) {
+        // 回來時可能還沒切回前景，下一次 visibilitychange 再試
+      } finally {
+        trying = false;
+      }
+    };
+    const onVis = () => void tryInstall();
+    document.addEventListener('visibilitychange', onVis);
+    // 最多等 10 分鐘，沒回來就照權限未允許回報
+    timer = window.setTimeout(() => finish({ ok: false, needPermission: true, error: '權限未允許' }), 10 * 60 * 1000);
+  });
 }

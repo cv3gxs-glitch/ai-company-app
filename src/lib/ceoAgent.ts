@@ -61,7 +61,8 @@ import {
   loadGhConn,
   patchCeoTask,
   setCeoPlanStep,
-  setActiveCeoGroup,
+  getCeoRunGroup,
+  setCeoRunGroup,
   setCeoRuntime,
   setCeoStreaming,
   upsertCeoTask,
@@ -426,6 +427,8 @@ function createStreamUpdater(): (text: string) => void {
 
 /** 目前跑任務所屬的分組：分組之間各談各的，不把別組的內容帶進來 */
 function historyGroupId(): string {
+  const runGid = getCeoRunGroup();
+  if (runGid) return runGid;
   const st = getCeoState();
   if (st.busy && st.activeTaskId) {
     const t = st.tasks.find((x) => x.id === st.activeTaskId);
@@ -708,7 +711,7 @@ function buildSystemPrompt(ctx: RunCtx): string {
     lines.push('【更早的對話摘要】（比下面最近對話更早的往來，精簡版）\n' + ctx.chatDigest);
   }
   if (ctx.docsText) {
-    lines.push('【使用者附上的文字資料】\n' + ctx.docsText.slice(0, 30000));
+    lines.push('【使用者附上的文字資料】\n' + ctx.docsText.slice(0, 30000) + (ctx.docsText.length > 30000 ? '\n（文件內容超過 30000 字，已截斷）' : ''));
   }
   if (ctx.mode === 'plan') {
     lines.push(
@@ -2225,7 +2228,10 @@ async function executeTask(ctx: RunCtx, startPrompt: string, imagesFirst: boolea
   }
 }
 
+let doneNotified = false;
+
 async function notifyDone(title: string, text: string): Promise<void> {
+  doneNotified = true;
   if (!isNative()) return;
   try {
     await LocalModel.ceoStopKeepAlive({ notifyTitle: title, notifyText: text });
@@ -2248,6 +2254,7 @@ async function cleanupKeepAlive(): Promise<void> {
 // ---------------------------------------------------------------------------
 
 async function beginRun(taskId: string, stage: string): Promise<AbortSignal> {
+  doneNotified = false;
   setCeoRuntime({ busy: true, stage, activeTaskId: taskId });
   currentAbort = new AbortController();
   if (isNative()) {
@@ -2266,8 +2273,18 @@ function finishRun(): void {
   clearCeoStreaming();
   releaseLiveListener();
   setCeoRuntime({ busy: false, stage: '', activeTaskId: '' });
-  // 有排隊的訊息就接著處理下一則
-  if (getCeoState().queue.length > 0) void pumpQueue();
+  const notified = doneNotified;
+  doneNotified = false;
+  // 有排隊的訊息就接著處理下一則；否則一定收掉前景通知（等計畫、純文字回覆也一樣）
+  if (getCeoState().queue.length > 0) {
+    setCeoRunGroup('');
+    void pumpQueue();
+  } else if (!notified) {
+    setCeoRunGroup('');
+    void cleanupKeepAlive();
+  } else {
+    setCeoRunGroup('');
+  }
 }
 
 async function pumpQueue(): Promise<void> {
@@ -2278,11 +2295,16 @@ async function pumpQueue(): Promise<void> {
   try {
     const next = shiftCeoQueue();
     if (!next) return;
-    if (next.groupId) setActiveCeoGroup(next.groupId);
+    // 佇列裡的訊息在自己的分組跑，不硬切使用者正在看的組別
+    setCeoRunGroup(next.groupId || '');
     const input: CeoRunInput = lastRunInput
-      ? { ...lastRunInput, images: next.images, docsText: next.docsText }
-      : { keys: [], settings: {} as AppSettings, images: next.images, docsText: next.docsText };
-    await sendCeoMessage(next.text, input);
+      ? { ...lastRunInput, images: next.images, docsText: next.docsText, docNames: next.docNames }
+      : { keys: [], settings: {} as AppSettings, images: next.images, docsText: next.docsText, docNames: next.docNames };
+    try {
+      await sendCeoMessage(next.text, input);
+    } finally {
+      setCeoRunGroup('');
+    }
   } catch {
     /* 佇列處理失敗不影響主流程 */
   } finally {
@@ -2325,6 +2347,7 @@ export interface CeoRunInput {
   settings: AppSettings;
   images?: string[];
   docsText?: string;
+  docNames?: string[];
 }
 
 export async function sendCeoMessage(text: string, input: CeoRunInput): Promise<void> {
@@ -2332,13 +2355,8 @@ export async function sendCeoMessage(text: string, input: CeoRunInput): Promise<
   const firstText = text.trim();
   if (!firstText) return;
   if (getCeoState().busy) {
-    const q = enqueueCeoMessage({ text: firstText, images: input.images, docsText: input.docsText });
-    addCeoMessage({ role: 'user', text: q.text, images: q.images?.length ? q.images : undefined });
-    addCeoMessage({
-      role: 'assistant',
-      text: `現在有任務在跑，這則訊息已排進佇列（第 ${getCeoState().queue.length} 則），等它做完就會自動開始。`,
-      kind: 'note',
-    });
+    // 只排隊，不先寫進對話：輪到它時會正式記一則使用者訊息，避免重複兩次
+    enqueueCeoMessage({ text: firstText, images: input.images, docsText: input.docsText, docNames: input.docNames });
     return;
   }
   const requirement = firstText;
@@ -2353,7 +2371,8 @@ export async function sendCeoMessage(text: string, input: CeoRunInput): Promise<
   const images = input.images ?? [];
   const docsText = input.docsText || '';
   const history = conversationHistory();
-  addCeoMessage({ role: 'user', text: requirement, images: images.length ? images : undefined });
+  const docNames = input.docNames ?? [];
+  addCeoMessage({ role: 'user', text: requirement, images: images.length ? images : undefined, docNames: docNames.length ? docNames : undefined });
 
   const conn = await loadGhConn();
   const savedRepo = await loadCeoRepo();
@@ -2558,13 +2577,20 @@ export async function reviseCeoPlan(taskId: string, feedback: string, input: Ceo
   const images = input.images ?? [];
   const docsText = input.docsText || '';
   const history = conversationHistory();
-  addCeoMessage({ role: 'user', text: fb, images: images.length ? images : undefined });
+  addCeoMessage({ role: 'user', text: fb, images: images.length ? images : undefined, docNames: input.docNames?.length ? input.docNames : undefined });
 
   const choice = getCeoState().modelChoice;
   const usable = usableKeys(input.keys);
   if (usable.length === 0 && choice !== 'local') {
     addCeoMessage({ role: 'assistant', text: '還沒有可用的雲端模型金鑰。請先到「設定」新增一組。', kind: 'error' });
     return;
+  }
+  if (task.kind === 'app') {
+    const preConn = await loadGhConn();
+    if (!preConn.token) {
+      addCeoMessage({ role: 'assistant', text: '還沒有 GitHub token，請到「設定」分頁的 GitHub 區塊貼上。', kind: 'error' });
+      return;
+    }
   }
   patchCeoTask(taskId, { status: 'planning', planStatus: 'draft', phase: '修改計畫中', error: undefined });
   logTask(taskId, 'plan', '使用者要修改計畫：' + fb.slice(0, 120));
@@ -2682,15 +2708,15 @@ export async function resumeCeoTask(taskId: string, input: CeoRunInput): Promise
   // App 任務
   const approved = task.planStatus === 'approved' || (!task.plan && !!(task.commitSha || task.runId));
   if (!approved) {
-    // 規劃中斷：重新規劃
+    // 規劃中斷：重新規劃；先確認有 token 再改狀態，避免任務卡在規劃中
+    const conn = await loadGhConn();
+    if (!conn.token) {
+      addCeoMessage({ role: 'assistant', text: '還沒有 GitHub token，請先到「設定」分頁的 GitHub 區塊貼上。', kind: 'error', taskId });
+      return;
+    }
     patchCeoTask(taskId, { status: 'planning', planStatus: 'draft', phase: '重新規劃中', error: undefined });
     logTask(taskId, 'plan', '接續上次中斷的規劃');
     try {
-      const conn = await loadGhConn();
-      if (!conn.token) {
-        addCeoMessage({ role: 'assistant', text: '還沒有 GitHub token，請先到「設定」貼上。', kind: 'error' });
-        return;
-      }
       const signal = await beginRun(taskId, '接續規劃…');
       const fresh = getCeoTask(taskId) || task;
       const ctx = await initRepoCtx(fresh, conn.token, conn.login, input.keys, input.settings, choice, images, docsText, signal);
@@ -2787,6 +2813,13 @@ export async function retryCeoTask(taskId: string, input: CeoRunInput): Promise<
   if (getCeoState().busy) return;
   const task = getCeoTask(taskId);
   if (!task) return;
+  if (task.kind === 'app') {
+    const conn = await loadGhConn();
+    if (!conn.token) {
+      addCeoMessage({ role: 'assistant', text: '還沒有 GitHub token，請先到「設定」分頁的 GitHub 區塊貼上。', kind: 'error', taskId });
+      return;
+    }
+  }
   patchCeoTask(taskId, {
     attempts: 0,
     lastFingerprint: undefined,

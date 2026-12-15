@@ -304,8 +304,9 @@ export default function RoundtablePage({ keys, pro, onNeedPro }: Props) {
       await LocalModel.roundtableDelete({ id });
       if (task?.id === id) setTask(null);
       void loadHistory();
-    } catch {
-      // 執行中的不能刪，後端會擋
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : t('rt_fail'));
+      setTimeout(() => setErr(''), 4000);
     }
   }
 
@@ -315,8 +316,8 @@ export default function RoundtablePage({ keys, pro, onNeedPro }: Props) {
   const meta = task?.meta;
   const verdictText = trans?.verdict || task?.verdict || '';
   const wordCount = verdictText.replace(/\s/g, '').length;
-  const live = task && (task.state === 'queued' || task.state === 'research' || task.state === 'independent'
-    || task.state === 'debate' || task.state === 'reevaluate' || task.state === 'verdict');
+  const liveStates = new Set(['queued', 'research', 'independent', 'debate', 'reevaluate', 'verdict']);
+  const live = !!task && liveStates.has(task.state);
 
   return (
     <div className="page">

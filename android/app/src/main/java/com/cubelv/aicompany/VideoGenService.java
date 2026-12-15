@@ -141,12 +141,18 @@ public class VideoGenService extends Service {
         ensureChannel();
         acquireWake(this);
         Notification n = build(this);
+        int fgType = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC;
+        if (Build.VERSION.SDK_INT >= 35) fgType = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(NOTI_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+            startForeground(NOTI_ID, n, fgType);
         } else {
             startForeground(NOTI_ID, n);
         }
         running = true;
+        try {
+            SdVideoEngine.logLine("-- service onCreate (fgType=" + fgType + ") --");
+        } catch (Throwable ignored) {
+        }
     }
 
     @Override
@@ -167,7 +173,29 @@ public class VideoGenService extends Service {
     }
 
     @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        try {
+            SdVideoEngine.logLine("-- service onTaskRemoved (App 從最近使用清單被滑掉) --");
+        } catch (Throwable ignored) {
+        }
+        super.onTaskRemoved(rootIntent);
+    }
+
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        try {
+            SdVideoEngine.logLine("-- service onTrimMemory level=" + level + " --");
+        } catch (Throwable ignored) {
+        }
+    }
+
+    @Override
     public void onDestroy() {
+        try {
+            SdVideoEngine.logLine("-- service onDestroy --");
+        } catch (Throwable ignored) {
+        }
         running = false;
         releaseWake();
         try {

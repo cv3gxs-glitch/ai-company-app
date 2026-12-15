@@ -769,8 +769,13 @@ button.source {
 
 /* 搜尋跳轉後暫時高亮那一則訊息 */
 .msg-hit {
-  outline: 2px solid var(--primary, #2563eb);
+  outline: 3px solid #f59e0b;
   outline-offset: 2px;
   border-radius: 8px;
-  transition: outline-color 0.4s ease;
+  background: color-mix(in srgb, #f59e0b 16%, transparent);
+  animation: msgHitFade 2.2s ease forwards;
+}
+@keyframes msgHitFade {
+  0%, 55% { outline-color: #f59e0b; background: color-mix(in srgb, #f59e0b 16%, transparent); }
+  100% { outline-color: transparent; background: transparent; }
 }

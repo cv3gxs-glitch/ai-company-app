@@ -22,7 +22,7 @@ import {
 } from '../lib/chatStore';
 import { pickBrain } from '../lib/brains';
 import { route, type ToolName } from '../lib/router';
-import { isNative, LocalModel, type LlmStateEvent, type LlmStatus } from '../lib/native';
+import { isNative, LocalModel, nativeDiagnose, type LlmStateEvent, type LlmStatus } from '../lib/native';
 import { keyImage, type AppSettings, type KeyEntry } from '../lib/store';
 import { checkAppUpdate, type AppRelease } from '../lib/updates';
 import { downloadAndInstallApk } from '../lib/apk';
@@ -498,6 +498,20 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
     void LocalModel.videoCrashLog()
       .then((r) => {
         if (!alive || !r?.text) return;
+        const seenKey = 'ai_company_video_crash_seen_v1';
+        const stamp = r.text.length + ':' + r.text.slice(0, 160);
+        let last = '';
+        try {
+          last = localStorage.getItem(seenKey) || '';
+        } catch {
+          last = '';
+        }
+        if (last === stamp) return;
+        try {
+          localStorage.setItem(seenKey, stamp);
+        } catch {
+          /* 記不了就算了 */
+        }
         pushNote('上次生影片在手機原生層崩潰，留下的紀錄如下：\n\n' + r.text, [], [], 'NPU 診斷');
         setToolErr('上次生影片崩潰了，原因已貼在對話裡');
       })
@@ -517,7 +531,10 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
         const log = await loadVideoLog();
         const stale = log.filter((e) => (e.status || (e.ok ? 'done' : 'failed')) === 'running');
         if (!stale.length) return;
-        const st = await LocalModel.videoRunState().catch(() => ({ busy: false }));
+        const [st, crash] = await Promise.all([
+          LocalModel.videoRunState().catch(() => ({ busy: false })),
+          LocalModel.videoCrashLog().catch(() => ({ text: '' })),
+        ]);
         if (!alive || st.busy) return;
         let engineTail = '';
         try {
@@ -527,14 +544,22 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
           engineTail = '';
         }
         const tailLines = engineTail.split('\n').slice(-8).join('\n');
+        const crashText = (crash.text || '').trim();
+        const crashHead = crashText ? crashText.split('\n').slice(0, 3).join(' | ') : '';
         for (const e of stale) {
           const why = '上次生成沒有正常結束（可能是 App 被系統中止或當掉）'
-            + (e.stage ? '，最後停在：' + e.stage : '');
+            + (e.stage ? '，最後停在：' + e.stage : '')
+            + (crashHead ? '（原生崩潰：' + crashHead.slice(0, 160) + '）' : '（沒有原生崩潰紀錄，較可能是被系統中止）');
+          const detail = [
+            e.detail || '',
+            tailLines,
+            crashText ? '== 崩潰紀錄 ==\n' + crashText.slice(0, 4000) : '',
+          ].filter(Boolean).join('\n');
           await updateVideoLog(e.id || '', {
             status: 'interrupted',
             ok: false,
             message: why,
-            detail: (e.detail ? e.detail + '\n' : '') + tailLines,
+            detail,
           }).catch(() => undefined);
         }
         if (alive) setToolErr('上次生影片中斷了，原因與最後紀錄已放在「地端模型 → 生成與錯誤紀錄」');
@@ -590,6 +615,45 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
         );
       } catch {
         // 記不了不影響生成
+      }
+    }).then((handle) => {
+      if (alive) h = handle;
+      else handle.remove();
+    });
+    return () => {
+      alive = false;
+      h?.remove();
+    };
+  }, []);
+
+  // 原生端通知生影片結束（成功／失敗／取消）：切頁回來重掛的畫面靠這個收掉「生成中」
+  useEffect(() => {
+    if (!isNative()) return;
+    let alive = true;
+    let h: { remove: () => void } | null = null;
+    void LocalModel.addListener('videoDone', (d) => {
+      if (!alive) return;
+      const cmp = compareRef.current;
+      if (cmp) {
+        // 後端對照每輪都會有一次完成事件，只有最後一輪才收掉生成中狀態
+        if (cmp.i >= cmp.n) {
+          setToolBusy((prev) => (prev === 'video' || prev === 'anim' ? '' : prev));
+          setStopping(false);
+          stoppingRef.current = false;
+          setToolMsg('');
+          if (!d.ok && !d.cancelled) setToolErr(t('video_fail') + (d.message || ''));
+        }
+        return;
+      }
+      setToolBusy((prev) => (prev === 'video' || prev === 'anim' ? '' : prev));
+      setStopping(false);
+      stoppingRef.current = false;
+      activeVideoGen = null;
+      activeVideoLogId = null;
+      setToolMsg('');
+      if (!d.ok) {
+        if (d.cancelled) setToolErr('已停止生成');
+        else setToolErr(t('video_fail') + (d.message || ''));
       }
     }).then((handle) => {
       if (alive) h = handle;
@@ -678,6 +742,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
       }
     } catch (e) {
       setApkMsg(t('update_failed', { m: e instanceof Error ? e.message : String(e) }));
+      setApkFail(true);
     } finally {
       setApkBusy(false);
     }
@@ -786,6 +851,10 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
   async function runUpscale(e: React.ChangeEvent<HTMLInputElement>): Promise<void> {
     const f = e.target.files?.[0];
     if (!f) return;
+    if (!needProLocal()) {
+      e.target.value = '';
+      return;
+    }
     setToolErr('');
     setToolMsg('');
     if (!isNative()) {
@@ -825,6 +894,10 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
   async function runOcr(e: React.ChangeEvent<HTMLInputElement>): Promise<void> {
     const f = e.target.files?.[0];
     if (!f) return;
+    if (!needProLocal()) {
+      e.target.value = '';
+      return;
+    }
     setOcrBusy(true);
     setToolErr('');
     setToolMsg(t('ocr_working'));
@@ -859,6 +932,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
       setToolErr(t('rag_need_q'));
       return;
     }
+    if (!needProLocal()) return;
     setToolErr('');
     setToolMsg('');
     setInput('');
@@ -1063,9 +1137,16 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
     }
   }
 
+  function needProLocal(): boolean {
+    if (pro) return true;
+    setToolErr(t('pro_local_locked'));
+    return false;
+  }
+
   async function runTool(tool: ToolName, body: string, images: string[]): Promise<void> {
     setToolErr('');
     setToolMsg('');
+    if ((tool === 'upscale' || tool === 'translate') && !needProLocal()) return;
     if (tool === 'listen') {
       await startListening();
       return;
@@ -1243,6 +1324,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
       setToolErr(t('gen_need_text'));
       return;
     }
+    if (!needProLocal()) return;
     if (!isNative()) {
       setToolErr(t('tool_web_only'));
       return;
@@ -1316,6 +1398,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
       setToolErr(t('gen_need_text'));
       return;
     }
+    if (!needProLocal()) return;
     if (!isNative()) {
       setToolErr(t('tool_native_only'));
       return;
@@ -1330,6 +1413,20 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
     } catch {
       setToolErr(t('video_need_model'));
       return;
+    }
+    // 生影片很吃記憶體：可用記憶體偏低時先提醒，避免跑到一半被系統收掉
+    try {
+      const d = await nativeDiagnose();
+      if (d && d.availMemMb > 0 && d.availMemMb < 2200 && !quick) {
+        pushNote(
+          '目前可用記憶體約 ' + d.availMemMb + ' MB，生影片建議先關掉其他 App；長時間生成時也請到「地端模型 → 生成與錯誤紀錄」確認已允許背景執行。',
+          [],
+          [],
+          '地端 · 生影片',
+        );
+      }
+    } catch {
+      /* 診斷拿不到不擋生成 */
     }
     const run = await wanRunConfig('wan13b');
     const backendChoice = run.backend;
@@ -1429,17 +1526,19 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
       } catch {
         tail = '';
       }
+      const cancelled = /已取消/.test(msg);
       await updateVideoLog(runId, {
         ok: false,
-        status: 'failed',
+        status: cancelled ? 'stopped' : 'failed',
         backend: backendLabel(backendChoice),
         stage: '',
         step: '',
         seconds: 0,
-        message: msg,
+        message: cancelled ? '已停止生成' : msg,
         detail: tail,
       });
-      setToolErr(t('video_fail') + msg);
+      if (cancelled) setToolErr('已停止生成');
+      else setToolErr(t('video_fail') + msg);
     } finally {
       activeVideoLogId = null;
       activeVideoGen = null;
@@ -1457,6 +1556,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
    * 重開後「上次崩潰紀錄」會把引擎停在哪一段一起貼回來。
    */
   async function runBackendCompare() {
+    if (!needProLocal()) return;
     if (!isNative()) {
       setToolErr(t('tool_native_only'));
       return;
@@ -1593,6 +1693,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
    * 你打的字就是畫面描述；動靜、尺寸、秒數、步數照地端模型頁那張卡的設定。
    */
   async function runAnimVideo(prompt: string, src: string) {
+    if (!needProLocal()) return;
     if (!isNative()) {
       setToolErr('圖片動畫只在手機 App 裡跑，網頁版沒有地端引擎');
       return;
@@ -1683,16 +1784,18 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
         const eLog = await LocalModel.videoEngineLog({ maxBytes: 16384 });
         tail = (eLog?.text || '').split('\n').filter(Boolean).slice(-6).join('\n');
       } catch { /* 取不到引擎日誌不影響錯誤回報 */ }
+      const cancelled = /已取消/.test(msg);
       await updateVideoLog(animLogId, {
         updatedAt: Date.now(),
         backend: backendLabel(backendChoice),
         ok: false,
-        status: 'failed',
+        status: cancelled ? 'stopped' : 'failed',
         stage: '',
-        message: msg,
+        message: cancelled ? '已停止生成' : msg,
         detail: tail || undefined,
       });
-      setToolErr('圖片動畫失敗：' + msg);
+      if (cancelled) setToolErr('已停止生成');
+      else setToolErr('圖片動畫失敗：' + msg);
     } finally {
       activeVideoGen = null;
       setToolBusy('');
@@ -1707,6 +1810,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
    * 320×192、17 幀（4 的倍數加 1）、4 步，幾十秒就知道 NPU 跑不跑得動 VACE。
    */
   async function runAnimQuick(src: string) {
+    if (!needProLocal()) return;
     try {
       const models = await LocalModel.listModels();
       const m = models.models.find((x) => x.id === 'wanvace');
@@ -1790,16 +1894,18 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
         const eLog = await LocalModel.videoEngineLog({ maxBytes: 16384 });
         tail = (eLog?.text || '').split('\n').filter(Boolean).slice(-6).join('\n');
       } catch { /* 取不到引擎日誌不影響錯誤回報 */ }
+      const cancelled = /已取消/.test(msg);
       await updateVideoLog(quickLogId, {
         updatedAt: Date.now(),
         backend: backendLabel(backendChoice),
         ok: false,
-        status: 'failed',
+        status: cancelled ? 'stopped' : 'failed',
         stage: '',
-        message: msg,
+        message: cancelled ? '已停止生成' : msg,
         detail: tail || undefined,
       });
-      setToolErr('圖片動畫快速測試失敗：' + msg);
+      if (cancelled) setToolErr('已停止生成');
+      else setToolErr('圖片動畫快速測試失敗：' + msg);
     } finally {
       activeVideoGen = null;
       setToolBusy('');

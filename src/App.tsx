@@ -149,12 +149,18 @@ export default function App() {
           <RoundtablePage
             keys={keys}
             pro={ent?.pro ?? true}
-            onNeedPro={() => setTab('settings')}
+            onNeedPro={() => {
+              setSettingsInitialTab('sub');
+              setTab('settings');
+            }}
           />
         ) : tab === 'local' ? (
           <LocalModelsPage
             pro={ent?.pro ?? true}
-            onNeedPro={() => setTab('settings')}
+            onNeedPro={() => {
+              setSettingsInitialTab('sub');
+              setTab('settings');
+            }}
             dev={!!ent?.dev}
           />
         ) : tab === 'browser' ? (

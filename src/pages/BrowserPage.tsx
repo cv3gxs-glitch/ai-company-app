@@ -437,8 +437,13 @@ export default function BrowserPage() {
    */
   async function saveOriginal(siteId: WebSite, url: string, roundId: string) {
     setErr('');
+    if (!url) {
+      setErr(t('br_no_orig'));
+      return;
+    }
     try {
-      const name = 'ai-image-' + new Date(roundId.slice(1) || Date.now()).getTime();
+      const ts = Number(roundId.slice(1)) || Date.now();
+      const name = 'ai-image-' + new Date(ts).getTime();
       // 一律交給原生端判斷：一般網址直接抓原檔，頁面內的暫存圖就從頁面分塊搬回來
       await WebAI.savePage({ site: siteId, url, name });
       setNotice(t('br_save_start'));

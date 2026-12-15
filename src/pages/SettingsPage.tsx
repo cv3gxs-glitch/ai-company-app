@@ -295,6 +295,7 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
       }
     } catch (e) {
       setApkMsg(t('update_failed', { m: e instanceof Error ? e.message : String(e) }));
+      setApkFail(true);
     } finally {
       setApkBusy(false);
     }

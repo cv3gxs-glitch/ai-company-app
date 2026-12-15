@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Capacitor } from '@capacitor/core';
 import { Browser } from '@capacitor/browser';
 import { Share } from '@capacitor/share';
@@ -238,6 +238,12 @@ function PlanBlock({ plan }: { plan: CeoPlan }) {
   );
 }
 
+/** 分組顯示名稱：數字名稱維持「第 N 組」，改過名字的直接顯示名字 */
+function groupLabel(g?: { name?: string } | null): string {
+  const nm = g?.name || '1';
+  return /^\d+$/.test(nm) ? '第 ' + nm + ' 組' : nm;
+}
+
 export default function CeoPage({ keys, settings }: Props) {
   const state = useCeoState();
   const cur = groupOf(state);
@@ -260,6 +266,8 @@ export default function CeoPage({ keys, settings }: Props) {
   const [groupMenuOpen, setGroupMenuOpen] = useState(false);
   const [groupDelId, setGroupDelId] = useState('');
   const [groupRenameId, setGroupRenameId] = useState('');
+  const [taskDelId, setTaskDelId] = useState('');
+  const [msgDelId, setMsgDelId] = useState('');
   const [groupRenameText, setGroupRenameText] = useState('');
   const [jumpId, setJumpId] = useState('');
   const [searchOpen, setSearchOpen] = useState(false);
@@ -278,6 +286,7 @@ export default function CeoPage({ keys, settings }: Props) {
   const [flashMsg, setFlashMsg] = useState('');
   const [speakErr, setSpeakErr] = useState('');
   const [speakingText, setSpeakingText] = useState('');
+  const [speakingKey, setSpeakingKey] = useState('');
   const [speakPhase, setSpeakPhase] = useState<'idle' | 'preparing' | 'playing'>('idle');
   const speakingIdRef = useRef('');
   const cloneAudioRef = useRef<HTMLAudioElement | null>(null);
@@ -289,11 +298,41 @@ export default function CeoPage({ keys, settings }: Props) {
   const bottomRef = useRef<HTMLDivElement>(null);
   const busyRef = useRef(false);
   const flashTimer = useRef<number | null>(null);
+  const searchTrim = searchQuery.trim().toLowerCase();
+  const searchAll = useMemo(
+    () =>
+      searchTrim
+        ? state.messages.filter((m) => (m.text || '').toLowerCase().includes(searchTrim))
+        : [],
+    [searchTrim, state.messages],
+  );
+  const searchHits = useMemo(() => searchAll.slice(-60).reverse(), [searchAll]);
 
   useEffect(() => {
     markCeoSeen();
     void ensureCeoHydrated();
     void loadGhConn();
+  }, []);
+
+  // 離開頁面時把還在聽的麥克風與朗讀收掉
+  useEffect(() => {
+    return () => {
+      try {
+        micRef.current?.stop();
+      } catch {
+        /* ignore */
+      }
+      if (isNative()) {
+        void SystemSpeech.cancel().catch(() => undefined);
+        void LocalModel.ttsStop().catch(() => undefined);
+      }
+      try {
+        cloneAudioRef.current?.pause();
+      } catch {
+        /* ignore */
+      }
+      speakingIdRef.current = '';
+    };
   }, []);
 
   useEffect(() => {
@@ -364,6 +403,7 @@ export default function CeoPage({ keys, settings }: Props) {
       if (!alive) return;
       speakingIdRef.current = '';
       setSpeakingText('');
+      setSpeakingKey('');
       setSpeakPhase('idle');
       if (d?.message) setSpeakErr(d.message);
     }).then((handle) => {
@@ -378,6 +418,7 @@ export default function CeoPage({ keys, settings }: Props) {
       } else if (d.state === 'done') {
         speakingIdRef.current = '';
         setSpeakingText('');
+        setSpeakingKey('');
         setSpeakPhase('idle');
       }
     }).then((handle) => {
@@ -465,7 +506,10 @@ export default function CeoPage({ keys, settings }: Props) {
         const code = ev?.error || '';
         if (code !== 'aborted' && code !== 'no-speech') flash('語音辨識失敗：' + code);
       };
-      rec.onend = () => setListening(false);
+      rec.onend = () => {
+        micRef.current = null;
+        setListening(false);
+      };
       micRef.current = rec;
       rec.start();
       setListening(true);
@@ -578,7 +622,7 @@ export default function CeoPage({ keys, settings }: Props) {
     }
   }
 
-  async function speakClone(text: string): Promise<void> {
+  async function speakClone(text: string, key = 'text:' + text): Promise<void> {
     let ref: { pcm: string; refText: string } | null = null;
     try {
       const raw = localStorage.getItem('voiceclone.ref.v1');
@@ -588,6 +632,7 @@ export default function CeoPage({ keys, settings }: Props) {
     }
     if (!ref || !ref.pcm || !ref.refText) {
       setSpeakingText('');
+      setSpeakingKey('');
       setSpeakPhase('idle');
       setSpeakErr(t('voice_clone_need'));
       return;
@@ -595,6 +640,7 @@ export default function CeoPage({ keys, settings }: Props) {
     const token = 'clone-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6);
     speakingIdRef.current = token;
     setSpeakingText(text);
+    setSpeakingKey(key);
     setSpeakPhase('preparing');
     try {
       const steps = await getModelNumber('zipvoice', 'steps', 8);
@@ -613,6 +659,7 @@ export default function CeoPage({ keys, settings }: Props) {
           cloneAudioRef.current = null;
           speakingIdRef.current = '';
           setSpeakingText('');
+          setSpeakingKey('');
           setSpeakPhase('idle');
         }
       };
@@ -623,6 +670,7 @@ export default function CeoPage({ keys, settings }: Props) {
         stopCloneAudio();
         speakingIdRef.current = '';
         setSpeakingText('');
+        setSpeakingKey('');
         setSpeakPhase('idle');
         setSpeakErr(t('clone_fail') + (e instanceof Error ? e.message : String(e)));
       }
@@ -630,15 +678,17 @@ export default function CeoPage({ keys, settings }: Props) {
   }
 
   /** 把這則回覆唸出來；正在唸或正在準備的這一則再按一次就是停止 */
-  async function speak(text: string): Promise<void> {
+  async function speak(text: string, key?: string): Promise<void> {
     if (!isNative()) {
       setSpeakErr(t('tool_web_only'));
       return;
     }
+    const k = key || 'text:' + text;
     setSpeakErr('');
-    if (speakingText === text) {
+    if (speakingKey === k || (!speakingKey && speakingText === text)) {
       speakingIdRef.current = '';
       setSpeakingText('');
+      setSpeakingKey('');
       setSpeakPhase('idle');
       stopCloneAudio();
       await LocalModel.ttsStop().catch(() => undefined);
@@ -649,12 +699,15 @@ export default function CeoPage({ keys, settings }: Props) {
     await LocalModel.ttsStop().catch(() => undefined);
     const engine = await getModelSetting('tts', 'engine', 'system');
     if (engine === 'clone') {
-      await speakClone(text);
+      setSpeakingText(text);
+      setSpeakingKey(k);
+      await speakClone(text, k);
       return;
     }
     const id = 'manual-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
     try {
       setSpeakingText(text);
+      setSpeakingKey(k);
       setSpeakPhase('preparing');
       speakingIdRef.current = id;
       const r = await LocalModel.ttsSpeak({ text, lang: speakLangOf(text), rate: speakRateOf(), id });
@@ -663,6 +716,7 @@ export default function CeoPage({ keys, settings }: Props) {
       if (!r.lang) {
         speakingIdRef.current = '';
         setSpeakingText('');
+        setSpeakingKey('');
         setSpeakPhase('idle');
         setSpeakErr(t('tts_missing_lang'));
         return;
@@ -675,6 +729,7 @@ export default function CeoPage({ keys, settings }: Props) {
     } catch (e) {
       speakingIdRef.current = '';
       setSpeakingText('');
+      setSpeakingKey('');
       setSpeakPhase('idle');
       setSpeakErr(e instanceof Error ? e.message : t('processing'));
     }
@@ -774,9 +829,11 @@ export default function CeoPage({ keys, settings }: Props) {
             flash(r.warning || f.name + ' 抽不到文字');
             continue;
           }
-          const text = r.text.slice(0, 120000);
+          const truncatedDoc = r.text.length > 30000;
+          const text = r.text.slice(0, 30000);
           nextDocs.push({ name: f.name, text, chars: text.length });
-          if (r.warning) flash(r.warning);
+          if (truncatedDoc) flash(f.name + ' 超過 30000 字，只取前面 30000 字');
+          else if (r.warning) flash(r.warning);
         } catch (err) {
           setDocBusy('');
           flash(f.name + ' 讀取失敗：' + (err instanceof Error ? err.message : String(err)).slice(0, 80));
@@ -791,8 +848,10 @@ export default function CeoPage({ keys, settings }: Props) {
         if (f.size <= 1024 * 1024) {
           const raw = await f.text();
           if (raw.trim()) {
-            const text = raw.slice(0, 120000);
+            const truncatedDoc = raw.length > 30000;
+            const text = raw.slice(0, 30000);
             nextDocs.push({ name: f.name, text, chars: text.length });
+            if (truncatedDoc) flash(f.name + ' 超過 30000 字，只取前面 30000 字');
           }
         } else {
           flash(f.name + ' 太大（文字檔上限 1 MB）');
@@ -802,8 +861,14 @@ export default function CeoPage({ keys, settings }: Props) {
       }
     }
     setDocBusy('');
-    if (nextImages.length) setPendingImages((prev) => [...prev, ...nextImages].slice(0, 4));
-    if (nextDocs.length) setPendingDocs((prev) => [...prev, ...nextDocs].slice(0, 4));
+    if (nextImages.length) {
+      if (pendingImages.length + nextImages.length > 4) flash('最多附 4 張圖片，多出來的已略過');
+      setPendingImages((prev) => [...prev, ...nextImages].slice(0, 4));
+    }
+    if (nextDocs.length) {
+      if (pendingDocs.length + nextDocs.length > 4) flash('最多附 4 個文件，多出來的已略過');
+      setPendingDocs((prev) => [...prev, ...nextDocs].slice(0, 4));
+    }
   }
 
   function growTextarea(el: HTMLTextAreaElement): void {
@@ -829,6 +894,7 @@ export default function CeoPage({ keys, settings }: Props) {
     if (!text) return;
     stopMic();
     const images = pendingImages;
+    const docNames = pendingDocs.map((d) => d.name);
     const docsText = pendingDocs.map((d) => '【' + d.name + '】\n' + d.text).join('\n\n');
     setInput('');
     if (inputRef.current) {
@@ -837,11 +903,17 @@ export default function CeoPage({ keys, settings }: Props) {
     }
     setPendingImages([]);
     setPendingDocs([]);
+    const payload = { keys, settings, images, docsText, docNames };
+    // 有其他任務在跑時一律排隊，不要誤拿去改等確認的計畫而被拒絕、把手打內容吃掉
+    if (state.busy) {
+      void sendCeoMessage(text, payload);
+      return;
+    }
     const waiting = curTasks.find((x) => x.status === 'waiting' && !!x.plan);
     if (waiting) {
-      void reviseCeoPlan(waiting.id, text, { keys, settings, images, docsText });
+      void reviseCeoPlan(waiting.id, text, payload);
     } else {
-      void sendCeoMessage(text, { keys, settings, images, docsText });
+      void sendCeoMessage(text, payload);
     }
   }
 
@@ -1111,7 +1183,7 @@ export default function CeoPage({ keys, settings }: Props) {
               </button>
             ) : null}
             {!running && !waiting ? (
-              <button className="ghost small" onClick={() => deleteCeoTask(task.id)}>
+              <button className="ghost small" onClick={() => setTaskDelId(task.id)}>
                 {t('delete')}
               </button>
             ) : null}
@@ -1119,6 +1191,29 @@ export default function CeoPage({ keys, settings }: Props) {
         </div>
       );
   };
+
+  function submitGroupRename(): void {
+    const nm = groupRenameText.trim();
+    if (!nm) {
+      // 不填就維持原本名稱：直接關閉，不顯示錯誤
+      setGroupRenameId('');
+      return;
+    }
+    const dup = state.groups.some((g) => g.id !== groupRenameId && g.name === nm.slice(0, 16));
+    if (dup) {
+      flash('已有同名組別，換一個名稱');
+      return;
+    }
+    if (renameCeoGroup(groupRenameId, nm)) {
+      flash('已改名');
+      setGroupRenameId('');
+    }
+  }
+
+  function closeSearch(): void {
+    setSearchOpen(false);
+    setSearchQuery('');
+  }
 
   function stepGroup(delta: number): void {
     const idx = state.groups.findIndex((g) => g.id === state.activeGroupId);
@@ -1129,12 +1224,18 @@ export default function CeoPage({ keys, settings }: Props) {
     }
     const g = state.groups[next];
     setActiveCeoGroup(g.id);
-    flash('已切到第 ' + g.name + ' 組');
+    flash('已切到 ' + groupLabel(g));
   }
 
   function onThreadTouchStart(e: React.TouchEvent) {
     const t0 = e.touches[0];
     if (!t0) return;
+    const el = e.target as HTMLElement | null;
+    // 在程式碼、表格、影片、輸入框上滑動是在操作內容，不要當成換組
+    if (el && el.closest('pre, table, video, audio, input, textarea, select, .lightbox, [data-no-swipe]')) {
+      swipeStart.current = null;
+      return;
+    }
     swipeStart.current = { x: t0.clientX, y: t0.clientY, at: Date.now() };
   }
 
@@ -1156,7 +1257,7 @@ export default function CeoPage({ keys, settings }: Props) {
       return '【' + who + '】 ' + fmtAgo(m.at) + '\n' + m.text;
     });
     try {
-      await copyText('CEO 對話 第 ' + (curGroup?.name || '1') + ' 組\n\n' + lines.join('\n\n'));
+      await copyText('CEO 對話 ' + groupLabel(curGroup) + '\n\n' + lines.join('\n\n'));
       flash('已複製這組對話');
     } catch {
       flash(t('copy_failed'));
@@ -1248,7 +1349,7 @@ export default function CeoPage({ keys, settings }: Props) {
             onClick={() => setGroupMenuOpen((v) => !v)}
             title="切換對話分組、新增或刪除組別"
           >
-            對話紀錄 {curGroup?.name || '1'} ▾
+            對話紀錄 {groupLabel(curGroup)} ▾
           </button>
           {groupMenuOpen ? (
             <div
@@ -1265,11 +1366,11 @@ export default function CeoPage({ keys, settings }: Props) {
                     onClick={() => {
                       setActiveCeoGroup(g.id);
                       setGroupMenuOpen(false);
-                      flash('已切到第 ' + g.name + ' 組');
+                      flash('已切到 ' + groupLabel(g));
                     }}
                   >
                     <div style={{ fontWeight: 600, wordBreak: 'break-word' }}>
-                      第 {g.name} 組{g.id === state.activeGroupId ? ' ✓' : ''}
+                      {groupLabel(g)}{g.id === state.activeGroupId ? ' ✓' : ''}
                     </div>
                     <div className="muted" style={{ fontSize: 11.5 }}>{groupSummary(g.id)}</div>
                   </button>
@@ -1301,7 +1402,7 @@ export default function CeoPage({ keys, settings }: Props) {
                 onClick={() => {
                   const g = addCeoGroup();
                   setGroupMenuOpen(false);
-                  flash('已新增第 ' + g.name + ' 組');
+                  flash('已新增 ' + groupLabel(g));
                 }}
               >
                 ＋ 新增組別
@@ -1334,7 +1435,7 @@ export default function CeoPage({ keys, settings }: Props) {
 
       {runningOtherTask && runningOtherGroup ? (
         <div className="muted" style={{ padding: '2px 10px', fontSize: 12.5 }}>
-          第 {runningOtherGroup.name} 組的任務正在執行（{runningOtherTask.phase || '處理中'}），可在上方「對話紀錄」切過去查看。
+          {groupLabel(runningOtherGroup)}的任務正在執行（{runningOtherTask.phase || '處理中'}），可在上方「對話紀錄」切過去查看。
         </div>
       ) : null}
 
@@ -1362,6 +1463,11 @@ export default function CeoPage({ keys, settings }: Props) {
                     ))}
                   </div>
                 ) : null}
+                {m.docNames && m.docNames.length > 0 ? (
+                  <div className="muted" style={{ fontSize: 12, marginBottom: 4 }}>
+                    📄 {m.docNames.join('、')}
+                  </div>
+                ) : null}
                 <div className="msg-text">{m.text}</div>
                 <div className="cite">{fmtAgo(m.at)}</div>
                 <div className="msg-actions">
@@ -1369,13 +1475,14 @@ export default function CeoPage({ keys, settings }: Props) {
                     onClick={() => {
                       setInput(m.text);
                       if (m.images?.length) setPendingImages(m.images.slice(0, 4));
+                      if (m.docNames?.length) flash('文件內容不會還原，請重新附上：' + m.docNames.join('、'));
                       inputRef.current?.focus();
                     }}
                   >
                     重新帶入
                   </button>
                   <button onClick={() => void onCopy(m.text)}>{t('copy_msg')}</button>
-                  <button onClick={() => deleteCeoMessage(m.id)}>{t('delete_msg')}</button>
+                  <button onClick={() => setMsgDelId(m.id)}>{t('delete_msg')}</button>
                 </div>
               </div>
             );
@@ -1451,15 +1558,15 @@ export default function CeoPage({ keys, settings }: Props) {
               <div className="msg-actions">
                 <button onClick={() => void onCopy(m.text)}>{t('copy_msg')}</button>
                 {isNative() && m.text ? (
-                  <button onClick={() => void speak(m.text)}>
-                    {speakingText === m.text
+                  <button onClick={() => void speak(m.text, m.id)}>
+                    {speakingKey === m.id
                       ? speakPhase === 'playing'
                         ? `⏹ ${t('stop_speak')}`
                         : `⏳ ${t('tts_preparing')}`
                       : t('speak_msg')}
                   </button>
                 ) : null}
-                <button onClick={() => deleteCeoMessage(m.id)}>{t('delete_msg')}</button>
+                <button onClick={() => setMsgDelId(m.id)}>{t('delete_msg')}</button>
               </div>
             </div>
           );
@@ -1539,7 +1646,7 @@ export default function CeoPage({ keys, settings }: Props) {
       <div className="composer">
         {confirmClear ? (
           <div className="card confirm">
-            <div>{t('ceo_confirm_clear')}（只會清掉第 {curGroup?.name || '1'} 組的對話與任務）</div>
+            <div>{t('ceo_confirm_clear')}（只會清掉 {groupLabel(curGroup)} 的對話與任務）</div>
             <div className="row" style={{ marginTop: 8 }}>
               <button
                 className="danger"
@@ -1689,22 +1796,14 @@ export default function CeoPage({ keys, settings }: Props) {
               placeholder="例：App 開發"
               style={{ width: '100%' }}
               onKeyDown={(e) => {
-                if (e.key === 'Enter') {
-                  if (renameCeoGroup(groupRenameId, groupRenameText)) flash('已改名');
-                  else flash('名稱不能空白');
-                  setGroupRenameId('');
-                }
+                if (e.key === 'Enter') submitGroupRename();
               }}
             />
             <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>最多 16 個字；不填就維持原本的名稱。</div>
             <div className="row" style={{ marginTop: 10, gap: 8 }}>
               <button
                 className="primary small"
-                onClick={() => {
-                  if (renameCeoGroup(groupRenameId, groupRenameText)) flash('已改名');
-                  else flash('名稱不能空白');
-                  setGroupRenameId('');
-                }}
+                onClick={() => submitGroupRename()}
               >
                 儲存
               </button>
@@ -1727,7 +1826,7 @@ export default function CeoPage({ keys, settings }: Props) {
               const runningHere = state.busy && state.tasks.some((t) => t.groupId === g.id && (t.status === 'running' || t.status === 'planning'));
               return (
                 <>
-                  <div style={{ fontWeight: 600, marginBottom: 8 }}>刪除第 {g.name} 組？</div>
+                  <div style={{ fontWeight: 600, marginBottom: 8 }}>刪除「{groupLabel(g)}」？</div>
                   <div className="muted" style={{ fontSize: 13 }}>
                     這一組有 {msgs} 則訊息、{tks} 筆任務紀錄，確認後會一起刪除，無法復原。
                   </div>
@@ -1741,7 +1840,7 @@ export default function CeoPage({ keys, settings }: Props) {
                       onClick={() => {
                         deleteCeoGroup(g.id);
                         setGroupDelId('');
-                        flash('已刪除第 ' + g.name + ' 組');
+                        flash('已刪除 ' + groupLabel(g));
                       }}
                     >
                       刪除整組
@@ -1757,12 +1856,81 @@ export default function CeoPage({ keys, settings }: Props) {
         </div>
       ) : null}
 
+      {msgDelId ? (
+        <div className="lightbox" onClick={() => setMsgDelId('')}>
+          <div className="lightbox-box" style={{ maxWidth: 360, padding: 16 }} onClick={(e) => e.stopPropagation()}>
+            {(() => {
+              const mm = state.messages.find((x) => x.id === msgDelId);
+              if (!mm) return null;
+              return (
+                <>
+                  <div style={{ fontWeight: 600, marginBottom: 8 }}>刪除這則訊息？</div>
+                  <div className="muted" style={{ fontSize: 13, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
+                    「{(mm.text || '').slice(0, 120)}{(mm.text || '').length > 120 ? '…' : ''}」
+                  </div>
+                  <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>刪除後無法復原。</div>
+                  <div className="row" style={{ marginTop: 10, gap: 8 }}>
+                    <button
+                      className="danger small"
+                      onClick={() => {
+                        if (jumpId === mm.id) setJumpId('');
+                        deleteCeoMessage(mm.id);
+                        setMsgDelId('');
+                      }}
+                    >
+                      刪除訊息
+                    </button>
+                    <button className="ghost small" onClick={() => setMsgDelId('')}>
+                      {t('cancel')}
+                    </button>
+                  </div>
+                </>
+              );
+            })()}
+          </div>
+        </div>
+      ) : null}
+
+      {taskDelId ? (
+        <div className="lightbox" onClick={() => setTaskDelId('')}>
+          <div className="lightbox-box" style={{ maxWidth: 360, padding: 16 }} onClick={(e) => e.stopPropagation()}>
+            {(() => {
+              const tk = state.tasks.find((x) => x.id === taskDelId);
+              if (!tk) return null;
+              return (
+                <>
+                  <div style={{ fontWeight: 600, marginBottom: 8 }}>刪除任務？</div>
+                  <div className="muted" style={{ fontSize: 13 }}>
+                    「{tk.title}」的任務紀錄會從列表刪掉，已經推上 GitHub 的 commit 不受影響。
+                  </div>
+                  <div className="row" style={{ marginTop: 10, gap: 8 }}>
+                    <button
+                      className="danger small"
+                      onClick={() => {
+                        deleteCeoTask(tk.id);
+                        setTaskDelId('');
+                        flash('已刪除任務');
+                      }}
+                    >
+                      刪除任務
+                    </button>
+                    <button className="ghost small" onClick={() => setTaskDelId('')}>
+                      {t('cancel')}
+                    </button>
+                  </div>
+                </>
+              );
+            })()}
+          </div>
+        </div>
+      ) : null}
+
       {searchOpen ? (
-        <div className="lightbox" onClick={() => setSearchOpen(false)}>
+        <div className="lightbox" onClick={closeSearch}>
           <div className="lightbox-box diff-box" onClick={(e) => e.stopPropagation()}>
             <div className="row" style={{ alignItems: 'center', marginBottom: 8 }}>
               <div className="grow" style={{ fontWeight: 600 }}>搜尋對話</div>
-              <button className="ghost small" onClick={() => setSearchOpen(false)}>
+              <button className="ghost small" onClick={closeSearch}>
                 {t('close')}
               </button>
             </div>
@@ -1773,37 +1941,38 @@ export default function CeoPage({ keys, settings }: Props) {
               placeholder="輸入關鍵字，跨所有組別找訊息"
               style={{ width: '100%', marginBottom: 8 }}
             />
+            {searchTrim ? (
+              <div className="muted" style={{ fontSize: 12, marginBottom: 6 }}>
+                共 {searchAll.length} 筆{searchAll.length > 60 ? '，只顯示最近 60 筆' : ''}
+              </div>
+            ) : null}
             <div style={{ maxHeight: '55vh', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 6 }}>
-              {searchQuery.trim()
-                ? state.messages
-                    .filter((m) => (m.text || '').toLowerCase().includes(searchQuery.trim().toLowerCase()))
-                    .slice(-60)
-                    .reverse()
-                    .map((m) => {
-                      const g = state.groups.find((x) => x.id === (m.groupId || state.groups[0]?.id));
-                      return (
-                        <button
-                          key={m.id}
-                          className="card"
-                          style={{ textAlign: 'left', margin: 0, padding: 8, cursor: 'pointer' }}
-                          onClick={() => {
-                            if (g) setActiveCeoGroup(g.id);
-                            setJumpId(m.id);
-                            setSearchOpen(false);
-                          }}
-                        >
-                          <div className="muted" style={{ fontSize: 11.5 }}>
-                            第 {g?.name || '1'} 組 · {m.role === 'user' ? '我' : 'CEO'} · {fmtAgo(m.at)}
-                          </div>
-                          <div style={{ fontSize: 13, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
-                            {(m.text || '').slice(0, 180)}
-                          </div>
-                        </button>
-                      );
-                    })
-                : null}
-              {searchQuery.trim() &&
-              !state.messages.some((m) => (m.text || '').toLowerCase().includes(searchQuery.trim().toLowerCase())) ? (
+              {searchHits.map((m) => {
+                const g = state.groups.find((x) => x.id === (m.groupId || state.groups[0]?.id));
+                return (
+                  <button
+                    key={m.id}
+                    className="card"
+                    style={{ textAlign: 'left', margin: 0, padding: 8, cursor: 'pointer' }}
+                    onClick={() => {
+                      if (g && g.id !== state.activeGroupId) {
+                        setActiveCeoGroup(g.id);
+                        flash('已切到 ' + groupLabel(g) + '，並跳到這則訊息');
+                      }
+                      setJumpId(m.id);
+                      closeSearch();
+                    }}
+                  >
+                    <div className="muted" style={{ fontSize: 11.5 }}>
+                      {groupLabel(g)} · {m.role === 'user' ? '我' : 'CEO'} · {fmtAgo(m.at)}
+                    </div>
+                    <div style={{ fontSize: 13, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
+                      {(m.text || '').slice(0, 180)}
+                    </div>
+                  </button>
+                );
+              })}
+              {searchTrim && searchAll.length === 0 ? (
                 <div className="muted" style={{ padding: 8 }}>找不到符合的訊息</div>
               ) : null}
             </div>
