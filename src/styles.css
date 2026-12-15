@@ -691,3 +691,78 @@ button.source {
 }
 .chip.on, .chip.go { background: var(--primary); color: var(--primary-fg); border-color: var(--primary); }
 .chip:disabled { opacity: 0.5; }
+
+/* ---- 0.49.0：CEO 麥克風、佇列、變更視窗、HTML 預覽 ---- */
+.tool.mic-on {
+  color: #fff;
+  background: var(--danger, #dc2626);
+  border-radius: 10px;
+  animation: mic-pulse 1.2s ease-in-out infinite;
+}
+@keyframes mic-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.65; }
+}
+.ceo-queue {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 10px;
+}
+.diff-box {
+  width: min(680px, 94vw);
+  max-height: 86vh;
+}
+.diff-file {
+  border: 1px solid var(--border, #ddd);
+  border-radius: 8px;
+  padding: 8px;
+}
+.diff-patch {
+  margin: 6px 0 0;
+  padding: 8px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  overflow-x: auto;
+  white-space: pre;
+  background: var(--bg-soft, rgba(127, 127, 127, 0.08));
+  border-radius: 6px;
+}
+.mem-row {
+  padding: 6px 8px;
+  border: 1px solid var(--border, #ddd);
+  border-radius: 8px;
+}
+.html-preview-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 999;
+  background: rgba(0, 0, 0, 0.55);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 10px;
+}
+.html-preview-box {
+  width: min(760px, 96vw);
+  height: min(86vh, 820px);
+  background: var(--background, #fff);
+  border-radius: 12px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.html-preview-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border, #ddd);
+  font-weight: 600;
+}
+.html-preview-frame {
+  flex: 1;
+  width: 100%;
+  border: 0;
+  background: #fff;
+}

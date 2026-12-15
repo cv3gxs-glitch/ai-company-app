@@ -529,3 +529,21 @@ export async function nativeDiagnose(): Promise<DiagnoseResult | null> {
     return null;
   }
 }
+
+// ---- 手機原生語音辨識（Android 內建 SpeechRecognizer，免下載模型） ----
+export interface SystemSpeechPlugin {
+  isAvailable(): Promise<{ available: boolean }>;
+  start(options: { lang?: string }): Promise<{ started: boolean }>;
+  stop(): Promise<void>;
+  cancel(): Promise<void>;
+  addListener(
+    eventName: 'partial' | 'result',
+    listener: (data: { text: string }) => void,
+  ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: 'error',
+    listener: (data: { code: number; message: string }) => void,
+  ): Promise<PluginListenerHandle>;
+}
+
+export const SystemSpeech = registerPlugin<SystemSpeechPlugin>('SystemSpeech');

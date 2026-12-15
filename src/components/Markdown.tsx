@@ -284,7 +284,11 @@ function CodeBlock({ text, lang }: { text: string; lang?: string }) {
   const long = allLines.length > FOLD_LINES;
   const [open, setOpen] = useState(!long);
   const [state, setState] = useState<'idle' | 'ok' | 'fail'>('idle');
+  const [preview, setPreview] = useState(false);
   const timer = useRef<number | null>(null);
+  const l = (lang || '').toLowerCase();
+  const isHtml =
+    l === 'html' || l === 'htm' || /^\s*<!doctype html/i.test(text) || /^\s*<html[\s>]/i.test(text);
 
   useEffect(
     () => () => {
@@ -306,6 +310,11 @@ function CodeBlock({ text, lang }: { text: string; lang?: string }) {
     <div className="code-block">
       <div className="code-head">
         <span className="code-lang">{lang || '程式碼'}</span>
+        {isHtml ? (
+          <button type="button" className="code-copy" onClick={() => setPreview(true)}>
+            預覽
+          </button>
+        ) : null}
         <button type="button" className="code-copy" onClick={() => void onCopy()}>
           {state === 'ok' ? '已複製' : state === 'fail' ? '複製失敗，再按一次' : '複製程式碼'}
         </button>
@@ -317,6 +326,24 @@ function CodeBlock({ text, lang }: { text: string; lang?: string }) {
         <button type="button" className="code-toggle" onClick={() => setOpen((v) => !v)}>
           {open ? '收起程式碼' : '展開全部（共 ' + allLines.length + ' 行）'}
         </button>
+      ) : null}
+      {preview ? (
+        <div className="html-preview-overlay" onClick={() => setPreview(false)}>
+          <div className="html-preview-box" onClick={(e) => e.stopPropagation()}>
+            <div className="html-preview-head">
+              <span>HTML 預覽</span>
+              <button type="button" className="ghost small" onClick={() => setPreview(false)}>
+                關閉
+              </button>
+            </div>
+            <iframe
+              className="html-preview-frame"
+              title="HTML 預覽"
+              srcDoc={text}
+              sandbox="allow-scripts allow-forms allow-modals allow-popups"
+            />
+          </div>
+        </div>
       ) : null}
     </div>
   );

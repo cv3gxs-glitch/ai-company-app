@@ -108,6 +108,14 @@ export interface CeoTask {
   commits?: CeoCommitInfo[];
 }
 
+export interface CeoQueueItem {
+  id: string;
+  text: string;
+  images?: string[];
+  docsText?: string;
+  at: number;
+}
+
 export interface CeoState {
   messages: CeoMsg[];
   tasks: CeoTask[];
@@ -118,6 +126,8 @@ export interface CeoState {
   streamingText: string;
   /** ''＝自動、'local'、或 'key:<金鑰 id>' */
   modelChoice: string;
+  /** 上一個任務還在跑時，先排隊等它做完再處理的訊息 */
+  queue: CeoQueueItem[];
 }
 
 export const CEO_REPO_KEY = 'ai_company_ceo_repo_v1';
@@ -128,6 +138,8 @@ export const CEO_VIS_KEY = 'ai_company_gh_vis_v1';
 const CHAT_STORAGE = 'ai_company_ceo_chat_v1';
 const TASKS_STORAGE = 'ai_company_ceo_tasks_v1';
 const MODEL_STORAGE = 'ai_company_ceo_model_v1';
+const QUEUE_STORAGE = 'ai_company_ceo_queue_v1';
+const CHECKPOINT_STORAGE = 'ai_company_ceo_checkpoints_v1';
 // 使用者要求：第一次啟動就預填好的目標 repo（可在「CEO 設定」更換）。
 // Token 不再預填：先前誤填的是會過期的臨時 token，改成使用者自己貼個人 token 一次。
 const DEFAULT_CEO_REPO = 'cv3gxs-glitch/ai-company-app';
@@ -146,6 +158,7 @@ let state: CeoState = {
   activeTaskId: '',
   streamingText: '',
   modelChoice: '',
+  queue: [],
 };
 
 const listeners = new Set<() => void>();
@@ -212,11 +225,21 @@ export async function hydrateCeo(): Promise<void> {
 
 async function hydrateCeoOnce(): Promise<void> {
   try {
-    const [chat, tasks, model] = await Promise.all([
+    const [chat, tasks, model, queued] = await Promise.all([
       Preferences.get({ key: CHAT_STORAGE }),
       Preferences.get({ key: TASKS_STORAGE }),
       Preferences.get({ key: MODEL_STORAGE }),
+      Preferences.get({ key: QUEUE_STORAGE }),
     ]);
+    let queue: CeoQueueItem[] = [];
+    if (queued.value) {
+      try {
+        const q = JSON.parse(queued.value);
+        if (Array.isArray(q)) queue = q as CeoQueueItem[];
+      } catch {
+        queue = [];
+      }
+    }
     let messages: CeoMsg[] = [];
     let list: CeoTask[] = [];
     if (chat.value) {
@@ -278,6 +301,7 @@ async function hydrateCeoOnce(): Promise<void> {
       stage: '',
       activeTaskId: '',
       streamingText: '',
+      queue,
     });
     hydrated = true;
   } catch {
@@ -407,9 +431,109 @@ export function clearCeoStreaming(): void {
 
 export function clearCeoChat(): void {
   if (state.busy) return;
-  set({ messages: [], tasks: [], stage: '', activeTaskId: '', streamingText: '' });
+  set({ messages: [], tasks: [], stage: '', activeTaskId: '', streamingText: '', queue: [] });
   void persistMessages();
   void persistTasks();
+  void persistQueue();
+}
+
+// ---- 訊息佇列：任務還在跑時先排隊，做完自動接著處理 ----
+
+async function persistQueue(): Promise<void> {
+  try {
+    await Preferences.set({ key: QUEUE_STORAGE, value: JSON.stringify(state.queue) });
+  } catch {
+    /* 存不下就算了 */
+  }
+}
+
+export function enqueueCeoMessage(item: Omit<CeoQueueItem, 'id' | 'at'>): CeoQueueItem {
+  const full: CeoQueueItem = {
+    id: makeId('q_'),
+    at: Date.now(),
+    text: item.text,
+    images: item.images,
+    docsText: item.docsText,
+  };
+  set({ queue: [...state.queue, full] });
+  void persistQueue();
+  return full;
+}
+
+export function shiftCeoQueue(): CeoQueueItem | null {
+  if (state.queue.length === 0) return null;
+  const [first, ...rest] = state.queue;
+  set({ queue: rest });
+  void persistQueue();
+  return first;
+}
+
+export function removeCeoQueued(id: string): void {
+  set({ queue: state.queue.filter((q) => q.id !== id) });
+  void persistQueue();
+}
+
+export function clearCeoQueue(): void {
+  set({ queue: [] });
+  void persistQueue();
+}
+
+// ---- 執行中斷點：暫存的檔案修改存起來，App 被關掉或停止後「繼續」不用從頭 ----
+
+export interface CeoCheckpoint {
+  stagedWrites: Record<string, string>;
+  stagedDeletes: string[];
+  filesTouched: string[];
+  selfChecked: boolean;
+  updatedAt: number;
+}
+
+export async function saveCeoCheckpoint(taskId: string, cp: Omit<CeoCheckpoint, 'updatedAt'>): Promise<void> {
+  try {
+    const { value } = await Preferences.get({ key: CHECKPOINT_STORAGE });
+    let all: Record<string, CeoCheckpoint> = {};
+    if (value) {
+      try {
+        const parsed = JSON.parse(value);
+        if (parsed && typeof parsed === 'object') all = parsed as Record<string, CeoCheckpoint>;
+      } catch {
+        all = {};
+      }
+    }
+    all[taskId] = { ...cp, updatedAt: Date.now() };
+    // 只留最近 8 個任務的中斷點，避免儲存越來越大
+    const keys = Object.keys(all).sort((a, b) => (all[a].updatedAt || 0) - (all[b].updatedAt || 0));
+    while (keys.length > 8) delete all[keys.shift() as string];
+    await Preferences.set({ key: CHECKPOINT_STORAGE, value: JSON.stringify(all) });
+  } catch {
+    /* 存不下就算了 */
+  }
+}
+
+export async function loadCeoCheckpoint(taskId: string): Promise<CeoCheckpoint | null> {
+  try {
+    const { value } = await Preferences.get({ key: CHECKPOINT_STORAGE });
+    if (!value) return null;
+    const parsed = JSON.parse(value);
+    if (parsed && typeof parsed === 'object' && parsed[taskId]) return parsed[taskId] as CeoCheckpoint;
+  } catch {
+    /* ignore */
+  }
+  return null;
+}
+
+export async function clearCeoCheckpoint(taskId: string): Promise<void> {
+  try {
+    const { value } = await Preferences.get({ key: CHECKPOINT_STORAGE });
+    if (!value) return;
+    const parsed = JSON.parse(value);
+    if (parsed && typeof parsed === 'object' && parsed[taskId]) {
+      delete parsed[taskId];
+      await Preferences.set({ key: CHECKPOINT_STORAGE, value: JSON.stringify(parsed) });
+    }
+  } catch {
+    /* ignore */
+  }
 }
 
 export function deleteCeoTask(id: string): void {

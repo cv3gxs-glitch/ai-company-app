@@ -42,13 +42,18 @@ import {
   type CeoToolResult,
 } from './ceoTools';
 import { formatCapabilitySnapshot, snapshotCapabilities } from './ceoCapabilities';
-import { addRepoNote, formatRepoMemory, getRepoMemory, rememberRepoSummary } from './ceoMemory';
+import { addRepoHistory, addRepoNote, formatRepoMemory, getRepoMemory, rememberRepoSummary } from './ceoMemory';
 import {
   addCeoMessage,
   addCeoTaskLog,
   addCeoUsage,
+  clearCeoCheckpoint,
   clearCeoStreaming,
+  enqueueCeoMessage,
   findWaitingTask,
+  loadCeoCheckpoint,
+  saveCeoCheckpoint,
+  shiftCeoQueue,
   getCeoState,
   getCeoTask,
   hydrateCeo,
@@ -101,6 +106,8 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 
 let currentAbort: AbortController | null = null;
 let activeCtx: RunCtx | null = null;
+let lastRunInput: CeoRunInput | null = null;
+let pumping = false;
 
 export function stopCeo(): void {
   currentAbort?.abort();
@@ -417,7 +424,7 @@ function createStreamUpdater(): (text: string) => void {
 }
 
 /** 同一段對話前面的往來內容：重開 App 也接得上，CEO 不會忘記剛才談過什麼 */
-function conversationHistory(limit = 24, maxChars = 24000): ChatMessage[] {
+function conversationHistory(limit = 40, maxChars = 48000): ChatMessage[] {
   const all = getCeoState().messages;
   const out: ChatMessage[] = [];
   for (let i = all.length - 1; i >= 0 && out.length < limit; i--) {
@@ -425,7 +432,7 @@ function conversationHistory(limit = 24, maxChars = 24000): ChatMessage[] {
     if (m.kind === 'error' || m.kind === 'note') continue;
     const text = (m.text || '').trim();
     if (!text) continue;
-    out.unshift({ role: m.role === 'user' ? 'user' : 'assistant', content: text.slice(0, 4000) });
+    out.unshift({ role: m.role === 'user' ? 'user' : 'assistant', content: text.slice(0, 8000) });
   }
   let total = out.reduce((n, m) => n + (typeof m.content === 'string' ? m.content.length : 0), 0);
   while (out.length > 2 && total > maxChars) {
@@ -434,6 +441,20 @@ function conversationHistory(limit = 24, maxChars = 24000): ChatMessage[] {
     out.shift();
   }
   return out;
+}
+
+/** 比最近 40 則更早的對話，用精簡摘要帶進系統提示，不佔用太多上下文又能接上前文 */
+function earlierDigest(limit = 40): string {
+  const all = getCeoState().messages;
+  const usable = all.filter((m) => m.kind !== 'error' && m.kind !== 'note' && (m.text || '').trim());
+  const older = usable.slice(0, Math.max(0, usable.length - limit));
+  if (older.length === 0) return '';
+  const lines = older.map((m) => {
+    const text = (m.text || '').replace(/\s+/g, ' ').trim();
+    return (m.role === 'user' ? '使用者：' : '助理：') + text.slice(0, m.role === 'user' ? 120 : 200);
+  });
+  const joined = lines.join('\n');
+  return joined.length > 4000 ? '…' + joined.slice(joined.length - 4000) : joined;
 }
 
 function prependHistory(ctx: RunCtx, history: ChatMessage[]): void {
@@ -591,6 +612,12 @@ interface RunCtx {
   activeRunId: number | null;
   capText: string;
   memoryText: string;
+  /** 更早對話的精簡摘要 */
+  chatDigest: string;
+  /** 這一輪檔案改動後有沒有做過 self_check */
+  selfCheckDone: boolean;
+  /** 有沒有實際改過檔案（用來決定 commit 前要不要擋自我檢查） */
+  modelDirty: boolean;
 }
 
 function makeTask(requirement: string, repo: string, kind: CeoTaskKind): CeoTask {
@@ -664,8 +691,11 @@ function buildSystemPrompt(ctx: RunCtx): string {
   lines.push(CEO_TOOL_PROMPT);
   lines.push(ctx.capText);
   lines.push('【專案記憶】\n' + ctx.memoryText);
+  if (ctx.chatDigest) {
+    lines.push('【更早的對話摘要】（比下面最近對話更早的往來，精簡版）\n' + ctx.chatDigest);
+  }
   if (ctx.docsText) {
-    lines.push('【使用者附上的文字資料】\n' + ctx.docsText.slice(0, 12000));
+    lines.push('【使用者附上的文字資料】\n' + ctx.docsText.slice(0, 30000));
   }
   if (ctx.mode === 'plan') {
     lines.push(
@@ -680,8 +710,8 @@ function buildSystemPrompt(ctx: RunCtx): string {
       '【計畫已核准，開始執行】\n' +
         '照已核准的計畫做，用 plan_step 更新每個步驟的進度（doing → done）。' +
         '修改既有檔案優先使用 edit_file，新檔案用 write_file，大檔案先 write_file 再 append_file。' +
-        '改完後用 commit 推上 GitHub，系統會等 GitHub Actions 編譯；失敗會把 log 拿回來給你修，修到成功為止。' +
-        '需要確認的事可以直接問或先照計畫合理推定並在 finish 說明。',
+        '每次改完檔案後，先呼叫 self_check 逐項自我檢查，再用 commit 推上 GitHub（沒先 self_check 會被系統擋下）；' +
+        '系統會等 GitHub Actions 編譯，失敗會把 log 拿回來給你修。需要確認的事可以直接問或先照計畫合理推定並在 finish 說明。',
     );
   } else {
     lines.push(
@@ -901,6 +931,33 @@ async function initRepoCtx(
   const artifacts: CeoArtifact[] = [];
   const toolCtx = makeToolCtx(task, keys, settings, images, docsText, signal, artifacts, task.repo);
 
+  // 上次執行被關掉或停下時暫存的修改：核准執行後接回來，不用從頭再寫
+  let restoredSelfCheck = false;
+  if (task.planStatus === 'approved') {
+    try {
+      const cp = await loadCeoCheckpoint(task.id);
+      if (cp) {
+        for (const [p, content] of Object.entries(cp.stagedWrites || {})) {
+          stagedWrites[p] = { content };
+          treePaths.add(p);
+          filesTouched.add(p);
+        }
+        for (const p of cp.stagedDeletes || []) {
+          treePaths.delete(p);
+          stagedDeletes.add(p);
+          filesTouched.add(p);
+        }
+        for (const p of cp.filesTouched || []) filesTouched.add(p);
+        restoredSelfCheck = !!cp.selfChecked;
+        if (Object.keys(cp.stagedWrites || {}).length || (cp.stagedDeletes || []).length) {
+          logTask(task.id, 'file', `已接回上次暫存的 ${Object.keys(cp.stagedWrites || {}).length + (cp.stagedDeletes || []).length} 個檔案修改`);
+        }
+      }
+    } catch {
+      /* 讀不到中斷點就當沒有 */
+    }
+  }
+
   const ctx: RunCtx = {
     task: { ...task, branch },
     kind: 'app',
@@ -933,6 +990,9 @@ async function initRepoCtx(
     activeRunId: null,
     capText,
     memoryText,
+    chatDigest: earlierDigest(),
+    selfCheckDone: restoredSelfCheck,
+    modelDirty: restoredSelfCheck || Object.keys(stagedWrites).some((p) => !seeded.includes(p)),
   };
   // 讓工具內的進度更新直接反映到這個任務
   ctx.toolCtx.stage = (s: string) => stageOf(ctx, s);
@@ -985,6 +1045,9 @@ async function initAssistantCtx(
     activeRunId: null,
     capText,
     memoryText,
+    chatDigest: earlierDigest(),
+    selfCheckDone: false,
+    modelDirty: false,
   };
   ctx.toolCtx.stage = (s: string) => stageOf(ctx, s);
   return ctx;
@@ -1091,12 +1154,55 @@ function recordCommitInfo(
   patchCeoTask(ctx.task.id, { commits });
 }
 
+function persistCheckpoint(ctx: RunCtx): void {
+  if (ctx.kind !== 'app') return;
+  const writes: Record<string, string> = {};
+  for (const [path, f] of Object.entries(ctx.stagedWrites)) writes[path] = f.content;
+  void saveCeoCheckpoint(ctx.task.id, {
+    stagedWrites: writes,
+    stagedDeletes: Array.from(ctx.stagedDeletes),
+    filesTouched: Array.from(ctx.filesTouched),
+    selfChecked: ctx.selfCheckDone,
+  });
+}
+
+/** 任務結束時記一筆歷史到專案記憶（自動，不必靠模型記得呼叫 remember） */
+async function recordTaskHistory(repo: string, title: string, summary: string, status: '成功' | '失敗', extra?: string): Promise<void> {
+  try {
+    const d = new Date();
+    const date = d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+    const line =
+      date +
+      ' 「' +
+      title.replace(/\s+/g, ' ').slice(0, 60) +
+      '」' +
+      status +
+      (summary ? '：' + summary.replace(/\s+/g, ' ').slice(0, 240) : '') +
+      (extra ? '（' + extra + '）' : '');
+    await addRepoHistory(repo, line);
+  } catch {
+    /* ignore */
+  }
+}
+
+const MAX_BUILD_ATTEMPTS = 8;
+
 async function commitStaged(ctx: RunCtx, message: string): Promise<{ ok: boolean; text: string; sha?: string }> {
   const writes: Record<string, string> = {};
   for (const [path, f] of Object.entries(ctx.stagedWrites)) writes[path] = f.content;
   const deletes = Array.from(ctx.stagedDeletes);
   if (Object.keys(writes).length === 0 && deletes.length === 0) {
     return { ok: false, text: '目前沒有暫存的變更可以提交（先用 write_file 或 edit_file 改檔案）。' };
+  }
+  if (ctx.modelDirty && !ctx.selfCheckDone) {
+    logTask(ctx.task.id, 'file', 'commit 被擋下：還沒做 self_check');
+    return {
+      ok: false,
+      text:
+        'commit 被擋下：改完檔案後要先呼叫 self_check 做自我檢查，才能 commit。' +
+        '請照步驟逐項確認（語法與括號完整、import／符號都有定義、參照的 ID 與字串存在、沒有截斷或省略、照需求逐項對過），' +
+        '把檢查結果放進 items 再呼叫 self_check，通過後再 commit。',
+    };
   }
   const msg = message.trim() || '更新程式';
   try {
@@ -1116,6 +1222,9 @@ async function commitStaged(ctx: RunCtx, message: string): Promise<{ ok: boolean
     for (const p of deletes) ctx.filesTouched.add(p);
     ctx.stagedWrites = {};
     ctx.stagedDeletes.clear();
+    ctx.modelDirty = false;
+    ctx.selfCheckDone = false;
+    void clearCeoCheckpoint(ctx.task.id);
     const commitUrl = `https://github.com/${ctx.owner}/${ctx.repo}/commit/${r.commit}`;
     let detail: GhCommitDetail | null = null;
     try {
@@ -1436,11 +1545,21 @@ const PLAN_ALLOWED_TOOLS = new Set([
   'rag_search',
 ]);
 const PLAN_BLOCKED_WRITE = new Set(['write_file', 'edit_file', 'append_file', 'delete_file', 'commit']);
+/** 沒有副作用、可以並行跑的工具 */
+const PARALLEL_READONLY_TOOLS = new Set([
+  'web_search',
+  'web_fetch',
+  'image_search',
+  'ask_model',
+  'local_chat',
+  'rag_search',
+  'capability_status',
+  'model_status',
+]);
 
 async function executePlanning(ctx: RunCtx, startPrompt: string, isRevision: boolean): Promise<void> {
   const taskId = ctx.task.id;
   ctx.messages.push({ role: 'user', content: startPrompt });
-  let firstCall = ctx.images.length > 0;
   let iterations = 0;
 
   for (;;) {
@@ -1458,13 +1577,12 @@ async function executePlanning(ctx: RunCtx, startPrompt: string, isRevision: boo
       choice: ctx.choice,
       signal: ctx.signal,
       maxTokens: 8192,
-      images: firstCall ? ctx.images : undefined,
+      images: ctx.images.length ? ctx.images : undefined,
       modelOffset: ctx.modelOffset,
       allowLocal: false,
       onDelta: createStreamUpdater(),
     });
     clearCeoStreaming();
-    firstCall = false;
     addCeoUsage(taskId, res.tokens, res.text.length);
     logTask(taskId, 'model', `規劃模型回應（${res.label}，約 ${res.tokens} tokens）`);
     if (!ctx.task.model || ctx.task.model !== res.label) {
@@ -1498,7 +1616,8 @@ async function executePlanning(ctx: RunCtx, startPrompt: string, isRevision: boo
     let proposed: CeoPlan | null = null;
     let askedQuestion = false;
 
-    for (const action of parsed.actions) {
+    for (let ai = 0; ai < parsed.actions.length; ai++) {
+      const action = parsed.actions[ai];
       checkAbort(ctx.signal);
       const name = action.tool;
       const args = action.args || {};
@@ -1557,13 +1676,34 @@ async function executePlanning(ctx: RunCtx, startPrompt: string, isRevision: boo
         continue;
       }
       if (PLAN_ALLOWED_TOOLS.has(name)) {
+        // 連續的唯讀工具並行查，結果照原順序放回
+        const batch: Array<{ tool: string; args: Record<string, unknown> }> = [{ tool: name, args }];
+        if (PARALLEL_READONLY_TOOLS.has(name)) {
+          let j = ai + 1;
+          while (j < parsed.actions.length && PARALLEL_READONLY_TOOLS.has(parsed.actions[j].tool)) {
+            batch.push({ tool: parsed.actions[j].tool, args: parsed.actions[j].args || {} });
+            j++;
+          }
+          ai = j - 1;
+        }
         try {
-          stageOf(ctx, '查資料：' + name);
-          const tr = await runCeoTool(name, args, ctx.toolCtx);
-          resultLines.push(name + '：\n' + tr.text.slice(0, 12000));
+          stageOf(ctx, '查資料：' + batch.map((b) => b.tool).join('、'));
+          const results = await Promise.all(
+            batch.map(async (b) => {
+              try {
+                const tr = await runCeoTool(b.tool, b.args, ctx.toolCtx);
+                return b.tool + '：\n' + tr.text.slice(0, 12000);
+              } catch (e) {
+                if (isAbort(e) || ctx.signal.aborted) throw abortError();
+                return b.tool + ' 失敗：' + (e instanceof Error ? e.message : String(e));
+              }
+            }),
+          );
+          checkAbort(ctx.signal);
+          resultLines.push(...results);
         } catch (e) {
           if (isAbort(e) || ctx.signal.aborted) throw abortError();
-          resultLines.push(name + ' 失敗：' + (e instanceof Error ? e.message : String(e)));
+          resultLines.push(...batch.map((b) => b.tool + ' 失敗：' + (e instanceof Error ? e.message : String(e))));
         }
         continue;
       }
@@ -1592,8 +1732,8 @@ async function executePlanning(ctx: RunCtx, startPrompt: string, isRevision: boo
 async function executeTask(ctx: RunCtx, startPrompt: string, imagesFirst: boolean): Promise<void> {
   const taskId = ctx.task.id;
   ctx.messages.push({ role: 'user', content: startPrompt });
+  void imagesFirst;
 
-  let firstCall = imagesFirst;
   let savedSummary = '';
   let consecutiveNoOp = 0;
   let iterations = 0;
@@ -1613,13 +1753,12 @@ async function executeTask(ctx: RunCtx, startPrompt: string, imagesFirst: boolea
       choice: ctx.choice,
       signal: ctx.signal,
       maxTokens: 8192,
-      images: firstCall ? ctx.images : undefined,
+      images: ctx.images.length ? ctx.images : undefined,
       modelOffset: ctx.modelOffset,
       allowLocal: ctx.kind === 'assistant',
       onDelta: createStreamUpdater(),
     });
     clearCeoStreaming();
-    firstCall = false;
     addCeoUsage(taskId, res.tokens, res.text.length);
     if (!ctx.task.model || ctx.task.model !== res.label) {
       ctx.task = { ...ctx.task, model: res.label };
@@ -1657,6 +1796,7 @@ async function executeTask(ctx: RunCtx, startPrompt: string, imagesFirst: boolea
           /* ignore */
         }
       }
+      await recordTaskHistory(ctx.kind === 'app' && ctx.task.repo ? ctx.task.repo : '_assistant', ctx.task.title, prose, '成功');
       return;
     }
 
@@ -1665,7 +1805,8 @@ async function executeTask(ctx: RunCtx, startPrompt: string, imagesFirst: boolea
     let finishSummary: string | null = null;
     let askedQuestion = false;
 
-    for (const action of parsed.actions) {
+    for (let ai = 0; ai < parsed.actions.length; ai++) {
+      const action = parsed.actions[ai];
       checkAbort(ctx.signal);
       const name = action.tool;
       const args = action.args || {};
@@ -1700,6 +1841,9 @@ async function executeTask(ctx: RunCtx, startPrompt: string, imagesFirst: boolea
           ctx.stagedDeletes.delete(path);
           ctx.treePaths.add(path);
           ctx.filesTouched.add(path);
+          ctx.modelDirty = true;
+          ctx.selfCheckDone = false;
+          persistCheckpoint(ctx);
           resultLines.push(`write_file ${path}：已寫入暫存（${content.length} 字元）`);
           logTask(taskId, 'file', `寫入 ${path}（${content.length} 字元）`);
         } catch (e) {
@@ -1729,6 +1873,9 @@ async function executeTask(ctx: RunCtx, startPrompt: string, imagesFirst: boolea
           ctx.stagedDeletes.delete(path);
           ctx.treePaths.add(path);
           ctx.filesTouched.add(path);
+          ctx.modelDirty = true;
+          ctx.selfCheckDone = false;
+          persistCheckpoint(ctx);
           resultLines.push(`append_file ${path}：已追加 ${extra.length} 字元（目前共 ${next.length} 字元）`);
           logTask(taskId, 'file', `追加 ${path}（+${extra.length} 字元）`);
         } catch (e) {
@@ -1765,6 +1912,9 @@ async function executeTask(ctx: RunCtx, startPrompt: string, imagesFirst: boolea
           ctx.stagedDeletes.delete(path);
           ctx.treePaths.add(path);
           ctx.filesTouched.add(path);
+          ctx.modelDirty = true;
+          ctx.selfCheckDone = false;
+          persistCheckpoint(ctx);
           resultLines.push(`edit_file ${path}：套用 ${applied} 處修改（目前 ${content.length} 字元）`);
           logTask(taskId, 'file', `局部修改 ${path}（${applied} 處）`);
         } catch (e) {
@@ -1778,11 +1928,17 @@ async function executeTask(ctx: RunCtx, startPrompt: string, imagesFirst: boolea
           if (ctx.stagedWrites[path]) {
             delete ctx.stagedWrites[path];
             ctx.treePaths.delete(path);
+            ctx.modelDirty = true;
+            ctx.selfCheckDone = false;
+            persistCheckpoint(ctx);
             resultLines.push('delete_file ' + path + '：已移除暫存的新檔案（還沒推上 GitHub）');
           } else if (ctx.treePaths.has(path)) {
             ctx.treePaths.delete(path);
             ctx.stagedDeletes.add(path);
             ctx.filesTouched.add(path);
+            ctx.modelDirty = true;
+            ctx.selfCheckDone = false;
+            persistCheckpoint(ctx);
             resultLines.push('delete_file ' + path + '：已排入刪除');
           } else {
             resultLines.push('delete_file ' + path + '：檔案不存在');
@@ -1790,6 +1946,52 @@ async function executeTask(ctx: RunCtx, startPrompt: string, imagesFirst: boolea
           logTask(taskId, 'file', `刪除 ${path}`);
         } catch (e) {
           resultLines.push('delete_file 失敗：' + (e instanceof Error ? e.message : String(e)));
+        }
+        continue;
+      }
+      if (name === 'self_check') {
+        const rawItems = Array.isArray(args.items) ? args.items : Array.isArray(args.checks) ? args.checks : [];
+        const notes = String(args.notes ?? '').trim();
+        const checks: string[] = [];
+        let failed = 0;
+        rawItems.forEach((it, i) => {
+          if (typeof it === 'string') {
+            checks.push(i + 1 + '. ' + it);
+            return;
+          }
+          if (it && typeof it === 'object') {
+            const r = it as Record<string, unknown>;
+            const check = String(r.check ?? r.item ?? r.title ?? r.name ?? '').trim();
+            const result = String(r.result ?? r.detail ?? r.ok ?? '').trim();
+            const bad =
+              r.ok === false ||
+              r.pass === false ||
+              /失敗|未通過|不通過|沒有通過|錯誤|FAIL/i.test(result);
+            if (bad) failed += 1;
+            checks.push(i + 1 + '. ' + check + (result ? ' → ' + result : '') + (bad ? '（未通過）' : ''));
+          }
+        });
+        if (failed > 0) {
+          ctx.selfCheckDone = false;
+          logTask(taskId, 'check', `自我檢查有 ${failed} 項未通過：` + checks.join('；').slice(0, 200));
+          resultLines.push(
+            'self_check：有 ' +
+              failed +
+              ' 項未通過，還不能 commit。請先把這些問題修好（edit_file／write_file），修正後再重新呼叫 self_check。\n' +
+              checks.join('\n').slice(0, 2000),
+          );
+        } else {
+          ctx.selfCheckDone = true;
+          persistCheckpoint(ctx);
+          logTask(taskId, 'check', `自我檢查完成（${checks.length} 項）` + (notes ? '：' + notes.slice(0, 100) : ''));
+          resultLines.push(
+            'self_check：已記下這次檢查（' +
+              checks.length +
+              ' 項）' +
+              (checks.length ? '\n' + checks.join('\n').slice(0, 2000) : '') +
+              (notes ? '\n發現與修正：' + notes.slice(0, 800) : '') +
+              '\n現在可以呼叫 commit 了。',
+          );
         }
         continue;
       }
@@ -1829,7 +2031,41 @@ async function executeTask(ctx: RunCtx, startPrompt: string, imagesFirst: boolea
         askedQuestion = true;
         continue;
       }
-      // 其他 App 內建能力
+      // 其他 App 內建能力（連續的唯讀工具並行跑，結果照原順序放回）
+      if (PARALLEL_READONLY_TOOLS.has(name)) {
+        const batch: Array<{ tool: string; args: Record<string, unknown> }> = [{ tool: name, args }];
+        let j = ai + 1;
+        while (j < parsed.actions.length && PARALLEL_READONLY_TOOLS.has(parsed.actions[j].tool)) {
+          batch.push({ tool: parsed.actions[j].tool, args: parsed.actions[j].args || {} });
+          j++;
+        }
+        ai = j - 1;
+        stageOf(ctx, '使用工具：' + batch.map((b) => b.tool).join('、'));
+        for (const b of batch) logTask(taskId, 'tool', '使用工具 ' + b.tool);
+        const results = await Promise.all(
+          batch.map(async (b) => {
+            try {
+              const tr = await runCeoTool(b.tool, b.args, ctx.toolCtx);
+              return { ok: true as const, tool: b.tool, tr };
+            } catch (e) {
+              if (isAbort(e) || ctx.signal.aborted) throw abortError();
+              return { ok: false as const, tool: b.tool, err: e instanceof Error ? e.message : String(e) };
+            }
+          }),
+        );
+        checkAbort(ctx.signal);
+        for (const r of results) {
+          if (!r.ok) {
+            resultLines.push(r.tool + ' 失敗：' + r.err);
+            logTask(taskId, 'error', r.tool + ' 失敗：' + r.err.slice(0, 150));
+            continue;
+          }
+          postToolAttachments(r.tr, r.tr.text.split('\n')[0].slice(0, 120) || r.tool, taskId);
+          resultLines.push(r.tool + '：\n' + r.tr.text.slice(0, 20000));
+          logTask(taskId, 'tool', r.tool + ' 完成：' + r.tr.text.replace(/\s+/g, ' ').slice(0, 120));
+        }
+        continue;
+      }
       try {
         stageOf(ctx, '使用工具：' + name);
         logTask(taskId, 'tool', '使用工具 ' + name);
@@ -1874,6 +2110,13 @@ async function executeTask(ctx: RunCtx, startPrompt: string, imagesFirst: boolea
           /* ignore */
         }
       }
+      await recordTaskHistory(
+        ctx.kind === 'app' && ctx.task.repo ? ctx.task.repo : '_assistant',
+        ctx.task.title,
+        finishSummary,
+        '成功',
+        ctx.task.commitSha ? 'commit ' + ctx.task.commitSha.slice(0, 7) : undefined,
+      );
       void notifyDone('CEO 任務完成', '「' + ctx.task.title + '」完成了。');
       return;
     }
@@ -1908,7 +2151,45 @@ async function executeTask(ctx: RunCtx, startPrompt: string, imagesFirst: boolea
         } catch {
           /* ignore */
         }
+        await recordTaskHistory(
+          taskNow.repo || '_assistant',
+          ctx.task.title,
+          summary,
+          '成功',
+          'commit ' + committedSha.slice(0, 7) + (taskNow.files?.length ? '、' + taskNow.files.length + ' 個檔案' : ''),
+        );
         void notifyDone('CEO 任務完成', '「' + ctx.task.title + '」編好了，可以下載安裝。');
+        return;
+      }
+      const attemptsNow = ctx.task.attempts || 0;
+      if (attemptsNow >= MAX_BUILD_ATTEMPTS) {
+        const errText =
+          `已經自動修錯 ${attemptsNow} 次仍然編譯失敗，先停下來。` +
+          '可以看一下任務卡上的執行紀錄跟 GitHub Actions 連結，沒問題再按「重試」（修錯次數會歸零重新開始）。';
+        const lastLog = (outcome.log || '').slice(-1000);
+        patchCeoTask(taskId, {
+          status: 'failed',
+          phase: '自動修錯已達上限',
+          error: (errText + (lastLog ? '\n\n' + lastLog : '')).slice(0, 900),
+        });
+        addCeoMessage({
+          role: 'assistant',
+          text:
+            `❌ 「${ctx.task.title}」自動修錯 ${attemptsNow} 次還是沒編譯成功，先停下來。` +
+            (outcome.run?.html_url ? '\nGitHub Actions：' + outcome.run.html_url : '') +
+            '\n要再試可按任務卡上的「重試」。',
+          kind: 'error',
+          taskId,
+        });
+        logTask(taskId, 'error', `自動修錯達上限（${attemptsNow} 次），停止`);
+        await recordTaskHistory(
+          ctx.task.repo || '_assistant',
+          ctx.task.title,
+          '編譯失敗（自動修錯達上限 ' + attemptsNow + ' 次）',
+          '失敗',
+          ctx.task.commitSha ? 'commit ' + ctx.task.commitSha.slice(0, 7) : undefined,
+        );
+        void notifyDone('CEO 任務停止', '自動修錯已達上限，需要你看一下。');
         return;
       }
       if (finishSummary !== null) savedSummary = finishSummary;
@@ -1972,6 +2253,30 @@ function finishRun(): void {
   clearCeoStreaming();
   releaseLiveListener();
   setCeoRuntime({ busy: false, stage: '', activeTaskId: '' });
+  // 有排隊的訊息就接著處理下一則
+  if (getCeoState().queue.length > 0) void pumpQueue();
+}
+
+async function pumpQueue(): Promise<void> {
+  if (pumping) return;
+  if (getCeoState().busy) return;
+  if (getCeoState().queue.length === 0) return;
+  pumping = true;
+  try {
+    const next = shiftCeoQueue();
+    if (!next) return;
+    const input: CeoRunInput = lastRunInput
+      ? { ...lastRunInput, images: next.images, docsText: next.docsText }
+      : { keys: [], settings: {} as AppSettings, images: next.images, docsText: next.docsText };
+    await sendCeoMessage(next.text, input);
+  } catch {
+    /* 佇列處理失敗不影響主流程 */
+  } finally {
+    pumping = false;
+    if (getCeoState().queue.length > 0 && !getCeoState().busy) {
+      window.setTimeout(() => void pumpQueue(), 200);
+    }
+  }
 }
 
 async function answerLocal(requirement: string, images: string[], history: ChatMessage[]): Promise<void> {
@@ -2009,12 +2314,20 @@ export interface CeoRunInput {
 }
 
 export async function sendCeoMessage(text: string, input: CeoRunInput): Promise<void> {
+  lastRunInput = input;
+  const firstText = text.trim();
+  if (!firstText) return;
   if (getCeoState().busy) {
-    addCeoMessage({ role: 'assistant', text: '上一個任務還在跑。要換需求請先按上面的「停止」。', kind: 'note' });
+    const q = enqueueCeoMessage({ text: firstText, images: input.images, docsText: input.docsText });
+    addCeoMessage({ role: 'user', text: q.text, images: q.images?.length ? q.images : undefined });
+    addCeoMessage({
+      role: 'assistant',
+      text: `現在有任務在跑，這則訊息已排進佇列（第 ${getCeoState().queue.length} 則），等它做完就會自動開始。`,
+      kind: 'note',
+    });
     return;
   }
-  const requirement = text.trim();
-  if (!requirement) return;
+  const requirement = firstText;
 
   // 有計畫在等使用者確認：這則訊息當成修改計畫的意見
   const waiting = findWaitingTask();
@@ -2150,6 +2463,7 @@ export async function sendCeoMessage(text: string, input: CeoRunInput): Promise<
 
 /** 使用者按下計畫卡上的「開始做」 */
 export async function approveCeoPlan(taskId: string, input: CeoRunInput): Promise<void> {
+  lastRunInput = input;
   if (getCeoState().busy) {
     addCeoMessage({ role: 'assistant', text: '上一個任務還在跑，請稍等或先按停止。', kind: 'note' });
     return;
@@ -2218,6 +2532,7 @@ export async function approveCeoPlan(taskId: string, input: CeoRunInput): Promis
 
 /** 使用者要調整等確認的計畫 */
 export async function reviseCeoPlan(taskId: string, feedback: string, input: CeoRunInput): Promise<void> {
+  lastRunInput = input;
   if (getCeoState().busy) {
     addCeoMessage({ role: 'assistant', text: '還在處理中，請稍等或先按停止。', kind: 'note' });
     return;
@@ -2287,6 +2602,7 @@ export async function cancelCeoTask(taskId: string): Promise<void> {
 }
 
 export async function resumeCeoTask(taskId: string, input: CeoRunInput): Promise<void> {
+  lastRunInput = input;
   if (getCeoState().busy) return;
   const task = getCeoTask(taskId);
   if (!task) return;
@@ -2449,6 +2765,22 @@ export async function resumeCeoTask(taskId: string, input: CeoRunInput): Promise
   } finally {
     finishRun();
   }
+}
+
+/** 任務卡上的「重試」：修錯次數與上次錯誤特徵歸零，從目前的進度再跑一次 */
+export async function retryCeoTask(taskId: string, input: CeoRunInput): Promise<void> {
+  lastRunInput = input;
+  if (getCeoState().busy) return;
+  const task = getCeoTask(taskId);
+  if (!task) return;
+  patchCeoTask(taskId, {
+    attempts: 0,
+    lastFingerprint: undefined,
+    error: undefined,
+    phase: '重新嘗試…',
+  });
+  logTask(taskId, 'retry', '使用者按了重試：修錯次數歸零，重新開始');
+  await resumeCeoTask(taskId, input);
 }
 
 /** 還原 repo 到上一次編譯成功的穩定版（用新 commit 還原，不改歷史），並重新編譯 */

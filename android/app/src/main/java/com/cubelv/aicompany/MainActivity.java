@@ -10,6 +10,7 @@ public class MainActivity extends BridgeActivity {
     public void onCreate(Bundle savedInstanceState) {
         registerPlugin(LocalModelPlugin.class);
         registerPlugin(WebAIPlugin.class);
+        registerPlugin(SystemSpeechPlugin.class);
         super.onCreate(savedInstanceState);
         installCrashLogger();
     }

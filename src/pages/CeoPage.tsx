@@ -9,7 +9,9 @@ import { readImageDataUrl } from '../lib/image';
 import { useStickToBottom } from '../lib/useStickToBottom';
 import { useDragOrder } from '../lib/useDragOrder';
 import { t } from '../lib/i18n';
-import { isNative, LocalModel } from '../lib/native';
+import { isNative, LocalModel, SystemSpeech } from '../lib/native';
+import { getCommitDetail, type GhCommitDetail } from '../lib/githubBuild';
+import { extractTextFromFile, isRichDocFile } from '../lib/extractText';
 import { getModelNumber, getModelSetting } from '../lib/modelPrefs';
 import { copyText, saveImage, shareAudio } from '../lib/save';
 import type { AppSettings, KeyEntry } from '../lib/store';
@@ -18,6 +20,7 @@ import {
   cancelCeoTask,
   ensureCeoHydrated,
   resumeCeoTask,
+  retryCeoTask,
   revertCeoToStable,
   reviseCeoPlan,
   sendCeoMessage,
@@ -25,6 +28,7 @@ import {
 } from '../lib/ceoAgent';
 import {
   clearCeoChat,
+  clearCeoQueue,
   deleteCeoMessage,
   deleteCeoTask,
   loadCeoRepo,
@@ -51,6 +55,16 @@ interface ApkState {
 interface PendingDoc {
   name: string;
   text: string;
+  chars?: number;
+}
+
+interface DiffState {
+  taskId: string;
+  title: string;
+  loading: boolean;
+  err: string;
+  detail: GhCommitDetail | null;
+  commitUrl: string;
 }
 
 function fmtAgo(ts: number): string {
@@ -232,7 +246,13 @@ export default function CeoPage({ keys, settings, onOpenSettings }: Props) {
   /** 模型列展開／收起（跟對談頁一樣） */
   const [headOpen, setHeadOpen] = useState(false);
   const topLeftRef = useRef<HTMLDivElement>(null);
-  const ceoToolsDrag = useDragOrder('ceo_tools', ['attach', 'settings', 'trash']);
+  const ceoToolsDrag = useDragOrder('ceo_tools', ['attach', 'mic', 'settings', 'trash']);
+  const [micAvail, setMicAvail] = useState(false);
+  const [listening, setListening] = useState(false);
+  const micBaseRef = useRef('');
+  const micRef = useRef<{ stop: () => void } | null>(null);
+  const [docBusy, setDocBusy] = useState('');
+  const [diff, setDiff] = useState<DiffState | null>(null);
   /** 工具列展開／收起 */
   const [toolsOpen, setToolsOpen] = useState(true);
   /** 已完成的任務紀錄面板 */
@@ -332,6 +352,147 @@ export default function CeoPage({ keys, settings, onOpenSettings }: Props) {
       errHandle?.remove();
     };
   }, []);
+
+  // 麥克風：手機 App 走 Android 內建的語音辨識（免下載模型），網頁退回瀏覽器的 Web Speech API
+  useEffect(() => {
+    let alive = true;
+    const handles: Array<{ remove: () => void }> = [];
+    void (async () => {
+      if (isNative()) {
+        try {
+          const r = await SystemSpeech.isAvailable();
+          if (!alive || !r.available) return;
+          setMicAvail(true);
+          const h1 = await SystemSpeech.addListener('partial', (d) => {
+            if (!alive) return;
+            setInput((micBaseRef.current + (d.text || '')).slice(0, 6000));
+          });
+          const h2 = await SystemSpeech.addListener('result', (d) => {
+            if (!alive) return;
+            const text = (d.text || '').trim();
+            setListening(false);
+            if (text) setInput((micBaseRef.current + text).slice(0, 6000));
+          });
+          const h3 = await SystemSpeech.addListener('error', (d) => {
+            if (!alive) return;
+            setListening(false);
+            if (d && d.code !== 7) flash(d.message || '語音辨識失敗');
+          });
+          handles.push(h1, h2, h3);
+          if (!alive) handles.forEach((h) => h.remove());
+        } catch {
+          if (alive) setMicAvail(false);
+        }
+      } else {
+        const w = window as unknown as { SpeechRecognition?: unknown; webkitSpeechRecognition?: unknown };
+        if (alive) setMicAvail(!!(w.SpeechRecognition || w.webkitSpeechRecognition));
+      }
+    })();
+    return () => {
+      alive = false;
+      handles.forEach((h) => h.remove());
+      if (isNative()) void SystemSpeech.cancel().catch(() => undefined);
+    };
+  }, []);
+
+  async function toggleMic(): Promise<void> {
+    if (listening) {
+      setListening(false);
+      try {
+        if (isNative()) await SystemSpeech.stop();
+        else micRef.current?.stop();
+      } catch {
+        /* ignore */
+      }
+      return;
+    }
+    const cur = input.replace(/\s+$/, '');
+    micBaseRef.current = cur ? cur + ' ' : '';
+    if (isNative()) {
+      try {
+        await SystemSpeech.start({ lang: 'zh-TW' });
+        setListening(true);
+      } catch (e) {
+        flash(e instanceof Error ? e.message : '麥克風打不開');
+      }
+      return;
+    }
+    const w = window as unknown as {
+      SpeechRecognition?: new () => {
+        lang: string;
+        interimResults: boolean;
+        continuous: boolean;
+        onresult: (ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void;
+        onerror: (ev: { error?: string }) => void;
+        onend: () => void;
+        start: () => void;
+        stop: () => void;
+      };
+      webkitSpeechRecognition?: new () => {
+        lang: string;
+        interimResults: boolean;
+        continuous: boolean;
+        onresult: (ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void;
+        onerror: (ev: { error?: string }) => void;
+        onend: () => void;
+        start: () => void;
+        stop: () => void;
+      };
+    };
+    const SR = w.SpeechRecognition || w.webkitSpeechRecognition;
+    if (!SR) {
+      flash('這台裝置不支援語音辨識');
+      return;
+    }
+    try {
+      const rec = new SR();
+      rec.lang = 'zh-TW';
+      rec.interimResults = true;
+      rec.continuous = false;
+      rec.onresult = (ev) => {
+        let text = '';
+        for (let i = 0; i < ev.results.length; i++) text += ev.results[i][0]?.transcript || '';
+        setInput((micBaseRef.current + text).slice(0, 6000));
+      };
+      rec.onerror = (ev) => {
+        setListening(false);
+        const code = ev?.error || '';
+        if (code !== 'aborted' && code !== 'no-speech') flash('語音辨識失敗：' + code);
+      };
+      rec.onend = () => setListening(false);
+      micRef.current = rec;
+      rec.start();
+      setListening(true);
+    } catch {
+      flash('麥克風打不開');
+    }
+  }
+
+  async function openDiff(task: CeoTask): Promise<void> {
+    if (!task.commitSha || !task.repo) return;
+    const [owner, repo] = task.repo.split('/');
+    const commitUrl = task.commitUrl || '';
+    setDiff({ taskId: task.id, title: task.title, loading: true, err: '', detail: null, commitUrl });
+    const conn = await loadGhConn();
+    if (!conn.token) {
+      setDiff({ taskId: task.id, title: task.title, loading: false, err: '還沒有 GitHub token，請到設定貼上。', detail: null, commitUrl });
+      return;
+    }
+    try {
+      const d = await getCommitDetail(conn.token, owner, repo, task.commitSha);
+      if (!d) throw new Error('找不到這筆 commit 的變更資料');
+      setDiff({ taskId: task.id, title: task.title, loading: false, err: '', detail: d, commitUrl });
+    } catch (e) {
+      setDiff({
+        taskId: task.id,
+        title: task.title,
+        loading: false,
+        err: e instanceof Error ? e.message : String(e),
+        detail: null,
+        commitUrl,
+      });
+    }
+  }
 
   function flash(text: string): void {
     setFlashMsg(text);
@@ -563,24 +724,52 @@ export default function CeoPage({ keys, settings, onOpenSettings }: Props) {
         } catch {
           /* 讀不到的圖略過 */
         }
-      } else {
-        try {
-          if (f.size <= 300000) {
-            const text = await f.text();
-            if (text.trim()) nextDocs.push({ name: f.name, text: text.slice(0, 60000) });
-          }
-        } catch {
-          /* 讀不到的文字檔略過 */
+        continue;
+      }
+      if (isRichDocFile(f)) {
+        if (f.size > 30 * 1024 * 1024) {
+          flash(f.name + ' 太大了（超過 30 MB）');
+          continue;
         }
+        setDocBusy('讀取 ' + f.name + '…');
+        try {
+          const r = await extractTextFromFile(f);
+          setDocBusy('');
+          if (!r.text.trim()) {
+            flash(r.warning || f.name + ' 抽不到文字');
+            continue;
+          }
+          const text = r.text.slice(0, 120000);
+          nextDocs.push({ name: f.name, text, chars: text.length });
+          if (r.warning) flash(r.warning);
+        } catch (err) {
+          setDocBusy('');
+          flash(f.name + ' 讀取失敗：' + (err instanceof Error ? err.message : String(err)).slice(0, 80));
+        }
+        continue;
+      }
+      try {
+        if (f.size <= 1024 * 1024) {
+          const raw = await f.text();
+          if (raw.trim()) {
+            const text = raw.slice(0, 120000);
+            nextDocs.push({ name: f.name, text, chars: text.length });
+          }
+        } else {
+          flash(f.name + ' 太大（文字檔上限 1 MB）');
+        }
+      } catch {
+        /* 讀不到的文字檔略過 */
       }
     }
+    setDocBusy('');
     if (nextImages.length) setPendingImages((prev) => [...prev, ...nextImages].slice(0, 4));
-    if (nextDocs.length) setPendingDocs((prev) => [...prev, ...nextDocs].slice(0, 3));
+    if (nextDocs.length) setPendingDocs((prev) => [...prev, ...nextDocs].slice(0, 4));
   }
 
   function send(): void {
     const text = input.trim();
-    if (!text || state.busy) return;
+    if (!text) return;
     const images = pendingImages;
     const docsText = pendingDocs.map((d) => '【' + d.name + '】\n' + d.text).join('\n\n');
     setInput('');
@@ -789,6 +978,11 @@ export default function CeoPage({ keys, settings, onOpenSettings }: Props) {
                 {t('ceo_install_apk')}
               </button>
             ) : null}
+            {task.kind === 'app' && task.commitSha && task.repo ? (
+              <button className="ghost small" onClick={() => void openDiff(task)}>
+                查看變更
+              </button>
+            ) : null}
             {waiting && !state.busy ? (
               <>
                 <button
@@ -816,9 +1010,16 @@ export default function CeoPage({ keys, settings, onOpenSettings }: Props) {
               </button>
             ) : null}
             {(task.status === 'stopped' || task.status === 'failed') && !state.busy ? (
-              <button className="ghost small" onClick={() => void resumeCeoTask(task.id, { keys, settings })}>
-                {t('ceo_continue')}
-              </button>
+              <>
+                {task.status === 'stopped' ? (
+                  <button className="ghost small" onClick={() => void resumeCeoTask(task.id, { keys, settings })}>
+                    {t('ceo_continue')}
+                  </button>
+                ) : null}
+                <button className="ghost small" onClick={() => void retryCeoTask(task.id, { keys, settings })}>
+                  重試
+                </button>
+              </>
             ) : null}
             {task.kind === 'app' && task.commitUrl && !running && !waiting && !state.busy ? (
               <button className="ghost small" onClick={() => setRevertConfirmId(task.id)}>
@@ -1056,12 +1257,24 @@ export default function CeoPage({ keys, settings, onOpenSettings }: Props) {
               className="pending-item"
               style={{ display: 'flex', alignItems: 'center', gap: 4, padding: '2px 6px', fontSize: 12 }}
             >
-              <span>📄 {d.name}</span>
+              <span>📄 {d.name}{d.chars ? '（' + d.chars.toLocaleString() + ' 字）' : ''}</span>
               <button onClick={() => setPendingDocs((prev) => prev.filter((_, j) => j !== i))}>✕</button>
             </div>
           ))}
         </div>
       ) : null}
+
+      {state.queue.length > 0 ? (
+        <div className="ceo-queue">
+          <div className="muted grow" style={{ fontSize: 12.5 }}>
+            有 {state.queue.length} 則訊息排隊中，上一個做完會自動接著處理
+          </div>
+          <button className="ghost small" onClick={() => clearCeoQueue()}>
+            清除佇列
+          </button>
+        </div>
+      ) : null}
+      {docBusy ? <div className="muted" style={{ padding: '2px 10px', fontSize: 12.5 }}>{docBusy}</div> : null}
 
       <div className="composer">
         {confirmClear ? (
@@ -1101,6 +1314,18 @@ export default function CeoPage({ keys, settings, onOpenSettings }: Props) {
             >
               <Icon name="attach" size={24} />
             </button>
+            {micAvail ? (
+              <button
+                className={'tool' + (listening ? ' mic-on' : '')}
+                data-drag-id="mic"
+                style={ceoToolsDrag.styleFor('mic')}
+                aria-label={listening ? '停止語音輸入' : '語音輸入'}
+                title={listening ? '停止語音輸入' : '語音輸入'}
+                onClick={() => void toggleMic()}
+              >
+                <Icon name="mic" size={24} />
+              </button>
+            ) : null}
             <button
               className="tool"
               data-drag-id="settings"
@@ -1139,9 +1364,14 @@ export default function CeoPage({ keys, settings, onOpenSettings }: Props) {
             rows={1}
           />
           {state.busy ? (
-            <button className="danger" onClick={() => stopCeo()}>
-              {t('stop')}
-            </button>
+            <>
+              <button className="ghost" onClick={send} disabled={!input.trim()} title="任務做完後自動處理這則訊息">
+                排隊
+              </button>
+              <button className="danger" onClick={() => stopCeo()}>
+                {t('stop')}
+              </button>
+            </>
           ) : (
             <button className="primary" onClick={send} disabled={!input.trim()}>
               {t('send')}
@@ -1172,10 +1402,60 @@ export default function CeoPage({ keys, settings, onOpenSettings }: Props) {
         </div>
       ) : null}
 
+      {diff ? (
+        <div className="lightbox" onClick={() => setDiff(null)}>
+          <div className="lightbox-box diff-box" onClick={(e) => e.stopPropagation()}>
+            <div className="row" style={{ alignItems: 'center', marginBottom: 8 }}>
+              <div className="grow" style={{ fontWeight: 600, wordBreak: 'break-word' }}>
+                查看變更：{diff.title}
+              </div>
+              <button className="ghost small" onClick={() => setDiff(null)}>
+                {t('close')}
+              </button>
+            </div>
+            {diff.loading ? <div className="muted center" style={{ padding: 16 }}>載入變更中…</div> : null}
+            {diff.err ? <div className="err">{diff.err}</div> : null}
+            {diff.detail ? (
+              <div style={{ maxHeight: '70vh', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 10 }}>
+                {diff.detail.stats ? (
+                  <div className="muted" style={{ fontSize: 12.5 }}>
+                    共 {diff.detail.files?.length || 0} 個檔案 · +{diff.detail.stats.additions} −{diff.detail.stats.deletions} 行
+                    {diff.detail.html_url ? (
+                      <>
+                        {' · '}
+                        <a href={diff.detail.html_url} target="_blank" rel="noreferrer" className="link">
+                          在 GitHub 看
+                        </a>
+                      </>
+                    ) : null}
+                  </div>
+                ) : null}
+                {(diff.detail.files || []).map((f) => (
+                  <div key={f.filename} className="diff-file">
+                    <div style={{ fontSize: 13, fontWeight: 600, wordBreak: 'break-all' }}>
+                      {f.filename}
+                      <span className="muted" style={{ fontWeight: 400, marginLeft: 6 }}>
+                        {f.status === 'added' ? '新增' : f.status === 'removed' ? '刪除' : f.status === 'renamed' ? '改名' : '修改'}
+                        {' '}+{f.additions} −{f.deletions}
+                      </span>
+                    </div>
+                    {f.patch ? (
+                      <pre className="diff-patch">{f.patch}</pre>
+                    ) : (
+                      <div className="muted" style={{ fontSize: 12 }}>（這個檔案沒有文字差異，可能是二進位檔或太長）</div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+
       <input
         ref={fileRef}
         type="file"
-        accept="image/*,.txt,.md,.json,.csv,.log,.js,.ts,.tsx,.py,.java,.kt,.xml,.yml,.yaml,.html,.css"
+        accept="image/*,.pdf,.docx,.xlsx,.pptx,.txt,.md,.json,.csv,.log,.js,.ts,.tsx,.py,.java,.kt,.xml,.yml,.yaml,.html,.css"
         multiple
         style={{ display: 'none' }}
         onChange={(e) => void onPickFile(e)}
