@@ -1,6 +1,8 @@
 name: 編安裝檔（GPU＋NPU 合一）
 # 一支安裝檔同時帶 Vulkan（GPU）與 Hexagon（NPU）兩個後端，
 # 模型頁的「運算後端」直接切換。引擎在高通工具鏈容器裡編。
+# 全程不用 actions/upload-artifact（GitHub 的 500MB 儲存額度卡住時會上傳失敗），
+# 編完的 APK 直接發成 Release（tag build-<run_number>），App 與發布流程都從 Release 下載。
 on:
   workflow_dispatch:
   push:
@@ -13,15 +15,15 @@ on:
       - 'src/**'
 
 permissions:
-  contents: read
+  contents: write
   actions: write
 
 jobs:
-  # 每次編譯開始前先刪掉之前留下的產物，只保留這次產生的（避免 GitHub Actions 儲存空間爆掉）
+  # 清掉以前留下的產物與快取，避免佔到 GitHub Actions 的儲存額度
   cleanup:
     runs-on: ubuntu-latest
     steps:
-      - name: 清掉舊的編譯產物（只保留這次）
+      - name: 清掉舊的編譯產物與快取
         uses: actions/github-script@v7
         with:
           script: |
@@ -42,14 +44,11 @@ jobs:
               }
             }
             core.info(`已刪除 ${removed} 個舊產物`);
-            // GitHub Actions 的 500MB 儲存額度是「產物＋快取」一起算，快取也要清
             let caches = 0;
             for (let round = 0; round < 30; round++) {
               const { data } = await github.rest.actions.getActionsCacheList({ owner, repo, per_page: 100 });
               if (!data.actions_caches || !data.actions_caches.length) break;
               for (const c of data.actions_caches) {
-                // 引擎快取（原始碼 hash）留著，原始碼沒變就不用重編引擎
-                if (String(c.key || '').startsWith('npu-engine-')) continue;
                 try {
                   await github.rest.actions.deleteActionsCacheById({ owner, repo, cache_id: c.id });
                   caches++;
@@ -60,88 +59,44 @@ jobs:
             }
             core.info(`已刪除 ${caches} 份舊快取`);
 
-  # 先花幾秒鐘上傳一個小檔案：儲存額度還沒恢復就立刻停，不浪費 16 分鐘編引擎
-  probe:
+  build:
     needs: cleanup
     runs-on: ubuntu-latest
     steps:
-      - name: 產生探測小檔
-        run: echo ok > probe.txt
-      - uses: actions/upload-artifact@v4
-        with:
-          name: quota-probe
-          path: probe.txt
-      - name: 刪掉探測檔
-        if: always()
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const { data } = await github.rest.actions.listArtifactsForRepo({ owner: context.repo.owner, repo: context.repo.repo, name: 'quota-probe', per_page: 30 });
-            for (const a of data.artifacts) {
-              if (a.workflow_run && a.workflow_run.id === context.runId) {
-                try { await github.rest.actions.deleteArtifact({ owner: context.repo.owner, repo: context.repo.repo, artifact_id: a.id }); } catch (e) {}
-              }
-            }
-
-  engine:
-    needs: probe
-    runs-on: ubuntu-latest
-    container:
-      image: ghcr.io/snapdragon-toolchain/arm64-android:v0.8
-      options: --user root
-    steps:
       - uses: actions/checkout@v4
-      - name: 還原先前的引擎（原始碼沒變就不用重編）
-        id: engine-cache
-        uses: actions/cache@v4
-        with:
-          path: /tmp/engine-stage
-          key: npu-engine-${{ hashFiles('android/app/src/main/cpp/**') }}
-      - name: 安裝建置工具與 Vulkan 著色器編譯器
-        if: steps.engine-cache.outputs.cache-hit != 'true'
-        run: |
-          apt-get update
-          apt-get install -y --no-install-recommends cmake ninja-build python3 git ca-certificates
-          apt-get install -y --no-install-recommends glslang-tools
-          apt-get install -y --no-install-recommends glslc || apt-get install -y --no-install-recommends shaderc
+
       - name: 編合一引擎（Vulkan＋Hexagon，含 v73/v75/v79 的 NPU 檔）
-        if: steps.engine-cache.outputs.cache-hit != 'true'
-        run: |
-          cd android/app/src/main/cpp
-          cmake -B /tmp/hexbuild -G Ninja \
-            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_ROOT/build/cmake/android.toolchain.cmake" \
-            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-28 \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DSDVK_VULKAN=ON -DGGML_OPENMP=OFF \
-            -DGGML_CPU_ARM_ARCH=armv8.6-a+dotprod+i8mm \
-            -DGGML_CPU_KLEIDIAI=ON \
-            -DGGML_HEXAGON=ON \
-            -DHEXAGON_SDK_ROOT="$HEXAGON_SDK_ROOT" \
-            -DHEXAGON_TOOLS_ROOT="$HEXAGON_TOOLS_ROOT" \
-            -DPREBUILT_LIB_DIR=toolv21_v75 \
-            -DSD_BUILD_EXAMPLES=OFF -DSD_BUILD_PCH=OFF \
-            -DSD_WEBP=OFF -DSD_WEBM=OFF -DSD_OPENSSL=OFF
-          cmake --build /tmp/hexbuild --target sdvk htp-v73 htp-v75 htp-v79 -j "$(nproc)"
-          "$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" /tmp/hexbuild/libsdvk.so
-          mkdir -p /tmp/engine-stage
-          cp /tmp/hexbuild/libsdvk.so /tmp/engine-stage/
-          cp /tmp/hexbuild/third_party/stable-diffusion.cpp/ggml/src/ggml-hexagon/libggml-htp-v*.so /tmp/engine-stage/
-          ls -l /tmp/engine-stage
-      - name: 準備要上傳的引擎檔
         run: |
           mkdir -p /tmp/stage
-          cp /tmp/engine-stage/*.so /tmp/stage/
-          ls -l /tmp/stage
-      - uses: actions/upload-artifact@v4
-        with:
-          name: npu-engine
-          path: /tmp/stage/*.so
+          docker run --rm --user root \
+            -v "$GITHUB_WORKSPACE":/workspace \
+            -v /tmp/stage:/stage \
+            -w /workspace/android/app/src/main/cpp \
+            ghcr.io/snapdragon-toolchain/arm64-android:v0.8 \
+            bash -c 'set -e
+              apt-get update
+              apt-get install -y --no-install-recommends cmake ninja-build python3 git ca-certificates
+              apt-get install -y --no-install-recommends glslang-tools
+              (apt-get install -y --no-install-recommends glslc || apt-get install -y --no-install-recommends shaderc)
+              cmake -B /tmp/hexbuild -G Ninja \
+                -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_ROOT/build/cmake/android.toolchain.cmake" \
+                -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-28 \
+                -DCMAKE_BUILD_TYPE=Release \
+                -DSDVK_VULKAN=ON -DGGML_OPENMP=OFF \
+                -DGGML_CPU_ARM_ARCH=armv8.6-a+dotprod+i8mm \
+                -DGGML_CPU_KLEIDIAI=ON \
+                -DGGML_HEXAGON=ON \
+                -DHEXAGON_SDK_ROOT="$HEXAGON_SDK_ROOT" \
+                -DHEXAGON_TOOLS_ROOT="$HEXAGON_TOOLS_ROOT" \
+                -DPREBUILT_LIB_DIR=toolv21_v75 \
+                -DSD_BUILD_EXAMPLES=OFF -DSD_BUILD_PCH=OFF \
+                -DSD_WEBP=OFF -DSD_WEBM=OFF -DSD_OPENSSL=OFF
+              cmake --build /tmp/hexbuild --target sdvk htp-v73 htp-v75 htp-v79 -j "$(nproc)"
+              "$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" /tmp/hexbuild/libsdvk.so
+              cp /tmp/hexbuild/libsdvk.so /stage/
+              cp /tmp/hexbuild/third_party/stable-diffusion.cpp/ggml/src/ggml-hexagon/libggml-htp-v*.so /stage/
+              ls -l /stage'
 
-  apk:
-    needs: engine
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
@@ -149,32 +104,34 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
+
       - name: 安裝依賴並打包網頁
         run: |
           npm ci
           npm run build
+
       - name: 產生 Android 專案設定
         run: npx cap sync android
-      - name: 放入預先編好的合一引擎
-        uses: actions/download-artifact@v4
-        with:
-          name: npu-engine
-          path: android/app/src/main/jniLibs/arm64-v8a
+
+      - name: 放入編好的引擎
+        run: |
+          mkdir -p android/app/src/main/jniLibs/arm64-v8a
+          cp /tmp/stage/*.so android/app/src/main/jniLibs/arm64-v8a/
+          ls -l android/app/src/main/jniLibs/arm64-v8a
+
       - name: 編譯（不重編引擎）
         run: |
           cd android
           chmod +x gradlew
           ./gradlew assembleDebug -PsdvkPrebuilt=true --no-daemon
-      - name: 上傳安裝檔
-        uses: actions/upload-artifact@v4
-        with:
-          name: app-debug
-          path: android/app/build/outputs/apk/debug/app-debug.apk
 
-# 重新觸發 0.49.0 編譯（2026-12-15 13:55）
-
-# 重新觸發 0.49.0 編譯（2026-12-15 17:14）
-
-# 清掉快取與符號檔，避開 500MB 儲存額度（2026-12-15 17:48）
-
-# 加上額度探測與引擎快取（2026-12-15 19:54）
+      - name: 發佈安裝檔成 Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cp android/app/build/outputs/apk/debug/app-debug.apk /tmp/ai-company-app.apk
+          ls -lh /tmp/ai-company-app.apk
+          gh release delete "build-${GITHUB_RUN_NUMBER}" --yes --cleanup-tag || true
+          gh release create "build-${GITHUB_RUN_NUMBER}" /tmp/ai-company-app.apk \
+            --title "安裝檔 ${GITHUB_RUN_NUMBER}" \
+            --notes "AI智能公司 自動編譯（commit ${GITHUB_SHA:0:7}）"
