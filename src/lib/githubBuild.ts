@@ -900,3 +900,72 @@ export async function cleanupArtifacts(
   }
   return { removed, kept: keepSet.size, freedBytes, failed, error: firstErr || undefined };
 }
+
+// ---------------------------------------------------------------------------
+// 單次編譯的產物與手動觸發 workflow（CEO 查看編譯現場、跑診斷實驗用）
+// ---------------------------------------------------------------------------
+
+export interface GhRunArtifact {
+  id: number;
+  name: string;
+  size_in_bytes: number;
+  expired: boolean;
+  created_at: string;
+}
+
+/** 列出某一次 workflow run 上傳的產物 */
+export async function listRunArtifacts(
+  token: string,
+  owner: string,
+  repo: string,
+  runId: number,
+): Promise<GhRunArtifact[]> {
+  const r = await gh<{ artifacts?: GhRunArtifact[] }>(
+    token,
+    `/repos/${owner}/${repo}/actions/runs/${runId}/artifacts?per_page=100`,
+  );
+  return r.artifacts || [];
+}
+
+/** 下載一個產物的 zip 原始位元組 */
+export async function getArtifactZip(
+  token: string,
+  owner: string,
+  repo: string,
+  artifactId: number,
+): Promise<Uint8Array> {
+  const res = await fetch(API + `/repos/${owner}/${repo}/actions/artifacts/${artifactId}/zip`, {
+    headers: {
+      Accept: 'application/vnd.github+json',
+      Authorization: 'Bearer ' + token,
+      'X-GitHub-Api-Version': '2022-11-28',
+    },
+    redirect: 'follow',
+  });
+  if (!res.ok) throw new Error('下載產物失敗（HTTP ' + res.status + '）');
+  return new Uint8Array(await res.arrayBuffer());
+}
+
+/** 手動觸發某支 workflow（可帶 inputs）；dispatch 權限不足時回錯誤原因 */
+export async function dispatchWorkflowInputs(
+  token: string,
+  owner: string,
+  repo: string,
+  workflowFile: string,
+  branch: string,
+  inputs?: Record<string, string>,
+): Promise<{ ok: boolean; error?: string }> {
+  const name = workflowFile.split('/').pop() || workflowFile;
+  try {
+    const body: Record<string, unknown> = { ref: branch };
+    if (inputs && Object.keys(inputs).length > 0) body.inputs = inputs;
+    await gh<unknown>(
+      token,
+      `/repos/${owner}/${repo}/actions/workflows/${encodeURIComponent(name)}/dispatches`,
+      { method: 'POST', body: JSON.stringify(body) },
+    );
+    return { ok: true };
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : String(e) };
+  }
+}

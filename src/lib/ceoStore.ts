@@ -55,6 +55,8 @@ export interface CeoPlan {
   files?: string[];
   openQuestions?: string[];
   verification?: string;
+  /** 新 App 要新建的 repo 名稱（只有 owner，例如 ledger-app）；做新 App 時規劃必填 */
+  newRepo?: string;
   createdAt: number;
   updatedAt: number;
 }
@@ -118,6 +120,10 @@ export interface CeoTask {
   plan?: CeoPlan;
   /** 這件工作開始前是否需要先給使用者確認計畫（一般助理任務不需要） */
   planNeeded?: boolean;
+  /** 做全新的 App：要在使用者的 GitHub 帳號新建一個 repo，不是改既有 App */
+  newApp?: boolean;
+  /** 新 App 的新 repo 名稱（owner 不含，例如 ledger-app）；規劃產出後填入 */
+  newRepoName?: string;
   /** 使用者附上的圖片（續跑、核准時要一起帶回去） */
   images?: string[];
   /** 使用者附上的文件內容與檔名（不進對話訊息，只留在任務上讓續跑用得到） */
@@ -174,9 +180,10 @@ const CHECKPOINT_STORAGE = 'ai_company_ceo_checkpoints_v1';
 const GROUPS_STORAGE = 'ai_company_ceo_groups_v1';
 const ACTIVE_GROUP_STORAGE = 'ai_company_ceo_active_group_v1';
 const DEFAULT_GROUP: CeoMetaGroup = { id: 'g1', name: '1', createdAt: 0 };
-// 使用者要求：第一次啟動就預填好的目標 repo（可在「CEO 設定」更換）。
-// Token 不再預填：先前誤填的是會過期的臨時 token，改成使用者自己貼個人 token 一次。
-const DEFAULT_CEO_REPO = 'cv3gxs-glitch/ai-company-app';
+// 以前預設把「改既有 App 的目標 repo」寫死成 AI智能公司 App，導致做新 App 時被拿去改既有 App；
+// 現在沒有預設，這個舊預設值只在第一次升級時清掉一次（之後使用者自己選同一個 repo 不會再被清）。
+const OLD_DEFAULT_CEO_REPO = 'cv3gxs-glitch/ai-company-app';
+const REPO_MIGRATED_KEY = 'ai_company_ceo_repo_migrated_v1';
 // 舊版曾預填、實際是臨時 token 的開頭（ghs_）；更新後看到就自動清掉
 const STALE_TEMP_TOKEN_PREFIX = 'ghs_';
 
@@ -486,8 +493,12 @@ async function hydrateCeoOnce(): Promise<void> {
         await Preferences.set({ key: CEO_TOKEN_KEY, value: '' });
         await Preferences.set({ key: CEO_LOGIN_KEY, value: '' });
       }
-      if (!repoPref.value) {
-        await Preferences.set({ key: CEO_REPO_KEY, value: DEFAULT_CEO_REPO });
+      if (repoPref.value && repoPref.value.trim() === OLD_DEFAULT_CEO_REPO) {
+        const mig = await Preferences.get({ key: REPO_MIGRATED_KEY });
+        if (!mig.value) {
+          await Preferences.set({ key: CEO_REPO_KEY, value: '' });
+          await Preferences.set({ key: REPO_MIGRATED_KEY, value: '1' });
+        }
       }
     } catch {
       /* 預填失敗不影響啟動 */
@@ -881,11 +892,7 @@ export function deleteCeoTask(id: string): void {
 
 export async function loadCeoRepo(): Promise<string> {
   const { value } = await Preferences.get({ key: CEO_REPO_KEY });
-  if (value && value.trim()) return value;
-  if (DEFAULT_CEO_REPO) {
-    void Preferences.set({ key: CEO_REPO_KEY, value: DEFAULT_CEO_REPO }).catch(() => undefined);
-  }
-  return DEFAULT_CEO_REPO;
+  return value && value.trim() ? value.trim() : '';
 }
 
 export async function saveCeoRepo(slug: string): Promise<void> {

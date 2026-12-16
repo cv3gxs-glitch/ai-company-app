@@ -112,6 +112,8 @@ export default function GitHubSettingsCard() {
       const r = await ensureRepo(tk, name, visibility === 'private');
       const full = user.login + '/' + name;
       setNewRepoName('');
+      setRepoInput(full);
+      await saveCeoRepo(full);
       setReposMsg(t(r.created ? 'ceo_repo_created' : 'ceo_repo_exists', { repo: full }));
       await refreshRepos(tk);
     } catch (e) {
@@ -332,8 +334,11 @@ export default function GitHubSettingsCard() {
         spellCheck={false}
         style={{ marginBottom: 6 }}
       />
-      <div className="muted" style={{ marginBottom: 10 }}>
+      <div className="muted" style={{ marginBottom: 6 }}>
         {t('gh_repo_help')}
+      </div>
+      <div className="muted" style={{ marginBottom: 10 }}>
+        {t('ceo_repo_newapp_note')}
       </div>
 
       <div className="row" style={{ flexWrap: 'wrap', gap: 8 }}>

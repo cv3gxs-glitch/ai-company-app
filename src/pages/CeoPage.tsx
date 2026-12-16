@@ -140,6 +140,11 @@ function PlanBlock({ plan }: { plan: CeoPlan }) {
   return (
     <div style={{ marginTop: 8, paddingTop: 8, borderTop: '1px solid var(--border, #ddd)', fontSize: 13.5 }}>
       <div style={{ fontWeight: 600 }}>📋 {plan.goal}</div>
+      {plan.newRepo ? (
+        <div style={{ marginTop: 4, fontWeight: 600 }}>
+          🆕 將新建私有 repo：{plan.newRepo}
+        </div>
+      ) : null}
       {plan.summary ? <div className="muted" style={{ marginTop: 4, whiteSpace: 'pre-wrap' }}>{plan.summary}</div> : null}
       {plan.assumptions && plan.assumptions.length > 0 ? (
         <div style={{ marginTop: 6 }}>
@@ -997,7 +1002,15 @@ export default function CeoPage({ keys, settings }: Props) {
             {task.phase}
             {task.kind === 'app' && task.attempts > 0 ? ' · ' + t('ceo_attempts', { n: task.attempts }) : ''}
             {task.model ? ' · ' + task.model : ''}
-            {task.repo ? ' · ' + task.repo : ''}
+            {task.kind === 'app'
+              ? task.newApp
+                ? ' · 新建 repo：' + (task.repo || '規劃中')
+                : task.repo
+                  ? ' · 修改既有 repo：' + task.repo
+                  : ''
+              : task.repo
+                ? ' · ' + task.repo
+                : ''}
           </div>
           {usageText || (task.kind === 'app' && task.attempts > 0) ? (
             <div className="muted" style={{ marginTop: 2, fontSize: 12 }}>
@@ -1121,9 +1134,16 @@ export default function CeoPage({ keys, settings }: Props) {
           ) : null}
           <div className="row" style={{ marginTop: 8, gap: 8, flexWrap: 'wrap' }}>
             {task.apkUrl ? (
-              <button className="primary small" disabled={!!a?.busy} onClick={() => void install(task)}>
-                {t('ceo_install_apk')}
-              </button>
+              <>
+                <span className="muted" style={{ fontSize: 12, alignSelf: 'center' }}>
+                  {'測試版 · ' +
+                    (task.runNumber ? 'build-' + task.runNumber : '') +
+                    (task.commitSha ? ' · commit ' + task.commitSha.slice(0, 7) : '')}
+                </span>
+                <button className="primary small" disabled={!!a?.busy} onClick={() => void install(task)}>
+                  {t('ceo_install_apk')}
+                </button>
+              </>
             ) : null}
             {task.kind === 'app' && task.commitSha && task.repo ? (
               <button className="ghost small" onClick={() => void openDiff(task)}>
