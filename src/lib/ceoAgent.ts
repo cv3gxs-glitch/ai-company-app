@@ -54,6 +54,17 @@ import {
 import { formatCapabilitySnapshot, snapshotCapabilities } from './ceoCapabilities';
 import { addRepoHistory, addRepoNote, formatRepoMemory, getRepoMemory, rememberRepoSummary } from './ceoMemory';
 import {
+  formatModelMemoryPrompt,
+  getModelMemory,
+  listModelMemories,
+  modelIdentityOf,
+  modelMemoryKey,
+  parseTooLargeError,
+  recordModelFailure,
+  recordModelSuccess,
+  type ModelMemory,
+} from './modelMemory';
+import {
   addCeoMessage,
   addCeoTaskLog,
   addCeoUsage,
@@ -245,6 +256,7 @@ const KNOWN_TOOL_NAMES = [
   'list_files',
   'local_chat',
   'meeting_summary',
+  'model_memory',
   'ocr_image',
   'plan_step',
   'propose_plan',
@@ -401,23 +413,55 @@ function keyLabelOf(k: KeyEntry): string {
   return k.label || k.model || k.provider || '';
 }
 
+/** 模型記憶對排序的微調：擅長寫程式加分、失敗經驗降權，但不蓋掉基本能力與使用者順序 */
+function memoryRankAdjust(mem: ModelMemory | undefined, coding: boolean): number {
+  if (!mem) return 0;
+  let adj = 0;
+  if (coding) {
+    if (mem.strengths.some((s) => /程式|coding|code|編譯|修錯/i.test(s))) adj += 6;
+    if (mem.weaknesses.some((s) => /程式|coding|code|編譯|修錯/i.test(s))) adj -= 6;
+  }
+  if (mem.failureCount > 0) adj -= Math.min(4, mem.failureCount * 0.25);
+  if (mem.successCount > 0) adj += Math.min(1.5, mem.successCount * 0.05);
+  return adj;
+}
+
 /** 自動輪替的固定順序：App 任務照寫程式能力排，一般任務照使用者的模型優先順序排 */
-function autoOrderedKeys(keys: KeyEntry[], settings: AppSettings, coding: boolean): KeyEntry[] {
+function autoOrderedKeys(
+  keys: KeyEntry[],
+  settings: AppSettings,
+  coding: boolean,
+  memories: Record<string, ModelMemory> = {},
+): KeyEntry[] {
   const usable = usableKeys(keys);
   const order = settings.brainOrder ?? [];
   const idx = (k: KeyEntry) => {
     const i = order.indexOf(k.id);
     return i < 0 ? 1000 : i;
   };
+  const memOf = (k: KeyEntry) => memories[modelMemoryKey(k)];
   if (coding) {
     return usable.slice().sort((a, b) => {
-      const sa = codingScore(a);
-      const sb = codingScore(b);
+      const sa = codingScore(a) + memoryRankAdjust(memOf(a), true);
+      const sb = codingScore(b) + memoryRankAdjust(memOf(b), true);
       if (sb !== sa) return sb - sa;
       return idx(a) - idx(b);
     });
   }
-  return usable.slice().sort((a, b) => idx(a) - idx(b));
+  return usable.slice().sort((a, b) => {
+    const ia = idx(a);
+    const ib = idx(b);
+    if (ia !== ib) return ia - ib;
+    const sa = memoryRankAdjust(memOf(a), false);
+    const sb = memoryRankAdjust(memOf(b), false);
+    return sb - sa;
+  });
+}
+
+function memoryMapOf(list: ModelMemory[]): Record<string, ModelMemory> {
+  const map: Record<string, ModelMemory> = {};
+  for (const m of list) map[m.key] = m;
+  return map;
 }
 
 let cachedCooldowns: Record<string, number> = {};
@@ -455,6 +499,7 @@ function orderedCandidates(
   offset: number,
   coding = false,
   cooldowns: Record<string, number> = {},
+  memories: Record<string, ModelMemory> = {},
 ): KeyEntry[] {
   const usable = usableKeys(keys);
   const lockedId = lockedChoiceKeyId(choice);
@@ -463,7 +508,7 @@ function orderedCandidates(
     const only = usable.find((k) => k.id === lockedId);
     return only ? [only] : [];
   }
-  let list = autoOrderedKeys(keys, settings, coding);
+  let list = autoOrderedKeys(keys, settings, coding, memories);
   if (offset > 0 && list.length > 1) {
     const n = ((offset % list.length) + list.length) % list.length;
     list = [...list.slice(n), ...list.slice(0, n)];
@@ -516,7 +561,14 @@ async function initTaskModelOffset(
     );
     return 0;
   }
-  const list = autoOrderedKeys(keys, settings, coding);
+  let memories: Record<string, ModelMemory> = {};
+  try {
+    memories = memoryMapOf(await listModelMemories());
+  } catch {
+    memories = {};
+  }
+  // 先記住排序起點（memory 會影響排序），之後 callModel 也照同一份記憶排
+  const list = autoOrderedKeys(keys, settings, coding, memories);
   if (list.length === 0) return 0;
   const saved = await loadCeoAutoCursor();
   let idx = list.findIndex((k) => k.id === saved);
@@ -526,10 +578,12 @@ async function initTaskModelOffset(
     if (idx < 0) idx = 0;
   }
   await saveCeoAutoCursor(list[(idx + 1) % list.length].id);
+  const mem = memories[modelMemoryKey(list[idx])];
+  const note = mem?.maxRequestTokens ? `（記憶：單次上限約 ${mem.maxRequestTokens.toLocaleString()} tokens）` : '';
   logTask(
     taskId,
     'model',
-    `自動輪替：這件任務從「${keyLabelOf(list[idx])}」開始（共 ${list.length} 顆可用模型會輪流上場）`,
+    `自動輪替：這件任務從「${keyLabelOf(list[idx])}」${note} 開始（共 ${list.length} 顆可用模型會輪流上場）`,
   );
   return idx;
 }
@@ -537,7 +591,13 @@ async function initTaskModelOffset(
 /** 自動模式換下一顆模型（指定模型時不動）；同時把下次任務的起點游標往前移 */
 async function advanceAutoModel(ctx: RunCtx, reason: string): Promise<void> {
   if (lockedChoiceKeyId(ctx.choice)) return;
-  const list = autoOrderedKeys(ctx.keys, ctx.settings, ctx.kind === 'app');
+  let memories: Record<string, ModelMemory> = {};
+  try {
+    memories = memoryMapOf(await listModelMemories());
+  } catch {
+    memories = {};
+  }
+  const list = autoOrderedKeys(ctx.keys, ctx.settings, ctx.kind === 'app', memories);
   if (list.length === 0) return;
   if (list.length === 1) {
     logTask(ctx.task.id, 'model', `${reason}（目前只有一顆可用模型「${keyLabelOf(list[0])}」，繼續使用它）`);
@@ -562,6 +622,40 @@ function estimateTokens(messages: ChatMessage[], systemPrompt: string, out: stri
   return Math.round(chars / 3);
 }
 
+/** 內容超過模型記住的上限時，把舊訊息與超長訊息精簡到上限內（保留最後幾則） */
+function shrinkMessagesForLimit(
+  messages: ChatMessage[],
+  systemPrompt: string,
+  limit: number,
+): ChatMessage[] | null {
+  if (!limit || limit <= 0) return null;
+  const budgetChars = Math.floor(limit * 3 * 0.88) - systemPrompt.length - 120;
+  if (budgetChars < 400) return null;
+  let total = 0;
+  const kept: ChatMessage[] = [];
+  for (let i = messages.length - 1; i >= 0 && kept.length < 16; i--) {
+    const m = messages[i];
+    const content = typeof m.content === 'string' ? m.content : '';
+    if (!content) continue;
+    const remain = budgetChars - total;
+    if (remain < 80) break;
+    const cap = Math.min(content.length, Math.max(600, remain));
+    let text = content;
+    if (content.length > cap) {
+      const head = Math.floor(cap * 0.55);
+      const tail = Math.max(120, cap - head - 20);
+      text = content.slice(0, head) + '\n…（為了塞進模型單次上限，內容已精簡）…\n' + content.slice(content.length - tail);
+    }
+    kept.unshift({ role: m.role, content: text });
+    total += text.length;
+  }
+  if (!kept.length) return null;
+  if (kept[kept.length - 1].role !== 'user' && kept.length < messages.length) {
+    // 至少保留最後一則的內容；上面已反向收錄，通常最後一則就是 user
+  }
+  return kept;
+}
+
 async function callModel(
   messages: ChatMessage[],
   systemPrompt: string,
@@ -580,9 +674,19 @@ async function callModel(
     onDelta?: (text: string) => void;
     /** 自動模式某顆模型失敗、準備換下一顆時回報（讓執行紀錄看得到原因） */
     onAttemptFailure?: (text: string) => void;
+    /** 模型記憶相關提示（指定模型時精簡上下文、套用記憶等） */
+    onInfo?: (text: string) => void;
   },
-): Promise<{ text: string; label: string; tokens: number }> {
+): Promise<{ text: string; label: string; tokens: number; keyId?: string }> {
   const cooldowns = await currentCooldowns();
+  let memoryByKey = new Map<string, ModelMemory>();
+  try {
+    const memories = await listModelMemories();
+    memoryByKey = new Map(memories.map((m) => [m.key, m]));
+  } catch {
+    memoryByKey = new Map();
+  }
+  const memoryRecord = memoryMapOf(Array.from(memoryByKey.values()));
   const lockedId = lockedChoiceKeyId(opts.choice);
   const candidates = orderedCandidates(
     opts.keys,
@@ -592,6 +696,7 @@ async function callModel(
     opts.modelOffset ?? 0,
     !!opts.coding,
     cooldowns,
+    memoryRecord,
   );
   if (candidates.length === 0) {
     if (lockedId) {
@@ -651,20 +756,45 @@ async function callModel(
     const key = candidates[0];
     const label = keyLabelOf(key);
     const who = lockedId ? `指定的模型「${label}」` : `目前唯一的雲端模型「${label}」`;
+    const mem = memoryByKey.get(modelMemoryKey(key));
+    const knownLimit = mem?.maxRequestTokens || 0;
+    let msgs = messages;
+    let compacted = false;
     let maxTokens = opts.maxTokens ?? 8192;
     let reasoningEffort: 'low' | 'medium' | 'high' | undefined;
     let rateRetries = 0;
     let emptyRetries = 0;
     let netRetries = 0;
+    // 先用記憶裡的上限檢查：放不下就先精簡上下文，不硬送出去撞 413
+    if (knownLimit) {
+      const estIn = estimateTokens(msgs, systemPrompt, '');
+      if (estIn > knownLimit * 0.95) {
+        const shrunk = shrinkMessagesForLimit(msgs, systemPrompt, knownLimit);
+        if (shrunk) {
+          msgs = shrunk;
+          compacted = true;
+          opts.onInfo?.(
+            `「${label}」記憶中的單次上限約 ${knownLimit.toLocaleString()} tokens，這次內容約 ${estIn.toLocaleString()}，已先精簡上下文再送`,
+          );
+        }
+      }
+    }
     for (;;) {
       checkAbort(opts.signal);
       try {
-        const res = await chat(key, messages, streamOpts(maxTokens, reasoningEffort));
+        const res = await chat(key, msgs, streamOpts(maxTokens, reasoningEffort));
         if (res.text && res.text.trim()) {
+          const outTokens = estimateTokens(msgs, systemPrompt, res.text);
+          await recordModelSuccess(key, {
+            requestTokens: estimateTokens(msgs, systemPrompt, ''),
+            responseTokens: outTokens,
+            task: opts.coding ? 'coding' : 'general',
+          });
           return {
             text: res.text,
             label,
-            tokens: estimateTokens(messages, systemPrompt, res.text),
+            tokens: outTokens,
+            keyId: key.id,
           };
         }
         if (emptyRetries < 1) {
@@ -672,11 +802,41 @@ async function callModel(
           maxTokens = Math.max(maxTokens, 32768);
           continue;
         }
+        await recordModelFailure(key, 'empty', { message: `${who} 沒有回傳內容` });
         throw new Error(`${who} 沒有回傳內容`);
       } catch (e) {
         if (isAbort(e) || opts.signal?.aborted) throw abortError();
+        if (e instanceof Error && /^指定的模型|^目前唯一的雲端模型/.test(e.message)) throw e;
         const raw = e instanceof Error ? e.message : String(e);
         const msg = raw.replace(/\s+/g, ' ');
+        const too = parseTooLargeError(raw) || (errStatusOf(e) === 413 ? {} : null);
+        if (too) {
+          const limit = too.limit || knownLimit || 0;
+          const requested = too.requested || estimateTokens(msgs, systemPrompt, '');
+          await recordModelFailure(key, 'too_large', {
+            message: msg,
+            limit: too.limit,
+            requested: too.requested,
+          });
+          if (!compacted) {
+            const target = limit || Math.floor(requested * 0.65);
+            const shrunk = target ? shrinkMessagesForLimit(msgs, systemPrompt, target) : null;
+            if (shrunk) {
+              msgs = shrunk;
+              compacted = true;
+              opts.onInfo?.(
+                `「${label}」這次請求約 ${requested.toLocaleString()} tokens 超過上限 ${limit ? limit.toLocaleString() : '未知'}，已精簡上下文再送一次`,
+              );
+              continue;
+            }
+          }
+          const limitText = limit ? `上限 ${limit.toLocaleString()} tokens/分鐘` : '超過這顆模型的單次上限';
+          throw new Error(
+            `${who} 這次請求太大塞不進去：約 ${requested.toLocaleString()} tokens，${limitText}，沒有改用其他模型。\n` +
+              '建議：把需求或附上的內容縮短再試，或到 CEO 模型選單改用「自動」讓其他模型接手。\n' +
+              msg,
+          );
+        }
         if (errCodeOf(e) === 'reasoning_empty' || /推理模型|reasoning_empty|finish_reason=length/i.test(raw)) {
           if (emptyRetries < 2) {
             emptyRetries += 1;
@@ -684,6 +844,7 @@ async function callModel(
             if (emptyRetries >= 2) reasoningEffort = 'low';
             continue;
           }
+          await recordModelFailure(key, 'empty', { message: msg });
         }
         if (isRateLimitText(msg) || errStatusOf(e) === 429) {
           if (rateRetries < 2) {
@@ -692,9 +853,11 @@ async function callModel(
             await sleep(waitMs, opts.signal);
             continue;
           }
+          await recordModelFailure(key, 'rate_limit', { message: msg });
           throw new Error(`${who} 目前被限流或額度用完，沒有改用其他模型：\n${msg}`);
         }
         if (isAuthErrorText(msg) || errStatusOf(e) === 401 || errStatusOf(e) === 403) {
+          await recordModelFailure(key, 'auth', { message: msg });
           throw new Error(`${who} 金鑰或權限有問題，沒有改用其他模型：\n${msg}`);
         }
         if (errStatusOf(e) === 400) {
@@ -705,6 +868,7 @@ async function callModel(
           await sleep(3000, opts.signal);
           continue;
         }
+        await recordModelFailure(key, 'other', { message: msg });
         throw new Error(`${who} 呼叫失敗，沒有改用其他模型：\n${msg}`);
       }
     }
@@ -721,8 +885,9 @@ async function callModel(
     errSeen.add(k);
     errors.push(line);
   };
-  // 這把金鑰這一輪不要再試（金鑰錯誤、額度用完、被限流）
+  // 這把金鑰這一輪不要再試（金鑰錯誤、額度用完、被限流、這次內容塞不進去）
   const deadKeys = new Set<string>();
+  const oversizeKeys = new Set<string>();
   const hasFresh = candidates.some((k) => !((cooldowns[k.id] || 0) > Date.now()));
 
   for (let round = 0; round < 3; round++) {
@@ -732,19 +897,50 @@ async function callModel(
       checkAbort(opts.signal);
       const label = keyLabelOf(key);
       const keyId = key.id || label;
-      if (deadKeys.has(keyId)) continue;
+      if (deadKeys.has(keyId) || oversizeKeys.has(keyId)) continue;
       if (hasFresh && (cooldowns[keyId] || 0) > Date.now()) continue;
+      const mem = memoryByKey.get(modelMemoryKey(key));
+      const knownLimit = mem?.maxRequestTokens || 0;
+      let msgs = messages;
+      let localCompacted = false;
+      if (knownLimit) {
+        const estIn = estimateTokens(msgs, systemPrompt, '');
+        if (estIn > knownLimit * 0.95) {
+          const shrunk = shrinkMessagesForLimit(msgs, systemPrompt, knownLimit);
+          if (shrunk) {
+            msgs = shrunk;
+            localCompacted = true;
+            opts.onInfo?.(
+              `「${label}」記憶中的單次上限約 ${knownLimit.toLocaleString()} tokens，這次內容約 ${estIn.toLocaleString()}，已精簡上下文再送`,
+            );
+          } else {
+            pushErr(`${label}：內容約 ${estIn.toLocaleString()} tokens，超過記住的單次上限 ${knownLimit.toLocaleString()}，跳過`);
+            opts.onAttemptFailure?.(
+              `「${label}」內容超過記住的單次上限 ${knownLimit.toLocaleString()} tokens，直接跳過、不暫停它`,
+            );
+            oversizeKeys.add(keyId);
+            continue;
+          }
+        }
+      }
       triedAny = true;
       let reasoningRetried = 0;
       for (let ti = 0; ti < tokenSteps.length; ti++) {
         const maxTokens = tokenSteps[ti];
         try {
-          const res = await chat(key, messages, streamOpts(maxTokens));
+          const res = await chat(key, msgs, streamOpts(maxTokens));
           if (res.text && res.text.trim()) {
+            const outTokens = estimateTokens(msgs, systemPrompt, res.text);
+            await recordModelSuccess(key, {
+              requestTokens: estimateTokens(msgs, systemPrompt, ''),
+              responseTokens: outTokens,
+              task: opts.coding ? 'coding' : 'general',
+            });
             return {
               text: res.text,
               label,
-              tokens: estimateTokens(messages, systemPrompt, res.text),
+              tokens: outTokens,
+              keyId: key.id,
             };
           }
           pushErr(label + '：沒有回傳內容（模型可能把 token 花在思考）');
@@ -755,33 +951,58 @@ async function callModel(
           const raw = e instanceof Error ? e.message : String(e);
           const msg = raw.replace(/\s+/g, ' ');
           pushErr(label + '：' + msg.slice(0, 400));
+          const too = parseTooLargeError(raw) || (errStatusOf(e) === 413 ? {} : null);
+          if (too) {
+            const limit = too.limit || knownLimit || 0;
+            const requested = too.requested || estimateTokens(msgs, systemPrompt, '');
+            await recordModelFailure(key, 'too_large', {
+              message: msg,
+              limit: too.limit,
+              requested: too.requested,
+            });
+            oversizeKeys.add(keyId);
+            opts.onAttemptFailure?.(
+              `「${label}」這次請求約 ${requested.toLocaleString()} tokens，超過${limit ? '上限 ' + limit.toLocaleString() + ' tokens/分鐘' : '單次上限'}，直接跳過換下一顆（已記住這個上限，不會暫停它）`,
+            );
+            break;
+          }
           if (errCodeOf(e) === 'reasoning_empty' || /推理模型|reasoning_empty|finish_reason=length/i.test(raw)) {
             if (reasoningRetried < 1) {
               reasoningRetried += 1;
               try {
-                const res2 = await chat(key, messages, streamOpts(Math.max(maxTokens, 32768), 'low'));
+                const res2 = await chat(key, msgs, streamOpts(Math.max(maxTokens, 32768), 'low'));
                 if (res2.text && res2.text.trim()) {
+                  const outTokens = estimateTokens(msgs, systemPrompt, res2.text);
+                  await recordModelSuccess(key, {
+                    requestTokens: estimateTokens(msgs, systemPrompt, ''),
+                    responseTokens: outTokens,
+                    task: opts.coding ? 'coding' : 'general',
+                  });
                   return {
                     text: res2.text,
                     label,
-                    tokens: estimateTokens(messages, systemPrompt, res2.text),
+                    tokens: outTokens,
+                    keyId: key.id,
                   };
                 }
               } catch (e2) {
                 if (isAbort(e2) || opts.signal?.aborted) throw abortError();
               }
             }
+            await recordModelFailure(key, 'empty', { message: msg });
             opts.onAttemptFailure?.(`「${label}」推理用完 token 還沒產生正式回答，改試下一顆模型`);
             break;
           }
           const status = errStatusOf(e);
           if (isAuthErrorText(msg) || status === 401 || status === 403) {
+            await recordModelFailure(key, 'auth', { message: msg });
             await markKeyCooldown(keyId, 60 * 60 * 1000);
             deadKeys.add(keyId);
             opts.onAttemptFailure?.(`「${label}」金鑰或權限有問題，暫停使用 60 分鐘：${msg.slice(0, 160)}`);
             break;
           }
           if (isRateLimitText(msg) || status === 429) {
+            await recordModelFailure(key, 'rate_limit', { message: msg });
             const coolMs = Math.max(errRetryAfterOf(e), 15 * 60 * 1000);
             await markKeyCooldown(keyId, coolMs);
             deadKeys.add(keyId);
@@ -790,13 +1011,18 @@ async function callModel(
           }
           if (/context length|context_length|too large|exceeds.{0,20}context|prompt is too long|請求.{0,4}過長/i.test(msg)) {
             if (/max_tokens|max_completion_tokens|maximum.{0,20}tokens|maximum context/i.test(msg) && ti < tokenSteps.length - 1) continue;
+            await recordModelFailure(key, 'context', { message: msg });
             opts.onAttemptFailure?.(`「${label}」內容太長塞不進去，改試下一顆模型：${msg.slice(0, 160)}`);
             break;
           }
           if (/max_tokens|max_completion_tokens|maximum/i.test(msg) && ti < tokenSteps.length - 1) continue;
+          await recordModelFailure(key, 'other', { message: msg });
           opts.onAttemptFailure?.(`「${label}」失敗，改試下一顆模型：${msg.slice(0, 160)}`);
           break;
         }
+      }
+      if (localCompacted) {
+        // 精簡只在這次呼叫生效，下一個模型照原本完整內容再判斷
       }
     }
     if (!triedAny) break;
@@ -1063,6 +1289,8 @@ interface RunCtx {
   activeRunId: number | null;
   capText: string;
   memoryText: string;
+  /** CEO 自己累積的 AI 模型特性、上限與規定 */
+  modelMemoryText: string;
   /** 更早對話的精簡摘要 */
   chatDigest: string;
   /** 這一輪檔案改動後有沒有做過 self_check */
@@ -1149,6 +1377,7 @@ function buildSystemPrompt(ctx: RunCtx): string {
   lines.push(CEO_TOOL_PROMPT);
   lines.push(ctx.capText);
   lines.push('【專案記憶】\n' + ctx.memoryText);
+  if (ctx.modelMemoryText) lines.push(ctx.modelMemoryText);
   if (ctx.chatDigest) {
     lines.push('【更早的對話摘要】（比下面最近對話更早的往來，精簡版）\n' + ctx.chatDigest);
   }
@@ -1274,7 +1503,7 @@ async function prepareContextText(
   settings: AppSettings,
   repo: string,
   kind: CeoTaskKind,
-): Promise<{ capText: string; memoryText: string }> {
+): Promise<{ capText: string; memoryText: string; modelMemoryText: string }> {
   let capText = '';
   try {
     const snap = await snapshotCapabilities(keys, settings);
@@ -1289,7 +1518,14 @@ async function prepareContextText(
   } catch {
     memoryText = '（沒有記憶）';
   }
-  return { capText, memoryText };
+  let modelMemoryText = '';
+  try {
+    const memories = await listModelMemories();
+    modelMemoryText = formatModelMemoryPrompt(usableKeys(keys), memories);
+  } catch {
+    modelMemoryText = '';
+  }
+  return { capText, memoryText, modelMemoryText };
 }
 
 function makeToolCtx(
@@ -1446,7 +1682,7 @@ async function initRepoCtx(
   }
 
   const memKey = task.newApp ? '_newapp:' + task.id : task.repo;
-  const { capText, memoryText } = await prepareContextText(keys, settings, memKey, 'app');
+  const { capText, memoryText, modelMemoryText } = await prepareContextText(keys, settings, memKey, 'app');
   const artifacts: CeoArtifact[] = [];
   const toolCtx = makeToolCtx(task, keys, settings, images, docsText, signal, artifacts, memKey);
 
@@ -1508,6 +1744,7 @@ async function initRepoCtx(
     activeRunId: null,
     capText,
     memoryText,
+    modelMemoryText,
     chatDigest: earlierDigest(),
     selfCheckDone: restoredSelfCheck,
     modelDirty: restoredSelfCheck || Object.keys(stagedWrites).some((p) => !seeded.includes(p)),
@@ -1538,7 +1775,7 @@ async function initAssistantCtx(
   signal: AbortSignal,
 ): Promise<RunCtx> {
   const repo = task.repo || '';
-  const { capText, memoryText } = await prepareContextText(keys, settings, repo, 'assistant');
+  const { capText, memoryText, modelMemoryText } = await prepareContextText(keys, settings, repo, 'assistant');
   const artifacts: CeoArtifact[] = [];
   const toolCtx = makeToolCtx(task, keys, settings, images, docsText, signal, artifacts, '_assistant');
   const initialModelOffset = await initTaskModelOffset(task.id, keys, settings, choice, false);
@@ -1574,6 +1811,7 @@ async function initAssistantCtx(
     activeRunId: null,
     capText,
     memoryText,
+    modelMemoryText,
     chatDigest: earlierDigest(),
     selfCheckDone: false,
     modelDirty: false,
@@ -2343,11 +2581,23 @@ const PARALLEL_READONLY_TOOLS = new Set([
   'model_status',
 ]);
 
-function recordModelResult(ctx: RunCtx, taskId: string, res: { label: string; tokens: number }): void {
+async function recordModelResult(
+  ctx: RunCtx,
+  taskId: string,
+  res: { label: string; tokens: number; keyId?: string },
+): Promise<void> {
   const prevLabel = ctx.task.model || '';
   if (!lockedChoiceKeyId(ctx.choice)) {
-    const list = autoOrderedKeys(ctx.keys, ctx.settings, ctx.kind === 'app');
-    const idx = list.findIndex((k) => keyLabelOf(k) === res.label);
+    let memories: Record<string, ModelMemory> = {};
+    try {
+      memories = memoryMapOf(await listModelMemories());
+    } catch {
+      memories = {};
+    }
+    const list = autoOrderedKeys(ctx.keys, ctx.settings, ctx.kind === 'app', memories);
+    const idx = res.keyId
+      ? list.findIndex((k) => k.id === res.keyId)
+      : list.findIndex((k) => keyLabelOf(k) === res.label);
     if (idx >= 0) {
       ctx.modelOffset = idx;
       void saveCeoAutoCursor(list[(idx + 1) % list.length].id);
@@ -2391,11 +2641,12 @@ async function executePlanning(ctx: RunCtx, startPrompt: string, isRevision: boo
       allowLocal: false,
       onDelta: createStreamUpdater(),
       onAttemptFailure: (line) => logTask(taskId, 'model', '自動換模：' + line),
+      onInfo: (line) => logTask(taskId, 'model', line),
     });
     clearCeoStreaming();
     addCeoUsage(taskId, res.tokens, res.text.length);
     logTask(taskId, 'model', `規劃模型回應（${res.label}，約 ${res.tokens} tokens）`);
-    recordModelResult(ctx, taskId, res);
+    await recordModelResult(ctx, taskId, res);
     checkAbort(ctx.signal);
 
     const parsed = parseCeoResponse(res.text);
@@ -2603,10 +2854,11 @@ async function executeTask(ctx: RunCtx, startPrompt: string, imagesFirst: boolea
       allowLocal: ctx.kind === 'assistant',
       onDelta: createStreamUpdater(),
       onAttemptFailure: (line) => logTask(taskId, 'model', '自動換模：' + line),
+      onInfo: (line) => logTask(taskId, 'model', line),
     });
     clearCeoStreaming();
     addCeoUsage(taskId, res.tokens, res.text.length);
-    recordModelResult(ctx, taskId, res);
+    await recordModelResult(ctx, taskId, res);
     checkAbort(ctx.signal);
 
     const parsed = parseCeoResponse(res.text);

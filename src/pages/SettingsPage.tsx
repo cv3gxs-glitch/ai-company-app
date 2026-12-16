@@ -29,6 +29,15 @@ import { testKey } from '../lib/llm';
 import { LOCALES, setLocale, t, useLocale, type Locale } from '../lib/i18n';
 import { Icon, type IconName } from '../components/icons';
 import GitHubSettingsCard from '../components/GitHubSettingsCard';
+import {
+  addModelRule,
+  formatOneModelMemory,
+  listModelMemories,
+  modelMemoryKey,
+  removeModelRule,
+  resetModelMemories,
+  type ModelMemory,
+} from '../lib/modelMemory';
 
 interface Props {
   keys: KeyEntry[];
@@ -116,6 +125,38 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
   const [unlockMsg, setUnlockMsg] = useState('');
   const versionTaps = useRef(0);
   const versionTimer = useRef<number | null>(null);
+  const [modelMems, setModelMems] = useState<ModelMemory[]>([]);
+  const [memRuleDraft, setMemRuleDraft] = useState<Record<string, string>>({});
+
+  async function refreshModelMems() {
+    try {
+      setModelMems(await listModelMemories());
+    } catch {
+      setModelMems([]);
+    }
+  }
+
+  useEffect(() => {
+    void refreshModelMems();
+  }, []);
+
+  async function addMemRuleFor(k: KeyEntry) {
+    const text = (memRuleDraft[k.id] || '').trim();
+    if (!text) return;
+    await addModelRule(k, text);
+    setMemRuleDraft((prev) => ({ ...prev, [k.id]: '' }));
+    await refreshModelMems();
+  }
+
+  async function removeMemRuleFor(k: KeyEntry, rule: string) {
+    await removeModelRule(k, rule);
+    await refreshModelMems();
+  }
+
+  async function clearAllModelMems() {
+    await resetModelMemories();
+    await refreshModelMems();
+  }
 
   /** 版本號連按七下才出現解鎖框（一般使用者不會誤觸） */
   function tapVersion() {
@@ -612,6 +653,63 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
             })}
           </select>
           {keys.length === 0 ? <p className="muted" style={{ marginTop: 4 }}>{t('ceo_coding_model_no_keys')}</p> : null}
+        </div>
+        <div style={{ marginTop: 14 }}>
+          <div style={{ fontWeight: 600 }}>{t('model_memory_title')}</div>
+          <p className="muted" style={{ marginTop: 4 }}>{t('model_memory_hint')}</p>
+          {keys.filter((k) => !!k.apiKey && !!k.baseUrl && !!k.model).length === 0 ? (
+            <p className="muted" style={{ marginTop: 4 }}>{t('model_memory_empty')}</p>
+          ) : (
+            keys
+              .filter((k) => !!k.apiKey && !!k.baseUrl && !!k.model)
+              .map((k) => {
+                const mem = modelMems.find((m) => m.key === modelMemoryKey(k)) || null;
+                return (
+                  <div
+                    key={k.id}
+                    style={{
+                      border: '1px solid var(--border)',
+                      borderRadius: 8,
+                      padding: 10,
+                      marginTop: 8,
+                    }}
+                  >
+                    <div style={{ fontWeight: 600 }}>{k.label || k.model}</div>
+                    <div className="muted" style={{ fontSize: 12, marginTop: 4, whiteSpace: 'pre-wrap' }}>
+                      {formatOneModelMemory(k, mem)}
+                    </div>
+                    {mem?.rules?.length ? (
+                      <div style={{ marginTop: 6 }}>
+                        {mem.rules.map((r, i) => (
+                          <div className="row" key={i} style={{ gap: 6, alignItems: 'flex-start' }}>
+                            <div className="grow" style={{ fontSize: 12 }}>・{r}</div>
+                            <button className="ghost small" onClick={() => void removeMemRuleFor(k, r)}>
+                              ×
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    ) : null}
+                    <div className="row" style={{ marginTop: 6 }}>
+                      <input
+                        className="grow"
+                        placeholder={t('model_memory_rule_ph')}
+                        value={memRuleDraft[k.id] || ''}
+                        onChange={(e) => setMemRuleDraft((prev) => ({ ...prev, [k.id]: e.target.value }))}
+                      />
+                      <button className="ghost small" onClick={() => void addMemRuleFor(k)}>
+                        {t('model_memory_add')}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })
+          )}
+          {modelMems.length > 0 ? (
+            <button className="ghost small" style={{ marginTop: 8 }} onClick={() => void clearAllModelMems()}>
+              {t('model_memory_reset')}
+            </button>
+          ) : null}
         </div>
       </div>
 

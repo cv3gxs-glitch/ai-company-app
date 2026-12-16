@@ -6,6 +6,17 @@ import { chat } from './llm';
 import { keyImage, keyVision, loadFinmind, type AppSettings, type KeyEntry } from './store';
 import { enrichHits, fetchPageText, generateImage, imageSearch, webSearch } from './web';
 import { VIDEO_GEN_ENABLED } from './features';
+import {
+  addModelRule,
+  findKeyForMemory,
+  formatModelMemoryPrompt,
+  formatOneModelMemory,
+  listModelMemories,
+  modelMemoryKey,
+  removeModelRule,
+  resetModelMemories,
+  updateModelMemoryTraits,
+} from './modelMemory';
 
 export interface CeoArtifact {
   id: string;
@@ -215,6 +226,7 @@ export const CEO_TOOL_PROMPT = `你可以呼叫下列工具（在 <ceo> 動作�
 
 【App 內建能力（雲端與地端）】
 - capability_status：列出目前有哪些模型與工具可用；model_status：列出地端模型下載狀態
+- model_memory：查看或更新 AI 模型記憶（每顆雲端模型的特長、弱點、已知 token 上限與規定）。不帶參數或 {"action":"list"} 查看全部；記住一條規定 {"key":"金鑰 label 或模型名稱","action":"rule","rule":"要記住的規定"}；更新特性 {"key":"...","action":"update","strengths":["寫程式"],"weaknesses":["長文"],"max_request_tokens":8000,"rules":["規定一"]}；移除規定 {"key":"...","action":"remove_rule","rule":"..."}；清除單一或全部記憶 {"action":"reset","key":"可選"}。這份記憶會自動注入後續 CEO 系統提示，請在發現某個模型的實際限制、強項或使用者交代的規定時主動記下來
 - ask_model：請某一顆模型回答子問題或交叉檢查，參數 {"model":"金鑰 label、模型名稱、local 或 auto","prompt":"問題","system":"可選系統提示","from_artifact":"可選要讓它看的圖片產物"}
 - local_chat：用地端 Gemma 4 E2B 回答（離線），參數 {"text":"問題","from_artifact":"可選圖片"}
 - web_search：上網查資料，參數 {"query":"關鍵字"}
@@ -307,6 +319,60 @@ export async function runCeoTool(
           .join('\n') +
         '\n（缺少的模型可用 download_model 下載，但很花時間與儲存空間，請先跟使用者確認。）',
     };
+  }
+  if (name === 'model_memory') {
+    const action = String(a.action || (a.rule ? 'rule' : 'list')).trim().toLowerCase();
+    const usable = ctx.keys.filter((k) => k.apiKey && k.baseUrl && k.model);
+    if (action === 'list' || action === 'show') {
+      const memories = await listModelMemories();
+      return { text: formatModelMemoryPrompt(usable, memories) };
+    }
+    if (action === 'reset' || action === 'clear') {
+      const q = String(a.key ?? '').trim();
+      if (!q) {
+        await resetModelMemories();
+        return { text: '已清除全部 AI 模型記憶。' };
+      }
+      const key = findKeyForMemory(usable, q);
+      if (!key) return { text: '找不到符合的模型金鑰：' + q + '。可用：' + usable.map((k) => k.label || k.model).join('、') };
+      await resetModelMemories(modelMemoryKey(key));
+      return { text: '已清除「' + (key.label || key.model) + '」的模型記憶。' };
+    }
+    const q = String(a.key ?? a.model ?? a.label ?? '').trim();
+    if (!q) return { text: '缺少 key（金鑰 label 或模型名稱）。可用：' + usable.map((k) => k.label || k.model).join('、') };
+    const key = findKeyForMemory(usable, q);
+    if (!key) return { text: '找不到符合的模型金鑰：' + q + '。可用：' + usable.map((k) => k.label || k.model).join('、') };
+    const label = key.label || key.model || key.provider;
+    if (action === 'rule' || action === 'remember' || action === 'add_rule') {
+      const rule = String(a.rule ?? a.note ?? a.text ?? '').trim();
+      if (!rule) return { text: '缺少 rule。' };
+      const mem = await addModelRule(key, rule);
+      return { text: `已記進「${label}」的模型記憶規定：${rule}` + (mem ? `\n目前規定：${mem.rules.join('；')}` : '') };
+    }
+    if (action === 'remove_rule' || action === 'delete_rule') {
+      const rule = String(a.rule ?? a.note ?? a.text ?? '').trim();
+      if (!rule) return { text: '缺少要移除的 rule。' };
+      const mem = await removeModelRule(key, rule);
+      return { text: `已移除「${label}」的模型規定。` + (mem.rules.length ? `\n目前規定：${mem.rules.join('；')}` : '') };
+    }
+    if (action === 'update' || action === 'set') {
+      const patch: {
+        strengths?: string[];
+        weaknesses?: string[];
+        rules?: string[];
+        maxRequestTokens?: number | null;
+      } = {};
+      if (Array.isArray(a.strengths)) patch.strengths = a.strengths.map((x) => String(x));
+      if (Array.isArray(a.weaknesses)) patch.weaknesses = a.weaknesses.map((x) => String(x));
+      if (Array.isArray(a.rules)) patch.rules = a.rules.map((x) => String(x));
+      if (a.max_request_tokens !== undefined) {
+        const n = Number(a.max_request_tokens);
+        patch.maxRequestTokens = Number.isFinite(n) && n > 0 ? Math.round(n) : null;
+      }
+      const mem = await updateModelMemoryTraits(key, patch);
+      return { text: `已更新「${label}」的模型記憶：\n` + formatOneModelMemory(key, mem) };
+    }
+    return { text: '不認得的 model_memory action：' + action + '（可用 list、rule、remove_rule、update、reset）' };
   }
   if (name === 'download_model') {
     if (!isNative()) return { text: '下載地端模型只有手機 App 裡能用。' };
