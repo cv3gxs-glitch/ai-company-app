@@ -25,6 +25,7 @@ import {
   latestRelease,
   listRunArtifacts,
   listRuns,
+  listMyRepos,
   pushChanges,
   revertToTree,
   searchCode,
@@ -65,6 +66,7 @@ import {
   hydrateCeo,
   loadCeoRepo,
   loadGhConn,
+  saveCeoRepo,
   patchCeoTask,
   setCeoPlanStep,
   getCeoRunGroup,
@@ -180,9 +182,13 @@ function logTask(taskId: string, kind: string, text: string): void {
 function isAppIntent(text: string, savedRepo: string): boolean {
   if (savedRepo && /(?:丟到|推到|推到|放到|上傳到|寫到|存到)\s*[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+/.test(text)) return true;
   if (/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+/i.test(text)) return true;
-  const codeVerb = /(做|寫|改|加|新增|修|修復|刪|移除|優化|製作|開發|編譯|推上去|更新|補|加入|設計)/;
+  const codeVerb = /(做|寫|改|加|新增|修|修復|刪|移除|優化|製作|開發|編譯|推上去|更新|補|加入|設計|建立|架設|弄|實作|實現)/;
   const tech = /(app|應用程式|應用|程式|程式碼|原始碼|apk|android|安卓|repo|github|程式庫|bug|畫面|介面|按鈕|分頁|功能|版本|編譯|release|部署|網站)/i;
   if (codeVerb.test(text) && tech.test(text)) return true;
+  // 使用者常說「做一個記帳本」「建立一個小工具」沒帶 App 這個字：名詞也算
+  const makerVerb = /(做|寫|建立|製作|開發|設計|弄|架|實作|實現|想要?一?[個套款]|需要一?[個套款]|幫我(?:做|寫|建立|製作|開發|設計|弄))/;
+  const productNoun = /(記帳本|記帳|小工具|工具|遊戲|網站|系統|平台|計算機|日曆|播放器|聊天室|助理|精靈|清單|筆記本|待辦)/;
+  if (makerVerb.test(text) && productNoun.test(text)) return true;
   if (savedRepo && /(debug|修\s*bug|編譯|commit|push|推送|推上去|修好|繼續做|下一步)/i.test(text)) return true;
   return false;
 }
@@ -808,7 +814,11 @@ function buildSystemPrompt(ctx: RunCtx): string {
       '【助理模式】\n' +
         '這是直接用 App 裡所有能力的任務（沒有要改 GitHub repo，除非使用者明確要求寫程式）。' +
         '挑最合適的模型與工具完成，複雜流程把工具排成順序並用 from_artifact 串接產物；' +
-        '完成後用 finish 給總結，或直接回文字。',
+        '完成後用 finish 給總結，或直接回文字。\n' +
+        '重要：App 沒有「模式切換」或「App 開發模式」設定，不要叫使用者去切換模式或到設定分頁選 repo。' +
+        '如果使用者的需求其實是要做一個 App 或改 App（例如記帳本、小工具、遊戲、網站、APK），' +
+        '不要說自己沒有權限、也不要拒絕：直接呼叫 propose_plan，新 App 帶 newRepo（小寫英文名稱），改既有 App 帶 repo；' +
+        '需要 GitHub repo 資訊時可以用 github_status、github_list_repos、github_create_repo、github_set_repo。',
     );
   }
   if (ctx.kind === 'app' && ctx.task.newApp) {
@@ -1434,6 +1444,15 @@ interface BuildOutcome {
   summaryLine?: string;
   /** 編譯成功且有產物時，要 CEO 先看過產物再收尾的提示 */
   checkPrompt?: string;
+  /** GitHub 付款／額度／儲存額度擋住，不是程式錯誤，不要自動修錯 */
+  billingBlocked?: boolean;
+}
+
+const BILLING_BLOCK_RE =
+  /(payments? (?:have |has )?failed|spending limit|included minutes|free minutes|usage limit|billing|not been started because|Artifact storage quota|storage quota has been hit|Actions minutes)/i;
+
+function isBillingBlockedText(text: string): boolean {
+  return BILLING_BLOCK_RE.test(text || '');
 }
 
 async function findRunForCommit(
@@ -1564,6 +1583,10 @@ async function waitForRunCompletion(ctx: RunCtx, run: GhRun, attemptNo: number):
     checkAbort(ctx.signal);
     if (current.status === 'completed') break;
     const elapsed = Math.floor((Date.now() - started) / 1000);
+    if (Date.now() - started > 60 * 60 * 1000) {
+      ctx.activeRunId = null;
+      throw new Error(`等 GitHub Actions 編譯超過 60 分鐘還沒有結果（${current.html_url}），先停下來。可以點進去看是不是卡住了。`);
+    }
     stageOf(ctx, `GitHub 編譯中（第 ${attemptNo} 次，已等 ${Math.floor(elapsed / 60)} 分 ${elapsed % 60} 秒）…`);
     await sleep(15000, ctx.signal);
     checkAbort(ctx.signal);
@@ -1675,6 +1698,16 @@ async function waitForRunCompletion(ctx: RunCtx, run: GhRun, attemptNo: number):
   stageOf(ctx, '編譯失敗，下載錯誤紀錄…');
   logTask(ctx.task.id, 'build', `第 ${attemptNo} 次編譯失敗（${current.conclusion || 'failed'}），下載錯誤紀錄`);
   const { log, steps } = await collectFailureLog(ctx, current);
+  if (isBillingBlockedText(log) || isBillingBlockedText(steps) || current.conclusion === 'startup_failure') {
+    logTask(ctx.task.id, 'error', '編譯被 GitHub 帳號額度／付款設定擋住，停止自動修錯');
+    return {
+      success: false,
+      run: current,
+      log,
+      billingBlocked: true,
+      error: 'GitHub Actions 被帳號的付款／花費上限或免費分鐘數擋住，不是程式有錯。',
+    };
+  }
   const fp = fingerprintOf(log);
   const sameError = !!ctx.lastFingerprint && ctx.lastFingerprint === fp;
   if (sameError) {
@@ -2066,6 +2099,83 @@ async function executeTask(ctx: RunCtx, startPrompt: string, imagesFirst: boolea
       checkAbort(ctx.signal);
       const name = action.tool;
       const args = action.args || {};
+      if (name === 'github_status' || name === 'github_list_repos' || name === 'github_create_repo' || name === 'github_set_repo') {
+        try {
+          const conn = await loadGhConn();
+          const token = ctx.token || conn.token;
+          if (name === 'github_status') {
+            let login = conn.login || ctx.owner || '';
+            if (token && !login) {
+              try {
+                login = (await getLogin(token)).login;
+              } catch {
+                login = '';
+              }
+            }
+            const saved = await loadCeoRepo();
+            resultLines.push(
+              'github_status：\n' +
+                `GitHub token：${token ? '已設定' : '尚未設定（要請使用者到設定分頁的 GitHub 區塊貼一次 Personal Access Token）'}\n` +
+                `登入帳號：${login || '（未知）'}\n` +
+                `目前預設修改的 repo：${saved || '（尚未選定）'}` +
+                (ctx.kind === 'app' && ctx.repo ? `\n這個任務的 repo：${ctx.owner}/${ctx.repo}` : ''),
+            );
+            continue;
+          }
+          if (!token) {
+            resultLines.push(name + '：還沒有 GitHub token，請使用者到設定分頁的 GitHub 區塊貼上 Personal Access Token。');
+            continue;
+          }
+          if (name === 'github_list_repos') {
+            const rows = await listMyRepos(token);
+            const limit = Math.min(Math.max(Number(args.limit) || 30, 1), 100);
+            const list = rows.slice(0, limit).map((r) => `${r.full_name}（${r.private ? '私有' : '公開'}·${r.updated_at.slice(0, 10)}）`);
+            resultLines.push('github_list_repos：\n' + (list.join('\n') || '（沒有任何 repo）') + (rows.length > limit ? `\n…共 ${rows.length} 個` : ''));
+            logTask(taskId, 'tool', '列出 GitHub repo');
+            continue;
+          }
+          if (name === 'github_create_repo') {
+            const slug = sanitizeRepoName(args.name);
+            if (!slug) {
+              resultLines.push('github_create_repo：缺少有效的 repo 名稱（只能用小寫英文字母、數字與連字號）。');
+              continue;
+            }
+            const user = await getLogin(token);
+            const exists = await repoExists(token, user.login, slug);
+            if (exists) {
+              resultLines.push(`github_create_repo：已經有 ${user.login}/${slug}，不會覆蓋；請換新名稱或改用 github_set_repo 選它。`);
+              continue;
+            }
+            const isPrivate = args.private !== false;
+            await ensureRepo(token, slug, isPrivate);
+            const full = `${user.login}/${slug}`;
+            await saveCeoRepo(full);
+            resultLines.push(`github_create_repo：已建立 ${full}（${isPrivate ? '私有' : '公開'}），並設為目前預設修改的 repo。`);
+            logTask(taskId, 'tool', '建立 GitHub repo：' + full);
+            continue;
+          }
+          if (name === 'github_set_repo') {
+            const repo = String(args.repo ?? '').trim().replace(/\.git$/i, '');
+            if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) {
+              resultLines.push('github_set_repo：格式要是 owner/repo。');
+              continue;
+            }
+            const [own, rep] = repo.split('/');
+            const okRepo = await repoExists(token, own, rep);
+            if (!okRepo) {
+              resultLines.push(`github_set_repo：找不到 ${repo}，請用 github_list_repos 查正確名稱，或用 github_create_repo 建立。`);
+              continue;
+            }
+            await saveCeoRepo(repo);
+            resultLines.push(`github_set_repo：已把 ${repo} 設為目前預設修改的 repo。`);
+            logTask(taskId, 'tool', '設定 GitHub repo：' + repo);
+            continue;
+          }
+        } catch (e) {
+          resultLines.push(name + ' 失敗：' + (e instanceof Error ? e.message : String(e)));
+          continue;
+        }
+      }
       if (name === 'list_files' || name === 'read_file' || name === 'write_file' || name === 'delete_file' || name === 'edit_file' || name === 'append_file' || name === 'commit') {
         if (ctx.kind !== 'app') {
           resultLines.push(name + '：助理模式沒有在改 GitHub repo，不能操作檔案。');
@@ -2631,6 +2741,29 @@ async function executeTask(ctx: RunCtx, startPrompt: string, imagesFirst: boolea
           'commit ' + committedSha.slice(0, 7) + (taskNow.files?.length ? '、' + taskNow.files.length + ' 個檔案' : ''),
         );
         void notifyDone('CEO 任務完成', '「' + ctx.task.title + '」編好了，可以下載安裝。');
+        return;
+      }
+      if (outcome.billingBlocked) {
+        const msg =
+          `❌ 「${ctx.task.title}」沒辦法編譯：GitHub Actions 被帳號的付款／花費上限或免費分鐘數擋住，這不是程式問題，已經停止自動修錯（不會浪費額度）。` +
+          '\n請到 GitHub 的 Settings → Billing and plans 處理（公開 repo 的 Actions 分鐘免費，或設定付款／提高上限）。' +
+          '處理好之後按任務卡上的「重試」就會接著編譯。' +
+          (outcome.run?.html_url ? '\nGitHub Actions：' + outcome.run.html_url : '');
+        patchCeoTask(taskId, {
+          status: 'failed',
+          phase: 'GitHub 額度擋住編譯',
+          error: (outcome.error || 'GitHub Actions 被付款／額度擋住') + (outcome.log ? '\n\n' + outcome.log.slice(-800) : ''),
+        });
+        addCeoMessage({ role: 'assistant', text: msg, kind: 'error', taskId });
+        logTask(taskId, 'error', 'GitHub 額度／付款擋住編譯，停止自動修錯');
+        await recordTaskHistory(
+          ctx.task.repo || '_assistant',
+          ctx.task.title,
+          '編譯被 GitHub 付款／額度擋住',
+          '失敗',
+          ctx.task.commitSha ? 'commit ' + ctx.task.commitSha.slice(0, 7) : undefined,
+        );
+        void notifyDone('CEO 任務停止', 'GitHub 額度或付款設定擋住編譯，需要你看一下。');
         return;
       }
       const attemptsNow = ctx.task.attempts || 0;

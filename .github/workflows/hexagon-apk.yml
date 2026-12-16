@@ -19,11 +19,11 @@ permissions:
   actions: write
 
 jobs:
-  # 清掉以前留下的產物與快取，避免佔到 GitHub Actions 的儲存額度
+  # 清掉以前留下的舊編譯產物（引擎快取要留著，所以不刪快取）
   cleanup:
     runs-on: ubuntu-latest
     steps:
-      - name: 清掉舊的編譯產物與快取
+      - name: 清掉舊的編譯產物
         uses: actions/github-script@v7
         with:
           script: |
@@ -44,20 +44,6 @@ jobs:
               }
             }
             core.info(`已刪除 ${removed} 個舊產物`);
-            let caches = 0;
-            for (let round = 0; round < 30; round++) {
-              const { data } = await github.rest.actions.getActionsCacheList({ owner, repo, per_page: 100 });
-              if (!data.actions_caches || !data.actions_caches.length) break;
-              for (const c of data.actions_caches) {
-                try {
-                  await github.rest.actions.deleteActionsCacheById({ owner, repo, cache_id: c.id });
-                  caches++;
-                } catch (e) {
-                  core.warning(`無法刪除快取 ${c.id}: ${e.message}`);
-                }
-              }
-            }
-            core.info(`已刪除 ${caches} 份舊快取`);
 
   build:
     needs: cleanup
@@ -65,7 +51,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # 引擎原始碼沒變就直接用上次編好的 .so（約省 20 分鐘）
+      - name: 還原引擎快取
+        id: engine-cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/stage
+          key: sdvk-engine-v1-${{ hashFiles('android/app/src/main/cpp/**') }}
+
       - name: 編合一引擎（Vulkan＋Hexagon，含 v73/v75/v79 的 NPU 檔）
+        if: steps.engine-cache.outputs.cache-hit != 'true'
         run: |
           mkdir -p /tmp/stage
           docker run --rm --user root \

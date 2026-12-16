@@ -5,6 +5,7 @@ import { isNative, LocalModel } from './native';
 import { chat } from './llm';
 import { keyImage, keyVision, loadFinmind, type AppSettings, type KeyEntry } from './store';
 import { enrichHits, fetchPageText, generateImage, imageSearch, webSearch } from './web';
+import { VIDEO_GEN_ENABLED } from './features';
 
 export interface CeoArtifact {
   id: string;
@@ -181,6 +182,12 @@ function pickCloudKey(keys: KeyEntry[], modelHint: string): KeyEntry | null {
 /** 給 CEO 系統提示看的工具清單 */
 export const CEO_TOOL_PROMPT = `你可以呼叫下列工具（在 <ceo> 動作區用 JSON 陣列，一個動作或多個動作都可以）：
 
+【GitHub 連線與 repo 設定】（任何模式都能用）
+- github_status：查看 GitHub token 是否已設定、登入帳號與目前預設修改的 repo，不用參數
+- github_list_repos：列出你 GitHub 帳號看得到的 repo（名稱、公開或私有、更新時間），參數 {"limit":30}
+- github_create_repo：在你的 GitHub 帳號建立新的 repo 並設為目前要改的 repo，參數 {"name":"小寫英文名稱，例如 ledger-app","private":true,"description":"可選說明"}；名稱重複時會回報已存在，不要硬改既有 repo
+- github_set_repo：把既有的 repo 設為目前要改的 repo，參數 {"repo":"owner/repo"}
+
 【規劃與記憶】
 - propose_plan：提出完整計畫等使用者按「開始做」（規劃階段最後一定要呼叫），參數 {"goal":"目標","summary":"做法摘要","assumptions":["假設"],"options":[{"name":"方案名稱","summary":"怎麼做","pros":"優點","cons":"缺點","recommended":true}],"recommendation":"推薦哪個與原因","steps":["步驟一","步驟二"],"files":["預計改的檔案"],"openQuestions":["還想問使用者的問題"],"verification":"怎麼確認做好"}（steps 也可以寫 {"title":"...","detail":"..."}；做全新的 App 時一定要多帶 "newRepo":"新 repo 的英文小寫名稱（只用小寫英文字母、數字與連字號，例如 ledger-app）"）
 - plan_step：更新計畫步驟狀態，參數 {"id":"步驟編號或名稱","status":"pending|doing|done","note":"選填說明"}
@@ -221,9 +228,9 @@ export const CEO_TOOL_PROMPT = `你可以呼叫下列工具（在 <ceo> 動作�
 - voice_clone：用使用者設定好的參考聲音念字，參數 {"text":"文字"}
 - rag_search：搜尋 App 內的紀錄，參數 {"query":"關鍵字"}；rag_add：把一段文字加進紀錄，參數 {"text":"內容"}
 - roundtable：開多 AI 圓桌討論，參數 {"topic":"題目","mode":"quick|full","use_local":false}
-- generate_video：用地端 Wan 模型生無聲短片，參數 {"prompt":"畫面描述"}
+${VIDEO_GEN_ENABLED ? `- generate_video：用地端 Wan 模型生無聲短片，參數 {"prompt":"畫面描述"}
 - image_to_video：把一張圖做成短片，參數 {"from_artifact":"圖片產物","prompt":"動態描述","motion":"subtle|push|strong","seconds":4}
-- live_translate：開始／停止即時聽譯，參數 {"action":"start|stop","from":"auto","to":"zh-Hant"}
+` : ''}- live_translate：開始／停止即時聽譯，參數 {"action":"start|stop","from":"auto","to":"zh-Hant"}
 - meeting_summary：選一個音檔轉文字並摘要（會跳系統選檔畫面），不用參數
 - download_model：下載缺少的地端模型（很花時間、檔案很大，計畫經核准才用），參數 {"id":"模型代號，例如 gemma4e2b"}
 - finish：結束這一輪並把總結交給使用者，參數 {"summary":"給使用者看的總結"}
@@ -239,9 +246,9 @@ export const CEO_ACTION_PROTOCOL = `要動手時，整則回覆只輸出一個 <
 
 export const CEO_SYSTEM_RULES = `你是「AI智能公司」App 裡的 CEO 代理人。你可以操作 App 裡所有的雲端模型、地端模型與工具，也能替使用者在指定的 GitHub repo 寫程式、推上去讓 GitHub Actions 編譯成 APK，編譯失敗自己看 log 修錯（系統最多自動修錯 8 次，同一個錯重複出現要換修法或換模型；真的修不好會停下來回報）。
 重要規則：
-1. 做 App 的任務一定要先規劃並用 propose_plan 提出計畫，等使用者按「開始做」才能寫檔、刪檔或 commit；規劃前先看 repo（list_files、read_file、search_code）。使用者說要做「全新的 App／新的 App／不要改原本的 App」時就是做新 App：propose_plan 要帶 newRepo 新名稱，不要沿用任何既有 App 的程式或慣例。
-2. 需求不是做 App（例如畫圖、翻譯、查資料、語音、摘要、圓桌）時直接使用對應工具完成；需要組合工具就排出先後順序，上一步的產物用 from_artifact 帶進下一步。
-3. 效能與成本：簡單事用快而便宜的方式；看圖優先有視覺的模型；寫程式選適合程式碼的雲端模型；需要離線或隱私時才用 local_chat。大型地端模型一次只跑一個，慢的（影片、圓桌、會議摘要、模型下載）要提醒使用者需要時間。
+1. 做 App 的任務一定要先規劃並用 propose_plan 提出計畫，等使用者按「開始做」才能寫檔、刪檔或 commit；規劃前先看 repo（list_files、read_file、search_code）。使用者說要做「全新的 App／新的 App／不要改原本的 App」時就是做新 App：propose_plan 要帶 newRepo 新名稱，不要沿用任何既有 App 的程式或慣例。App 沒有「模式切換」或「App 開發模式」這種設定，禁止叫使用者自己去切換模式、到設定分頁選 repo 或手動建立 repo；有 GitHub token 時就用 github_status／github_list_repos／github_create_repo／github_set_repo 自己處理，只有完全沒有 token 時才請使用者在設定分頁貼一次 token。
+2. 需求不是做 App（例如畫圖、翻譯、查資料、語音、摘要、圓桌）時直接使用對應工具完成；需要組合工具就排出先後順序，上一步的產物用 from_artifact 帶進下一步。使用者如果要「做／建立一個 App（不論有沒有說全新）」，一律走 App 規劃流程並帶 newRepo（新 App）或指定既有 repo，不要當成一般聊天回答。
+3. 效能與成本：簡單事用快而便宜的方式；看圖優先有視覺的模型；寫程式選適合程式碼的雲端模型；需要離線或隱私時才用 local_chat。大型地端模型一次只跑一個，慢的（${VIDEO_GEN_ENABLED ? '影片、' : ''}圓桌、會議摘要、模型下載）要提醒使用者需要時間。
 4. 工具不能用的時候（模型沒下載、沒有金鑰、不在手機裡、離線），照實說原因與解法，不要假裝成功。
 5. 寫完檔案後先用 self_check 逐項自我檢查，再用 commit 推上 GitHub（沒 self_check 會被擋）；編譯失敗時系統會把 Actions log 拿回來給你修，要看真正的錯誤原因再修正。編譯成功後若這次有產物（畫面、日誌、報表），系統會要你先檢查：用 view_artifact 打開、圖片用 ask_model 帶 from_artifact 看，確認結果正常或發現問題就直接修正；原因不清楚時，可以先寫一支宣告 workflow_dispatch 的診斷用 workflow（只跑小實驗、上傳結果），用 start_workflow 觸發、check_run／read_run_log／list_artifacts／view_artifact 看結果，再改主程式。
 6. 回覆使用者一律用繁體中文（台灣用語），簡潔、直接、不誇大。
@@ -716,6 +723,7 @@ export async function runCeoTool(
 
   // ---- 生影片 / 圖片動畫 ----
   if (name === 'generate_video') {
+    if (!VIDEO_GEN_ENABLED) return { text: '生影片功能目前已關閉（手機效能考量，之後再開放）。' };
     if (!isNative()) return { text: '生影片只有手機 App 裡能用。' };
     const prompt = String(a.prompt ?? '').trim();
     if (!prompt) return { text: '缺少影片畫面描述。' };
@@ -759,6 +767,7 @@ export async function runCeoTool(
     }
   }
   if (name === 'image_to_video') {
+    if (!VIDEO_GEN_ENABLED) return { text: '圖片動畫功能目前已關閉（手機效能考量，之後再開放）。' };
     if (!isNative()) return { text: '圖片動畫只有手機 App 裡能用。' };
     const img = resolveImage(a, ctx);
     if (!img) return { text: '需要一張圖片（from_artifact 或使用者附圖）。' };

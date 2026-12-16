@@ -17,6 +17,7 @@ import {
   type VideoLogEntry,
 } from '../lib/videoLog';
 import VoiceClonePanel from '../components/VoiceClonePanel';
+import { VIDEO_GEN_ENABLED } from '../lib/features';
 
 /** 畫面上顯示的短名字（規格名稱不翻譯） */
 const SHORT_NAME: Record<string, string> = {
@@ -1268,7 +1269,7 @@ export default function LocalModelsPage({
       ) : null}
 
       {GROUPS.map((g) => {
-        if (g.key === 'video' && !dev) return null;
+        if (g.key === 'video' && (!dev || !VIDEO_GEN_ENABLED)) return null;
         const rows = g.ids
           .map((id) => models.find((m) => m.id === id))
           .filter((m): m is ModelInfo => !!m);
@@ -1282,6 +1283,7 @@ export default function LocalModelsPage({
         );
       })}
 
+      {VIDEO_GEN_ENABLED ? (
       <div className="card">
         <h3>生成與錯誤紀錄</h3>
         <p className="muted">
@@ -1464,6 +1466,7 @@ export default function LocalModelsPage({
           )}
         </details>
       </div>
+      ) : null}
 
       <div className="card">
         <h3>{t('how_to')}</h3>

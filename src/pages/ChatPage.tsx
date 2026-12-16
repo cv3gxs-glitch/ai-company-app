@@ -36,6 +36,7 @@ import { getModelNumber, getModelSetting } from '../lib/modelPrefs';
 import { addVideoLog, loadVideoLog, updateVideoLog } from '../lib/videoLog';
 import { localeName, t, translateTarget, useLocale } from '../lib/i18n';
 import { chat } from '../lib/llm';
+import { VIDEO_GEN_ENABLED } from '../lib/features';
 
 interface Props {
   keys: KeyEntry[];
@@ -1205,7 +1206,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
 
   async function send(): Promise<void> {
     // 動畫模式：選好圖之後，打一句描述按送出就開始做圖片動畫
-    if (animMode && pendingImages.length > 0) {
+    if (VIDEO_GEN_ENABLED && animMode && pendingImages.length > 0) {
       const animText = input.trim();
       if (!animText) {
         setToolErr('打一句畫面描述（例如：頭髮在飄、下著小雨），再按送出');
@@ -2362,7 +2363,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
               <Icon name="genLocal" size={24} />
             </button>
             {/* 生影片與圖片動畫還沒調好，只給開發者解鎖的帳號看到 */}
-            {dev ? (
+            {dev && VIDEO_GEN_ENABLED ? (
               <>
                 <button data-drag-id="devVideo" style={chatToolsDrag.styleFor('devVideo')}
                   className={'tool' + (toolBusy === 'video' ? ' on' : '')}
@@ -2449,7 +2450,9 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
       <input ref={fileRef} type="file" accept="image/*" multiple style={{ display: 'none' }} onChange={(e) => void onPickFile(e)} />
       <input ref={ocrRef} type="file" accept="image/*" style={{ display: 'none' }} onChange={(e) => void runOcr(e)} />
       <input ref={upRef} type="file" accept="image/*" style={{ display: 'none' }} onChange={(e) => void runUpscale(e)} />
-      <input ref={animRef} type="file" accept="image/*" style={{ display: 'none' }} onChange={(e) => void onPickAnim(e)} />
+      {VIDEO_GEN_ENABLED ? (
+        <input ref={animRef} type="file" accept="image/*" style={{ display: 'none' }} onChange={(e) => void onPickAnim(e)} />
+      ) : null}
 
       {viewing ? (
         <div className="lightbox" onClick={() => setViewing(null)}>

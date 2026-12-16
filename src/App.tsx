@@ -17,6 +17,7 @@ import { initLocale, t, useLocale } from './lib/i18n';
 import { loadEntitlement, toStatus, type Entitlement, type ProStatus } from './lib/entitle';
 import { handleAppBack } from './lib/backHandler';
 import { loadKeys, loadSettings, saveKeys, saveSettings, type AppSettings, type KeyEntry } from './lib/store';
+import { VIDEO_GEN_ENABLED } from './lib/features';
 
 type Tab = 'chat' | 'ceo' | 'roundtable' | 'local' | 'browser' | 'records' | 'settings' | 'build';
 
@@ -198,7 +199,7 @@ export default function App() {
             keys={keys}
             settings={settings}
             pro={ent?.pro ?? true}
-            dev={!!ent?.dev}
+            dev={!!ent?.dev && VIDEO_GEN_ENABLED}
           />
         ) : tab === 'ceo' ? (
           <CeoPage keys={keys} settings={settings} />
@@ -218,7 +219,7 @@ export default function App() {
               setSettingsInitialTab('sub');
               setTab('settings');
             }}
-            dev={!!ent?.dev}
+            dev={!!ent?.dev && VIDEO_GEN_ENABLED}
           />
         ) : tab === 'browser' ? (
           <BrowserPage />
