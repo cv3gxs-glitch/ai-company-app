@@ -113,27 +113,67 @@ export async function repoExists(token: string, owner: string, repo: string): Pr
   }
 }
 
-/** 建立 repo；已存在的話直接回來（視為更新同一個 App） */
+/**
+ * 確保 repo 至少有一個初始 commit：GitHub 的 Git Data API 對「完全空的 repo」
+ * 會回「Git Repository is empty」，所以用檔案 API 補一個 README 當第一個 commit。
+ * 回傳 true 代表這次有補上。
+ */
+export async function ensureInitialCommit(
+  token: string,
+  owner: string,
+  repo: string,
+  branch = 'main',
+): Promise<boolean> {
+  try {
+    await gh<RefInfo>(token, `/repos/${owner}/${repo}/git/ref/heads/${encodeURIComponent(branch)}`);
+    return false;
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    if (!/empty|409|404|not found/i.test(msg)) throw e;
+  }
+  try {
+    await gh<unknown>(token, `/repos/${owner}/${repo}/contents/README.md`, {
+      method: 'PUT',
+      body: JSON.stringify({
+        message: '初始化專案',
+        content: base64Utf8('# ' + repo + '\n'),
+      }),
+    });
+    return true;
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    // 已經有內容或同時被建立：視為已經有初始 commit
+    if (/sha|already exists|422|409/i.test(msg)) return false;
+    throw e;
+  }
+}
+
+/** 建立 repo（帶初始 README commit）；已存在的話若空 repo 也會補上初始 commit */
 export async function ensureRepo(
   token: string,
   name: string,
   isPrivate: boolean,
-): Promise<{ created: boolean }> {
+): Promise<{ created: boolean; seeded?: boolean }> {
   const user = await getLogin(token);
   const exists = await repoExists(token, user.login, name);
-  if (exists) return { created: false };
+  if (exists) {
+    const info = await getRepo(token, user.login, name);
+    const seeded = await ensureInitialCommit(token, user.login, name, info.default_branch || 'main');
+    return { created: false, seeded };
+  }
   await gh<unknown>(token, '/user/repos', {
     method: 'POST',
     body: JSON.stringify({
       name,
       private: isPrivate,
-      auto_init: false,
+      auto_init: true,
       has_issues: false,
       has_wiki: false,
       has_projects: false,
     }),
   });
-  return { created: true };
+  const seeded = await ensureInitialCommit(token, user.login, name, 'main').catch(() => false);
+  return { created: true, seeded };
 }
 
 interface TreeEntry {

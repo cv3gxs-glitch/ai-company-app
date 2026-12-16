@@ -11,6 +11,7 @@ import {
   dispatchWorkflow,
   dispatchWorkflowInputs,
   ensureRepo,
+  ensureInitialCommit,
   getArtifactZip,
   getBranchHead,
   getCommitDetail,
@@ -1392,6 +1393,10 @@ async function commitStaged(ctx: RunCtx, message: string): Promise<{ ok: boolean
   const msg = message.trim() || '更新程式';
   try {
     await ensureRepoPublicForBuild(ctx);
+    if (!ctx.headSha) {
+      const seeded = await ensureInitialCommit(ctx.token, ctx.owner, ctx.repo, ctx.branch);
+      if (seeded) logTask(ctx.task.id, 'repo', `空 repo 已補上初始 commit（${ctx.owner}/${ctx.repo}）`);
+    }
     const r = await pushChanges(
       ctx.token,
       ctx.owner,
