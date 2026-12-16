@@ -917,6 +917,7 @@ export default function CeoPage({ keys, settings }: Props) {
             {task.kind === 'app' && task.attempts > 0 ? ' · ' + t('ceo_attempts', { n: task.attempts }) : ''}
             {task.model ? ' · ' + task.model : ''}
             {task.modelSwitches ? ' · 已換模 ' + task.modelSwitches + ' 次' : ''}
+            {task.modelsUsed && task.modelsUsed.length > 1 ? ' · 用過：' + task.modelsUsed.join(' → ') : ''}
             {task.kind === 'app'
               ? task.newApp
                 ? ' · 新建 repo：' + (task.repo || '規劃中')
@@ -1335,7 +1336,7 @@ export default function CeoPage({ keys, settings }: Props) {
                       setHeadOpen(false);
                     }}
                   >
-                    {t('auto_pick')}
+                    {t('ceo_auto_all_models')}
                   </button>
                   <button
                     className={'model-option' + (state.modelChoice === 'local' ? ' on' : '')}

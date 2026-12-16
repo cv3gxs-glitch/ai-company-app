@@ -38,7 +38,15 @@ export interface ChatOptions {
   onDelta?: (text: string, tps: number) => void;
   /** 有給就讓模型自己挑工具（OpenAI 相容的 tools 格式）；這輪不串流 */
   tools?: unknown[];
+  /** 推理模型的思考程度（Groq gpt-oss 等支援的模型才用得到） */
+  reasoningEffort?: 'low' | 'medium' | 'high';
 }
+
+type LlmError = Error & {
+  status?: number;
+  retryAfterMs?: number;
+  code?: string;
+};
 
 function joinUrl(base: string, path: string): string {
   const b = base.replace(/\/+$/, '');
@@ -272,6 +280,32 @@ async function geminiNative(
   throw lastErr instanceof Error ? lastErr : new Error(entry.label + ' 沒有回傳內容');
 }
 
+function isGroqEntry(entry: KeyEntry): boolean {
+  return (entry.provider || '').toLowerCase() === 'groq' || /api\.groq\.com/i.test(entry.baseUrl || '');
+}
+
+function isGroqReasoningModel(entry: KeyEntry): boolean {
+  return isGroqEntry(entry) && /(gpt-oss|qwen|muse|deepseek-r1|reasoning)/i.test(entry.model || '');
+}
+
+function parseRetryAfterMs(res: Response): number | undefined {
+  const raw = res.headers.get('retry-after');
+  if (!raw) return undefined;
+  const sec = Number(raw);
+  if (Number.isFinite(sec) && sec > 0) return Math.round(sec * 1000);
+  const at = Date.parse(raw);
+  if (Number.isFinite(at) && at > Date.now()) return at - Date.now();
+  return undefined;
+}
+
+function reasoningEmptyError(label: string, maxTokens: number, finishReason: string): LlmError {
+  const err = new Error(
+    `${label}：推理模型把 ${maxTokens} 個輸出 token 用在思考，還沒產生正式回答（finish_reason=${finishReason || 'length'}）`,
+  ) as LlmError;
+  err.code = 'reasoning_empty';
+  return err;
+}
+
 /** 全部走 OpenAI 相容格式，各家與自訂都能用同一條路。 */
 async function chatCompat(
   entry: KeyEntry,
@@ -284,117 +318,192 @@ async function chatCompat(
 
   const guard = withInactivity(opts.signal, 116000);
   try {
-  const full: ChatMessage[] = [];
-  if (opts.systemPrompt) full.push({ role: 'system', content: opts.systemPrompt });
-  full.push(...withImages(messages, opts.images ?? []));
+    const full: ChatMessage[] = [];
+    if (opts.systemPrompt) full.push({ role: 'system', content: opts.systemPrompt });
+    full.push(...withImages(messages, opts.images ?? []));
 
-  const hasTools = Array.isArray(opts.tools) && opts.tools.length > 0;
-  const streaming = !!opts.onDelta && !hasTools;
-  const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
-  const res = await fetch(joinUrl(entry.baseUrl, '/chat/completions'), {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: 'Bearer ' + entry.apiKey,
-    },
-    body: JSON.stringify({
+    const hasTools = Array.isArray(opts.tools) && opts.tools.length > 0;
+    const streaming = !!opts.onDelta && !hasTools;
+    const groq = isGroqEntry(entry);
+    const groqReasoning = isGroqReasoningModel(entry);
+    const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    // Groq 的推理模型（gpt-oss 等）用 max_completion_tokens；額度太小會全花在思考而回傳空的正式內容。
+    let body: Record<string, unknown> = {
       model: entry.model,
       messages: full,
       temperature: opts.temperature ?? 0.7,
-      max_tokens: opts.maxTokens ?? 2048,
-      ...(hasTools ? { tools: opts.tools, tool_choice: 'auto' } : {}),
-      ...(streaming ? { stream: true, stream_options: { include_usage: true } } : {}),
-    }),
-    signal: guard.signal,
-  });
+    };
+    if (groq) {
+      const minReasoning = groqReasoning ? 16384 : 0;
+      body.max_completion_tokens = Math.max(opts.maxTokens ?? 2048, minReasoning);
+      if (/gpt-oss/i.test(entry.model || '')) {
+        body.reasoning_effort = opts.reasoningEffort ?? 'medium';
+      }
+    } else {
+      body.max_tokens = opts.maxTokens ?? 2048;
+    }
+    if (hasTools) {
+      body.tools = opts.tools;
+      body.tool_choice = 'auto';
+    }
+    if (streaming) {
+      body.stream = true;
+      body.stream_options = { include_usage: true };
+    }
 
-  if (!res.ok) {
-    const body = await res.text().catch(() => '');
-    throw new Error(entry.label + ' 回應 ' + res.status + '：' + body.slice(0, 200));
-  }
-
-  const elapsed = () => ((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0) / 1000;
-
-  const ctype = (res.headers.get('content-type') || '').toLowerCase();
-  if (streaming && ctype.includes('event-stream') && res.body) {
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
-    let text = '';
-    let chunks = 0;
-    let usageTokens = 0;
-    let done = false;
-
-    while (!done) {
-      guard.touch();
-      const { value, done: end } = await reader.read();
-      if (end) break;
-      buffer += decoder.decode(value, { stream: true });
-      const parts = buffer.split('\n');
-      buffer = parts.pop() ?? '';
-      for (const raw of parts) {
-        const line = raw.trim();
-        if (!line.startsWith('data:')) continue;
-        const payload = line.slice(5).trim();
-        if (payload === '[DONE]') {
-          done = true;
-          break;
-        }
-        try {
-          const json = JSON.parse(payload);
-          const delta = json?.choices?.[0]?.delta?.content;
-          if (typeof delta === 'string' && delta.length > 0) {
-            text += delta;
-            chunks += 1;
-            const sec = elapsed();
-            opts.onDelta?.(text, sec > 0 ? Math.round((chunks / sec) * 10) / 10 : 0);
-          }
-          if (json?.usage?.completion_tokens) usageTokens = Number(json.usage.completion_tokens);
-        } catch {
-          // 不是完整的一段就先跳過
+    // 某些模型不接受部分參數：遇到 400 指出哪個參數有問題就自動拿掉／替換後再試一次
+    let res: Response | null = null;
+    let lastBodyText = '';
+    for (let attempt = 0; attempt < 4; attempt++) {
+      res = await fetch(joinUrl(entry.baseUrl, '/chat/completions'), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer ' + entry.apiKey,
+        },
+        body: JSON.stringify(body),
+        signal: guard.signal,
+      });
+      if (res.ok) break;
+      lastBodyText = await res.text().catch(() => '');
+      let changed = false;
+      if (res.status === 400) {
+        const curMax = Number(body.max_completion_tokens ?? body.max_tokens) || 0;
+        if (/max_completion_tokens|max_tokens/i.test(lastBodyText) && /maximum|less than|at most|too large|exceeds|must be|per\s*minute|上限/i.test(lastBodyText) && curMax > 4096) {
+          body = { ...body };
+          const next = Math.max(4096, Math.floor(curMax / 2));
+          if ('max_completion_tokens' in body) body.max_completion_tokens = next;
+          else body.max_tokens = next;
+          changed = true;
+        } else if (/temperature/i.test(lastBodyText) && 'temperature' in body) {
+          body = { ...body };
+          delete body.temperature;
+          changed = true;
+        } else if (/reasoning_effort/i.test(lastBodyText) && 'reasoning_effort' in body) {
+          body = { ...body };
+          delete body.reasoning_effort;
+          changed = true;
+        } else if (/stream_options/i.test(lastBodyText) && 'stream_options' in body) {
+          body = { ...body };
+          delete body.stream_options;
+          changed = true;
+        } else if (/max_completion_tokens/i.test(lastBodyText) && 'max_completion_tokens' in body) {
+          body = { ...body };
+          body.max_tokens = body.max_completion_tokens;
+          delete body.max_completion_tokens;
+          changed = true;
         }
       }
+      if (!changed) break;
     }
-    if (!text.trim()) throw new Error(entry.label + ' 沒有回傳內容');
+    if (!res) throw new Error(entry.label + ' 沒有回應');
+    if (!res.ok) {
+      const err = new Error(entry.label + ' 回應 ' + res.status + '：' + lastBodyText.slice(0, 400)) as LlmError;
+      err.status = res.status;
+      err.retryAfterMs = res.status === 429 ? parseRetryAfterMs(res) : undefined;
+      throw err;
+    }
+
+    const elapsed = () => ((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0) / 1000;
+    const maxSent = Number(body.max_completion_tokens ?? body.max_tokens) || 2048;
+
+    const ctype = (res.headers.get('content-type') || '').toLowerCase();
+    if (streaming && ctype.includes('event-stream') && res.body) {
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let text = '';
+      let chunks = 0;
+      let usageTokens = 0;
+      let finishReason = '';
+      let reasoningChars = 0;
+      let done = false;
+
+      while (!done) {
+        guard.touch();
+        const { value, done: end } = await reader.read();
+        if (end) break;
+        buffer += decoder.decode(value, { stream: true });
+        const parts = buffer.split('\n');
+        buffer = parts.pop() ?? '';
+        for (const raw of parts) {
+          const line = raw.trim();
+          if (!line.startsWith('data:')) continue;
+          const payload = line.slice(5).trim();
+          if (payload === '[DONE]') {
+            done = true;
+            break;
+          }
+          try {
+            const json = JSON.parse(payload);
+            const choice = json?.choices?.[0];
+            const delta = choice?.delta;
+            if (typeof delta?.reasoning === 'string') reasoningChars += delta.reasoning.length;
+            if (typeof delta?.content === 'string' && delta.content.length > 0) {
+              text += delta.content;
+              chunks += 1;
+              const sec = elapsed();
+              opts.onDelta?.(text, sec > 0 ? Math.round((chunks / sec) * 10) / 10 : 0);
+            }
+            if (choice?.finish_reason) finishReason = String(choice.finish_reason);
+            if (json?.usage?.completion_tokens) usageTokens = Number(json.usage.completion_tokens);
+          } catch {
+            // 不是完整的一段就先跳過
+          }
+        }
+      }
+      if (!text.trim()) {
+        if (finishReason === 'length' || reasoningChars > 0) {
+          throw reasoningEmptyError(entry.label, maxSent, finishReason);
+        }
+        throw new Error(entry.label + ' 沒有回傳內容');
+      }
+      const sec = elapsed();
+      const tokens = usageTokens || chunks;
+      return {
+        text,
+        model: entry.model,
+        tokens,
+        seconds: Math.round(sec * 10) / 10,
+        tps: sec > 0 ? Math.round((tokens / sec) * 10) / 10 : 0,
+      };
+    }
+
+    const data = await res.json();
+    const choice = data?.choices?.[0] ?? {};
+    const msg = choice?.message ?? {};
+    const text: string = typeof msg?.content === 'string' ? msg.content : '';
+    const rawCalls = Array.isArray(msg?.tool_calls) ? msg.tool_calls : [];
+    const toolCalls: LLMToolCall[] = [];
+    for (const c of rawCalls) {
+      const fn = c?.function ?? {};
+      const name = String(fn.name ?? '');
+      if (!name) continue;
+      let args: Record<string, unknown> = {};
+      try {
+        args = typeof fn.arguments === 'string' ? JSON.parse(fn.arguments || '{}') : (fn.arguments ?? {});
+      } catch {
+        args = {};
+      }
+      toolCalls.push({ id: typeof c?.id === 'string' ? c.id : undefined, name, args });
+    }
+    if (!text.trim() && toolCalls.length === 0) {
+      const finishReason = String(choice?.finish_reason || '');
+      if (finishReason === 'length' || (typeof msg?.reasoning === 'string' && msg.reasoning.length > 0)) {
+        throw reasoningEmptyError(entry.label, maxSent, finishReason);
+      }
+      throw new Error(entry.label + ' 沒有回傳內容');
+    }
     const sec = elapsed();
-    const tokens = usageTokens || chunks;
+    const tokens = Number(data?.usage?.completion_tokens) || 0;
     return {
       text,
       model: entry.model,
-      tokens,
+      tokens: tokens || undefined,
       seconds: Math.round(sec * 10) / 10,
-      tps: sec > 0 ? Math.round((tokens / sec) * 10) / 10 : 0,
+      tps: tokens > 0 && sec > 0 ? Math.round((tokens / sec) * 10) / 10 : undefined,
+      toolCalls: toolCalls.length ? toolCalls : undefined,
     };
-  }
-
-  const data = await res.json();
-  const msg = data?.choices?.[0]?.message ?? {};
-  const text: string = typeof msg?.content === 'string' ? msg.content : '';
-  const rawCalls = Array.isArray(msg?.tool_calls) ? msg.tool_calls : [];
-  const toolCalls: LLMToolCall[] = [];
-  for (const c of rawCalls) {
-    const fn = c?.function ?? {};
-    const name = String(fn.name ?? '');
-    if (!name) continue;
-    let args: Record<string, unknown> = {};
-    try {
-      args = typeof fn.arguments === 'string' ? JSON.parse(fn.arguments || '{}') : (fn.arguments ?? {});
-    } catch {
-      args = {};
-    }
-    toolCalls.push({ id: typeof c?.id === 'string' ? c.id : undefined, name, args });
-  }
-  if (!text.trim() && toolCalls.length === 0) throw new Error(entry.label + ' 沒有回傳內容');
-  const sec = elapsed();
-  const tokens = Number(data?.usage?.completion_tokens) || 0;
-  return {
-    text,
-    model: entry.model,
-    tokens: tokens || undefined,
-    seconds: Math.round(sec * 10) / 10,
-    tps: tokens > 0 && sec > 0 ? Math.round((tokens / sec) * 10) / 10 : undefined,
-    toolCalls: toolCalls.length ? toolCalls : undefined,
-  };
   } catch (e) {
     if (guard.timedOut()) throw timeoutError(entry.label);
     throw e;

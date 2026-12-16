@@ -103,6 +103,8 @@ export interface CeoTask {
   model?: string;
   /** 任務進行中自動或手動換過幾次模型 */
   modelSwitches?: number;
+  /** 這個任務用過哪些模型（依上場順序） */
+  modelsUsed?: string[];
   commitSha?: string;
   commitUrl?: string;
   files?: string[];
@@ -181,6 +183,8 @@ export const CEO_AUTO_DOWNLOAD_KEY = 'ai_company_gh_auto_download_v1';
 const CHAT_STORAGE = 'ai_company_ceo_chat_v1';
 const TASKS_STORAGE = 'ai_company_ceo_tasks_v1';
 const MODEL_STORAGE = 'ai_company_ceo_model_v1';
+const AUTO_CURSOR_STORAGE = 'ai_company_ceo_auto_cursor_v1';
+const MODEL_COOLDOWN_STORAGE = 'ai_company_ceo_model_cooldown_v1';
 const QUEUE_STORAGE = 'ai_company_ceo_queue_v1';
 const CHECKPOINT_STORAGE = 'ai_company_ceo_checkpoints_v1';
 const GROUPS_STORAGE = 'ai_company_ceo_groups_v1';
@@ -541,6 +545,49 @@ async function hydrateCeoOnce(): Promise<void> {
 export function setCeoModelChoice(id: string): void {
   set({ modelChoice: id });
   void Preferences.set({ key: MODEL_STORAGE, value: id }).catch(() => undefined);
+}
+
+/** 自動輪替：下一件任務要從哪一顆金鑰開始 */
+export async function loadCeoAutoCursor(): Promise<string> {
+  try {
+    const { value } = await Preferences.get({ key: AUTO_CURSOR_STORAGE });
+    return value || '';
+  } catch {
+    return '';
+  }
+}
+
+export async function saveCeoAutoCursor(keyId: string): Promise<void> {
+  try {
+    await Preferences.set({ key: AUTO_CURSOR_STORAGE, value: keyId || '' });
+  } catch {
+    /* 記不住游標不影響執行 */
+  }
+}
+
+/** 金鑰暫時冷卻表：keyId → 到期毫秒（金鑰錯誤、被限流或額度用完時跳過一段時間） */
+export async function loadCeoModelCooldown(): Promise<Record<string, number>> {
+  try {
+    const { value } = await Preferences.get({ key: MODEL_COOLDOWN_STORAGE });
+    if (!value) return {};
+    const parsed = JSON.parse(value);
+    if (!parsed || typeof parsed !== 'object') return {};
+    const out: Record<string, number> = {};
+    for (const [id, until] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof until === 'number' && Number.isFinite(until)) out[id] = until;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export async function saveCeoModelCooldown(map: Record<string, number>): Promise<void> {
+  try {
+    await Preferences.set({ key: MODEL_COOLDOWN_STORAGE, value: JSON.stringify(map) });
+  } catch {
+    /* 冷卻表存不起來只影響下次開 App 的輪替順序 */
+  }
 }
 
 /** 佇列在背景替某一組執行時的組別（不改動使用者畫面正在看的組） */

@@ -63,6 +63,10 @@ import {
   findWaitingTask,
   loadCeoCheckpoint,
   saveCeoCheckpoint,
+  loadCeoAutoCursor,
+  saveCeoAutoCursor,
+  loadCeoModelCooldown,
+  saveCeoModelCooldown,
   shiftCeoQueue,
   getCeoState,
   getCeoTask,
@@ -389,6 +393,60 @@ function usableKeys(keys: KeyEntry[]): KeyEntry[] {
   return keys.filter((k) => !!k.apiKey && !!k.baseUrl && !!k.model);
 }
 
+function lockedChoiceKeyId(choice: string): string {
+  return choice.startsWith('key:') ? choice.slice(4) : '';
+}
+
+function keyLabelOf(k: KeyEntry): string {
+  return k.label || k.model || k.provider || '';
+}
+
+/** 自動輪替的固定順序：App 任務照寫程式能力排，一般任務照使用者的模型優先順序排 */
+function autoOrderedKeys(keys: KeyEntry[], settings: AppSettings, coding: boolean): KeyEntry[] {
+  const usable = usableKeys(keys);
+  const order = settings.brainOrder ?? [];
+  const idx = (k: KeyEntry) => {
+    const i = order.indexOf(k.id);
+    return i < 0 ? 1000 : i;
+  };
+  if (coding) {
+    return usable.slice().sort((a, b) => {
+      const sa = codingScore(a);
+      const sb = codingScore(b);
+      if (sb !== sa) return sb - sa;
+      return idx(a) - idx(b);
+    });
+  }
+  return usable.slice().sort((a, b) => idx(a) - idx(b));
+}
+
+let cachedCooldowns: Record<string, number> = {};
+let cooldownsLoadedOnce = false;
+
+async function currentCooldowns(): Promise<Record<string, number>> {
+  if (!cooldownsLoadedOnce) {
+    cachedCooldowns = await loadCeoModelCooldown();
+    cooldownsLoadedOnce = true;
+  }
+  const now = Date.now();
+  let changed = false;
+  for (const id of Object.keys(cachedCooldowns)) {
+    if (cachedCooldowns[id] <= now) {
+      delete cachedCooldowns[id];
+      changed = true;
+    }
+  }
+  if (changed) void saveCeoModelCooldown(cachedCooldowns);
+  return cachedCooldowns;
+}
+
+async function markKeyCooldown(keyId: string, ms: number): Promise<void> {
+  if (!keyId) return;
+  await currentCooldowns();
+  cachedCooldowns[keyId] = Date.now() + ms;
+  await saveCeoModelCooldown(cachedCooldowns);
+}
+
 function orderedCandidates(
   keys: KeyEntry[],
   settings: AppSettings,
@@ -396,48 +454,103 @@ function orderedCandidates(
   needVision: boolean,
   offset: number,
   coding = false,
+  cooldowns: Record<string, number> = {},
 ): KeyEntry[] {
   const usable = usableKeys(keys);
-  const order = settings.brainOrder ?? [];
-  const idx = (k: KeyEntry) => {
-    const i = order.indexOf(k.id);
-    return i < 0 ? 1000 : i;
-  };
-  let list = usable.slice().sort((a, b) => idx(a) - idx(b));
-  // 寫程式／修編譯的任務，且使用者沒有手動指定單一模型時：
-  // 設定頁若有指定「CEO 寫程式用模型」就排第一，其他照寫程式能力分數排，brainOrder 當同分時的次序。
-  if (coding && !choice.startsWith('key:')) {
-    if (needVision) {
-      // 看圖需求先保留看圖能力，能力排序在下面一起做
-    }
-    list = usable.slice().sort((a, b) => {
-      const sa = codingScore(a);
-      const sb = codingScore(b);
-      if (sb !== sa) return sb - sa;
-      return idx(a) - idx(b);
-    });
-    const preferredId = (settings.ceoCodingModel || '').startsWith('key:')
-      ? settings.ceoCodingModel.slice(4)
-      : '';
-    if (preferredId) {
-      const preferred = list.find((k) => k.id === preferredId);
-      if (preferred) list = [preferred, ...list.filter((k) => k.id !== preferred.id)];
-    }
+  const lockedId = lockedChoiceKeyId(choice);
+  if (lockedId) {
+    // 指定模型就只用那一顆：不排序、不輪替、不混入其他模型
+    const only = usable.find((k) => k.id === lockedId);
+    return only ? [only] : [];
   }
-  if (choice.startsWith('key:')) {
-    const preferred = usable.find((k) => k.id === choice.slice(4));
-    if (preferred) {
-      list = [preferred, ...list.filter((k) => k.id !== preferred.id)];
-    }
+  let list = autoOrderedKeys(keys, settings, coding);
+  if (offset > 0 && list.length > 1) {
+    const n = ((offset % list.length) + list.length) % list.length;
+    list = [...list.slice(n), ...list.slice(0, n)];
   }
   if (needVision) {
     list = [...list.filter((k) => keyVision(k)), ...list.filter((k) => !keyVision(k))];
   }
-  if (offset > 0 && list.length > 1) {
-    const n = offset % list.length;
-    list = [...list.slice(n), ...list.slice(0, n)];
-  }
+  const now = Date.now();
+  const available = list.filter((k) => !((cooldowns[k.id] || 0) > now));
+  if (available.length > 0) list = available;
   return list;
+}
+
+function errCodeOf(e: unknown): string {
+  return String((e as { code?: string })?.code || '');
+}
+
+function errStatusOf(e: unknown): number {
+  const s = (e as { status?: number })?.status;
+  return typeof s === 'number' ? s : 0;
+}
+
+function errRetryAfterOf(e: unknown): number {
+  const v = (e as { retryAfterMs?: number })?.retryAfterMs;
+  return typeof v === 'number' && v > 0 ? v : 0;
+}
+
+function isRateLimitText(msg: string): boolean {
+  return /429|rate.?limit|quota|too many requests|額度|限流|繁忙/i.test(msg);
+}
+
+function isAuthErrorText(msg: string): boolean {
+  return /401|403|invalid.{0,12}key|unauthorized|api key|not found|404|不存在|沒有權限/i.test(msg);
+}
+
+async function initTaskModelOffset(
+  taskId: string,
+  keys: KeyEntry[],
+  settings: AppSettings,
+  choice: string,
+  coding: boolean,
+): Promise<number> {
+  const lockedId = lockedChoiceKeyId(choice);
+  if (lockedId) {
+    const k = usableKeys(keys).find((x) => x.id === lockedId);
+    logTask(
+      taskId,
+      'model',
+      k ? `指定模型：${keyLabelOf(k)}（只用這一顆，失敗時不會自動換成其他模型）` : '指定的模型金鑰尚未填好（API Key、端點或模型名稱缺漏）',
+    );
+    return 0;
+  }
+  const list = autoOrderedKeys(keys, settings, coding);
+  if (list.length === 0) return 0;
+  const saved = await loadCeoAutoCursor();
+  let idx = list.findIndex((k) => k.id === saved);
+  if (idx < 0) {
+    const pref = coding && (settings.ceoCodingModel || '').startsWith('key:') ? settings.ceoCodingModel.slice(4) : '';
+    idx = pref ? list.findIndex((k) => k.id === pref) : 0;
+    if (idx < 0) idx = 0;
+  }
+  await saveCeoAutoCursor(list[(idx + 1) % list.length].id);
+  logTask(
+    taskId,
+    'model',
+    `自動輪替：這件任務從「${keyLabelOf(list[idx])}」開始（共 ${list.length} 顆可用模型會輪流上場）`,
+  );
+  return idx;
+}
+
+/** 自動模式換下一顆模型（指定模型時不動）；同時把下次任務的起點游標往前移 */
+async function advanceAutoModel(ctx: RunCtx, reason: string): Promise<void> {
+  if (lockedChoiceKeyId(ctx.choice)) return;
+  const list = autoOrderedKeys(ctx.keys, ctx.settings, ctx.kind === 'app');
+  if (list.length === 0) return;
+  if (list.length === 1) {
+    logTask(ctx.task.id, 'model', `${reason}（目前只有一顆可用模型「${keyLabelOf(list[0])}」，繼續使用它）`);
+    return;
+  }
+  ctx.modelOffset = (ctx.modelOffset + 1) % list.length;
+  const next = list[ctx.modelOffset];
+  await saveCeoAutoCursor(list[(ctx.modelOffset + 1) % list.length].id);
+  logTask(
+    ctx.task.id,
+    'model',
+    `${reason}→ 下一輪改用「${keyLabelOf(next)}」（上一顆：${ctx.task.model || '未知'}）`,
+  );
 }
 
 function estimateTokens(messages: ChatMessage[], systemPrompt: string, out: string): number {
@@ -465,8 +578,12 @@ async function callModel(
     allowLocal?: boolean;
     /** 串流回呼：只傳給畫面看得到的文字（工具指令已濾掉） */
     onDelta?: (text: string) => void;
+    /** 自動模式某顆模型失敗、準備換下一顆時回報（讓執行紀錄看得到原因） */
+    onAttemptFailure?: (text: string) => void;
   },
 ): Promise<{ text: string; label: string; tokens: number }> {
+  const cooldowns = await currentCooldowns();
+  const lockedId = lockedChoiceKeyId(opts.choice);
   const candidates = orderedCandidates(
     opts.keys,
     opts.settings,
@@ -474,8 +591,16 @@ async function callModel(
     (opts.images?.length ?? 0) > 0,
     opts.modelOffset ?? 0,
     !!opts.coding,
+    cooldowns,
   );
   if (candidates.length === 0) {
+    if (lockedId) {
+      const named = opts.keys.find((k) => k.id === lockedId);
+      throw new Error(
+        `你指定的模型「${named ? keyLabelOf(named) : lockedId}」金鑰尚未填好（API Key、端點、模型名稱都要有），` +
+          '請到「設定」補齊或到 CEO 模型選單改選其他模型。',
+      );
+    }
     if (opts.allowLocal && isNative() && (opts.choice === 'local' || !opts.images?.length)) {
       const last = [...messages].reverse().find((m) => m.role === 'user');
       const text = typeof last?.content === 'string' ? last.content : '';
@@ -506,6 +631,86 @@ async function callModel(
     throw new Error('目前沒有可用的雲端模型金鑰，請先到「設定」新增一組金鑰（寫程式需要雲端模型）。');
   }
 
+  const streamOpts = (maxTokens: number, reasoningEffort?: 'low' | 'medium' | 'high') => ({
+    systemPrompt,
+    images: opts.images,
+    maxTokens,
+    reasoningEffort,
+    signal: opts.signal,
+    onDelta: opts.onDelta
+      ? (fullText: string) => {
+          const visible = visibleStreamText(fullText);
+          if (visible) opts.onDelta?.(visible);
+        }
+      : undefined,
+  });
+
+  const single = candidates.length === 1;
+  const strict = !!lockedId || single;
+  if (strict) {
+    const key = candidates[0];
+    const label = keyLabelOf(key);
+    const who = lockedId ? `指定的模型「${label}」` : `目前唯一的雲端模型「${label}」`;
+    let maxTokens = opts.maxTokens ?? 8192;
+    let reasoningEffort: 'low' | 'medium' | 'high' | undefined;
+    let rateRetries = 0;
+    let emptyRetries = 0;
+    let netRetries = 0;
+    for (;;) {
+      checkAbort(opts.signal);
+      try {
+        const res = await chat(key, messages, streamOpts(maxTokens, reasoningEffort));
+        if (res.text && res.text.trim()) {
+          return {
+            text: res.text,
+            label,
+            tokens: estimateTokens(messages, systemPrompt, res.text),
+          };
+        }
+        if (emptyRetries < 1) {
+          emptyRetries += 1;
+          maxTokens = Math.max(maxTokens, 32768);
+          continue;
+        }
+        throw new Error(`${who} 沒有回傳內容`);
+      } catch (e) {
+        if (isAbort(e) || opts.signal?.aborted) throw abortError();
+        const raw = e instanceof Error ? e.message : String(e);
+        const msg = raw.replace(/\s+/g, ' ');
+        if (errCodeOf(e) === 'reasoning_empty' || /推理模型|reasoning_empty|finish_reason=length/i.test(raw)) {
+          if (emptyRetries < 2) {
+            emptyRetries += 1;
+            maxTokens = Math.max(maxTokens, 32768);
+            if (emptyRetries >= 2) reasoningEffort = 'low';
+            continue;
+          }
+        }
+        if (isRateLimitText(msg) || errStatusOf(e) === 429) {
+          if (rateRetries < 2) {
+            rateRetries += 1;
+            const waitMs = Math.min(Math.max(errRetryAfterOf(e) || 15000, 3000), 60000);
+            await sleep(waitMs, opts.signal);
+            continue;
+          }
+          throw new Error(`${who} 目前被限流或額度用完，沒有改用其他模型：\n${msg}`);
+        }
+        if (isAuthErrorText(msg) || errStatusOf(e) === 401 || errStatusOf(e) === 403) {
+          throw new Error(`${who} 金鑰或權限有問題，沒有改用其他模型：\n${msg}`);
+        }
+        if (errStatusOf(e) === 400) {
+          throw new Error(`${who} 拒絕這次請求，沒有改用其他模型：\n${msg}`);
+        }
+        if (netRetries < 1 && /timeout|逾時|network|fetch|failed to fetch|50\d|502|503|504/i.test(msg)) {
+          netRetries += 1;
+          await sleep(3000, opts.signal);
+          continue;
+        }
+        throw new Error(`${who} 呼叫失敗，沒有改用其他模型：\n${msg}`);
+      }
+    }
+  }
+
+  // 自動模式：依序試所有可用模型；某顆失敗就記錄原因、標記冷卻並換下一顆
   const baseTokens = opts.maxTokens ?? 8192;
   const tokenSteps = Array.from(new Set([baseTokens, 4096, 2048])).filter((n) => n > 0);
   const errors: string[] = [];
@@ -518,31 +723,23 @@ async function callModel(
   };
   // 這把金鑰這一輪不要再試（金鑰錯誤、額度用完、被限流）
   const deadKeys = new Set<string>();
+  const hasFresh = candidates.some((k) => !((cooldowns[k.id] || 0) > Date.now()));
 
   for (let round = 0; round < 3; round++) {
     checkAbort(opts.signal);
     let triedAny = false;
     for (const key of candidates) {
       checkAbort(opts.signal);
-      const label = key.label || key.model;
+      const label = keyLabelOf(key);
       const keyId = key.id || label;
       if (deadKeys.has(keyId)) continue;
+      if (hasFresh && (cooldowns[keyId] || 0) > Date.now()) continue;
       triedAny = true;
+      let reasoningRetried = 0;
       for (let ti = 0; ti < tokenSteps.length; ti++) {
         const maxTokens = tokenSteps[ti];
         try {
-          const res = await chat(key, messages, {
-            systemPrompt,
-            images: opts.images,
-            maxTokens,
-            signal: opts.signal,
-            onDelta: opts.onDelta
-              ? (fullText: string) => {
-                  const visible = visibleStreamText(fullText);
-                  if (visible) opts.onDelta?.(visible);
-                }
-              : undefined,
-          });
+          const res = await chat(key, messages, streamOpts(maxTokens));
           if (res.text && res.text.trim()) {
             return {
               text: res.text,
@@ -550,25 +747,54 @@ async function callModel(
               tokens: estimateTokens(messages, systemPrompt, res.text),
             };
           }
-          pushErr(label + '：沒有回傳內容');
+          pushErr(label + '：沒有回傳內容（模型可能把 token 花在思考）');
+          opts.onAttemptFailure?.(`「${label}」沒有回傳內容，改試下一顆模型`);
           break;
         } catch (e) {
           if (isAbort(e) || opts.signal?.aborted) throw abortError();
-          const msg = e instanceof Error ? e.message : String(e);
-          pushErr(label + '：' + msg.replace(/\s+/g, ' ').slice(0, 220));
-          // 金鑰本身有問題：換下一把，不用重試
-          if (/401|403|invalid.{0,12}key|unauthorized|api key|not found|404|不存在|沒有權限/i.test(msg)) break;
-          // 這把金鑰被限流或額度用完：這一輪先放棄它，其他金鑰照試
-          if (/429|rate.?limit|quota|too many requests|額度|限流|繁忙/i.test(msg)) {
+          const raw = e instanceof Error ? e.message : String(e);
+          const msg = raw.replace(/\s+/g, ' ');
+          pushErr(label + '：' + msg.slice(0, 400));
+          if (errCodeOf(e) === 'reasoning_empty' || /推理模型|reasoning_empty|finish_reason=length/i.test(raw)) {
+            if (reasoningRetried < 1) {
+              reasoningRetried += 1;
+              try {
+                const res2 = await chat(key, messages, streamOpts(Math.max(maxTokens, 32768), 'low'));
+                if (res2.text && res2.text.trim()) {
+                  return {
+                    text: res2.text,
+                    label,
+                    tokens: estimateTokens(messages, systemPrompt, res2.text),
+                  };
+                }
+              } catch (e2) {
+                if (isAbort(e2) || opts.signal?.aborted) throw abortError();
+              }
+            }
+            opts.onAttemptFailure?.(`「${label}」推理用完 token 還沒產生正式回答，改試下一顆模型`);
+            break;
+          }
+          const status = errStatusOf(e);
+          if (isAuthErrorText(msg) || status === 401 || status === 403) {
+            await markKeyCooldown(keyId, 60 * 60 * 1000);
             deadKeys.add(keyId);
+            opts.onAttemptFailure?.(`「${label}」金鑰或權限有問題，暫停使用 60 分鐘：${msg.slice(0, 160)}`);
             break;
           }
-          // 上下文太長：request 本身太大，縮 maxTokens 救不了（但 max_tokens 超過上限的話可以縮）
+          if (isRateLimitText(msg) || status === 429) {
+            const coolMs = Math.max(errRetryAfterOf(e), 15 * 60 * 1000);
+            await markKeyCooldown(keyId, coolMs);
+            deadKeys.add(keyId);
+            opts.onAttemptFailure?.(`「${label}」被限流或額度用完，暫停使用一陣子：${msg.slice(0, 160)}`);
+            break;
+          }
           if (/context length|context_length|too large|exceeds.{0,20}context|prompt is too long|請求.{0,4}過長/i.test(msg)) {
-            if (/max_tokens|maximum.{0,20}tokens|maximum context/i.test(msg) && ti < tokenSteps.length - 1) continue;
+            if (/max_tokens|max_completion_tokens|maximum.{0,20}tokens|maximum context/i.test(msg) && ti < tokenSteps.length - 1) continue;
+            opts.onAttemptFailure?.(`「${label}」內容太長塞不進去，改試下一顆模型：${msg.slice(0, 160)}`);
             break;
           }
-          if (/max_tokens|maximum/i.test(msg) && ti < tokenSteps.length - 1) continue;
+          if (/max_tokens|max_completion_tokens|maximum/i.test(msg) && ti < tokenSteps.length - 1) continue;
+          opts.onAttemptFailure?.(`「${label}」失敗，改試下一顆模型：${msg.slice(0, 160)}`);
           break;
         }
       }
@@ -582,7 +808,7 @@ async function callModel(
       }
     }
   }
-  const detail = errors.slice(0, 6).join('\n');
+  const detail = errors.slice(0, 8).join('\n');
   throw new Error('所有模型都打不通：\n' + detail);
 }
 
@@ -1249,6 +1475,7 @@ async function initRepoCtx(
     /* 讀不到中斷點就當沒有 */
   }
 
+  const initialModelOffset = await initTaskModelOffset(task.id, keys, settings, choice, true);
   const ctx: RunCtx = {
     task: { ...task, branch },
     kind: 'app',
@@ -1273,7 +1500,7 @@ async function initRepoCtx(
     filesTouched,
     messages: [],
     systemPrompt: '',
-    modelOffset: 0,
+    modelOffset: initialModelOffset,
     lastFingerprint: task.lastFingerprint || '',
     toolCtx,
     seeded,
@@ -1314,6 +1541,7 @@ async function initAssistantCtx(
   const { capText, memoryText } = await prepareContextText(keys, settings, repo, 'assistant');
   const artifacts: CeoArtifact[] = [];
   const toolCtx = makeToolCtx(task, keys, settings, images, docsText, signal, artifacts, '_assistant');
+  const initialModelOffset = await initTaskModelOffset(task.id, keys, settings, choice, false);
   const ctx: RunCtx = {
     task: { ...task },
     kind: 'assistant',
@@ -1338,7 +1566,7 @@ async function initAssistantCtx(
     filesTouched: new Set(),
     messages: [],
     systemPrompt: '',
-    modelOffset: 0,
+    modelOffset: initialModelOffset,
     lastFingerprint: '',
     toolCtx,
     seeded: [],
@@ -1969,14 +2197,20 @@ async function waitForRunCompletion(ctx: RunCtx, run: GhRun, attemptNo: number):
   const fp = fingerprintOf(log);
   const sameError = !!ctx.lastFingerprint && ctx.lastFingerprint === fp;
   const prevModel = ctx.task.model || '';
-  if (sameError) {
-    const manualModel = ctx.choice !== '';
-    if (!manualModel) {
-      ctx.modelOffset += 1;
-      logTask(ctx.task.id, 'retry', `同一個錯誤再次出現，下一輪改成換另一顆模型與修法（上一顆：${prevModel || '未知'}）`);
-    } else {
-      logTask(ctx.task.id, 'retry', '同一個錯誤再次出現，下一輪請換一個完全不同的修法（你手動指定模型，系統不自動換模）');
+  const modelIsLocked = !!lockedChoiceKeyId(ctx.choice);
+  if (modelIsLocked) {
+    if (sameError) {
+      logTask(
+        ctx.task.id,
+        'retry',
+        `同一個錯誤再次出現，下一輪請換一個完全不同的修法（你指定模型，系統不自動換模；上一顆：${prevModel || '未知'}）`,
+      );
     }
+  } else {
+    await advanceAutoModel(
+      ctx,
+      sameError ? '同一個錯誤再次出現（上一顆模型同樣的錯）' : '編譯失敗要自動修錯',
+    );
   }
   ctx.lastFingerprint = fp;
   ctx.buildState = 'failed';
@@ -2008,7 +2242,7 @@ async function waitForRunCompletion(ctx: RunCtx, run: GhRun, attemptNo: number):
     '8. 錯誤清單裡所有條目都要對應到具體修正；不要只修 collectAsState／import／lambda 參數這類其中一種，就忽略 Unresolved reference 或缺定義的問題。' +
     (sameError
       ? `\n注意：這個錯誤跟上一輪一模一樣。上一輪是「${prevModel || '前一顆模型'}」修的，它試過的修法沒有解決問題。` +
-        (ctx.choice === ''
+        (!modelIsLocked
           ? '系統這一輪會自動換另一顆模型接手；請不要照抄上一輪的改法，先列出還缺的符號與定義，重新讀完整個檔案，換一個完全不同的修法（例如補上缺少的函式或顏色常數、改用現有函式、補上缺少的 dependency、改 workflow）。'
           : '請不要照抄上一輪的改法，先列出還缺的符號與定義，重新讀完整個檔案，換一個完全不同的修法（例如補上缺少的函式或顏色常數、改用現有函式、補上缺少的 dependency、改 workflow）。')
       : '');
@@ -2034,7 +2268,11 @@ async function buildAndWait(ctx: RunCtx, commitSha: string): Promise<BuildOutcom
     const fp = 'no-workflow-run';
     const sameError = ctx.lastFingerprint === fp;
     ctx.lastFingerprint = fp;
-    if (sameError && ctx.choice === '') ctx.modelOffset += 1;
+    if (!lockedChoiceKeyId(ctx.choice)) {
+      await advanceAutoModel(ctx, sameError ? '同一個錯誤再次出現' : '推上去後沒有開始編譯');
+    } else if (sameError) {
+      logTask(ctx.task.id, 'retry', '同一個錯誤再次出現，維持你指定的模型換修法');
+    }
     ctx.buildState = 'failed';
     patchCeoTask(ctx.task.id, { lastFingerprint: fp, buildStatus: 'failed' });
     logTask(ctx.task.id, 'error', '推上 GitHub 後沒有開始編譯');
@@ -2105,6 +2343,28 @@ const PARALLEL_READONLY_TOOLS = new Set([
   'model_status',
 ]);
 
+function recordModelResult(ctx: RunCtx, taskId: string, res: { label: string; tokens: number }): void {
+  const prevLabel = ctx.task.model || '';
+  if (!lockedChoiceKeyId(ctx.choice)) {
+    const list = autoOrderedKeys(ctx.keys, ctx.settings, ctx.kind === 'app');
+    const idx = list.findIndex((k) => keyLabelOf(k) === res.label);
+    if (idx >= 0) {
+      ctx.modelOffset = idx;
+      void saveCeoAutoCursor(list[(idx + 1) % list.length].id);
+    }
+  }
+  const used = Array.from(new Set([...(ctx.task.modelsUsed || []), res.label]));
+  if (!prevLabel || prevLabel !== res.label) {
+    const nextSwitches = prevLabel ? (ctx.task.modelSwitches || 0) + 1 : ctx.task.modelSwitches || 0;
+    ctx.task = { ...ctx.task, model: res.label, modelSwitches: nextSwitches, modelsUsed: used };
+    patchCeoTask(taskId, { model: res.label, modelSwitches: nextSwitches, modelsUsed: used });
+    if (prevLabel) logTask(taskId, 'model', `已切換模型：${prevLabel} → ${res.label}`);
+  } else if ((ctx.task.modelsUsed || []).length !== used.length) {
+    ctx.task = { ...ctx.task, modelsUsed: used };
+    patchCeoTask(taskId, { modelsUsed: used });
+  }
+}
+
 async function executePlanning(ctx: RunCtx, startPrompt: string, isRevision: boolean): Promise<void> {
   const taskId = ctx.task.id;
   ctx.messages.push({ role: 'user', content: startPrompt });
@@ -2130,17 +2390,12 @@ async function executePlanning(ctx: RunCtx, startPrompt: string, isRevision: boo
       coding: ctx.kind === 'app',
       allowLocal: false,
       onDelta: createStreamUpdater(),
+      onAttemptFailure: (line) => logTask(taskId, 'model', '自動換模：' + line),
     });
     clearCeoStreaming();
     addCeoUsage(taskId, res.tokens, res.text.length);
     logTask(taskId, 'model', `規劃模型回應（${res.label}，約 ${res.tokens} tokens）`);
-    if (!ctx.task.model || ctx.task.model !== res.label) {
-      const prevLabel = ctx.task.model || '';
-      const nextSwitches = prevLabel ? (ctx.task.modelSwitches || 0) + 1 : ctx.task.modelSwitches || 0;
-      ctx.task = { ...ctx.task, model: res.label, modelSwitches: nextSwitches };
-      patchCeoTask(taskId, { model: res.label, modelSwitches: nextSwitches });
-      if (prevLabel) logTask(taskId, 'model', `已切換模型：${prevLabel} → ${res.label}`);
-    }
+    recordModelResult(ctx, taskId, res);
     checkAbort(ctx.signal);
 
     const parsed = parseCeoResponse(res.text);
@@ -2347,16 +2602,11 @@ async function executeTask(ctx: RunCtx, startPrompt: string, imagesFirst: boolea
       coding: ctx.kind === 'app',
       allowLocal: ctx.kind === 'assistant',
       onDelta: createStreamUpdater(),
+      onAttemptFailure: (line) => logTask(taskId, 'model', '自動換模：' + line),
     });
     clearCeoStreaming();
     addCeoUsage(taskId, res.tokens, res.text.length);
-    if (!ctx.task.model || ctx.task.model !== res.label) {
-      const prevLabel = ctx.task.model || '';
-      const nextSwitches = prevLabel ? (ctx.task.modelSwitches || 0) + 1 : ctx.task.modelSwitches || 0;
-      ctx.task = { ...ctx.task, model: res.label, modelSwitches: nextSwitches };
-      patchCeoTask(taskId, { model: res.label, modelSwitches: nextSwitches });
-      if (prevLabel) logTask(taskId, 'model', `已切換模型：${prevLabel} → ${res.label}`);
-    }
+    recordModelResult(ctx, taskId, res);
     checkAbort(ctx.signal);
 
     const parsed = parseCeoResponse(res.text);
@@ -2407,12 +2657,15 @@ async function executeTask(ctx: RunCtx, startPrompt: string, imagesFirst: boolea
           return;
         }
         ctx.nudgeCount += 1;
-        if (ctx.choice === '') ctx.modelOffset += 1;
+        const nudgeLocked = !!lockedChoiceKeyId(ctx.choice);
+        if (!nudgeLocked) {
+          await advanceAutoModel(ctx, '編譯還沒成功，模型只回文字沒有改檔，');
+        }
         logTask(
           taskId,
           'retry',
           `編譯還沒成功，模型只回文字沒有改檔：第 ${ctx.nudgeCount} 次催促` +
-            (ctx.choice === '' ? '並改用下一顆模型' : ''),
+            (nudgeLocked ? '（你指定模型，維持同一顆）' : '並改用下一顆模型'),
         );
         ctx.messages.push({
           role: 'user',
