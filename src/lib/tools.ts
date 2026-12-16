@@ -252,6 +252,7 @@ export async function runTool(name: string, rawArgs: Record<string, unknown>, ct
       provider: key.provider === 'agnes' ? 'agnes' : key.provider === 'gemini' ? 'gemini' : 'other',
       key: key.apiKey,
       ratio: ctx.settings.imageRatio || '1:1',
+      entry: key,
     });
     return { text: t('kit_image_done', { p: prompt, via: r.via }), images: [r.url], via: t('via_genimage') + ' · ' + r.via };
   }

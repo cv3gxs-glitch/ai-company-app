@@ -7,6 +7,7 @@ import { enrichHits, webSearch, type SearchHit } from './web';
 import { looksLikeAction, parseToolJson, runTool, toolPrompt, toolSpecs } from './tools';
 import type { AppSettings, KeyEntry } from './store';
 import { replyLanguagePrompt, t } from './i18n';
+import { offloadMediaList } from './mediaStore';
 
 export interface ChatMsg {
   id: string;
@@ -41,6 +42,8 @@ export interface ChatState {
   streamingVia: string;
   /** 即時聽翻譯正在聽 */
   liveActive: boolean;
+  /** 對話紀錄寫進手機失敗時的訊息（空間不足等），空字串正常 */
+  saveError: string;
 }
 
 const STORAGE = 'ai_company_chat_v1';
@@ -56,9 +59,12 @@ let state: ChatState = {
   tps: 0,
   streamingVia: '',
   liveActive: false,
+  saveError: '',
 };
 const listeners = new Set<() => void>();
 let abort: AbortController | null = null;
+/** 地端對談這輪被使用者按停止：回來的結果要丟掉，不能補上訊息 */
+let localStopped = false;
 
 function emit(): void {
   for (const l of listeners) l();
@@ -87,26 +93,101 @@ export function useChatState(): ChatState {
 }
 
 async function persist(): Promise<void> {
-  await Preferences.set({ key: STORAGE, value: JSON.stringify(state.messages.slice(-MAX_STORED)) });
+  const write = async (messages: ChatMsg[]) => {
+    await Preferences.set({ key: STORAGE, value: JSON.stringify(messages) });
+  };
+  try {
+    await write(state.messages.slice(-MAX_STORED));
+    if (state.saveError) set({ saveError: '' });
+  } catch {
+    // 太大或空間不足：先試著只留最近 20 則，再不行的話把提示亮出來，至少不要整個畫面崩掉
+    try {
+      await write(state.messages.slice(-20));
+      set({ saveError: '對話紀錄太長，只存下最近 20 則。' });
+    } catch {
+      set({ saveError: '對話紀錄存不進去（手機空間可能不足），關掉 App 後這次的對話會不見。' });
+    }
+  }
+}
+
+/** 把訊息裡的 dataURL 圖片／影片／語音搬到 App 資料夾，改存檔案網址，之後就不會愈存愈大 */
+async function offloadMessageMedia(id: string): Promise<void> {
+  const msg = state.messages.find((m) => m.id === id);
+  if (!msg) return;
+  const [img, vid, aud] = await Promise.all([
+    offloadMediaList(msg.images, 'img'),
+    offloadMediaList(msg.videos, 'video'),
+    offloadMediaList(msg.audios, 'audio'),
+  ]);
+  if (!img.changed && !vid.changed && !aud.changed) return;
+  set({
+    messages: state.messages.map((m) =>
+      m.id === id
+        ? {
+            ...m,
+            images: img.list ?? m.images,
+            videos: vid.list ?? m.videos,
+            audios: aud.list ?? m.audios,
+          }
+        : m,
+    ),
+  });
+  await persist();
+}
+
+/** 舊版存下來的 dataURL 媒體在背景慢慢搬出來，搬完重新存一次 */
+async function migrateOldMedia(): Promise<void> {
+  for (const m of [...state.messages]) {
+    const hasData = [...m.images, ...(m.videos ?? []), ...(m.audios ?? [])].some(
+      (u) => typeof u === 'string' && u.startsWith('data:'),
+    );
+    if (!hasData) continue;
+    const [img, vid, aud] = await Promise.all([
+      offloadMediaList(m.images, 'img'),
+      offloadMediaList(m.videos, 'video'),
+      offloadMediaList(m.audios, 'audio'),
+    ]);
+    if (!img.changed && !vid.changed && !aud.changed) continue;
+    set({
+      messages: state.messages.map((x) =>
+        x.id === m.id
+          ? { ...x, images: img.list ?? x.images, videos: vid.list ?? x.videos, audios: aud.list ?? x.audios }
+          : x,
+      ),
+    });
+  }
+  await persist();
 }
 
 export async function hydrateChat(): Promise<void> {
-  const { value } = await Preferences.get({ key: STORAGE });
-  if (!value) return;
   try {
+    const { value } = await Preferences.get({ key: STORAGE });
+    if (!value) return;
     const parsed = JSON.parse(value);
     if (Array.isArray(parsed)) {
-      // 舊版存的訊息沒有 videos、audios 欄位，讀回來時補空陣列
-      set({
-        messages: parsed.map((m: Partial<ChatMsg>) => ({
+      // 舊版存的訊息沒有 videos、audios 欄位，讀回來時補空陣列；單筆壞掉只丟那一筆
+      const clean: ChatMsg[] = [];
+      for (const raw of parsed) {
+        if (!raw || typeof raw !== 'object') continue;
+        const m = raw as Partial<ChatMsg>;
+        if (typeof m.id !== 'string' || typeof m.text !== 'string') continue;
+        clean.push({
           ...m,
+          id: m.id,
+          role: m.role === 'user' ? 'user' : 'assistant',
+          text: m.text,
+          images: Array.isArray(m.images) ? m.images : [],
           videos: Array.isArray(m.videos) ? m.videos : [],
           audios: Array.isArray(m.audios) ? m.audios : [],
-        })) as ChatMsg[],
-      });
+          sources: Array.isArray(m.sources) ? m.sources : [],
+          at: typeof m.at === 'number' ? m.at : Date.now(),
+        } as ChatMsg);
+      }
+      set({ messages: clean });
+      void migrateOldMedia();
     }
   } catch {
-    // 壞掉就當沒有
+    // 壞掉就當沒有，不要把整個 App 停住
   }
 }
 
@@ -189,6 +270,8 @@ export function deleteMessage(id: string): void {
 export function stopChat(): void {
   abort?.abort();
   abort = null;
+  localStopped = true;
+  if (isNative()) void LocalModel.localChatCancel().catch(() => undefined);
   set({ busy: false, stage: '' });
 }
 
@@ -221,6 +304,7 @@ export function pushUser(text: string, images: string[] = []): void {
   };
   set({ messages: [...state.messages, msg] });
   void persist();
+  void offloadMessageMedia(msg.id);
   indexLine(text, 'chat');
 }
 
@@ -246,6 +330,7 @@ export function pushNote(
   };
   set({ messages: [...state.messages, msg] });
   void persist();
+  void offloadMessageMedia(msg.id);
   indexLine(text, 'chat');
 }
 
@@ -315,6 +400,7 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
     streamingVia: '',
   });
   await persist();
+  void offloadMessageMedia(userMsg.id);
   indexLine(text, 'chat');
 
   if (!brain) {
@@ -338,6 +424,7 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
       return;
     }
     // 地端大腦只剩 E2B（E4B 在 0.26.0 拿掉了）；舊對話存下來的 model 也照 E2B 走
+    localStopped = false;
     const modelId = 'gemma4e2b';
     const modelName = t('local_gemma');
     const via = modelName + (images.length > 0 ? ' 👁' : '');
@@ -397,8 +484,13 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
       try {
         r = await ask(900, 8192);
       } catch {
+        if (localStopped) throw new Error('stopped');
         set({ stage: t('stage_local_prep') });
         r = await ask(600, 4096);
+      }
+      if (localStopped) {
+        set({ busy: false, stage: '', streaming: '', tps: 0 });
+        return;
       }
       const tps = r.ms > 0 && r.tokens > 0 ? Math.round((r.tokens / (r.ms / 1000)) * 10) / 10 : 0;
 
@@ -438,12 +530,16 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
       await persist();
       indexLine(r.text, 'chat');
     } catch (e) {
-      set({
-        busy: false,
-        stage: '',
-        streaming: '',
-        error: e instanceof Error ? e.message : t('local_no_reply'),
-      });
+      if (localStopped) {
+        set({ busy: false, stage: '', streaming: '', tps: 0 });
+      } else {
+        set({
+          busy: false,
+          stage: '',
+          streaming: '',
+          error: e instanceof Error ? e.message : t('local_no_reply'),
+        });
+      }
     } finally {
       handle?.remove();
     }

@@ -62,6 +62,14 @@ export async function shareAudio(uri: string, title = 'AI 語音'): Promise<void
  * 網址來源的圖會先抓下來，dataURL 直接寫檔。
  */
 export async function saveImage(url: string, baseName = 'ai-company'): Promise<SavedImage> {
+  if (Capacitor.isNativePlatform() && url.startsWith('file://')) {
+    try {
+      await Share.share({ title: baseName, files: [url], dialogTitle: baseName });
+      return { uri: url, where: '已開分享面板，選「儲存到裝置」就進相簿' };
+    } catch {
+      return { uri: url, where: '圖片已經存在 App 的資料夾裡' };
+    }
+  }
   let base64: string;
   let ext = 'png';
 

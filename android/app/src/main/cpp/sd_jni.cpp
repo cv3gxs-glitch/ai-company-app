@@ -602,9 +602,12 @@ Java_com_cubelv_aicompany_SdVideoEngine_nativeGenerate(
         sd_opt_set_tensor(opt, "init_image", s->initImage);
         sd_opt_set_float(opt, "vace_strength", s->vaceStrength);
     }
-    // 分塊解碼：一次只把一小塊潛空間解成像素，峰值記憶體差好幾 GB。
-    sd_opt_set_bool(opt, "vae_tiling.enabled", true);
-    sd_opt_set_bool(opt, "vae_tiling.temporal_tiling", true);
+    // 分塊解碼：大解析度時一次只把一小塊潛空間解成像素，峰值記憶體差好幾 GB。
+    // 小解析度不需要空間分塊；Wan VAE 的時間分塊在 overlap=0 時會把跨段特徵快取接錯，
+    // 手機上解出來的畫面會整片花掉，所以關掉時間分塊。
+    const bool bigFrame = (long long) width * (long long) height > 480LL * 320LL;
+    sd_opt_set_bool(opt, "vae_tiling.enabled", bigFrame);
+    sd_opt_set_bool(opt, "vae_tiling.temporal_tiling", false);
 
     sd_result_t* result = nullptr;
     append_log_file("-- pipeline: generate call --");

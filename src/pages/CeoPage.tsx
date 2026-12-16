@@ -14,11 +14,14 @@ import { getCommitDetail, type GhCommitDetail } from '../lib/githubBuild';
 import { extractTextFromFile, isRichDocFile } from '../lib/extractText';
 import { getModelNumber, getModelSetting } from '../lib/modelPrefs';
 import { copyText, saveImage, shareAudio } from '../lib/save';
+import { displaySrc, toDataUrl } from '../lib/mediaStore';
+import { pushBackHandler } from '../lib/backHandler';
 import type { AppSettings, KeyEntry } from '../lib/store';
 import {
   approveCeoPlan,
   cancelCeoTask,
   ensureCeoHydrated,
+  resumeCeoQueue,
   resumeCeoTask,
   retryCeoTask,
   revertCeoToStable,
@@ -108,15 +111,7 @@ function statusColor(s: CeoTask['status']): string {
   return 'var(--muted)';
 }
 
-function mediaSrc(src: string): string {
-  if (!src) return '';
-  if (/^(data:|https?:|blob:|content:)/i.test(src)) return src;
-  try {
-    return Capacitor.convertFileSrc(src);
-  } catch {
-    return src;
-  }
-}
+const mediaSrc = displaySrc;
 
 function speakLangOf(text: string): string {
   if (/[぀-ヿ]/.test(text)) return 'ja';
@@ -267,6 +262,8 @@ export default function CeoPage({ keys, settings }: Props) {
   const [groupDelId, setGroupDelId] = useState('');
   const [groupRenameId, setGroupRenameId] = useState('');
   const [taskDelId, setTaskDelId] = useState('');
+  /** 剛按下「開始做」、等 CEO 真正開跑前先鎖住按鈕，避免連按兩下開兩份 */
+  const [approvingId, setApprovingId] = useState('');
   const [msgDelId, setMsgDelId] = useState('');
   const [groupRenameText, setGroupRenameText] = useState('');
   const [jumpId, setJumpId] = useState('');
@@ -283,6 +280,21 @@ export default function CeoPage({ keys, settings }: Props) {
   const [toolsOpen, setToolsOpen] = useState(true);
   /** 已完成的任務紀錄面板 */
   const [recordsOpen, setRecordsOpen] = useState(false);
+  // 返回鍵先關紀錄面板／差異視窗，不要直接回上一分頁
+  useEffect(() => {
+    if (!recordsOpen && !diff) return;
+    return pushBackHandler(() => {
+      if (diff) {
+        setDiff(null);
+        return true;
+      }
+      if (recordsOpen) {
+        setRecordsOpen(false);
+        return true;
+      }
+      return false;
+    });
+  }, [recordsOpen, diff]);
   const [flashMsg, setFlashMsg] = useState('');
   const [speakErr, setSpeakErr] = useState('');
   const [speakingText, setSpeakingText] = useState('');
@@ -608,7 +620,7 @@ export default function CeoPage({ keys, settings }: Props) {
       .join(',') +
     '|' +
     (flashMsg || '');
-  useStickToBottom(bottomRef, stickKey, true);
+  const forceScroll = useStickToBottom(bottomRef, stickKey, true);
 
   function stopCloneAudio(): void {
     const a = cloneAudioRef.current;
@@ -892,6 +904,7 @@ export default function CeoPage({ keys, settings }: Props) {
   function send(): void {
     const text = input.trim();
     if (!text) return;
+    forceScroll();
     stopMic();
     const images = pendingImages;
     const docNames = pendingDocs.map((d) => d.name);
@@ -1121,7 +1134,12 @@ export default function CeoPage({ keys, settings }: Props) {
               <>
                 <button
                   className="primary small"
-                  onClick={() => void approveCeoPlan(task.id, { keys, settings })}
+                  disabled={approvingId === task.id}
+                  onClick={() => {
+                    if (approvingId) return;
+                    setApprovingId(task.id);
+                    void approveCeoPlan(task.id, { keys, settings }).finally(() => setApprovingId(''));
+                  }}
                 >
                   {t('ceo_plan_start')}
                 </button>
@@ -1455,7 +1473,7 @@ export default function CeoPage({ keys, settings }: Props) {
                   <div className="msg-images">
                     {m.images.map((src, i) => (
                       <div className="msg-image" key={i}>
-                        <img src={src} alt="image" />
+                        <img src={mediaSrc(src)} alt="image" />
                         <button className="imgbtn" onClick={() => void onDownload(src)}>
                           {t('download_img')}
                         </button>
@@ -1474,7 +1492,14 @@ export default function CeoPage({ keys, settings }: Props) {
                   <button
                     onClick={() => {
                       setInput(m.text);
-                      if (m.images?.length) setPendingImages(m.images.slice(0, 4));
+                      if (m.images?.length) {
+                        const imgs = m.images.slice(0, 4);
+                        setPendingImages(imgs);
+                        // 舊訊息裡的圖可能已經改成 App 資料夾的檔案，先讀回 dataURL 再交給模型
+                        void Promise.all(imgs.map((u) => toDataUrl(u)))
+                          .then((ds) => setPendingImages(ds))
+                          .catch(() => undefined);
+                      }
                       if (m.docNames?.length) flash('文件內容不會還原，請重新附上：' + m.docNames.join('、'));
                       inputRef.current?.focus();
                     }}
@@ -1512,7 +1537,7 @@ export default function CeoPage({ keys, settings }: Props) {
                 <div className="msg-images">
                   {m.images.map((src, i) => (
                     <div className="msg-image" key={i}>
-                      <img src={src} alt="image" />
+                      <img src={mediaSrc(src)} alt="image" />
                       <button className="imgbtn" onClick={() => void onDownload(src)}>
                         {t('download_img')}
                       </button>
@@ -1587,9 +1612,21 @@ export default function CeoPage({ keys, settings }: Props) {
           </div>
         ) : null}
 
-        {curTasks.filter((t) => t.status === 'waiting' && !!t.plan).slice(0, 6).map((task) => renderTaskCard(task))}
+        {curTasks
+          .filter((t) => t.status === 'waiting' && !!t.plan)
+          .slice(0, 6)
+          .map((task) => renderTaskCard(task))}
+        {/* 最近一件不是等確認的任務（執行中、剛完成、失敗、剛下載好 APK）：留在對話最下面，說明裡的「下面的卡片」才找得到 */}
+        {(() => {
+          const latest = [...curTasks]
+            .filter((t) => !(t.status === 'waiting' && !!t.plan))
+            .sort((a, b) => (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0))[0];
+          const waitingShown = curTasks.some((t) => t.id === latest?.id && t.status === 'waiting' && !!t.plan);
+          return latest && !waitingShown ? renderTaskCard(latest) : null;
+        })()}
 
         {flashMsg ? <div className="muted center">{flashMsg}</div> : null}
+        {state.saveError ? <div className="err">{state.saveError}</div> : null}
         {speakErr ? <div className="err">{speakErr}</div> : null}
         <div ref={bottomRef} />
       </div>
@@ -1598,7 +1635,7 @@ export default function CeoPage({ keys, settings }: Props) {
         <div className="pending">
           {pendingImages.map((src, i) => (
             <div key={i} className="pending-item">
-              <img src={src} alt="pending" />
+              <img src={mediaSrc(src)} alt="pending" />
               <button onClick={() => setPendingImages((prev) => prev.filter((_, j) => j !== i))}>✕</button>
             </div>
           ))}
@@ -1619,8 +1656,15 @@ export default function CeoPage({ keys, settings }: Props) {
         <div className="ceo-queue" style={{ display: 'block' }}>
           <div className="row" style={{ alignItems: 'center' }}>
             <div className="muted grow" style={{ fontSize: 12.5 }}>
-              有 {curQueue.length} 則訊息排隊中，上一個做完會自動接著處理
+              {state.busy
+                ? `有 ${curQueue.length} 則訊息排隊中，上一個做完會自動接著處理`
+                : `有 ${curQueue.length} 則訊息排隊中（剛剛被停止或 App 重開過），要接著跑請按「繼續送出」`}
             </div>
+            {!state.busy ? (
+              <button className="primary small" onClick={() => void resumeCeoQueue({ keys, settings })}>
+                繼續送出
+              </button>
+            ) : null}
             <button className="ghost small" onClick={() => clearCeoQueue(state.activeGroupId)}>
               清除佇列
             </button>

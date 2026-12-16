@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 金鑰、付費與試用狀態不要被系統備份帶走（換機恢復請用商店訂單編號） -->
+<full-backup-content>
+    <exclude domain="sharedpref" path="." />
+</full-backup-content>

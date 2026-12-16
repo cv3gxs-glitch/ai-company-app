@@ -5,6 +5,8 @@ import { Browser } from '@capacitor/browser';
 import { Share } from '@capacitor/share';
 import { readImageDataUrl } from '../lib/image';
 import { copyText, saveImage, shareAudio, writeAudio } from '../lib/save';
+import { displaySrc } from '../lib/mediaStore';
+import { pushBackHandler } from '../lib/backHandler';
 import { generateImage, imageSearch, type ImageHit } from '../lib/web';
 import {
   clearChat,
@@ -193,6 +195,13 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
   const [useWeb, setUseWeb] = useState(settings.autoWeb);
   const [hits, setHits] = useState<ImageHit[]>([]);
   const [viewing, setViewing] = useState<ImageHit | null>(null);
+  useEffect(() => {
+    if (!viewing) return;
+    return pushBackHandler(() => {
+      setViewing(null);
+      return true;
+    });
+  }, [viewing]);
   const [toolBusy, setToolBusy] = useState('');
   const [toolMsg, setToolMsg] = useState('');
   const [toolErr, setToolErr] = useState('');
@@ -368,7 +377,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
   );
 
   // 訊息長出來、串流每個字進來都往下跟；往上看歷史時會停住，滑回底部再恢復
-  useStickToBottom(
+  const forceScroll = useStickToBottom(
     bottomRef,
     `${state.messages.length}:${state.streaming.length}:${state.busy ? 1 : 0}:${state.stage ?? ''}:${confirmClear ? 1 : 0}:${toolMsg.length}:${toolErr.length}`,
   );
@@ -1217,6 +1226,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
     }
     setToolErr('');
     setToolMsg('');
+    forceScroll();
     const images = pendingImages;
     const r = route(text, images.length > 0);
     const manual = text.startsWith('/');
@@ -1305,6 +1315,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
         provider: providerOf(useKey),
         key: useKey.apiKey,
         ratio,
+        entry: useKey,
       });
       setActionNote(t('took_sec', { n: String(Math.round((Date.now() - t0) / 1000)) }) + ' · ' + t('gen_label'));
       pushNote(t('via_genimage') + '：' + p, [r.url]);
@@ -2053,7 +2064,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
               <div className="msg-images">
                 {m.images.map((src, i) => (
                   <div className="msg-image" key={i}>
-                    <img src={src} alt="image" />
+                    <img src={displaySrc(src)} alt="image" />
                     <button className="imgbtn" onClick={() => void onDownload(src)}>
                       {t('download_img')}
                     </button>
@@ -2067,7 +2078,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
                 {(m.videos ?? []).map((src, i) => (
                   <div className="msg-image" key={i} style={{ maxWidth: '100%', width: '100%' }}>
                     <video
-                      src={src}
+                      src={displaySrc(src)}
                       controls
                       playsInline
                       preload="metadata"
@@ -2088,7 +2099,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
                     <audio
                       controls
                       preload="metadata"
-                      src={Capacitor.convertFileSrc(src)}
+                      src={displaySrc(src)}
                       style={{ width: '100%' }}
                     />
                     <button className="imgbtn" onClick={() => void onShareAudio(src)}>
@@ -2157,6 +2168,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
           <div className="msg ai muted">{state.stage || t('processing')}</div>
         ) : null}
         {state.error ? <div className="err">{state.error}</div> : null}
+        {state.saveError ? <div className="err">{state.saveError}</div> : null}
         {toolMsg ? <div className="muted center">{toolMsg}</div> : null}
         {toolErr ? <div className="err">{toolErr}</div> : null}
         <div ref={bottomRef} />
@@ -2166,7 +2178,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
         <div className="pending">
           {pendingImages.map((src, i) => (
             <div key={i} className="pending-item">
-              <img src={src} alt="pending" />
+              <img src={displaySrc(src)} alt="pending" />
               <button
                 onClick={() => {
                   const next = pendingImages.filter((_, j) => j !== i);
