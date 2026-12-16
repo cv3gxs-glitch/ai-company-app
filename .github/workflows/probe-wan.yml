@@ -10,6 +10,9 @@ on:
       - tools/probe_wan.cpp
       - .github/workflows/probe-wan.yml
 
+permissions:
+  contents: write
+
 jobs:
   probe:
     runs-on: ubuntu-latest
@@ -48,25 +51,11 @@ jobs:
           echo '### 1. 現用 GGUF（App 內那顆）'
           /tmp/probe info /tmp/models/wan_offgrid_q4k.gguf /tmp/models/t5.gguf /tmp/models/vae.safetensors 2>&1 | tee -a /tmp/probe.log
 
-      - name: 重現手機參數（時間分塊開）
-        run: |
-          set +e
-          mkdir -p out/cur
-          PW=320 PH=192 PFRAMES=33 PSTEPS=10 PCFG=6 PSEED=42 PTEMPORAL=1 PFLASH=1 POUT=out/cur \
-            /tmp/probe gen2 /tmp/models/wan_offgrid_q4k.gguf /tmp/models/t5.gguf /tmp/models/vae.safetensors "a small dog running on grass" 2>&1 | tail -40 | tee -a /tmp/probe.log
-
-      - name: 重現手機參數（時間分塊關）
+      - name: 重現手機參數（時間分塊關＝App 0.50.3 起的設定）
         run: |
           set +e
           mkdir -p out/ifx
           PW=320 PH=192 PFRAMES=33 PSTEPS=10 PCFG=6 PSEED=42 PTEMPORAL=0 PFLASH=1 POUT=out/ifx \
-            /tmp/probe gen2 /tmp/models/wan_offgrid_q4k.gguf /tmp/models/t5.gguf /tmp/models/vae.safetensors "a small dog running on grass" 2>&1 | tail -40 | tee -a /tmp/probe.log
-
-      - name: 重現手機參數（時間分塊開、flash attention 關）
-        run: |
-          set +e
-          mkdir -p out/noflash
-          PW=320 PH=192 PFRAMES=33 PSTEPS=10 PCFG=6 PSEED=42 PTEMPORAL=1 PFLASH=0 POUT=out/noflash \
             /tmp/probe gen2 /tmp/models/wan_offgrid_q4k.gguf /tmp/models/t5.gguf /tmp/models/vae.safetensors "a small dog running on grass" 2>&1 | tail -40 | tee -a /tmp/probe.log
 
       - name: 收結果
@@ -74,13 +63,14 @@ jobs:
         run: |
           mkdir -p out
           cp /tmp/probe.log out/ 2>/dev/null || true
-          cp /tmp/models/wan21_t2v_1.3B_q4k_sd.gguf out/ 2>/dev/null || true
-          ls -lh out
+          ls -lh out out/ifx 2>/dev/null | head -50
+          cd out && zip -q -r ../probe-result.zip . 2>/dev/null || true
+          ls -lh ../probe-result.zip 2>/dev/null || true
 
-      - name: 上傳結果
+      - name: 發佈結果成 Release
         if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: probe-result
-          path: out/
-          if-no-files-found: warn
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release delete "probe-result-${GITHUB_RUN_NUMBER}" --yes --cleanup-tag || true
+          gh release create "probe-result-${GITHUB_RUN_NUMBER}" probe-result.zip --title "Wan 診斷結果 ${GITHUB_RUN_NUMBER}" --notes "畫格與紀錄" || true
