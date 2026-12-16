@@ -10,6 +10,7 @@ import android.content.Intent;
 import android.content.pm.ServiceInfo;
 import android.os.Build;
 import android.os.IBinder;
+import android.os.PowerManager;
 
 import androidx.core.app.NotificationCompat;
 
@@ -29,6 +30,28 @@ public class CeoService extends Service {
     private static volatile boolean stopRequested = false;
     private static volatile String title = "CEO 工作中";
     private static volatile String text = "";
+    private static PowerManager.WakeLock wakeLock;
+
+    /** 前景服務本身不會阻止 CPU 休眠；持有 partial wake lock 才能在關螢幕時繼續等編譯、修錯 */
+    private static synchronized void acquireWakeLock(Context ctx) {
+        try {
+            if (wakeLock != null && wakeLock.isHeld()) return;
+            PowerManager pm = (PowerManager) ctx.getApplicationContext().getSystemService(Context.POWER_SERVICE);
+            if (pm == null) return;
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "aicompany:ceo_task");
+            wakeLock.setReferenceCounted(false);
+            wakeLock.acquire(12 * 60 * 60 * 1000L);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static synchronized void releaseWakeLock() {
+        try {
+            if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
+        } catch (Exception ignored) {
+        }
+        wakeLock = null;
+    }
 
     private static void ensureChannels(Context ctx) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
@@ -51,6 +74,7 @@ public class CeoService extends Service {
         if (t != null && !t.isEmpty()) title = t;
         if (x != null) text = x;
         ensureChannels(ctx);
+        acquireWakeLock(ctx);
         if (running) {
             try {
                 NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
@@ -75,6 +99,7 @@ public class CeoService extends Service {
     public static synchronized void stop(Context ctx, String notifyTitle, String notifyText) {
         running = false;
         stopRequested = true;
+        releaseWakeLock();
         try {
             NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
             if (nm != null) nm.cancel(NOTI_ID);
@@ -127,6 +152,7 @@ public class CeoService extends Service {
     public void onCreate() {
         super.onCreate();
         ensureChannels(this);
+        acquireWakeLock(this);
         Notification n = build(this);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(NOTI_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
@@ -136,6 +162,7 @@ public class CeoService extends Service {
         if (stopRequested) {
             // 已被要求停止後服務才晚一步建立：收掉，不要留下常駐通知
             running = false;
+            releaseWakeLock();
             stopForeground(STOP_FOREGROUND_REMOVE);
             stopSelf();
             return;
@@ -155,6 +182,7 @@ public class CeoService extends Service {
     @Override
     public void onDestroy() {
         running = false;
+        releaseWakeLock();
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                 stopForeground(STOP_FOREGROUND_REMOVE);

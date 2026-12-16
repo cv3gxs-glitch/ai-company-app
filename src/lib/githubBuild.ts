@@ -64,8 +64,35 @@ function base64Bytes(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
+/** 所有 GitHub 請求都加上逾時，避免網路卡住時 CEO 任務永遠停在同一步 */
+async function fetchWithTimeout(url: string, init: RequestInit = {}, timeoutMs = 45000): Promise<Response> {
+  const ctrl = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    ctrl.abort();
+  }, timeoutMs);
+  const outer = init.signal;
+  const onOuterAbort = () => ctrl.abort();
+  if (outer) {
+    if (outer.aborted) ctrl.abort();
+    else outer.addEventListener('abort', onOuterAbort, { once: true });
+  }
+  try {
+    return await fetch(url, { ...init, signal: ctrl.signal });
+  } catch (e) {
+    if (timedOut) {
+      throw new Error('GitHub 回應逾時（超過 ' + Math.round(timeoutMs / 1000) + ' 秒），請檢查網路後重試。');
+    }
+    throw e;
+  } finally {
+    clearTimeout(timer);
+    if (outer) outer.removeEventListener('abort', onOuterAbort);
+  }
+}
+
 async function gh<T>(token: string, path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(API + path, {
+  const res = await fetchWithTimeout(API + path, {
     ...init,
     headers: {
       Accept: 'application/vnd.github+json',
@@ -603,14 +630,18 @@ export async function getJobLogs(
   repo: string,
   jobId: number,
 ): Promise<string> {
-  const res = await fetch(API + `/repos/${owner}/${repo}/actions/jobs/${jobId}/logs`, {
-    headers: {
-      Accept: 'application/vnd.github+json',
-      Authorization: 'Bearer ' + token,
-      'X-GitHub-Api-Version': '2022-11-28',
+  const res = await fetchWithTimeout(
+    API + `/repos/${owner}/${repo}/actions/jobs/${jobId}/logs`,
+    {
+      headers: {
+        Accept: 'application/vnd.github+json',
+        Authorization: 'Bearer ' + token,
+        'X-GitHub-Api-Version': '2022-11-28',
+      },
+      redirect: 'follow',
     },
-    redirect: 'follow',
-  });
+    90000,
+  );
   if (!res.ok) {
     const msg = await res.text().catch(() => '');
     throw new Error('抓編譯紀錄失敗（HTTP ' + res.status + '）' + (msg ? '：' + msg.slice(0, 120) : ''));
@@ -987,7 +1018,7 @@ export async function getArtifactZip(
   repo: string,
   artifactId: number,
 ): Promise<Uint8Array> {
-  const res = await fetch(API + `/repos/${owner}/${repo}/actions/artifacts/${artifactId}/zip`, {
+  const res = await fetchWithTimeout(API + `/repos/${owner}/${repo}/actions/artifacts/${artifactId}/zip`, {
     headers: {
       Accept: 'application/vnd.github+json',
       Authorization: 'Bearer ' + token,

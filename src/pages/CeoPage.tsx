@@ -29,6 +29,7 @@ import {
   reviseCeoPlan,
   sendCeoMessage,
   stopCeo,
+  takeoverCeoTask,
 } from '../lib/ceoAgent';
 import {
   addCeoGroup,
@@ -884,6 +885,8 @@ export default function CeoPage({ keys, settings }: Props) {
   const renderTaskCard = (task: CeoTask) => {
       const a = apk[task.id];
       const running = (task.status === 'running' || task.status === 'planning') && state.busy && state.activeTaskId === task.id;
+      const staleRunning = (task.status === 'running' || task.status === 'planning') && !state.busy;
+      const interrupted = task.status === 'stopped' || task.status === 'failed' || staleRunning;
       const waiting = task.status === 'waiting' && !!task.plan;
       const u = task.usage;
       const usageText =
@@ -929,9 +932,18 @@ export default function CeoPage({ keys, settings }: Props) {
           ) : null}
           {task.plan ? <PlanBlock plan={task.plan} /> : null}
           {task.error ? (
-            <div className="err" style={{ marginTop: 6, whiteSpace: 'pre-wrap' }}>
-              {task.error}
-            </div>
+            <>
+              <div className="err" style={{ marginTop: 6, whiteSpace: 'pre-wrap' }}>
+                {task.error}
+              </div>
+              <button
+                className="ghost small"
+                style={{ marginTop: 4 }}
+                onClick={() => void onCopy(task.error || '')}
+              >
+                複製錯誤
+              </button>
+            </>
           ) : null}
           {task.commitUrl || task.runUrl || task.releaseUrl ? (
             <div style={{ marginTop: 6, fontSize: 12.5, display: 'flex', flexDirection: 'column', gap: 2 }}>
@@ -1002,6 +1014,19 @@ export default function CeoPage({ keys, settings }: Props) {
                     </div>
                   ))}
               </div>
+              <button
+                className="ghost small"
+                style={{ marginTop: 6 }}
+                onClick={() =>
+                  void onCopy(
+                    task.logs!
+                      .map((l) => '[' + new Date(l.at).toLocaleString() + '] ' + l.text)
+                      .join('\n'),
+                  )
+                }
+              >
+                複製全部紀錄
+              </button>
             </details>
           ) : null}
           {a && (a.busy || a.msg) ? (
@@ -1089,15 +1114,18 @@ export default function CeoPage({ keys, settings }: Props) {
                 {t('stop')}
               </button>
             ) : null}
-            {(task.status === 'stopped' || task.status === 'failed') && !state.busy ? (
+            {interrupted && !state.busy ? (
               <>
-                {task.status === 'stopped' ? (
+                {task.status === 'stopped' || staleRunning ? (
                   <button className="ghost small" onClick={() => void resumeCeoTask(task.id, { keys, settings })}>
                     {t('ceo_continue')}
                   </button>
                 ) : null}
                 <button className="ghost small" onClick={() => void retryCeoTask(task.id, { keys, settings })}>
                   重試
+                </button>
+                <button className="primary small" onClick={() => void takeoverCeoTask(task.id, { keys, settings })}>
+                  重新接手
                 </button>
               </>
             ) : null}

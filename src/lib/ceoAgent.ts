@@ -124,6 +124,7 @@ let pumping = false;
 let stoppedByUser = false;
 /** 一次只准一個入口（送出／核准／改計畫／續跑／重試）真的開始跑，避免連按兩下並行 */
 let runLock = 0;
+let runLockAt = 0;
 
 export function stopCeo(): void {
   stoppedByUser = true;
@@ -798,6 +799,20 @@ function buildSystemPrompt(ctx: RunCtx): string {
   if (ctx.docsText) {
     lines.push('【使用者附上的文字資料】\n' + ctx.docsText.slice(0, 30000) + (ctx.docsText.length > 30000 ? '\n（文件內容超過 30000 字，已截斷）' : ''));
   }
+  if (ctx.kind === 'app') {
+    lines.push(
+      '【Android 專案穩定基準】\n' +
+        '新建或改寫 Android App 時優先沿用 repo 內既有版本，不要亂換版本。全新專案請用這組固定基準：' +
+        'Gradle 8.7、AGP 8.2.2、Kotlin 1.9.22、Compose Compiler 1.5.10、Compose BOM 2024.05.00、' +
+        'Material3 1.2.0、activity-compose 1.8.2、lifecycle-viewmodel-compose 2.7.0、Room 2.6.1 + kapt（Kotlin kapt 外掛）。\n' +
+        '寫 Kotlin／Compose 程式的硬規則：\n' +
+        '1. 同一個頂層宣告（fun、val、class、data class、object）整個專案只能出現一次，寫新檔案前先 list_files／read_file／search_code 查有沒有重複。\n' +
+        '2. 每個檔案用到的型別與函式都要有正確 import：collectAsState 在 androidx.compose.runtime；Dialog 在 androidx.compose.ui.window；clip 在 androidx.compose.ui.draw；verticalScroll 在 androidx.compose.foundation。\n' +
+        '3. Compose 型別要對齊 Material3 1.2.0：字體是 MaterialTheme.typography.headlineLarge；LinearProgressIndicator 的 progress 參數若用 lambda 要明確回傳 Float（例如 progress = { ratio.toFloat() }），除法先轉成 Double 再 toFloat()，不要讓編譯器猜測。\n' +
+        '4. collectAsState(vm.flow, 初始值) 一定要帶第二個參數（List 用 emptyList()、String 用 "" 或預設值）。\n' +
+        '5. 改完檔案一定要 self_check，逐檔確認 import、括號與重複宣告，再 commit。'
+    );
+  }
   if (ctx.mode === 'plan') {
     lines.push(
       '【現在是規劃階段】\n' +
@@ -1079,31 +1094,29 @@ async function initRepoCtx(
   const artifacts: CeoArtifact[] = [];
   const toolCtx = makeToolCtx(task, keys, settings, images, docsText, signal, artifacts, memKey);
 
-  // 上次執行被關掉或停下時暫存的修改：核准執行後接回來，不用從頭再寫
+  // 上次執行被關掉或停下時暫存的修改：只要有中斷點就接回來（不再限定 planStatus，舊版任務也能續跑）
   let restoredSelfCheck = false;
-  if (task.planStatus === 'approved') {
-    try {
-      const cp = await loadCeoCheckpoint(task.id);
-      if (cp) {
-        for (const [p, content] of Object.entries(cp.stagedWrites || {})) {
-          stagedWrites[p] = { content };
-          treePaths.add(p);
-          filesTouched.add(p);
-        }
-        for (const p of cp.stagedDeletes || []) {
-          treePaths.delete(p);
-          stagedDeletes.add(p);
-          filesTouched.add(p);
-        }
-        for (const p of cp.filesTouched || []) filesTouched.add(p);
-        restoredSelfCheck = !!cp.selfChecked;
-        if (Object.keys(cp.stagedWrites || {}).length || (cp.stagedDeletes || []).length) {
-          logTask(task.id, 'file', `已接回上次暫存的 ${Object.keys(cp.stagedWrites || {}).length + (cp.stagedDeletes || []).length} 個檔案修改`);
-        }
+  try {
+    const cp = await loadCeoCheckpoint(task.id);
+    if (cp) {
+      for (const [p, content] of Object.entries(cp.stagedWrites || {})) {
+        stagedWrites[p] = { content };
+        treePaths.add(p);
+        filesTouched.add(p);
       }
-    } catch {
-      /* 讀不到中斷點就當沒有 */
+      for (const p of cp.stagedDeletes || []) {
+        treePaths.delete(p);
+        stagedDeletes.add(p);
+        filesTouched.add(p);
+      }
+      for (const p of cp.filesTouched || []) filesTouched.add(p);
+      restoredSelfCheck = !!cp.selfChecked;
+      if (Object.keys(cp.stagedWrites || {}).length || (cp.stagedDeletes || []).length) {
+        logTask(task.id, 'file', `已接回上次暫存的 ${Object.keys(cp.stagedWrites || {}).length + (cp.stagedDeletes || []).length} 個檔案修改`);
+      }
     }
+  } catch {
+    /* 讀不到中斷點就當沒有 */
   }
 
   const ctx: RunCtx = {
@@ -1397,6 +1410,16 @@ async function commitStaged(ctx: RunCtx, message: string): Promise<{ ok: boolean
       const seeded = await ensureInitialCommit(ctx.token, ctx.owner, ctx.repo, ctx.branch);
       if (seeded) logTask(ctx.task.id, 'repo', `空 repo 已補上初始 commit（${ctx.owner}/${ctx.repo}）`);
     }
+    // 推送前先對齊 GitHub 遠端最新 commit：若期間被別的管道改過，改用最新樹當基礎，避免覆蓋或衝突
+    try {
+      const remoteHead = await getBranchHead(ctx.token, ctx.owner, ctx.repo, ctx.branch);
+      if (remoteHead && remoteHead !== ctx.headSha) {
+        logTask(ctx.task.id, 'repo', `偵測到遠端最新 commit ${remoteHead.slice(0, 7)}，改用最新版本作為推送基礎`);
+        ctx.headSha = remoteHead;
+      }
+    } catch {
+      /* 讀不到就照原本流程，pushChanges 仍會再檢查一次 */
+    }
     const r = await pushChanges(
       ctx.token,
       ctx.owner,
@@ -1647,13 +1670,14 @@ async function waitForRunCompletion(ctx: RunCtx, run: GhRun, attemptNo: number):
   ctx.task = { ...ctx.task, runId: run.id, runUrl: run.html_url, runNumber: run.run_number };
   logTask(ctx.task.id, 'build', `第 ${attemptNo} 次編譯開始（${run.html_url}）`);
 
+  let pollFails = 0;
   for (;;) {
     checkAbort(ctx.signal);
     if (current.status === 'completed') break;
     const elapsed = Math.floor((Date.now() - started) / 1000);
-    if (Date.now() - started > 60 * 60 * 1000) {
+    if (Date.now() - started > 30 * 60 * 1000) {
       ctx.activeRunId = null;
-      throw new Error(`等 GitHub Actions 編譯超過 60 分鐘還沒有結果（${current.html_url}），先停下來。可以點進去看是不是卡住了。`);
+      throw new Error(`等 GitHub Actions 編譯超過 30 分鐘還沒有結果（${current.html_url}），先停下來。可以點進去看是不是卡住了，好了再按「繼續」。`);
     }
     stageOf(ctx, `GitHub 編譯中（第 ${attemptNo} 次，已等 ${Math.floor(elapsed / 60)} 分 ${elapsed % 60} 秒）…`);
     await sleep(15000, ctx.signal);
@@ -1662,8 +1686,14 @@ async function waitForRunCompletion(ctx: RunCtx, run: GhRun, attemptNo: number):
       const runs = await listRuns(ctx.token, ctx.owner, ctx.repo, ctx.branch, 10);
       const found = runs.find((r) => r.id === current.id);
       if (found) current = found;
-    } catch {
-      // 網路暫時失敗，下一輪再查
+      pollFails = 0;
+    } catch (e) {
+      // 網路暫時失敗，下一輪再查；連續失敗太多就停下來，不要永遠卡著
+      pollFails += 1;
+      if (pollFails >= 8) {
+        ctx.activeRunId = null;
+        throw new Error('連續查不到 GitHub Actions 的編譯狀態（' + (e instanceof Error ? e.message : String(e)) + '），先停下來。網路恢復後按「繼續」即可。');
+      }
     }
   }
 
@@ -1714,6 +1744,7 @@ async function waitForRunCompletion(ctx: RunCtx, run: GhRun, attemptNo: number):
       releaseUrl: release.html_url,
       runUrl: current.html_url,
       runNumber: current.run_number,
+      error: undefined,
     });
     ctx.task = {
       ...ctx.task,
@@ -1783,9 +1814,12 @@ async function waitForRunCompletion(ctx: RunCtx, run: GhRun, attemptNo: number):
     logTask(ctx.task.id, 'retry', '同一個錯誤再次出現，下一輪優先換另一顆模型與修法');
   }
   ctx.lastFingerprint = fp;
-  patchCeoTask(ctx.task.id, { lastFingerprint: fp });
   const number = ctx.task.attempts;
   const digest = compileErrorDigest(log);
+  patchCeoTask(ctx.task.id, {
+    lastFingerprint: fp,
+    error: `第 ${number} 次編譯失敗：${digest.slice(0, 3).join('；') || log.split('\n').filter((l) => l.trim()).slice(-1)[0] || '請看執行紀錄'}`.slice(0, 500),
+  });
   const digestText = digest.length
     ? `【編譯錯誤清單（去重後全部 ${digest.length} 條，請每一條都修）】\n${digest.join('\n').slice(0, 14000)}\n\n`
     : '';
@@ -2808,6 +2842,7 @@ async function executeTask(ctx: RunCtx, startPrompt: string, imagesFirst: boolea
           status: 'success',
           phase: '完成',
           summary: summary.slice(0, 500),
+          error: undefined,
           elapsedMs: Date.now() - ctx.task.createdAt,
         });
         logTask(taskId, 'success', '編譯成功，任務完成');
@@ -3468,8 +3503,23 @@ export async function cancelCeoTask(taskId: string): Promise<void> {
   addCeoMessage({ role: 'assistant', text: '已取消這份計畫。', kind: 'note', taskId });
 }
 
+async function resolveGhLogin(token: string, login: string, fallback = ''): Promise<string> {
+  let l = (login || fallback || '').trim();
+  if (!l && token) {
+    try {
+      l = (await getLogin(token)).login;
+    } catch {
+      l = '';
+    }
+  }
+  return l;
+}
+
 async function resumeCeoTaskLocked(taskId: string, input: CeoRunInput): Promise<void> {
-  if (getCeoState().busy) return;
+  if (getCeoState().busy) {
+    addCeoMessage({ role: 'assistant', text: '上一個任務還在跑，請稍等或先按停止；如果畫面一直沒反應，請把 App 關掉重開再按「繼續」。', kind: 'note', taskId });
+    return;
+  }
   const task = getCeoTask(taskId);
   if (!task) return;
   if (task.status === 'waiting') {
@@ -3533,8 +3583,13 @@ async function resumeCeoTaskLocked(taskId: string, input: CeoRunInput): Promise<
     return;
   }
 
-  // App 任務
-  const approved = task.planStatus === 'approved' || (!task.plan && !!(task.commitSha || task.runId));
+  // App 任務：只要已經有進度（曾推 commit、跑過編譯、存過檔案或本來就沒有草稿計畫），就接續執行而不是重新規劃
+  const hadProgress =
+    task.planStatus === 'approved' ||
+    !task.plan ||
+    !!(task.commitSha || task.runId || task.attempts > 0) ||
+    (task.logs || []).some((l) => l.kind === 'file' || l.kind === 'commit' || l.kind === 'build');
+  const approved = hadProgress;
   if (!approved) {
     // 規劃中斷：重新規劃；先確認有 token 再改狀態，避免任務卡在規劃中
     const conn = await loadGhConn();
@@ -3547,7 +3602,8 @@ async function resumeCeoTaskLocked(taskId: string, input: CeoRunInput): Promise<
     try {
       const signal = await beginRun(taskId, '接續規劃…');
       const fresh = getCeoTask(taskId) || task;
-      const ctx = await initRepoCtx(fresh, conn.token, conn.login, input.keys, input.settings, choice, images, docsText, signal);
+      const login = await resolveGhLogin(conn.token, conn.login, fresh.repo.split('/')[0] || '');
+      const ctx = await initRepoCtx(fresh, conn.token, login, input.keys, input.settings, choice, images, docsText, signal);
       ctx.mode = 'plan';
       ctx.systemPrompt = buildSystemPrompt(ctx);
       prependHistory(ctx, history);
@@ -3572,27 +3628,39 @@ async function resumeCeoTaskLocked(taskId: string, input: CeoRunInput): Promise<
   try {
     const signal = await beginRun(taskId, '接續上次進度…');
     const fresh = getCeoTask(taskId) || task;
-    const ctx = await initRepoCtx(fresh, conn.token, conn.login, input.keys, input.settings, choice, images, docsText, signal);
+    const login = await resolveGhLogin(conn.token, conn.login, fresh.repo.split('/')[0] || '');
+    const ctx = await initRepoCtx(fresh, conn.token, login, input.keys, input.settings, choice, images, docsText, signal);
     ctx.mode = 'exec';
     ctx.systemPrompt = buildSystemPrompt(ctx);
     prependHistory(ctx, history);
     activeCtx = ctx;
     stageOf(ctx, '接續上次進度…');
     const runs = await listRuns(ctx.token, ctx.owner, ctx.repo, ctx.branch, 10);
-    const related = runs.find(
-      (r) =>
-        (task.commitSha && r.head_sha === task.commitSha) ||
-        (task.runId && r.id === task.runId) ||
-        new Date(r.created_at).getTime() >= task.createdAt - 60000,
-    );
-    const planNote = task.plan ? '\n\n【已核准的計畫】\n' + planToText(task.plan) : '';
+    // 只認目前遠端最新 commit（沒有才退回任務最後記錄的 commit／run）對應的 Actions，不再用時間亂配
+
+    const matchSha = ctx.headSha || fresh.commitSha || '';
+    let related = matchSha ? runs.find((r) => r.head_sha === matchSha) || null : null;
+    if (!related && !matchSha && fresh.runId) related = runs.find((r) => r.id === fresh.runId) || null;
+    const planNote = fresh.plan ? '\n\n【已核准的計畫】\n' + planToText(fresh.plan) : '';
     if (related) {
-      const outcome = await waitForRunCompletion(ctx, related, Math.max(1, task.attempts));
+      const outcome = await waitForRunCompletion(ctx, related, Math.max(1, fresh.attempts));
       if (outcome.success) {
+        if (outcome.checkPrompt) {
+          await executeTask(
+            ctx,
+            outcome.checkPrompt +
+              '\n\n（這是接續上次被中斷的任務，需求是：' +
+              fresh.requirement +
+              '）' +
+              planNote,
+            false,
+          );
+          return;
+        }
         const now = getCeoTask(taskId) || ctx.task;
-        const summary = task.summary || '程式已推上 GitHub，編譯成功。';
+        const summary = fresh.summary || '程式已推上 GitHub，編譯成功。';
         addCeoMessage({ role: 'assistant', text: finalMessage(now, summary), kind: 'text', taskId });
-        patchCeoTask(taskId, { status: 'success', phase: '完成', summary: summary.slice(0, 500) });
+        patchCeoTask(taskId, { status: 'success', phase: '完成', summary: summary.slice(0, 500), error: undefined });
         logTask(taskId, 'success', '接續後編譯成功');
         if (now.commitSha) {
           try {
@@ -3606,25 +3674,41 @@ async function resumeCeoTaskLocked(taskId: string, input: CeoRunInput): Promise<
             /* ignore */
           }
         }
+        await notifyDone('CEO 任務完成', '「' + ctx.task.title + '」接續後編譯成功。');
+        return;
+      }
+      if (outcome.billingBlocked) {
+        const msg =
+          `「${ctx.task.title}」的編譯被 GitHub Actions 的付款／額度設定擋住，這不是程式問題，先停下來。` +
+          '\n處理好之後按任務卡上的「重試」再接著編譯。' +
+          (outcome.run?.html_url ? '\nGitHub Actions：' + outcome.run.html_url : '');
+        patchCeoTask(taskId, {
+          status: 'failed',
+          phase: 'GitHub 額度擋住編譯',
+          error: (outcome.error || 'GitHub Actions 被付款／額度擋住') + (outcome.log ? '\n\n' + outcome.log.slice(-800) : ''),
+        });
+        addCeoMessage({ role: 'assistant', text: msg, kind: 'error', taskId });
+        logTask(taskId, 'error', 'GitHub 額度／付款擋住編譯');
+        await notifyDone('CEO 任務停止', 'GitHub 額度擋住編譯，需要你看一下。');
         return;
       }
       await executeTask(
         ctx,
         (outcome.prompt || '請繼續修正編譯錯誤。') +
           '\n\n（這是接續上次被中斷的任務，需求是：' +
-          task.requirement +
+          fresh.requirement +
           '）' +
           planNote,
         false,
       );
       return;
     }
-    if (task.plan) {
-      await executeTask(ctx, initialExecPrompt(ctx, task.requirement, 0, task.plan), false);
+    if (fresh.plan) {
+      await executeTask(ctx, initialExecPrompt(ctx, fresh.requirement, 0, fresh.plan), false);
     } else {
       await executeTask(
         ctx,
-        `【使用者需求】\n${task.requirement}\n\n（這是接續上次被中斷的任務，請繼續完成並 commit 推上 GitHub。）\n`,
+        `【使用者需求】\n${fresh.requirement}\n\n（這是接續上次被中斷的任務，請先看 GitHub 上目前最新程式碼與最近一次 Actions 結果，從現況繼續完成並 commit 推上 GitHub。）\n`,
         false,
       );
     }
@@ -3637,7 +3721,10 @@ async function resumeCeoTaskLocked(taskId: string, input: CeoRunInput): Promise<
 
 /** 任務卡上的「重試」：修錯次數與上次錯誤特徵歸零，從目前的進度再跑一次 */
 async function retryCeoTaskLocked(taskId: string, input: CeoRunInput): Promise<void> {
-  if (getCeoState().busy) return;
+  if (getCeoState().busy) {
+    addCeoMessage({ role: 'assistant', text: '上一個任務還在跑，請稍等或先按停止。', kind: 'note', taskId });
+    return;
+  }
   const task = getCeoTask(taskId);
   if (!task) return;
   if (task.kind === 'app') {
@@ -3655,6 +3742,124 @@ async function retryCeoTaskLocked(taskId: string, input: CeoRunInput): Promise<v
   });
   logTask(taskId, 'retry', '使用者按了重試：修錯次數歸零，重新開始');
   await resumeCeoTaskLocked(taskId, input);
+}
+
+/** 舊的停止／失敗卡片按「重新接手」：沿用原本需求與同一個 repo 開一個乾淨的新任務，從 GitHub 現況繼續 */
+async function takeoverCeoTaskLocked(taskId: string, input: CeoRunInput): Promise<void> {
+  if (getCeoState().busy) {
+    addCeoMessage({ role: 'assistant', text: '上一個任務還在跑，請稍等或先按停止。', kind: 'note', taskId });
+    return;
+  }
+  const old = getCeoTask(taskId);
+  if (!old) return;
+  const choice = getCeoState().modelChoice;
+  const usable = usableKeys(input.keys);
+  if (usable.length === 0 && choice !== 'local') {
+    addCeoMessage({ role: 'assistant', text: '還沒有可用的雲端模型金鑰，請先到「設定」新增一組。', kind: 'error', taskId });
+    return;
+  }
+  const images: string[] = input.images?.length ? input.images : old.images ?? [];
+  const docsText = input.docsText || old.docsText || '';
+  const history = conversationHistory();
+
+  if (old.kind === 'app') {
+    const conn = await loadGhConn();
+    if (!conn.token) {
+      addCeoMessage({ role: 'assistant', text: '還沒有 GitHub token，請先到「設定」分頁的 GitHub 區塊貼上。', kind: 'error', taskId });
+      return;
+    }
+    let login = await resolveGhLogin(conn.token, conn.login, old.repo.split('/')[0] || '');
+    let repo = old.repo || '';
+    if (!repo && old.newRepoName && login) repo = login + '/' + old.newRepoName;
+    if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) {
+      addCeoMessage({
+        role: 'assistant',
+        text: '這筆舊任務沒有記錄可用的 GitHub repo，請直接告訴我「繼續完成 QuickBook 記帳 App，repo 是 owner/repo」，我開新任務接手。',
+        kind: 'error',
+        taskId,
+      });
+      return;
+    }
+    const task = makeTask(old.requirement, repo, 'app');
+    task.title = old.title;
+    task.groupId = old.groupId || getCeoState().activeGroupId;
+    task.status = 'running';
+    task.planStatus = 'approved';
+    task.phase = '重新接手…';
+    if (images.length) task.images = images.slice();
+    if (docsText) task.docsText = docsText;
+    if (old.docNames?.length) task.docNames = old.docNames.slice();
+    upsertCeoTask(task);
+    logTask(task.id, 'plan', `使用者按「重新接手」：沿用 ${repo} 與原需求開新任務（原任務：${old.title}）`);
+    addCeoMessage({
+      role: 'assistant',
+      text: `好，已開一個新任務重新接手：沿用「${repo}」目前的程式碼，不從零重寫。舊紀錄會留著當歷史。`,
+      kind: 'note',
+      taskId: task.id,
+    });
+    try {
+      const signal = await beginRun(task.id, '重新接手…');
+      const ctx = await initRepoCtx(task, conn.token, login, input.keys, input.settings, choice, images, docsText, signal);
+      ctx.mode = 'exec';
+      ctx.systemPrompt = buildSystemPrompt(ctx);
+      prependHistory(ctx, history);
+      activeCtx = ctx;
+      const oldSummary = [
+        `【原本的任務】${old.title}`,
+        old.error ? `【上次停止原因】${old.error.slice(0, 500)}` : '',
+        old.commitSha ? `【最後記錄的 commit】${old.commitSha}` : '',
+        old.runUrl ? `【最後的 GitHub Actions】${old.runUrl}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+      const prompt =
+        `【使用者需求】\n${old.requirement}\n\n` +
+        (oldSummary ? oldSummary + '\n\n' : '') +
+        `這是重新接手既有 repo「${repo}」的任務：\n` +
+        '1. 先讀 GitHub 上目前最新的程式碼，以及最近一次 GitHub Actions 編譯結果／錯誤紀錄（check_run、read_run_log 或 list_files／read_file），從現況接著修。\n' +
+        '2. 不要重新建立 repo、不要從零重寫，也不要把已經寫好的畫面與資料層刪掉。\n' +
+        '3. 把尚未修完的編譯錯誤修好，commit 推上去，等 GitHub Actions 編譯成功；成功後用 finish 總結給使用者。';
+      await executeTask(ctx, prompt, false);
+    } catch (e) {
+      await handleTaskError(task.id, e, true);
+    } finally {
+      finishRun();
+    }
+    return;
+  }
+
+  // 助理任務的重新接手
+  if (usable.length === 0) {
+    addCeoMessage({ role: 'assistant', text: '這個舊任務需要雲端模型金鑰才能接手，請先到「設定」新增一組。', kind: 'error', taskId });
+    return;
+  }
+  const task = makeTask(old.requirement, old.repo, 'assistant');
+  task.title = old.title;
+  task.groupId = old.groupId || getCeoState().activeGroupId;
+  task.status = 'running';
+  task.phase = '重新接手…';
+  task.planNeeded = false;
+  if (images.length) task.images = images.slice();
+  if (docsText) task.docsText = docsText;
+  upsertCeoTask(task);
+  logTask(task.id, 'plan', '使用者按「重新接手」：開新助理任務（原任務：' + old.title + '）');
+  try {
+    const signal = await beginRun(task.id, '重新接手…');
+    const ctx = await initAssistantCtx(task, input.keys, input.settings, choice, images, docsText, signal);
+    ctx.mode = 'assistant';
+    ctx.systemPrompt = buildSystemPrompt(ctx);
+    prependHistory(ctx, history);
+    activeCtx = ctx;
+    await executeTask(
+      ctx,
+      assistantStartPrompt(old.requirement + '\n\n（這是重新接手先前中斷的任務，請直接完成並回覆結果。）', images.length),
+      images.length > 0,
+    );
+  } catch (e) {
+    await handleTaskError(task.id, e, true);
+  } finally {
+    finishRun();
+  }
 }
 
 /** 還原 repo 到上一次編譯成功的穩定版（用新 commit 還原，不改歷史），並重新編譯 */
@@ -3800,13 +4005,22 @@ export async function ensureCeoHydrated(): Promise<void> {
 // ---------------------------------------------------------------------------
 
 function tryBeginRun(): boolean {
-  if (runLock > 0) return false;
-  runLock++;
+  if (runLock > 0) {
+    // 狀態已不是忙碌但鎖還卡著（通常是前一個網路請求異常中斷留下的）：超時就自動釋放
+    if (!getCeoState().busy && Date.now() - runLockAt > 60000) {
+      runLock = 0;
+    } else {
+      return false;
+    }
+  }
+  runLock = 1;
+  runLockAt = Date.now();
   return true;
 }
 
 function endRunLock(): void {
   runLock = Math.max(0, runLock - 1);
+  if (runLock === 0) runLockAt = 0;
 }
 
 export async function sendCeoMessage(text: string, input: CeoRunInput): Promise<void> {
@@ -3836,7 +4050,10 @@ export async function approveCeoPlan(taskId: string, input: CeoRunInput): Promis
     addCeoMessage({ role: 'assistant', text: '上一個任務還在跑，請稍等或先按停止。', kind: 'note' });
     return;
   }
-  if (!tryBeginRun()) return;
+  if (!tryBeginRun()) {
+    addCeoMessage({ role: 'assistant', text: '上一個任務還在收尾，請等幾秒再按一次；如果一直沒反應，請把 App 關掉重開。', kind: 'note', taskId });
+    return;
+  }
   try {
     await approveCeoPlanLocked(taskId, input);
   } finally {
@@ -3850,7 +4067,10 @@ export async function reviseCeoPlan(taskId: string, feedback: string, input: Ceo
     addCeoMessage({ role: 'assistant', text: '還在處理中，請稍等或先按停止。', kind: 'note' });
     return;
   }
-  if (!tryBeginRun()) return;
+  if (!tryBeginRun()) {
+    addCeoMessage({ role: 'assistant', text: '上一個任務還在收尾，請等幾秒再試；如果一直沒反應，請把 App 關掉重開。', kind: 'note', taskId });
+    return;
+  }
   try {
     await reviseCeoPlanLocked(taskId, feedback, input);
   } finally {
@@ -3860,8 +4080,14 @@ export async function reviseCeoPlan(taskId: string, feedback: string, input: Ceo
 
 export async function resumeCeoTask(taskId: string, input: CeoRunInput): Promise<void> {
   lastRunInput = input;
-  if (getCeoState().busy) return;
-  if (!tryBeginRun()) return;
+  if (getCeoState().busy) {
+    addCeoMessage({ role: 'assistant', text: '上一個任務還在跑，請稍等或先按停止。', kind: 'note', taskId });
+    return;
+  }
+  if (!tryBeginRun()) {
+    addCeoMessage({ role: 'assistant', text: '上一個任務還在收尾，請等幾秒再按一次；如果一直沒反應，請把 App 關掉重開再按「繼續」。', kind: 'note', taskId });
+    return;
+  }
   try {
     await resumeCeoTaskLocked(taskId, input);
   } finally {
@@ -3871,10 +4097,33 @@ export async function resumeCeoTask(taskId: string, input: CeoRunInput): Promise
 
 export async function retryCeoTask(taskId: string, input: CeoRunInput): Promise<void> {
   lastRunInput = input;
-  if (getCeoState().busy) return;
-  if (!tryBeginRun()) return;
+  if (getCeoState().busy) {
+    addCeoMessage({ role: 'assistant', text: '上一個任務還在跑，請稍等或先按停止。', kind: 'note', taskId });
+    return;
+  }
+  if (!tryBeginRun()) {
+    addCeoMessage({ role: 'assistant', text: '上一個任務還在收尾，請等幾秒再按一次；如果一直沒反應，請把 App 關掉重開。', kind: 'note', taskId });
+    return;
+  }
   try {
     await retryCeoTaskLocked(taskId, input);
+  } finally {
+    endRunLock();
+  }
+}
+
+export async function takeoverCeoTask(taskId: string, input: CeoRunInput): Promise<void> {
+  lastRunInput = input;
+  if (getCeoState().busy) {
+    addCeoMessage({ role: 'assistant', text: '上一個任務還在跑，請稍等或先按停止。', kind: 'note', taskId });
+    return;
+  }
+  if (!tryBeginRun()) {
+    addCeoMessage({ role: 'assistant', text: '上一個任務還在收尾，請等幾秒再按一次；如果一直沒反應，請把 App 關掉重開。', kind: 'note', taskId });
+    return;
+  }
+  try {
+    await takeoverCeoTaskLocked(taskId, input);
   } finally {
     endRunLock();
   }
@@ -3886,7 +4135,10 @@ export async function revertCeoToStable(taskId: string, input: CeoRunInput): Pro
     addCeoMessage({ role: 'assistant', text: '上一個任務還在跑，請稍等或先按停止。', kind: 'note' });
     return;
   }
-  if (!tryBeginRun()) return;
+  if (!tryBeginRun()) {
+    addCeoMessage({ role: 'assistant', text: '上一個任務還在收尾，請等幾秒再試。', kind: 'note', taskId });
+    return;
+  }
   try {
     await revertCeoToStableLocked(taskId, input);
   } finally {
@@ -3898,6 +4150,9 @@ export async function revertCeoToStable(taskId: string, input: CeoRunInput): Pro
 export async function resumeCeoQueue(input: CeoRunInput): Promise<void> {
   lastRunInput = input;
   if (getCeoState().busy) return;
-  if (runLock > 0) return;
+  if (runLock > 0) {
+    addCeoMessage({ role: 'assistant', text: '上一個任務還在收尾，請稍後再按一次「繼續送出」。', kind: 'note' });
+    return;
+  }
   await pumpQueue();
 }
