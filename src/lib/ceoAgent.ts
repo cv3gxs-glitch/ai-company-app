@@ -1488,7 +1488,7 @@ async function recordTaskHistory(repo: string, title: string, summary: string, s
   }
 }
 
-const MAX_BUILD_ATTEMPTS = 8;
+const MAX_BUILD_ATTEMPTS = 10;
 
 /** 設定有開「編譯時自動切公開」：推程式前若 repo 是私有就先改公開，整個任務結束再改回私有。 */
 async function ensureRepoPublicForBuild(ctx: RunCtx): Promise<void> {
@@ -1628,19 +1628,27 @@ async function commitStaged(ctx: RunCtx, message: string): Promise<{ ok: boolean
 
 function extractErrorLog(log: string): string {
   if (!log) return '（抓不到編譯紀錄）';
-  const lines = log.split('\n');
-  const marked = lines.filter((l) =>
-    /error:|^e: |FAILURE:|Execution failed|What went wrong|> Task .* FAILED|\*\*\*|Caused by|Exception|Unresolved reference|error\b|FAILED|Cannot|not found|Could not/i.test(
-      l,
-    ),
-  );
+  const clean = log.replace(/\x1b\[[0-9;]*m/g, '');
+  const lines = clean.split('\n');
+  // 先保留真正的編譯錯誤（Kotlin 的 e: file://... 等），放在最前面；不要讓 Gradle 下載／重試／cleanup 的雜訊把錯誤擠掉
+  const digest = compileErrorDigest(clean);
+  const marked = lines
+    .map((l) => l.trim())
+    .filter((l) =>
+      /FAILURE:|Execution failed|What went wrong|> Task .* FAILED|Caused by|Unresolved reference|Type mismatch|None of the following functions|Cannot infer/i.test(
+        l,
+      ),
+    )
+    .slice(-80);
+  const tail = lines.slice(-30).join('\n');
   let out = '';
-  if (marked.length > 0) {
-    out += marked.slice(-150).join('\n') + '\n';
+  if (digest.length > 0) {
+    out += '【編譯錯誤（共 ' + digest.length + ' 條）】\n' + digest.join('\n') + '\n';
+  } else if (marked.length > 0) {
+    out += '【錯誤相關行】\n' + marked.join('\n') + '\n';
   }
-  const tail = lines.slice(-140).join('\n');
-  out += '\n--- 最後 140 行 ---\n' + tail;
-  return out.slice(-15000);
+  out += '\n--- 最後 30 行 ---\n' + tail;
+  return out.slice(0, 14000);
 }
 
 /** 把編譯錯誤（Kotlin 的 e: file://...、Gradle 的 error:、TS 的 error）去重後完整列出，不要只留最後幾行 */
@@ -1994,12 +2002,15 @@ async function waitForRunCompletion(ctx: RunCtx, run: GhRun, attemptNo: number):
     '2. 同一個頂層宣告（fun、val、class、data class、object）在整個專案只能出現一次；補回之前刪掉的內容前，先查其他檔案是否已經有同樣的宣告（例如 list_files＋read_file 或 search_code）。\n' +
     '3. 補上 import 時確認套件名稱正確（Compose 的 collectAsState 在 androidx.compose.runtime；Dialog 在 androidx.compose.ui.window；clip 在 androidx.compose.ui.draw）。\n' +
     '4. 改完後用 self_check 逐項檢查，把每一條編譯錯誤對應的修正列進去。\n' +
-    '5. 同一個錯誤連續兩輪都修不好時，不要沿著前一次的補丁再補；先重新讀完整個失敗檔案，確認 import、函式簽名與 Compose API 的用法，再換一個完全不同的修法。' +
+    '5. 同一個錯誤連續兩輪都修不好時，不要沿著前一次的補丁再補；先重新讀完整個失敗檔案，確認 import、函式簽名與 Compose API 的用法，再換一個完全不同的修法。\n' +
+    '6. 看到 Unresolved reference: X（函式、畫面、顏色常數或變數）或 None of the following functions 時，先用 search_code／list_files／read_file 查 X 在專案裡是否已經有定義：有就改用現有的名稱或簽名呼叫；沒有就補上完整的定義（例如 @Composable fun X(...) { ... } 或 val X = Color(...)）放在合適的檔案，不能只改呼叫端就送上。\n' +
+    '7. 不能為了修一個錯誤而引入另一個還沒定義的新符號（例如把 Red 改成 Blue、呼叫 HomeScreen 卻沒有定義它）；每次寫入前確認你用到的每個函式與顏色都在專案裡找得到。\n' +
+    '8. 錯誤清單裡所有條目都要對應到具體修正；不要只修 collectAsState／import／lambda 參數這類其中一種，就忽略 Unresolved reference 或缺定義的問題。' +
     (sameError
       ? `\n注意：這個錯誤跟上一輪一模一樣。上一輪是「${prevModel || '前一顆模型'}」修的，它試過的修法沒有解決問題。` +
         (ctx.choice === ''
-          ? '系統這一輪會自動換另一顆模型接手；請不要照抄上一輪的改法，重新讀完整個檔案，換一個完全不同的修法（例如換寫法、補上缺少的 dependency、改 workflow）。'
-          : '請不要照抄上一輪的改法，重新讀完整個檔案，換一個完全不同的修法（例如換寫法、補上缺少的 dependency、改 workflow）。')
+          ? '系統這一輪會自動換另一顆模型接手；請不要照抄上一輪的改法，先列出還缺的符號與定義，重新讀完整個檔案，換一個完全不同的修法（例如補上缺少的函式或顏色常數、改用現有函式、補上缺少的 dependency、改 workflow）。'
+          : '請不要照抄上一輪的改法，先列出還缺的符號與定義，重新讀完整個檔案，換一個完全不同的修法（例如補上缺少的函式或顏色常數、改用現有函式、補上缺少的 dependency、改 workflow）。')
       : '');
   return { success: false, run: current, log, prompt, sameError };
 }
@@ -3127,11 +3138,17 @@ async function executeTask(ctx: RunCtx, startPrompt: string, imagesFirst: boolea
         const errText =
           `已經自動修錯 ${attemptsNow} 次仍然編譯失敗，先停下來。` +
           '可以看一下任務卡上的執行紀錄跟 GitHub Actions 連結，沒問題再按「重試」（修錯次數會歸零重新開始）。';
+        const finalDigest = compileErrorDigest(outcome.log || '');
         const lastLog = (outcome.log || '').slice(-1000);
+        const errTail = finalDigest.length
+          ? '\n\n【最後編譯錯誤】\n' + finalDigest.slice(0, 12).join('\n')
+          : lastLog
+            ? '\n\n' + lastLog
+            : '';
         patchCeoTask(taskId, {
           status: 'failed',
           phase: '自動修錯已達上限',
-          error: (errText + (lastLog ? '\n\n' + lastLog : '')).slice(0, 900),
+          error: (errText + errTail).slice(0, 1600),
         });
         addCeoMessage({
           role: 'assistant',
