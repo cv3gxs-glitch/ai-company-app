@@ -200,6 +200,43 @@ public class LocalModelPlugin extends Plugin {
 
     /** 下載中的取消旗標：按「停止下載」或通知列的「取消下載」時設 true。 */
     private static volatile boolean cancelDownload = false;
+    /** 一次只准一個下載在跑（跨分頁也擋），狀態留給地端模型頁回來時查 */
+    private static volatile boolean downloadRunning = false;
+    private static volatile JSObject lastProgress = null;
+
+    private void emitModelProgress(JSObject p) {
+        lastProgress = p;
+        notifyListeners("modelProgress", p);
+    }
+
+    private static String mbText(long bytes) {
+        long mb = bytes / (1024L * 1024L);
+        return mb >= 1024 ? String.format(java.util.Locale.US, "%.1f GB", mb / 1024.0) : mb + " MB";
+    }
+
+    /** 磁碟真的滿了（ErrnoException ENOSPC 等）：重試也沒用，要直接告訴使用者清空間 */
+    private static boolean isNoSpace(Throwable t) {
+        Throwable c = t;
+        int depth = 0;
+        while (c != null && depth < 8) {
+            String m = c.getMessage();
+            if (m != null && (m.contains("ENOSPC") || m.toLowerCase(java.util.Locale.US).contains("no space left")
+                    || m.contains("errno 28"))) return true;
+            if (c instanceof android.system.ErrnoException && ((android.system.ErrnoException) c).errno == 28) return true;
+            c = c.getCause();
+            depth++;
+        }
+        return false;
+    }
+
+    private long freeCacheBytes() {
+        try {
+            android.os.StatFs stat = new android.os.StatFs(getContext().getFilesDir().getAbsolutePath());
+            return stat.getAvailableBytes();
+        } catch (Throwable t) {
+            return -1;
+        }
+    }
 
     /** 通知列的「取消下載」按鈕用；下一次檢查就會停。 */
     static void requestCancelDownload() {
@@ -464,6 +501,41 @@ public class LocalModelPlugin extends Plugin {
         cancelDownload = true;
         JSObject ret = new JSObject();
         ret.put("ok", true);
+        call.resolve(ret);
+    }
+
+    /** 現在的模型下載狀態（切到別頁再回來時接回進度與停止鍵） */
+    @PluginMethod
+    public void downloadStatus(PluginCall call) {
+        JSObject ret = new JSObject();
+        ret.put("busy", downloadRunning);
+        ret.put("progress", lastProgress);
+        call.resolve(ret);
+    }
+
+    /** 是 Wi-Fi／有線還是行動網路（WebView 的 navigator.connection 拿不到 type，改問原生） */
+    @PluginMethod
+    public void networkInfo(PluginCall call) {
+        boolean wifi = false;
+        boolean connected = true;
+        boolean metered = false;
+        try {
+            android.net.ConnectivityManager cm = (android.net.ConnectivityManager)
+                    getContext().getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm != null && Build.VERSION.SDK_INT >= 23) {
+                android.net.Network n = cm.getActiveNetwork();
+                android.net.NetworkCapabilities cap = n != null ? cm.getNetworkCapabilities(n) : null;
+                connected = cap != null && cap.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET);
+                wifi = cap != null && (cap.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)
+                        || cap.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET));
+                metered = cm.isActiveNetworkMetered();
+            }
+        } catch (Throwable ignored) {
+        }
+        JSObject ret = new JSObject();
+        ret.put("wifi", wifi);
+        ret.put("connected", connected);
+        ret.put("metered", metered);
         call.resolve(ret);
     }
 
@@ -1282,7 +1354,15 @@ public class LocalModelPlugin extends Plugin {
     @PluginMethod
     public void downloadModel(final PluginCall call) {
         final String id = call.getString("id", "");
+        synchronized (LocalModelPlugin.class) {
+            if (downloadRunning) {
+                call.reject("已經有一個模型在下載中，請等它下載完成或到「地端模型」頁按停止");
+                return;
+            }
+            downloadRunning = true;
+        }
         cancelDownload = false;
+        lastProgress = null;
         final String label = id;
         DownloadService.start(getContext(), label);
         new Thread(new Runnable() {
@@ -1320,6 +1400,20 @@ public class LocalModelPlugin extends Plugin {
                         if (out.exists() && f.bytes > 0 && out.length() != f.bytes) {
                             out.delete();
                         }
+                        // 下載前先確認手機空間夠（還要留一點餘裕給解壓與系統暫存）
+                        long spaceNeed = 0;
+                        for (FileDef sf : files) {
+                            File so = new File(modelDir(), sf.name);
+                            boolean done = so.exists() && (sf.bytes <= 0 || so.length() == sf.bytes);
+                            if (!done && sf.bytes > 0) spaceNeed += sf.bytes;
+                        }
+                        if (bundle.unzip) spaceNeed = declaredTotal; // 下載完還要解壓一份
+                        long free = freeCacheBytes();
+                        if (free >= 0 && spaceNeed > 0 && free < spaceNeed + 60L * 1024 * 1024) {
+                            call.reject("手機空間不足：這個模型還需要約 " + mbText(spaceNeed) + "，目前只剩 " + mbText(free)
+                                    + "。請先到「地端模型」頁清掉不用的模型，或清理手機空間後再下載。");
+                            return;
+                        }
                         long got = downloadFileWithRetry(call, id, f, grand, declaredTotal);
                         if (got < 0) return; // 錯誤或取消，訊息已回給前端
                         grand += got;
@@ -1331,7 +1425,7 @@ public class LocalModelPlugin extends Plugin {
                         p.put("percent", 99);
                         p.put("doneBytes", declaredTotal);
                         p.put("totalBytes", declaredTotal);
-                        notifyListeners("modelProgress", p);
+                        emitModelProgress(p);
                         unzipBundle(bundle);
                     }
                     setInstalledVersion(id, version);
@@ -1342,10 +1436,17 @@ public class LocalModelPlugin extends Plugin {
                     ret.put("bytes", grand);
                     ret.put("version", version);
                     call.resolve(ret);
-                } catch (Exception e) {
-                    call.reject("下載失敗：" + (e.getMessage() == null ? "未知錯誤" : e.getMessage()));
+                } catch (Throwable e) {
+                    if (cancelDownload) {
+                        call.reject("已停止下載");
+                    } else if (isNoSpace(e)) {
+                        call.reject("手機空間不足：下載存不進去，請清理空間後再試。");
+                    } else {
+                        call.reject("下載失敗：" + (e.getMessage() == null ? "未知錯誤" : e.getMessage()));
+                    }
                 } finally {
                     DownloadService.stop(getContext());
+                    downloadRunning = false;
                 }
             }
         }).start();
@@ -1433,6 +1534,18 @@ public class LocalModelPlugin extends Plugin {
             try {
                 got = downloadOne(call, id, def, baseDone, grandTotal, url);
             } catch (Throwable t) {
+                if (cancelDownload) {
+                    call.reject("已停止下載");
+                    return -1;
+                }
+                if (isNoSpace(t)) {
+                    call.reject("手機空間不足：下載存不進去（已下載的部分會留著，清出空間後可以接續下載）。");
+                    return -1;
+                }
+                if (t instanceof Exception && t.getMessage() != null && t.getMessage().contains("存不進手機")) {
+                    call.reject(t.getMessage());
+                    return -1;
+                }
                 got = -1;
             }
             if (got >= 0) return got;
@@ -1456,7 +1569,7 @@ public class LocalModelPlugin extends Plugin {
             p.put("totalBytes", grandTotal);
             p.put("retry", attempt);
             p.put("message", note + "，第 " + attempt + " 次重試（" + (backoff / 1000) + " 秒後）");
-            notifyListeners("modelProgress", p);
+            emitModelProgress(p);
             DownloadService.update(getContext(), note + "，第 " + attempt + " 次重試", grandTotal > 0 ? (int) (baseDone * 100 / grandTotal) : -1);
             try {
                 Thread.sleep(backoff);
@@ -1560,7 +1673,7 @@ public class LocalModelPlugin extends Plugin {
                     p.put("totalBytes", grandTotal);
                     p.put("retry", 0);
                     p.put("speed", speed);
-                    notifyListeners("modelProgress", p);
+                    emitModelProgress(p);
                     DownloadService.update(getContext(), def.name, pct);
                 }
             }
@@ -2004,6 +2117,15 @@ public class LocalModelPlugin extends Plugin {
     @PluginMethod
     public void localChatReset(PluginCall call) {
         llm.resetChat();
+        JSObject ret = new JSObject();
+        ret.put("ok", true);
+        call.resolve(ret);
+    }
+
+    /** 停止正在跑的地端對談（停止鍵用）：中斷產生，舊結果由前端依停止旗標丟棄 */
+    @PluginMethod
+    public void localChatCancel(PluginCall call) {
+        llm.cancelChat();
         JSObject ret = new JSObject();
         ret.put("ok", true);
         call.resolve(ret);

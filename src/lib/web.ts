@@ -1,3 +1,6 @@
+import { generateImageWithKey } from './llm';
+import type { KeyEntry } from './store';
+
 // 上網工具：查網路、搜圖、生圖、抓網頁正文。
 // 做法照「AI智能公司」插件：DuckDuckGo 的 html／lite 兩版當主力、Google 新聞當後備。
 // App 裡一般網頁沒有 CORS 標頭，所以 capacitor.config.ts 打開了 CapacitorHttp，由原生層發請求。
@@ -36,10 +39,24 @@ export const DEFAULT_WEB_SETTINGS: WebToolSettings = {
 const UA =
   'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36';
 
-function timeout(ms: number): { signal: AbortSignal; done: () => void } {
+function timeout(ms: number, ext?: AbortSignal): { signal: AbortSignal; done: () => void } {
   const c = new AbortController();
   const t = setTimeout(() => c.abort(), ms);
-  return { signal: c.signal, done: () => clearTimeout(t) };
+  const onExt = () => {
+    clearTimeout(t);
+    c.abort();
+  };
+  if (ext) {
+    if (ext.aborted) c.abort();
+    else ext.addEventListener('abort', onExt, { once: true });
+  }
+  return {
+    signal: c.signal,
+    done: () => {
+      clearTimeout(t);
+      ext?.removeEventListener('abort', onExt);
+    },
+  };
 }
 
 function decodeEntities(s: string): string {
@@ -106,13 +123,13 @@ function parseDdg(html: string, max: number, linkClass: RegExp): SearchHit[] {
   return out;
 }
 
-async function duckSearch(query: string, max: number): Promise<SearchHit[]> {
+async function duckSearch(query: string, max: number, ext?: AbortSignal): Promise<SearchHit[]> {
   const endpoints = [
     { url: 'https://html.duckduckgo.com/html/?q=' + encodeURIComponent(query) + '&kl=tw-tzh', cls: /result__a/ },
     { url: 'https://lite.duckduckgo.com/lite/?q=' + encodeURIComponent(query) + '&kl=tw-tzh', cls: /result-link/ },
   ];
   for (const ep of endpoints) {
-    const { signal, done } = timeout(15000);
+    const { signal, done } = timeout(15000, ext);
     try {
       const res = await fetch(ep.url, {
         signal,
@@ -130,8 +147,8 @@ async function duckSearch(query: string, max: number): Promise<SearchHit[]> {
   return [];
 }
 
-async function googleNews(query: string, max: number): Promise<SearchHit[]> {
-  const { signal, done } = timeout(15000);
+async function googleNews(query: string, max: number, ext?: AbortSignal): Promise<SearchHit[]> {
+  const { signal, done } = timeout(15000, ext);
   try {
     const url =
       'https://news.google.com/rss/search?q=' + encodeURIComponent(query) + '&hl=zh-TW&gl=TW&ceid=TW:zh-Hant';
@@ -152,8 +169,8 @@ async function googleNews(query: string, max: number): Promise<SearchHit[]> {
   }
 }
 
-async function googleCse(q: string, key: string, cx: string, max: number, images = false): Promise<SearchHit[]> {
-  const { signal, done } = timeout(15000);
+async function googleCse(q: string, key: string, cx: string, max: number, images = false, ext?: AbortSignal): Promise<SearchHit[]> {
+  const { signal, done } = timeout(15000, ext);
   try {
     const url =
       'https://www.googleapis.com/customsearch/v1?key=' + encodeURIComponent(key) +
@@ -177,25 +194,30 @@ async function googleCse(q: string, key: string, cx: string, max: number, images
 }
 
 /** 查網路：Google CSE（有金鑰）→ DuckDuckGo → Google 新聞，三條依序試。 */
-export async function webSearch(q: string, settings: WebToolSettings, max = 5): Promise<SearchHit[]> {
+export async function webSearch(q: string, settings: WebToolSettings, max = 5, signal?: AbortSignal): Promise<SearchHit[]> {
   const query = q.trim();
   if (!query) return [];
+  if (signal?.aborted) return [];
   if (settings.searchSource === 'key' && settings.googleKey && settings.googleCx) {
-    const r = await googleCse(query, settings.googleKey, settings.googleCx, max);
+    const r = await googleCse(query, settings.googleKey, settings.googleCx, max, false, signal);
     if (r.length > 0) return r;
   }
-  const ddg = await duckSearch(query, max);
+  const ddg = await duckSearch(query, max, signal);
   if (ddg.length > 0) return ddg;
-  return googleNews(query, max);
+  return googleNews(query, max, signal);
 }
 
 /** 把幾筆結果的正文抓下來，讓模型真的讀得到內容（不是只看摘要）。 */
-export async function enrichHits(hits: SearchHit[], perPage = 900, howMany = 3): Promise<SearchHit[]> {
+export async function enrichHits(hits: SearchHit[], perPage = 900, howMany = 3, signal?: AbortSignal): Promise<SearchHit[]> {
   const out: SearchHit[] = [];
   for (let i = 0; i < hits.length; i += 1) {
     const h = hits[i];
+    if (signal?.aborted) {
+      out.push(...hits.slice(i));
+      break;
+    }
     if (i < howMany) {
-      const text = await fetchPageText(h.url, perPage);
+      const text = await fetchPageText(h.url, perPage, signal);
       out.push(text ? { ...h, snippet: (h.snippet ? h.snippet + ' ' : '') + text } : h);
     } else {
       out.push(h);
@@ -205,21 +227,21 @@ export async function enrichHits(hits: SearchHit[], perPage = 900, howMany = 3):
 }
 
 /** DuckDuckGo 圖片：先拿 vqd 權杖，再打 i.js。 */
-export async function imageSearch(q: string, settings: WebToolSettings): Promise<ImageHit[]> {
+export async function imageSearch(q: string, settings: WebToolSettings, signal?: AbortSignal): Promise<ImageHit[]> {
   const query = q.trim();
   if (!query) return [];
 
   if (settings.searchSource === 'key' && settings.googleKey && settings.googleCx) {
-    const hits = await googleCse(query, settings.googleKey, settings.googleCx, 20, true);
+    const hits = await googleCse(query, settings.googleKey, settings.googleCx, 20, true, signal);
     if (hits.length > 0) {
       return hits.map((h) => ({ thumb: h.url, full: h.url, title: h.title, source: 'Google' }));
     }
   }
 
-  const { signal, done } = timeout(15000);
+  const { signal: sig, done } = timeout(15000, signal);
   try {
     const landing = await fetch('https://duckduckgo.com/?q=' + encodeURIComponent(query) + '&iax=images&ia=images', {
-      signal,
+      signal: sig,
       headers: { 'User-Agent': UA, Accept: 'text/html' },
     });
     const html = await landing.text();
@@ -230,7 +252,7 @@ export async function imageSearch(q: string, settings: WebToolSettings): Promise
     if (!vqd) return [];
     const res = await fetch(
       'https://duckduckgo.com/i.js?l=wt-wt&o=json&q=' + encodeURIComponent(query) + '&vqd=' + encodeURIComponent(vqd) + '&f=,,,&p=1',
-      { signal, headers: { 'User-Agent': UA, Accept: 'application/json', Referer: 'https://duckduckgo.com/' } },
+      { signal: sig, headers: { 'User-Agent': UA, Accept: 'application/json', Referer: 'https://duckduckgo.com/' } },
     );
     if (!res.ok) return [];
     const data = await res.json();
@@ -252,8 +274,8 @@ export async function imageSearch(q: string, settings: WebToolSettings): Promise
 }
 
 /** 只用來讀公開頁面的正文（給查網路補充內容用）。 */
-export async function fetchPageText(url: string, maxChars = 1500): Promise<string> {
-  const { signal, done } = timeout(12000);
+export async function fetchPageText(url: string, maxChars = 1500, ext?: AbortSignal): Promise<string> {
+  const { signal, done } = timeout(12000, ext);
   try {
     const res = await fetch(url, { signal, headers: { 'User-Agent': UA } });
     if (!res.ok) return '';
@@ -353,7 +375,7 @@ async function geminiImage(key: string, prompt: string, ratio?: string): Promise
  */
 export async function generateImage(
   prompt: string,
-  opts: { provider: 'agnes' | 'gemini' | 'other' | 'none'; key: string; ratio?: string },
+  opts: { provider: 'agnes' | 'gemini' | 'other' | 'none'; key: string; ratio?: string; entry?: KeyEntry },
 ): Promise<GeneratedImage> {
   // 畫面上容易冒出假文字：一律補一句英文「不要文字」，使用者原句不動
   const clean = /no text/i.test(prompt)
@@ -364,8 +386,12 @@ export async function generateImage(
   if (opts.provider === 'gemini' && opts.key) return geminiImage(opts.key, clean, opts.ratio);
 
   if (opts.key && opts.provider === 'other') {
-    // 其他家走 OpenAI 相容的 /images/generations
-    throw new Error('這組金鑰沒有生圖端點，請改用 Agnes 或 Gemini');
+    // 其他家（OpenAI、Grok 等）走 OpenAI 相容的 /images/generations
+    if (!opts.entry) throw new Error('這組金鑰沒有生圖端點，請改用 Agnes 或 Gemini');
+    const r = await generateImageWithKey(opts.entry, clean);
+    const url = r.url || r.dataUrl || '';
+    if (!url) throw new Error(opts.entry.label + ' 沒有回圖');
+    return { url, via: r.via };
   }
 
   throw new Error('生圖要先有一組金鑰：到「設定」加 Agnes 或 Gemini 的金鑰，或下載本機生圖模型');

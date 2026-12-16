@@ -2,6 +2,7 @@ package com.cubelv.aicompany;
 
 import android.content.Intent;
 import android.os.Bundle;
+import android.widget.Toast;
 
 import com.getcapacitor.BridgeActivity;
 
@@ -40,6 +41,39 @@ public class MainActivity extends BridgeActivity {
         super.onTrimMemory(level);
         try {
             SdVideoEngine.logLine("-- app onTrimMemory level=" + level + " --");
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 連按兩次返回鍵才離開 App；第一次先讓網頁關浮層或回上一個分頁 */
+    private long lastBackAt = 0;
+
+    @Override
+    public void onBackPressed() {
+        try {
+            if (getBridge() != null && getBridge().getWebView() != null) {
+                getBridge().getWebView().evaluateJavascript(
+                        "(function(){try{return (window.__handleAppBack && window.__handleAppBack()) ? '1' : '0';}catch(e){return '0';}})()",
+                        value -> {
+                            boolean handled = value != null && value.contains("1");
+                            if (!handled) handleExitBack();
+                        });
+                return;
+            }
+        } catch (Throwable ignored) {
+        }
+        handleExitBack();
+    }
+
+    private void handleExitBack() {
+        long now = System.currentTimeMillis();
+        if (now - lastBackAt < 2000) {
+            finish();
+            return;
+        }
+        lastBackAt = now;
+        try {
+            Toast.makeText(this, "再按一次返回鍵即可離開", Toast.LENGTH_SHORT).show();
         } catch (Throwable ignored) {
         }
     }

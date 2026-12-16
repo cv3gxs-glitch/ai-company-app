@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from 'react';
 import { Preferences } from '@capacitor/preferences';
+import { offloadMediaList } from './mediaStore';
 
 /** CEO 分頁的對話訊息 */
 export interface CeoMetaGroup {
@@ -115,6 +116,13 @@ export interface CeoTask {
   // ---- 0.42.0 ----
   planStatus?: CeoPlanStatus;
   plan?: CeoPlan;
+  /** 這件工作開始前是否需要先給使用者確認計畫（一般助理任務不需要） */
+  planNeeded?: boolean;
+  /** 使用者附上的圖片（續跑、核准時要一起帶回去） */
+  images?: string[];
+  /** 使用者附上的文件內容與檔名（不進對話訊息，只留在任務上讓續跑用得到） */
+  docsText?: string;
+  docNames?: string[];
   logs?: CeoLogEntry[];
   usage?: CeoUsage;
   commits?: CeoCommitInfo[];
@@ -147,6 +155,10 @@ export interface CeoState {
   modelChoice: string;
   /** 上一個任務還在跑時，先排隊等它做完再處理的訊息 */
   queue: CeoQueueItem[];
+  /** 紀錄寫進手機失敗時的提示（空字串正常） */
+  saveError: string;
+  /** 舊資料讀完了沒（沒讀完前不要送出，不然會被空資料蓋掉） */
+  hydrated: boolean;
 }
 
 export const CEO_REPO_KEY = 'ai_company_ceo_repo_v1';
@@ -184,6 +196,8 @@ let state: CeoState = {
   streamingText: '',
   modelChoice: '',
   queue: [],
+  saveError: '',
+  hydrated: false,
 };
 
 const listeners = new Set<() => void>();
@@ -252,8 +266,25 @@ async function persistMessages(): Promise<void> {
       key: CHAT_STORAGE,
       value: JSON.stringify(state.messages),
     });
+    if (state.saveError) set({ saveError: '' });
   } catch {
-    /* 存不下就算了 */
+    // 太大或空間不足：只留每組最近幾則再試一次；還是不行就讓使用者知道
+    try {
+      const kept: CeoMsg[] = [];
+      const seen: Record<string, number> = {};
+      for (const m of [...state.messages].reverse()) {
+        const g = m.groupId || state.activeGroupId || DEFAULT_GROUP.id;
+        const n = (seen[g] || 0) + 1;
+        if (n > 30) continue;
+        seen[g] = n;
+        kept.push(m);
+      }
+      kept.reverse();
+      await Preferences.set({ key: CHAT_STORAGE, value: JSON.stringify(kept) });
+      set({ saveError: 'CEO 對話紀錄太長，只存下每組最近 30 則。' });
+    } catch {
+      set({ saveError: 'CEO 對話紀錄存不進去（手機空間可能不足），關掉 App 後新訊息可能不見。' });
+    }
   }
 }
 
@@ -264,8 +295,65 @@ async function persistTasks(): Promise<void> {
       value: JSON.stringify(state.tasks),
     });
   } catch {
-    /* 存不下就算了 */
+    // 任務的紀錄與計畫比較大，存不進去時只留最近 10 件
+    try {
+      await Preferences.set({
+        key: TASKS_STORAGE,
+        value: JSON.stringify(state.tasks.slice(0, 10)),
+      });
+      set({ saveError: 'CEO 任務紀錄太多，只存下最近 10 件。' });
+    } catch {
+      set({ saveError: 'CEO 任務紀錄存不進去（手機空間可能不足）。' });
+    }
   }
+}
+
+/** 訊息裡的 dataURL 媒體改存成 App 資料夾裡的檔案，免得對話紀錄愈存愈胖 */
+async function offloadMessageMedia(id: string): Promise<void> {
+  const msg = state.messages.find((m) => m.id === id);
+  if (!msg) return;
+  const [img, vid, aud] = await Promise.all([
+    offloadMediaList(msg.images, 'img'),
+    offloadMediaList(msg.videos, 'video'),
+    offloadMediaList(msg.audios, 'audio'),
+  ]);
+  if (!img.changed && !vid.changed && !aud.changed) return;
+  set({
+    messages: state.messages.map((m) =>
+      m.id === id
+        ? {
+            ...m,
+            images: img.list ?? m.images,
+            videos: vid.list ?? m.videos,
+            audios: aud.list ?? m.audios,
+          }
+        : m,
+    ),
+  });
+  void persistMessages();
+}
+
+async function migrateOldMedia(): Promise<void> {
+  let any = false;
+  for (const m of [...state.messages]) {
+    const all = [...(m.images || []), ...(m.videos || []), ...(m.audios || [])];
+    if (!all.some((u) => typeof u === 'string' && u.startsWith('data:'))) continue;
+    const [img, vid, aud] = await Promise.all([
+      offloadMediaList(m.images, 'img'),
+      offloadMediaList(m.videos, 'video'),
+      offloadMediaList(m.audios, 'audio'),
+    ]);
+    if (!img.changed && !vid.changed && !aud.changed) continue;
+    any = true;
+    set({
+      messages: state.messages.map((x) =>
+        x.id === m.id
+          ? { ...x, images: img.list ?? x.images, videos: vid.list ?? x.videos, audios: aud.list ?? x.audios }
+          : x,
+      ),
+    });
+  }
+  if (any) await persistMessages();
 }
 
 let hydrated = false;
@@ -281,6 +369,7 @@ export async function hydrateCeo(): Promise<void> {
 }
 
 async function hydrateCeoOnce(): Promise<void> {
+  let loadError = '';
   try {
     const [chat, tasks, model, queued, groupsPref, activePref] = await Promise.all([
       Preferences.get({ key: CHAT_STORAGE }),
@@ -319,14 +408,37 @@ async function hydrateCeoOnce(): Promise<void> {
     let messages: CeoMsg[] = [];
     let list: CeoTask[] = [];
     if (chat.value) {
-      const parsed = JSON.parse(chat.value);
-      if (Array.isArray(parsed)) {
-        messages = (parsed as CeoMsg[]).map((m) => ({ ...m, groupId: m.groupId && groups.some((g) => g.id === m.groupId) ? m.groupId : groups[0].id }));
+      try {
+        const parsed = JSON.parse(chat.value);
+        if (Array.isArray(parsed)) {
+          for (const raw of parsed as CeoMsg[]) {
+            if (!raw || typeof raw !== 'object' || typeof raw.id !== 'string' || typeof raw.text !== 'string') continue;
+            messages.push({
+              ...raw,
+              role: raw.role === 'user' ? 'user' : 'assistant',
+              images: Array.isArray(raw.images) ? raw.images : undefined,
+              videos: Array.isArray(raw.videos) ? raw.videos : undefined,
+              audios: Array.isArray(raw.audios) ? raw.audios : undefined,
+              docNames: Array.isArray(raw.docNames) ? raw.docNames : undefined,
+              at: Number(raw.at) || Date.now(),
+              groupId: raw.groupId && groups.some((g) => g.id === raw.groupId) ? raw.groupId : groups[0].id,
+            });
+          }
+        }
+      } catch {
+        // 這份壞了：先備一份原始字串，再把看起來完好的每一則救回來，不要整份丟掉
+        loadError = '舊的 CEO 對話紀錄格式有問題，已保留備份，可用的訊息會照常顯示。';
+        try {
+          await Preferences.set({ key: CHAT_STORAGE + '_bak', value: chat.value.slice(0, 200000) });
+        } catch {
+          /* 備份也存不下就算了 */
+        }
       }
     }
     if (tasks.value) {
-      const parsed = JSON.parse(tasks.value);
-      if (Array.isArray(parsed)) {
+      try {
+        const parsed = JSON.parse(tasks.value);
+        if (Array.isArray(parsed)) {
         // 上次 App 被系統關掉時還在跑的工作：標成中斷，使用者可以按繼續
         list = (parsed as CeoTask[]).map((t) => {
           const status = t.status as CeoTaskStatus;
@@ -355,6 +467,14 @@ async function hydrateCeoOnce(): Promise<void> {
             commits: t.commits || [],
           };
         });
+        }
+      } catch {
+        try {
+          await Preferences.set({ key: TASKS_STORAGE + '_bak', value: tasks.value.slice(0, 200000) });
+        } catch {
+          /* 備份也存不下就算了 */
+        }
+        loadError = (loadError ? loadError + ' ' : '') + '舊的任務紀錄讀取失敗，已保留備份，重新送出即可。';
       }
     }
     try {
@@ -389,10 +509,15 @@ async function hydrateCeoOnce(): Promise<void> {
       activeTaskId: '',
       streamingText: '',
       queue: queue.map((q) => ({ ...q, groupId: q.groupId || groups[0].id })),
+      hydrated: true,
+      saveError: loadError,
     });
     hydrated = true;
+    void migrateOldMedia();
   } catch {
-    /* 壞掉就當沒有 */
+    /* 整個讀不到：仍然要讓畫面能送出訊息，不要卡在沒 hydrate 的狀態 */
+    set({ hydrated: true });
+    hydrated = true;
   }
 }
 
@@ -430,6 +555,7 @@ export function addCeoMessage(msg: Omit<CeoMsg, 'id' | 'at'> & { id?: string; at
   const messages = trimMessages([...state.messages, full]);
   set({ messages });
   void persistMessages();
+  void offloadMessageMedia(full.id);
   return full;
 }
 

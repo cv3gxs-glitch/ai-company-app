@@ -223,8 +223,10 @@ export interface LocalModelPlugin {
   echo(options: { text: string }): Promise<{ text: string; native: boolean }>;
   diagnose(): Promise<DiagnoseResult>;
   listModels(): Promise<{ models: ModelInfo[] }>;
-  downloadModel(options: { id: string }): Promise<{ ok: boolean; bytes: number; version?: number }>;
+  downloadModel(options: { id: string }): Promise<{ ok: boolean; bytes: number; version?: number; cancelled?: boolean; error?: string; code?: string }>;
   cancelDownload(): Promise<{ ok: boolean }>;
+  downloadStatus(): Promise<{ busy: boolean; progress?: DownloadProgress | null }>;
+  networkInfo(): Promise<{ wifi: boolean; connected: boolean; metered: boolean }>;
   /** Android 13 以後顯示下載通知要使用者同意（不給也能下載） */
   requestNotificationPermission(): Promise<{ ok: boolean }>;
   checkModelUpdates(): Promise<{
@@ -461,6 +463,7 @@ export interface LocalModelPlugin {
     modelId?: LocalModelId;
   }): Promise<{ text: string; ms: number; tokens: number; modelId?: LocalModelId; backend?: string }>;
   localChatReset(): Promise<{ ok: boolean }>;
+  localChatCancel(): Promise<{ ok: boolean }>;
   llmFree(): Promise<{ ok: boolean }>;
   micTest(): Promise<{ ok: boolean; peak: number; heard: boolean }>;
   liveErrorLog(options?: { clear?: boolean }): Promise<{ text: string }>;

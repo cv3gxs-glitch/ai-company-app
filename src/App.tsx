@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { Capacitor } from '@capacitor/core';
 import ChatPage from './pages/ChatPage';
 import RoundtablePage from './pages/RoundtablePage';
 import LocalModelsPage from './pages/LocalModelsPage';
@@ -14,6 +15,7 @@ import { hydrateCeo, useCeoState } from './lib/ceoStore';
 import { useDragOrder } from './lib/useDragOrder';
 import { initLocale, t, useLocale } from './lib/i18n';
 import { loadEntitlement, toStatus, type Entitlement, type ProStatus } from './lib/entitle';
+import { handleAppBack } from './lib/backHandler';
 import { loadKeys, loadSettings, saveKeys, saveSettings, type AppSettings, type KeyEntry } from './lib/store';
 
 type Tab = 'chat' | 'ceo' | 'roundtable' | 'local' | 'browser' | 'records' | 'settings' | 'build';
@@ -40,6 +42,7 @@ export default function App() {
   /** 從 CEO／編譯機跳去設定頁時要開的子分頁 */
   const [settingsInitialTab, setSettingsInitialTab] = useState<SetTab | null>(null);
   const barTimer = useRef<number | null>(null);
+  const mainRef = useRef<HTMLDivElement>(null);
   const locale = useLocale();
   const ceoState = useCeoState();
   const visibleTabs = ent?.dev ? TABS : TABS.filter((b) => b.id !== 'build' && b.id !== 'ceo');
@@ -81,6 +84,53 @@ export default function App() {
     };
   }, [canCollapse, armCollapse]);
 
+  /** 回到前景或每分鐘重新讀一次資格：試用到期、付款剛好過期時不用重開 App 才生效 */
+  useEffect(() => {
+    let alive = true;
+    const refreshEnt = () => {
+      void loadEntitlement()
+        .then((e) => {
+          if (alive) setEnt(toStatus(e));
+        })
+        .catch(() => undefined);
+    };
+    const onVis = () => {
+      if (document.visibilityState === 'visible') refreshEnt();
+    };
+    document.addEventListener('visibilitychange', onVis);
+    const timer = window.setInterval(refreshEnt, 60000);
+    return () => {
+      alive = false;
+      document.removeEventListener('visibilitychange', onVis);
+      window.clearInterval(timer);
+    };
+  }, []);
+
+  /** Android 返回鍵：先關浮層，再回上一個分頁，最後連按兩次才離開 App */
+  const tabRef = useRef<Tab>('chat');
+  const prevTabRef = useRef<Tab>('chat');
+  useEffect(() => {
+    if (tabRef.current !== tab) {
+      prevTabRef.current = tabRef.current;
+      tabRef.current = tab;
+    }
+  }, [tab]);
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform()) return;
+    const w = window as unknown as { __handleAppBack?: () => boolean };
+    w.__handleAppBack = () => {
+      if (handleAppBack()) return true;
+      if (tabRef.current !== 'chat') {
+        setTab(prevTabRef.current && prevTabRef.current !== tabRef.current ? prevTabRef.current : 'chat');
+        return true;
+      }
+      return false;
+    };
+    return () => {
+      delete w.__handleAppBack;
+    };
+  }, []);
+
   useEffect(() => {
     void hydrateCeo();
     void Promise.all([
@@ -98,6 +148,13 @@ export default function App() {
       setReady(true);
     });
   }, []);
+
+  // 所有分頁共用同一個捲動容器：非對話類的分頁切過來時要從頂端看起
+  //（聊天與 CEO 頁由各自的 useStickToBottom 捲到最新訊息）
+  useEffect(() => {
+    if (tab === 'chat' || tab === 'ceo') return;
+    mainRef.current?.scrollTo({ top: 0 });
+  }, [tab]);
 
   function onEntitlement(e: Entitlement): void {
     setEnt(toStatus(e));
@@ -135,7 +192,7 @@ export default function App() {
 
   return (
     <div className={'app' + (canCollapse && !barOpen ? ' tb-hidden' : '')}>
-      <div className="app-main">
+      <div className="app-main" ref={mainRef}>
         {!ready || !settings ? null : tab === 'chat' ? (
           <ChatPage
             keys={keys}

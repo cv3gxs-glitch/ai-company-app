@@ -9,84 +9,27 @@ import {
   SITES,
   WebAI,
   type HistoryItem,
-  type ProgressEvent,
-  type ResultEvent,
   type SiteState,
   type WebSite,
 } from '../lib/webai';
+import {
+  askBrowser,
+  clearBrowserRounds,
+  deleteBrowserRound,
+  ensureBrowserInit,
+  setBrowserAttach,
+  useBrowserState,
+  type Round,
+  type SendMode,
+} from '../lib/browserStore';
 import { useDragOrder } from '../lib/useDragOrder';
-
-type AnswerState = 'idle' | 'running' | 'sent' | 'done' | 'error';
-type SendMode = 'all' | 'single';
-
-interface Answer {
-  state: AnswerState;
-  text: string;
-  note: string;
-  images?: string[];
-  /** 圖片在網頁裡的原始網址：可以拿來存「原尺寸」的檔 */
-  imageUrls?: string[];
-}
-
-interface Round {
-  id: string;
-  q: string;
-  /** 這一句是不是在叫它生圖（生圖的結果只顯示圖，不顯示底下那串文字） */
-  image?: boolean;
-  answers: Record<WebSite, Answer>;
-}
-
-/** 句子是不是在叫 AI 生圖（跟原生端同一套判斷，前端只用來決定卡片顯示） */
-function looksLikeImageText(t: string): boolean {
-  const s = t.toLowerCase();
-  if (
-    /生成圖片|生成一張|產生圖片|產生一張|畫一張|畫一幅|畫個|幫我畫|幫我生成|繪製|插畫|生圖|來一張圖|做一張圖|設計一張|generate an image|create an image|draw an image|draw me|make an image|make a picture|image of|picture of|imagine/.test(
-      s,
-    )
-  ) {
-    return true;
-  }
-  const subject = /圖|海報|貼圖|桌布|照片|image|picture|drawing/.test(s);
-  const action = /生成|畫|做|設計|給我|來一張|generate|draw|make|create/.test(s);
-  return subject && action;
-}
-
-const STORE_KEY = 'ai_company_browser_v1';
-
-function blank(): Answer {
-  return { state: 'idle', text: '', note: '' };
-}
-
-function blankAnswers(): Record<WebSite, Answer> {
-  return { chatgpt: blank(), gemini: blank() };
-}
-
-function loadSaved(): Round[] {
-  try {
-    const raw = localStorage.getItem(STORE_KEY);
-    if (!raw) return [];
-    const o = JSON.parse(raw) as { rounds?: Round[] };
-    if (!Array.isArray(o.rounds)) return [];
-    // 分頁換過（DeepSeek、Meta AI 都拿掉了）：舊分頁的答案直接丟掉，缺的補成空白
-    return o.rounds.map((r) => ({
-      ...r,
-      answers: {
-        chatgpt: r.answers?.chatgpt ?? blank(),
-        gemini: r.answers?.gemini ?? blank(),
-      },
-    }));
-  } catch {
-    return [];
-  }
-}
 
 export default function BrowserPage() {
   const locale = useLocale();
   void locale;
   const [site, setSite] = useState<WebSite>('chatgpt');
-  const [rounds, setRounds] = useState<Round[]>(() => loadSaved());
+  const { rounds, busy, attach } = useBrowserState();
   const [input, setInput] = useState('');
-  const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
   const [notice, setNotice] = useState('');
   const [toolsOpen, setToolsOpen] = useState(false);
@@ -97,9 +40,7 @@ export default function BrowserPage() {
   const [siteStates, setSiteStates] = useState<Record<string, SiteState> | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
   const [plusOpen, setPlusOpen] = useState(false);
-  const [attach, setAttach] = useState<{ name: string; preview: string; isImage: boolean } | null>(
-    null,
-  );
+  const setAttach = setBrowserAttach;
   // 紀錄：這家網站自己的對話清單
   const [historyOpen, setHistoryOpen] = useState(false);
   const [historyLoading, setHistoryLoading] = useState(false);
@@ -109,22 +50,6 @@ export default function BrowserPage() {
   const fileRef = useRef<HTMLInputElement>(null);
   const touchY = useRef(0);
   const swiped = useRef(false);
-
-  useEffect(() => {
-    try {
-      // 圖片只是這次開著能看：base64 存進手機的暫存會很快爆掉，整個列表都會變慢
-      const slim = rounds.slice(-40).map((r) => ({
-        ...r,
-        answers: {
-          chatgpt: { ...r.answers.chatgpt, images: undefined },
-          gemini: { ...r.answers.gemini, images: undefined },
-        },
-      }));
-      localStorage.setItem(STORE_KEY, JSON.stringify({ rounds: slim }));
-    } catch {
-      /* 存不下就算了 */
-    }
-  }, [rounds]);
 
   // 工具列跟對話頁一樣會自己收起：4 秒沒動就收，碰畫面或打字重新計時。
   // 正在等網站回話時先不收，免得使用者想看進度又找不到。
@@ -147,65 +72,7 @@ export default function BrowserPage() {
   }, [toolsOpen, busy]);
 
   useEffect(() => {
-    if (!isNative()) return;
-    let pa: { remove: () => void } | null = null;
-    let rb: { remove: () => void } | null = null;
-    let ui: { remove: () => void } | null = null;
-
-    void (async () => {
-      pa = await WebAI.addListener('progress', (d: ProgressEvent) => {
-        setRounds((prev) =>
-          prev.map((r) => {
-            if (r.id !== d.requestId) return r;
-            const cur = r.answers[d.site];
-            return {
-              ...r,
-              answers: {
-                ...r.answers,
-                // 只換狀態，已收到的文字、圖片、原始網址都要留著。
-                // 結果與「完成」是兩個事件，整筆重組會把剛收到的圖蓋掉。
-                [d.site]: {
-                  ...cur,
-                  state: d.state,
-                  note: d.state === 'error' ? d.message || t('br_not_done') : cur.note,
-                },
-              },
-            };
-          }),
-        );
-      });
-      rb = await WebAI.addListener('result', (d: ResultEvent) => {
-        setRounds((prev) =>
-          prev.map((r) =>
-            r.id === d.requestId
-              ? {
-                  ...r,
-                  answers: {
-                    ...r.answers,
-                    [d.site]: {
-                      state: 'done',
-                      text: d.text,
-                      note: d.note ?? '',
-                      images: d.images ?? [],
-                      imageUrls: d.imageUrls ?? [],
-                    },
-                  },
-                }
-              : r,
-          ),
-        );
-      });
-      ui = await WebAI.addListener('ui', () => undefined);
-      for (const s of SITES) {
-        void WebAI.prepare({ site: s.id }).catch(() => undefined);
-      }
-    })();
-
-    return () => {
-      pa?.remove();
-      rb?.remove();
-      ui?.remove();
-    };
+    ensureBrowserInit();
   }, []);
 
   // 答案長出來（或送出的站台變了）就往下跟；往上看舊對話時會停住
@@ -269,41 +136,18 @@ export default function BrowserPage() {
     only: WebSite | '',
     opts?: { forceSingle?: boolean; image?: boolean },
   ) {
-    if (!isNative()) {
-      setErr(t('br_phone_only'));
-      return;
-    }
-    const id = 'r' + Date.now();
-    const single = opts?.forceSingle ? (only || site) : only;
-    const targets: WebSite[] = single ? [single] : SITES.map((s) => s.id);
-    const answers = blankAnswers();
-    for (const t of targets) answers[t] = { state: 'running', text: '', note: '' };
-    const image = Boolean(opts?.image) || looksLikeImageText(text);
-
-    setRounds((prev) => [...prev, { id, q: text, image, answers }]);
     setErr('');
     setNotice('');
-    setBusy(true);
-    try {
-      await WebAI.ask({
-        text,
-        requestId: id,
-        only: single,
-        forceSingle: opts?.forceSingle,
-        image,
-      });
-      if (attach) {
-        void WebAI.clearAttachment().catch(() => undefined);
-        setAttach(null);
-      }
-      const nameOf = SITES.find((s) => s.id === single)?.name ?? '';
-      setNotice(targets.length > 1 ? t('br_sent_all') : t('br_sent_one', { n: nameOf }));
-      setTimeout(() => setNotice(''), 2500);
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : t('br_send_fail'));
-    } finally {
-      setBusy(false);
+    const r = await askBrowser(text, site, only, opts);
+    if (!r.ok) {
+      setErr(r.error || t('br_send_fail'));
+      return;
     }
+    const single = r.single ?? '';
+    const nameOf = SITES.find((s) => s.id === single)?.name ?? '';
+    const count = r.targets?.length ?? 1;
+    setNotice(count > 1 ? t('br_sent_all') : t('br_sent_one', { n: nameOf }));
+    setTimeout(() => setNotice(''), 2500);
   }
 
   async function send() {
@@ -428,7 +272,7 @@ export default function BrowserPage() {
   }
 
   function deleteRound(id: string) {
-    setRounds((prev) => prev.filter((r) => r.id !== id));
+    deleteBrowserRound(id);
   }
 
   /**
@@ -615,7 +459,7 @@ export default function BrowserPage() {
             <button
               className="danger"
               onClick={() => {
-                setRounds([]);
+                clearBrowserRounds();
                 setConfirmClear(false);
               }}
             >

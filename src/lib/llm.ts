@@ -45,6 +45,46 @@ function joinUrl(base: string, path: string): string {
   return b + path;
 }
 
+/** 模型請求的總逾時：太久沒有任何進展就中止，不要讓畫面一直轉圈 */
+function withInactivity(signal: AbortSignal | undefined, ms: number): {
+  signal: AbortSignal;
+  touch: () => void;
+  done: () => void;
+  timedOut: () => boolean;
+} {
+  const c = new AbortController();
+  let timed = false;
+  let t: ReturnType<typeof setTimeout> | null = null;
+  const arm = () => {
+    if (t) clearTimeout(t);
+    t = setTimeout(() => {
+      timed = true;
+      c.abort();
+    }, ms);
+  };
+  const onAbort = () => c.abort();
+  if (signal) {
+    if (signal.aborted) c.abort();
+    else signal.addEventListener('abort', onAbort, { once: true });
+  }
+  arm();
+  return {
+    signal: c.signal,
+    touch: () => {
+      if (!timed) arm();
+    },
+    done: () => {
+      if (t) clearTimeout(t);
+      signal?.removeEventListener('abort', onAbort);
+    },
+    timedOut: () => timed,
+  };
+}
+
+function timeoutError(label: string): Error {
+  return new Error(label + ' 回應逾時（超過 2 分鐘沒有進展），請稍後再試或換一組金鑰');
+}
+
 function withImages(messages: ChatMessage[], images: string[]): ChatMessage[] {
   if (images.length === 0) return messages;
   const out = [...messages];
@@ -115,6 +155,8 @@ async function geminiNative(
   let lastErr: unknown = null;
   for (let i = 0; i < models.length; i++) {
     const model = models[i];
+    const guard = withInactivity(opts.signal, 116000);
+    try {
     const action = streaming ? 'streamGenerateContent' : 'generateContent';
     const url =
       'https://generativelanguage.googleapis.com/v1beta/models/' +
@@ -129,9 +171,10 @@ async function geminiNative(
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
-        signal: opts.signal,
+        signal: guard.signal,
       });
     } catch (e) {
+      if (guard.timedOut()) { lastErr = timeoutError(entry.label); continue; }
       lastErr = e;
       continue;
     }
@@ -152,6 +195,7 @@ async function geminiNative(
       let usage = 0;
       let done = false;
       while (!done) {
+        guard.touch();
         const { value, done: end } = await reader.read();
         if (end) break;
         buffer += decoder.decode(value, { stream: true });
@@ -215,6 +259,15 @@ async function geminiNative(
       seconds: Math.round(sec * 10) / 10,
       tps: tokens > 0 && sec > 0 ? Math.round((tokens / sec) * 10) / 10 : undefined,
     };
+    } catch (e) {
+      if (guard.timedOut()) {
+        lastErr = timeoutError(entry.label);
+        continue;
+      }
+      throw e;
+    } finally {
+      guard.done();
+    }
   }
   throw lastErr instanceof Error ? lastErr : new Error(entry.label + ' 沒有回傳內容');
 }
@@ -229,6 +282,8 @@ async function chatCompat(
   if (!entry.baseUrl) throw new Error(entry.label + ' 還沒填端點位址');
   if (!entry.model) throw new Error(entry.label + ' 還沒填模型名稱');
 
+  const guard = withInactivity(opts.signal, 116000);
+  try {
   const full: ChatMessage[] = [];
   if (opts.systemPrompt) full.push({ role: 'system', content: opts.systemPrompt });
   full.push(...withImages(messages, opts.images ?? []));
@@ -250,7 +305,7 @@ async function chatCompat(
       ...(hasTools ? { tools: opts.tools, tool_choice: 'auto' } : {}),
       ...(streaming ? { stream: true, stream_options: { include_usage: true } } : {}),
     }),
-    signal: opts.signal,
+    signal: guard.signal,
   });
 
   if (!res.ok) {
@@ -271,6 +326,7 @@ async function chatCompat(
     let done = false;
 
     while (!done) {
+      guard.touch();
       const { value, done: end } = await reader.read();
       if (end) break;
       buffer += decoder.decode(value, { stream: true });
@@ -339,6 +395,12 @@ async function chatCompat(
     tps: tokens > 0 && sec > 0 ? Math.round((tokens / sec) * 10) / 10 : undefined,
     toolCalls: toolCalls.length ? toolCalls : undefined,
   };
+  } catch (e) {
+    if (guard.timedOut()) throw timeoutError(entry.label);
+    throw e;
+  } finally {
+    guard.done();
+  }
 }
 
 /**
@@ -359,6 +421,8 @@ export async function chat(
     try {
       return await geminiNative(entry, messages, opts);
     } catch (nativeErr) {
+      if (opts.signal?.aborted) throw nativeErr;
+      if (nativeErr instanceof Error && /逾時/.test(nativeErr.message)) throw nativeErr;
       try {
         return await chatCompat(entry, messages, opts);
       } catch {
@@ -389,14 +453,24 @@ export async function generateImageWithKey(
   size = '1024x1024',
 ): Promise<ImageGenResult> {
   if (!entry.apiKey) throw new Error(entry.label + ' 還沒填金鑰');
-  const res = await fetch(joinUrl(entry.baseUrl, '/images/generations'), {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: 'Bearer ' + entry.apiKey,
-    },
-    body: JSON.stringify({ model: entry.model, prompt, n: 1, size }),
-  });
+  const guard = withInactivity(undefined, 120000);
+  let res: Response;
+  try {
+    res = await fetch(joinUrl(entry.baseUrl, '/images/generations'), {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer ' + entry.apiKey,
+      },
+      body: JSON.stringify({ model: entry.model, prompt, n: 1, size }),
+      signal: guard.signal,
+    });
+  } catch (e) {
+    guard.done();
+    if (guard.timedOut()) throw timeoutError(entry.label);
+    throw e;
+  }
+  guard.done();
   if (!res.ok) {
     const body = await res.text().catch(() => '');
     throw new Error(entry.label + ' 生圖失敗 ' + res.status + '：' + body.slice(0, 160));

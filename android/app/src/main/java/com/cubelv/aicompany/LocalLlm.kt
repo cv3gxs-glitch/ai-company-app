@@ -23,6 +23,8 @@ class LocalLlm {
     private var path = ""
     private var system = ""
     private var backend = ""
+    @Volatile
+    private var cancelRequested = false
 
     /** 一次回話的結果 */
     class Out(val text: String, val tokens: Int)
@@ -99,9 +101,19 @@ class LocalLlm {
      * 送一段文字（可附一張圖）進去，邊回邊丟給 onDelta。
      * onDelta 收到的是「到目前為止的完整回覆」，前端直接整段換掉就不會漏字。
      */
+    /** 要求停止目前這輪產生：下一個 callback 就把引擎的產生中斷 */
+    fun cancelChat() {
+        cancelRequested = true
+        try {
+            conversation?.cancelProcess()
+        } catch (_: Throwable) {
+        }
+    }
+
     @Synchronized
     fun chat(text: String, image: ByteArray?, onDelta: java.util.function.Consumer<String>?): Out {
         val e = engine ?: throw IllegalStateException("地端大腦還沒載入")
+        cancelRequested = false
         var c = conversation
         if (c == null) {
             c = e.createConversation(
@@ -122,6 +134,14 @@ class LocalLlm {
 
         c.sendMessageAsync(input, object : MessageCallback {
             override fun onMessage(message: Message) {
+                if (cancelRequested) {
+                    try {
+                        c.cancelProcess()
+                    } catch (_: Throwable) {
+                    }
+                    latch.countDown()
+                    return
+                }
                 val t = textOf(message)
                 if (t.isEmpty()) return
                 if (acc.isEmpty()) {
@@ -157,7 +177,9 @@ class LocalLlm {
             }
             throw IllegalStateException("地端大腦太久沒有回應")
         }
+        if (cancelRequested) throw IllegalStateException("已停止")
         failure?.let { throw IllegalStateException(it.message ?: "地端大腦出錯", it) }
+        if (acc.isEmpty()) throw IllegalStateException("地端大腦沒有回覆內容")
 
         val after = c.getTokenCount()
         val tokens = if (after > before) after - before else 0

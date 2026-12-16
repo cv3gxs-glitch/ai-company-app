@@ -364,6 +364,10 @@ export default function LocalModelsPage({
   const [autoMsg, setAutoMsg] = useState('');
   const [sel, setSel] = useState<string[]>([]);
   const [queue, setQueue] = useState<{ ids: string[]; i: number } | null>(null);
+  /** 原生網路狀態：WebView 的 navigator.connection 拿不到 Wi-Fi 判斷，改由原生回報 */
+  const [net, setNet] = useState<{ wifi: boolean; connected: boolean; metered: boolean } | null>(null);
+  /** 這一頁開著時接回之前就開始的下載（切分頁回來還看得到進度和停止） */
+  const restoredDownloadRef = useRef<string>('');
   const [confirmDel, setConfirmDel] = useState<string[] | null>(null);
   const [cloneOpen, setCloneOpen] = useState(false);
   const [voiceUrl, setVoiceUrl] = useState('');
@@ -398,11 +402,46 @@ export default function LocalModelsPage({
       handle = h;
     });
     void LocalModel.storageInfo().then(setStorage).catch(() => {});
+    void LocalModel.networkInfo().then(setNet).catch(() => {});
     void LocalModel.videoBgStatus().then((r) => setBgIgnoring(!!r.ignoring)).catch(() => {});
     void LocalModel.liveErrorLog().then((r) => setErrLog(r.text)).catch(() => {});
     void refreshVideoDiag();
+    // 之前開著下載、切到別頁再回來：把原生層還在跑的狀態接回來
+    void LocalModel.downloadStatus()
+      .then((st) => {
+        const pr = st.progress;
+        if (st.busy && pr && pr.id) {
+          restoredDownloadRef.current = pr.id;
+          setBusy(pr.id);
+          setProgress((prev) => ({ ...prev, [pr.id]: pr as DownloadProgress }));
+        }
+      })
+      .catch(() => undefined);
+    const poll = window.setInterval(() => {
+      const rid = restoredDownloadRef.current;
+      if (!rid) return;
+      void LocalModel.downloadStatus()
+        .then((st) => {
+          if (st.progress && st.progress.id === rid) {
+            setProgress((prev) => ({ ...prev, [rid]: st.progress as DownloadProgress }));
+          }
+          if (!st.busy) {
+            restoredDownloadRef.current = '';
+            setBusy('');
+            setProgress((prev) => {
+              const next = { ...prev };
+              delete next[rid];
+              return next;
+            });
+            void refresh();
+            void LocalModel.storageInfo().then(setStorage).catch(() => undefined);
+          }
+        })
+        .catch(() => undefined);
+    }, 2000);
     return () => {
       handle?.remove();
+      window.clearInterval(poll);
     };
   }, [refresh]);
 
@@ -629,6 +668,14 @@ export default function LocalModelsPage({
       setErr(t('batch_need_unlock'));
       return;
     }
+    if (isNative()) {
+      try {
+        setStorage(await LocalModel.storageInfo());
+        setNet(await LocalModel.networkInfo());
+      } catch {
+        /* 查不到就用舊的 */
+      }
+    }
     let need = 0;
     for (const id of ids) {
       const m = models.find((x) => x.id === id);
@@ -638,7 +685,12 @@ export default function LocalModelsPage({
       setErr(t('space_need', { x: formatSize(Math.ceil(need * 1.1)), y: formatSize(storage.freeBytes) }));
       return;
     }
-    if (!onWifi() && need > 200 * 1024 * 1024) {
+    const wifiNow = net ? net.wifi : onWifi();
+    if (net && net.connected === false) {
+      setErr('目前沒有連上網路，等有網路再下載。');
+      return;
+    }
+    if (!wifiNow && need > 200 * 1024 * 1024) {
       setAutoMsg(t('upd_avail_wifi', { n: ids.length }));
     }
     stopRef.current = false;

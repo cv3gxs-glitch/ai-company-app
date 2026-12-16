@@ -246,6 +246,8 @@ function toolCtxStage(ctx: CeoToolCtx) {
 }
 
 let liveListener: { remove: () => void } | null = null;
+/** 即時聽譯麥克風正在聽（任務結束不會自動拔，等 live_translate stop 或使用者按停止） */
+let liveActive = false;
 
 export async function runCeoTool(
   name: string,
@@ -307,13 +309,21 @@ export async function runCeoTool(
     } catch {
       handle = null;
     }
+    const onAbort = () => {
+      void LocalModel.cancelDownload().catch(() => undefined);
+    };
+    if (ctx.signal?.aborted) onAbort();
+    ctx.signal?.addEventListener('abort', onAbort, { once: true });
     try {
       ctx.stage('開始下載 ' + info.name + '…');
       const r = await LocalModel.downloadModel({ id });
+      if (ctx.signal?.aborted || r.cancelled) return { text: '已取消下載 ' + info.name + '，已下載的部分不會留著。' };
       return { text: info.name + ' 下載完成（' + Math.round((r.bytes || 0) / 1048576) + ' MB）。' };
     } catch (e) {
+      if (ctx.signal?.aborted) return { text: '已取消下載 ' + info.name + '。' };
       return { text: '下載失敗：' + (e instanceof Error ? e.message : String(e)) };
     } finally {
+      ctx.signal?.removeEventListener('abort', onAbort);
       handle?.remove();
     }
   }
@@ -324,8 +334,10 @@ export async function runCeoTool(
     const q = String(a.query ?? '').trim();
     if (!q) return { text: '缺少 query。' };
     ctx.stage('上網查資料…');
-    const hits = await webSearch(q, ctx.settings, 5);
-    const rich = await enrichHits(hits, 900, 2);
+    const hits = await webSearch(q, ctx.settings, 5, ctx.signal);
+    if (ctx.signal?.aborted) throw new Error('__CEO_ABORT__');
+    const rich = await enrichHits(hits, 900, 2, ctx.signal);
+    if (ctx.signal?.aborted) throw new Error('__CEO_ABORT__');
     if (!rich.length) return { text: '查不到「' + q + '」的結果。' };
     const digest = rich.map((s, i) => '[' + (i + 1) + '] ' + s.title + '：' + (s.snippet || '').slice(0, 500) + '\n' + s.url).join('\n');
     return { text: '搜尋結果：\n' + digest };
@@ -335,7 +347,8 @@ export async function runCeoTool(
     const url = String(a.url ?? '').trim();
     if (!/^https?:\/\//i.test(url)) return { text: '網址要 http 或 https 開頭。' };
     ctx.stage('讀取網頁…');
-    const text = await fetchPageText(url, Number(a.max_chars) || 4000);
+    const text = await fetchPageText(url, Number(a.max_chars) || 4000, ctx.signal);
+    if (ctx.signal?.aborted) throw new Error('__CEO_ABORT__');
     if (!text.trim()) return { text: '讀不到這頁的正文。' };
     const art = addArtifact(ctx, 'text', text, '網頁內容：' + url.slice(0, 60));
     return { text: '網頁正文（' + url + '）：\n' + text + artNote(art) };
@@ -345,7 +358,8 @@ export async function runCeoTool(
     const q = String(a.query ?? '').trim();
     if (!q) return { text: '缺少 query。' };
     ctx.stage('找圖片…');
-    const hits = await imageSearch(q, ctx.settings);
+    const hits = await imageSearch(q, ctx.settings, ctx.signal);
+    if (ctx.signal?.aborted) throw new Error('__CEO_ABORT__');
     if (!hits.length) return { text: '找不到「' + q + '」的圖片。' };
     const lines: string[] = [];
     const images: string[] = [];
@@ -413,6 +427,7 @@ export async function runCeoTool(
           provider: imageKey.provider === 'agnes' ? 'agnes' : imageKey.provider === 'gemini' ? 'gemini' : 'other',
           key: imageKey.apiKey,
           ratio: ctx.settings.imageRatio || '1:1',
+          entry: imageKey,
         });
         const art = addArtifact(ctx, 'image', r.url, prompt);
         return { text: `已用雲端（${r.via}）生成圖片。` + artNote(art), images: [r.url] };
@@ -790,6 +805,7 @@ export async function runCeoTool(
       } catch {
         /* ignore */
       }
+      liveActive = false;
       if (liveListener) {
         try {
           liveListener.remove();
@@ -806,6 +822,7 @@ export async function runCeoTool(
       const from = String(a.from ?? 'auto');
       const to = String(a.to ?? 'zh-Hant');
       await LocalModel.liveStart({ from, to });
+      liveActive = true;
       if (ctx.onLiveLine) {
         try {
           liveListener?.remove();
@@ -860,7 +877,7 @@ export async function runCeoTool(
   return { text: '不認得的工具：' + name };
 }
 
-/** 系統提示用完可以釋放即時聽譯的監聽 */
+/** 只拆掉 JS 端的監聽（麥克風照樣在聽，任務做完後聽到的句子仍要顯示） */
 export function releaseLiveListener(): void {
   if (liveListener) {
     try {
@@ -870,4 +887,17 @@ export function releaseLiveListener(): void {
     }
     liveListener = null;
   }
+}
+
+/** 任務被使用者停止時：即時聽譯是這個任務開的就一起關掉，不要讓麥克風一直開著 */
+export function stopLiveTranslate(): void {
+  releaseLiveListener();
+  if (!liveActive) return;
+  liveActive = false;
+  if (isNative()) void LocalModel.liveStop().catch(() => undefined);
+}
+
+/** 即時聽譯現在是不是在聽 */
+export function isLiveTranslating(): boolean {
+  return liveActive;
 }
