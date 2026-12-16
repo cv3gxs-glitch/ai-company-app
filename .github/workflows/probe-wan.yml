@@ -31,7 +31,7 @@ jobs:
           SRC=android/app/src/main/cpp/third_party/stable-diffusion.cpp
           LIBS=$(find /tmp/sd -name '*.a' | tr '\n' ' ')
           echo "連結的程式庫：$LIBS"
-          g++ -O2 -std=c++17 -I"$SRC/include" tools/probe_wan.cpp \
+          g++ -O2 -std=c++17 -I"$SRC/include" -I"$SRC/thirdparty" tools/probe_wan.cpp \
             -Wl,--start-group $LIBS -Wl,--end-group -lpthread -ldl -lm -o /tmp/probe
 
       - name: 下載模型
@@ -40,7 +40,6 @@ jobs:
           curl -fL --retry 3 -o /tmp/models/t5.gguf "https://huggingface.co/city96/umt5-xxl-encoder-gguf/resolve/main/umt5-xxl-encoder-Q4_K_M.gguf"
           curl -fL --retry 3 -o /tmp/models/vae.safetensors "https://huggingface.co/off-grid-ai/Video-Companions-GGUF/resolve/main/wan_2.1_vae.safetensors"
           curl -fL --retry 3 -o /tmp/models/wan_offgrid_q4k.gguf "https://huggingface.co/off-grid-ai/Wan2.1-T2V-1.3B-GGUF/resolve/main/Wan2.1-T2V-1.3B-calibrated-Q4_K_S.gguf"
-          curl -fL --retry 3 -o /tmp/models/wan_official_fp16.safetensors "https://huggingface.co/Comfy-Org/Wan-2.1/resolve/main/split_files/diffusion_models/wan2.1_t2v_1.3B_fp16.safetensors"
           ls -lh /tmp/models
 
       - name: 診斷
@@ -48,10 +47,27 @@ jobs:
           set +e
           echo '### 1. 現用 GGUF（App 內那顆）'
           /tmp/probe info /tmp/models/wan_offgrid_q4k.gguf /tmp/models/t5.gguf /tmp/models/vae.safetensors 2>&1 | tee -a /tmp/probe.log
-          echo '### 2. 官方 safetensors'
-          /tmp/probe info /tmp/models/wan_official_fp16.safetensors /tmp/models/t5.gguf /tmp/models/vae.safetensors 2>&1 | tee -a /tmp/probe.log
-          echo '### 3. 用 App 內那顆 GGUF 真的出片（純 CPU、1 步、416x240、5 幀）'
-          /tmp/probe gen /tmp/models/wan_offgrid_q4k.gguf /tmp/models/t5.gguf /tmp/models/vae.safetensors "a small dog running on grass" 2>&1 | tee -a /tmp/probe.log
+
+      - name: 重現手機參數（時間分塊開）
+        run: |
+          set +e
+          mkdir -p out/cur
+          PW=320 PH=192 PFRAMES=33 PSTEPS=10 PCFG=6 PSEED=42 PTEMPORAL=1 PFLASH=1 POUT=out/cur \
+            /tmp/probe gen2 /tmp/models/wan_offgrid_q4k.gguf /tmp/models/t5.gguf /tmp/models/vae.safetensors "a small dog running on grass" 2>&1 | tail -40 | tee -a /tmp/probe.log
+
+      - name: 重現手機參數（時間分塊關）
+        run: |
+          set +e
+          mkdir -p out/ifx
+          PW=320 PH=192 PFRAMES=33 PSTEPS=10 PCFG=6 PSEED=42 PTEMPORAL=0 PFLASH=1 POUT=out/ifx \
+            /tmp/probe gen2 /tmp/models/wan_offgrid_q4k.gguf /tmp/models/t5.gguf /tmp/models/vae.safetensors "a small dog running on grass" 2>&1 | tail -40 | tee -a /tmp/probe.log
+
+      - name: 重現手機參數（時間分塊開、flash attention 關）
+        run: |
+          set +e
+          mkdir -p out/noflash
+          PW=320 PH=192 PFRAMES=33 PSTEPS=10 PCFG=6 PSEED=42 PTEMPORAL=1 PFLASH=0 POUT=out/noflash \
+            /tmp/probe gen2 /tmp/models/wan_offgrid_q4k.gguf /tmp/models/t5.gguf /tmp/models/vae.safetensors "a small dog running on grass" 2>&1 | tail -40 | tee -a /tmp/probe.log
 
       - name: 收結果
         if: always()
