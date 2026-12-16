@@ -35,12 +35,13 @@ export default function BrowserPage() {
   const [err, setErr] = useState('');
   const [notice, setNotice] = useState('');
   const [toolsOpen, setToolsOpen] = useState(false);
-  const browserToolsDrag = useDragOrder('browser_tools', ['genImage', 'attach', 'history', 'site', 'settings', 'clear', 'mode']);
+  const browserToolsDrag = useDragOrder('browser_tools', ['history', 'site', 'settings', 'clear', 'mode']);
   // 預設單次發送：只送目前這一家
   const [mode, setMode] = useState<SendMode>('single');
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [siteStates, setSiteStates] = useState<Record<string, SiteState> | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
+  const [plusOpen, setPlusOpen] = useState(false);
   const setAttach = setBrowserAttach;
   // 紀錄：這家網站自己的對話清單
   const [historyOpen, setHistoryOpen] = useState(false);
@@ -48,7 +49,6 @@ export default function BrowserPage() {
   const [historyItems, setHistoryItems] = useState<HistoryItem[]>([]);
 
   const bottomRef = useRef<HTMLDivElement>(null);
-
   const fileRef = useRef<HTMLInputElement>(null);
   const touchY = useRef(0);
   const swiped = useRef(false);
@@ -100,14 +100,14 @@ export default function BrowserPage() {
 
   // 面板一打開就把畫面推到最底，不然對話滿的時候面板會藏在下面看不到
   useEffect(() => {
-    if (settingsOpen || toolsOpen) {
+    if (settingsOpen || plusOpen) {
       const t = setTimeout(() => {
         bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
       }, 80);
       return () => clearTimeout(t);
     }
     return undefined;
-  }, [settingsOpen, toolsOpen]);
+  }, [settingsOpen, plusOpen]);
 
   const activeSite = useMemo(() => SITES.find((s) => s.id === site) ?? SITES[0], [site]);
 
@@ -166,6 +166,7 @@ export default function BrowserPage() {
   /** ＋ 裡的生成圖片：當成一句話交給目前這家網站，用網站自己的能力做，只送這一家 */
   async function askImage() {
     const p = input.trim();
+    setPlusOpen(false);
     if (!p) {
       setErr(t('br_gen_need'));
       return;
@@ -179,6 +180,7 @@ export default function BrowserPage() {
   async function pickFile(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     e.target.value = '';
+    setPlusOpen(false);
     if (!file) return;
     // 檔案內容要整包塞進網頁，太大會拖垮 App
     if (file.size > 8 * 1024 * 1024) {
@@ -486,139 +488,98 @@ export default function BrowserPage() {
         </div>
       ) : null}
 
+      {plusOpen ? (
+        <div className="card plus-menu">
+          <button className="plus-item" onClick={() => void askImage()}>
+            <span className="plus-ico">🖼</span>
+            <span>
+              {t('br_gen_image')}
+              <em>{t('br_gen_hint', { n: activeSite.name })}</em>
+            </span>
+          </button>
+          <button className="plus-item" onClick={() => fileRef.current?.click()}>
+            <span className="plus-ico">📎</span>
+            <span>
+              {t('br_attach')}
+              <em>{t('br_attach_hint', { n: activeSite.name })}</em>
+            </span>
+          </button>
+        </div>
+      ) : null}
+
         {toolsOpen ? (
           <div
             className={'tools' + browserToolsDrag.dragClass}
             {...browserToolsDrag.bind}
+            onTouchStart={onBarTouchStart}
+            onTouchEnd={onBarTouchEnd}
           >
             <button
-              className="tool"
-              data-drag-id="genImage"
-              style={browserToolsDrag.styleFor('genImage')}
-              aria-label={t('br_gen_image')}
-              title={t('br_gen_image')}
-              onClick={() => {
-                setToolsOpen(false);
-                void askImage();
-              }}
-            >
-              <Icon name="genCloud" size={24} />
-            </button>
-            <button
-              className="tool"
-              data-drag-id="attach"
-              style={browserToolsDrag.styleFor('attach')}
-              aria-label={t('br_attach')}
-              title={t('br_attach')}
-              onClick={() => {
-                setToolsOpen(false);
-                fileRef.current?.click();
-              }}
-            >
-              <Icon name="attach" size={24} />
-            </button>
-            <button
-              className="tool"
+              className="tool txt"
               data-drag-id="history"
               style={browserToolsDrag.styleFor('history')}
-              aria-label={t('br_history')}
-              title={t('br_history')}
-              onClick={() => {
-                setToolsOpen(false);
-                void openHistory();
-              }}
+              onClick={() => void openHistory()}
             >
-              <Icon name="history" size={24} />
+              {t('br_history')}
             </button>
             <button
-              className="tool"
+              className="tool txt"
               data-drag-id="site"
               style={browserToolsDrag.styleFor('site')}
-              aria-label={t('br_open_site', { n: activeSite.name })}
-              title={t('br_open_site', { n: activeSite.name })}
-              onClick={() => {
-                setToolsOpen(false);
-                void openSite(site);
-              }}
+              onClick={() => void openSite(site)}
             >
-              <Icon name="globe" size={24} />
+              {t('br_open_site', { n: activeSite.name })}
             </button>
             <button
-              className="tool"
+              className="tool txt"
               data-drag-id="settings"
               style={browserToolsDrag.styleFor('settings')}
-              aria-label={t('settings_btn')}
-              title={t('settings_btn')}
-              onClick={() => {
-                setToolsOpen(false);
-                void openSettings();
-              }}
+              onClick={() => void openSettings()}
             >
-              <Icon name="settings" size={24} />
+              ⚙ {t('settings_btn')}
             </button>
             <button
-              className="tool"
+              className="tool txt"
               data-drag-id="clear"
               style={browserToolsDrag.styleFor('clear')}
-              aria-label={t('clear_chat')}
-              title={t('clear_chat')}
               disabled={rounds.length === 0}
-              onClick={() => {
-                setToolsOpen(false);
-                setConfirmClear(true);
-              }}
+              onClick={() => setConfirmClear(true)}
             >
-              <Icon name="trash" size={22} />
+              {t('clear_chat')}
             </button>
             <button
-              className={'tool' + (mode === 'single' ? ' on' : '')}
+              className={'tool txt' + (mode === 'single' ? ' on' : '')}
               data-drag-id="mode"
               style={browserToolsDrag.styleFor('mode')}
-              aria-label={mode === 'single' ? t('br_mode_single') : t('br_mode_all')}
-              title={mode === 'single' ? t('br_mode_single') : t('br_mode_all')}
               onClick={() => setMode(mode === 'single' ? 'all' : 'single')}
             >
-              <Icon name="balance" size={24} />
+              {mode === 'single' ? t('br_mode_single') : t('br_mode_all')}
             </button>
           </div>
         ) : null}
-        <div className="composer-box">
+        <div className="tools-handle" onTouchStart={onBarTouchStart} onTouchEnd={onBarTouchEnd} onClick={onHandleClick} />
+        <div className="row">
+          <button className="plus-btn" onClick={() => setPlusOpen((v) => !v)} aria-label={t('br_more')}>
+            ＋
+          </button>
           <textarea
             value={input}
             onChange={(e) => setInput(e.target.value)}
-            onFocus={() => setToolsOpen(false)}
             placeholder={mode === 'single' ? t('br_ph_single', { n: activeSite.name }) : t('br_ph_all')}
             rows={1}
-            style={{ resize: 'none', maxHeight: 120, overflowY: 'hidden' }}
           />
-          <div className="composer-bar">
-            <button
-              className={'icon-btn' + (toolsOpen ? ' on' : '')}
-              aria-label={t('tools_toggle')}
-              title={t('tools_toggle')}
-              onClick={() => setToolsOpen((v) => !v)}
-            >
-              <Icon name="plus" size={22} />
-            </button>
-            <div className="grow" />
-            <button
-              className={'icon-btn' + (listening ? ' mic-on' : '')}
-              aria-label={listening ? t('ceo_mic_stop') : t('ceo_mic')}
-              title={listening ? t('ceo_mic_stop') : micAvail ? t('ceo_mic') : t('ceo_mic_note')}
-              onClick={() => void toggleMic()}
-            >
-              <Icon name="mic" size={22} />
-            </button>
-            {busy ? (
-              <button className="icon-btn send-btn stop" aria-label={t('br_sending')} title={t('br_sending')} disabled>
-                <Icon name="stop" size={20} />
-              </button>
-            ) : (
-              <button className="icon-btn send-btn" aria-label={t('br_send')} title={t('br_send')} onClick={() => void send()}>
-                <Icon name="send" size={21} />
-              </button>
-            )}
-          </div>
+          <button
+            className={'icon-btn' + (listening ? ' mic-on' : '')}
+            aria-label={listening ? t('ceo_mic_stop') : t('ceo_mic')}
+            title={listening ? t('ceo_mic_stop') : micAvail ? t('ceo_mic') : t('ceo_mic_note')}
+            onClick={() => void toggleMic()}
+            style={{ height: 42, width: 42, flex: '0 0 auto' }}
+          >
+            <Icon name="mic" size={22} />
+          </button>
+          <button className="primary" onClick={() => void send()} disabled={busy}>
+            {busy ? t('br_sending') : t('br_send')}
+          </button>
         </div>
       </div>
 
