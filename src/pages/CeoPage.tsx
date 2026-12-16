@@ -1618,13 +1618,17 @@ export default function CeoPage({ keys, settings }: Props) {
           .filter((t) => t.status === 'waiting' && !!t.plan)
           .slice(0, 6)
           .map((task) => renderTaskCard(task))}
-        {/* 最近一件不是等確認的任務（執行中、剛完成、失敗、剛下載好 APK）：留在對話最下面，說明裡的「下面的卡片」才找得到 */}
+        {/* 對話區只顯示需要你操作的卡（計畫等確認，或中斷後可重試／接手）；已結束的紀錄卡統一在「任務紀錄」查看 */}
         {(() => {
           const latest = [...curTasks]
             .filter((t) => !(t.status === 'waiting' && !!t.plan))
             .sort((a, b) => (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0))[0];
-          const waitingShown = curTasks.some((t) => t.id === latest?.id && t.status === 'waiting' && !!t.plan);
-          return latest && !waitingShown ? renderTaskCard(latest) : null;
+          if (!latest) return null;
+          const staleRunning = (latest.status === 'running' || latest.status === 'planning') && !state.busy;
+          const needsAction =
+            !state.busy &&
+            (latest.status === 'stopped' || latest.status === 'failed' || staleRunning);
+          return needsAction ? renderTaskCard(latest) : null;
         })()}
 
         {flashMsg ? <div className="muted center">{flashMsg}</div> : null}

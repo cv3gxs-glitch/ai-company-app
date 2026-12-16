@@ -180,7 +180,8 @@ function pickCloudKey(keys: KeyEntry[], modelHint: string): KeyEntry | null {
 }
 
 /** 給 CEO 系統提示看的工具清單 */
-export const CEO_TOOL_PROMPT = `你可以呼叫下列工具（在 <ceo> 動作區用 JSON 陣列，一個動作或多個動作都可以）：
+export const CEO_TOOL_PROMPT = `你可以呼叫下列工具（在 <ceo> 動作區用 JSON 陣列，一個動作或多個動作都可以）。
+格式規定：一定要寫成 <ceo>[{"tool":"工具名稱","args":{...}}]</ceo>，結尾一定要有 </ceo>；工具名稱要照下面清單原樣寫（含底線，例如 read_file、read_run_log、check_run，不能寫成 readfile 或 checkrun）。
 
 【GitHub 連線與 repo 設定】（任何模式都能用）
 - github_status：查看 GitHub token 是否已設定、登入帳號與目前預設修改的 repo，不用參數

@@ -219,6 +219,89 @@ interface ParsedResponse {
   invalid?: string;
 }
 
+const KNOWN_TOOL_NAMES = [
+  'append_file',
+  'ask_model',
+  'ask_user',
+  'capability_status',
+  'check_run',
+  'commit',
+  'delete_file',
+  'download_model',
+  'edit_file',
+  'finish',
+  'generate_image',
+  'github_create_repo',
+  'github_list_repos',
+  'github_set_repo',
+  'github_status',
+  'image_search',
+  'image_to_video',
+  'list_artifacts',
+  'list_files',
+  'local_chat',
+  'meeting_summary',
+  'ocr_image',
+  'plan_step',
+  'propose_plan',
+  'rag_search',
+  'read_file',
+  'read_run_log',
+  'remember',
+  'roundtable',
+  'search_code',
+  'self_check',
+  'speak_text',
+  'start_workflow',
+  'text_to_speech',
+  'translate_text',
+  'upscale_image',
+  'view_artifact',
+  'voice_clone',
+  'web_fetch',
+  'web_search',
+  'write_file',
+];
+const TOOL_BY_KEY = new Map(KNOWN_TOOL_NAMES.map((n) => [n.replace(/[_\-\s]/g, '').toLowerCase(), n]));
+
+/** 模型偶爾會把工具名寫成 checkrun、readfile 或 camelCase，盡量對回正式名稱 */
+function normalizeToolName(rawName: string): string {
+  const raw = rawName.trim();
+  if (!raw) return '';
+  if (KNOWN_TOOL_NAMES.includes(raw)) return raw;
+  const key = raw.replace(/[_\-\s]/g, '').toLowerCase();
+  return TOOL_BY_KEY.get(key) || raw;
+}
+
+function stripCeoTagText(text: string): string {
+  return text
+    .replace(/<ceo>[\s\S]*?<\/ceo>/gi, '')
+    .replace(/<ceo>[\s\S]*$/i, '')
+    .trim();
+}
+
+function tryJsonParseLoose(raw: string): { ok: true; data: unknown } | { ok: false; error: string } {
+  try {
+    return { ok: true, data: JSON.parse(raw) as unknown };
+  } catch (first) {
+    // 模型可能多包了文字或結尾標籤：擷取第一個 [ 或 { 到最後一個 ] 或 } 再試一次
+    const starts = [raw.indexOf('['), raw.indexOf('{')].filter((i) => i >= 0);
+    if (starts.length > 0) {
+      const start = Math.min(...starts);
+      const end = Math.max(raw.lastIndexOf(']'), raw.lastIndexOf('}'));
+      if (end > start) {
+        const cut = raw.slice(start, end + 1);
+        try {
+          return { ok: true, data: JSON.parse(cut) as unknown };
+        } catch {
+          /* 繼續回傳原始錯誤 */
+        }
+      }
+    }
+    return { ok: false, error: first instanceof Error ? first.message : 'JSON 解析失敗' };
+  }
+}
+
 function parseCeoResponse(raw: string): ParsedResponse {
   const text = raw.trim();
   let jsonText = '';
@@ -227,6 +310,15 @@ function parseCeoResponse(raw: string): ParsedResponse {
   if (tag) {
     jsonText = tag[1].trim();
     prose = (text.slice(0, tag.index) + text.slice(tag.index + tag[0].length)).trim();
+  } else if (/<ceo>/i.test(text)) {
+    // 模型漏了結尾 </ceo>：從 <ceo> 之後一路抓到結尾，仍試著解析工具指令
+    const open = text.search(/<ceo>/i);
+    prose = text.slice(0, open).trim();
+    jsonText = text
+      .slice(open + 5)
+      .replace(/<\/ceo>\s*$/i, '')
+      .trim();
+    if (jsonText.startsWith('```')) jsonText = jsonText.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/i, '').trim();
   } else {
     const fence = /```(?:json)?\s*([\s\S]*?)```/i.exec(text);
     if (fence && /"tool"/.test(fence[1])) {
@@ -237,9 +329,18 @@ function parseCeoResponse(raw: string): ParsedResponse {
       prose = '';
     }
   }
-  if (!jsonText) return { actions: [], prose };
+  if (!jsonText) {
+    if (/<ceo>/i.test(text)) {
+      return { actions: [], prose: stripCeoTagText(prose), invalid: '偵測到 <ceo> 區塊但沒有可解析的工具指令' };
+    }
+    return { actions: [], prose };
+  }
+  const parsedJson = tryJsonParseLoose(jsonText);
+  if (!parsedJson.ok) {
+    return { actions: [], prose: stripCeoTagText(prose), invalid: parsedJson.error };
+  }
   try {
-    const data: unknown = JSON.parse(jsonText);
+    const data = parsedJson.data;
     const rawList: unknown[] = Array.isArray(data) ? data : [data];
     const flat: unknown[] = [];
     for (const item of rawList) {
@@ -253,7 +354,7 @@ function parseCeoResponse(raw: string): ParsedResponse {
     for (const item of flat) {
       if (!item || typeof item !== 'object') continue;
       const rec = item as Record<string, unknown>;
-      const tool = String(rec.tool ?? rec.name ?? '').trim();
+      const tool = normalizeToolName(String(rec.tool ?? rec.name ?? ''));
       let args: unknown = rec.args ?? rec.arguments ?? {};
       if (typeof args === 'string') {
         try {
@@ -269,12 +370,12 @@ function parseCeoResponse(raw: string): ParsedResponse {
         });
       }
     }
-    if (actions.length === 0) return { actions: [], prose, invalid: '區塊裡沒有可用的 tool 呼叫' };
-    return { actions, prose };
+    if (actions.length === 0) return { actions: [], prose: stripCeoTagText(prose), invalid: '區塊裡沒有可用的 tool 呼叫' };
+    return { actions, prose: stripCeoTagText(prose) };
   } catch (e) {
     return {
       actions: [],
-      prose,
+      prose: stripCeoTagText(prose),
       invalid: e instanceof Error ? e.message : 'JSON 解析失敗',
     };
   }
@@ -2201,11 +2302,8 @@ async function executePlanning(ctx: RunCtx, startPrompt: string, isRevision: boo
 /** App 任務目前是否還有「沒修好的編譯」：失敗、被額度擋住，或改過檔還沒編出成功結果 */
 function appBuildUnresolved(ctx: RunCtx): boolean {
   if (ctx.kind !== 'app') return false;
-  if (ctx.buildState === 'ok') return false;
-  if (ctx.buildState === 'failed' || ctx.buildState === 'billing') return true;
-  if (Object.keys(ctx.stagedWrites).length > 0 || ctx.stagedDeletes.size > 0) return true;
-  if ((ctx.task.attempts || 0) > 0) return true;
-  return false;
+  // App 任務只有在編譯成功後才算解決；剛接手、還沒編過（none）也算未解決，避免模型只回文字就被標完成
+  return ctx.buildState !== 'ok';
 }
 
 async function executeTask(ctx: RunCtx, startPrompt: string, imagesFirst: boolean): Promise<void> {
