@@ -101,6 +101,8 @@ export interface CeoTask {
   /** 第幾次編譯（含修錯） */
   attempts: number;
   model?: string;
+  /** 任務進行中自動或手動換過幾次模型 */
+  modelSwitches?: number;
   commitSha?: string;
   commitUrl?: string;
   files?: string[];

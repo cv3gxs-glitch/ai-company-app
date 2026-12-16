@@ -186,6 +186,8 @@ export interface AppSettings extends WebToolSettings {
    * 沒列到的排後面；沒網路一律走地端，不看這個。
    */
   brainOrder: string[];
+  /** CEO 寫程式／修編譯時優先用的模型：'' 自動依模型寫程式能力挑、'key:<金鑰 id>' 指定某一顆 */
+  ceoCodingModel: string;
   /** 選到的雲端模型不能看圖時，交給地端大腦看 */
   imageLocalFallback: boolean;
   /** 即時聽譯的來源語言：auto 自動偵測，其餘指定語言 */
@@ -207,6 +209,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   preferLocal: true,
   autoRoute: true,
   brainOrder: [],
+  ceoCodingModel: '',
   imageLocalFallback: true,
   liveFrom: 'auto',
   autoUpdateCheck: true,

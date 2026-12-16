@@ -84,6 +84,64 @@ export function pickBrain(opts: PickOptions): PickResult {
   return { brain: { kind: 'local' }, reason: '沒有可用的雲端金鑰，改用地端大腦' };
 }
 
+/**
+ * 寫程式／修編譯時模型的適合度分數（越高越適合）。
+ * 依供應商與模型名稱粗略估算，只用在「自動」挑 CEO 寫程式的模型：
+ * 先看模型名稱（coding 強的型號加分），再看供應商；Agnes 一般對話夠用，寫程式排後面。
+ */
+export function codingScore(k: KeyEntry): number {
+  const provider = (k.provider || '').toLowerCase();
+  const model = (k.model || '').toLowerCase();
+  let score = 0;
+  if (/claude|anthropic/.test(model)) score += 95;
+  else if (/gpt-5|gpt-4\.1|o3|o4|codex/.test(model)) score += 92;
+  else if (/gemini.*(pro|2\.5|3)/.test(model)) score += 88;
+  else if (/deepseek/.test(model)) score += 86;
+  else if (/grok/.test(model)) score += 76;
+  else if (/qwen|coder|code/.test(model)) score += 80;
+  else if (/command/.test(model)) score += 55;
+  else if (/nemotron|gpt-oss/.test(model)) score += 52;
+  else if (/agnes/.test(model)) score += 42;
+  switch (provider) {
+    case 'anthropic':
+      score = Math.max(score, 95);
+      break;
+    case 'openai':
+      score = Math.max(score, 92);
+      break;
+    case 'gemini':
+      score = Math.max(score, 86);
+      break;
+    case 'deepseek':
+      score = Math.max(score, 86);
+      break;
+    case 'openrouter':
+      score = Math.max(score, 84);
+      break;
+    case 'xai':
+      score = Math.max(score, 76);
+      break;
+    case 'agnes':
+      score = Math.max(score, 42);
+      break;
+    case 'groq':
+      score = Math.max(score, 50);
+      break;
+    case 'nvidia':
+      score = Math.max(score, 48);
+      break;
+    case 'cohere':
+      score = Math.max(score, 45);
+      break;
+    case 'custom':
+      score = Math.max(score, 60);
+      break;
+    default:
+      break;
+  }
+  return score;
+}
+
 /** 設定頁的排序清單：地端大腦＋每個有金鑰的模型 */
 export function brainList(keys: KeyEntry[], settings: AppSettings): Array<{ id: string; label: string }> {
   const ordered = orderedKeys(keys, settings).filter(usable);

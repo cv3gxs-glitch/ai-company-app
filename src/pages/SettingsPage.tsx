@@ -593,6 +593,26 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
         <p className="muted" style={{ marginTop: 4 }}>
           {t('img_fallback_off')}
         </p>
+        <div style={{ marginTop: 14 }}>
+          <div style={{ fontWeight: 600 }}>{t('ceo_coding_model')}</div>
+          <p className="muted" style={{ marginTop: 4 }}>{t('ceo_coding_model_hint')}</p>
+          <select
+            value={settings.ceoCodingModel || ''}
+            onChange={(e) => void patchSettings({ ceoCodingModel: e.target.value })}
+            style={{ marginTop: 6 }}
+          >
+            <option value="">{t('ceo_coding_model_auto')}</option>
+            {keys.map((k) => {
+              const ready = !!k.apiKey && !!k.baseUrl && !!k.model;
+              return (
+                <option key={k.id} value={'key:' + k.id} disabled={!ready}>
+                  {(k.label || k.model || k.provider) + ' · ' + (k.model || '未填模型') + (ready ? '' : '（' + t('ceo_coding_model_not_ready') + '）')}
+                </option>
+              );
+            })}
+          </select>
+          {keys.length === 0 ? <p className="muted" style={{ marginTop: 4 }}>{t('ceo_coding_model_no_keys')}</p> : null}
+        </div>
       </div>
 
       <div className="card">

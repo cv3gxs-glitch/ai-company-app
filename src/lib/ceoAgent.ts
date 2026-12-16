@@ -2,6 +2,7 @@
 // 支援專案記憶、程式碼工具、產物串接、用量與執行紀錄、停止取消編譯、還原到上次穩定版。
 
 import { chat, type ChatMessage } from './llm';
+import { codingScore } from './brains';
 import { unzipSync } from 'fflate';
 import { keyVision, type AppSettings, type KeyEntry } from './store';
 import { isNative, LocalModel } from './native';
@@ -293,6 +294,7 @@ function orderedCandidates(
   choice: string,
   needVision: boolean,
   offset: number,
+  coding = false,
 ): KeyEntry[] {
   const usable = usableKeys(keys);
   const order = settings.brainOrder ?? [];
@@ -301,6 +303,26 @@ function orderedCandidates(
     return i < 0 ? 1000 : i;
   };
   let list = usable.slice().sort((a, b) => idx(a) - idx(b));
+  // 寫程式／修編譯的任務，且使用者沒有手動指定單一模型時：
+  // 設定頁若有指定「CEO 寫程式用模型」就排第一，其他照寫程式能力分數排，brainOrder 當同分時的次序。
+  if (coding && !choice.startsWith('key:')) {
+    if (needVision) {
+      // 看圖需求先保留看圖能力，能力排序在下面一起做
+    }
+    list = usable.slice().sort((a, b) => {
+      const sa = codingScore(a);
+      const sb = codingScore(b);
+      if (sb !== sa) return sb - sa;
+      return idx(a) - idx(b);
+    });
+    const preferredId = (settings.ceoCodingModel || '').startsWith('key:')
+      ? settings.ceoCodingModel.slice(4)
+      : '';
+    if (preferredId) {
+      const preferred = list.find((k) => k.id === preferredId);
+      if (preferred) list = [preferred, ...list.filter((k) => k.id !== preferred.id)];
+    }
+  }
   if (choice.startsWith('key:')) {
     const preferred = usable.find((k) => k.id === choice.slice(4));
     if (preferred) {
@@ -337,6 +359,8 @@ async function callModel(
     maxTokens?: number;
     images?: string[];
     modelOffset?: number;
+    /** 寫程式／修編譯任務：自動挑模型時優先選寫程式能力較強的金鑰 */
+    coding?: boolean;
     allowLocal?: boolean;
     /** 串流回呼：只傳給畫面看得到的文字（工具指令已濾掉） */
     onDelta?: (text: string) => void;
@@ -348,6 +372,7 @@ async function callModel(
     opts.choice,
     (opts.images?.length ?? 0) > 0,
     opts.modelOffset ?? 0,
+    !!opts.coding,
   );
   if (candidates.length === 0) {
     if (opts.allowLocal && isNative() && (opts.choice === 'local' || !opts.images?.length)) {
@@ -1158,6 +1183,14 @@ async function initRepoCtx(
   // 讓工具內的進度更新直接反映到這個任務
   ctx.toolCtx.stage = (s: string) => stageOf(ctx, s);
   if (task.lastFingerprint) ctx.lastFingerprint = task.lastFingerprint;
+  const codingPool = usableKeys(keys);
+  if (codingPool.length > 0 && codingPool.every((k) => (k.provider || '').toLowerCase() === 'agnes')) {
+    logTask(
+      task.id,
+      'model',
+      '目前只有 Agnes 可用：Agnes 一般對話夠用，但寫 Android 程式與修編譯錯誤較容易卡住，建議到「設定」新增一顆較會寫程式的模型（例如 Claude、GPT、Gemini 或 DeepSeek），CEO 會自動優先使用它。',
+    );
+  }
   return ctx;
 }
 
@@ -1809,9 +1842,15 @@ async function waitForRunCompletion(ctx: RunCtx, run: GhRun, attemptNo: number):
   }
   const fp = fingerprintOf(log);
   const sameError = !!ctx.lastFingerprint && ctx.lastFingerprint === fp;
+  const prevModel = ctx.task.model || '';
   if (sameError) {
-    ctx.modelOffset += 1;
-    logTask(ctx.task.id, 'retry', '同一個錯誤再次出現，下一輪優先換另一顆模型與修法');
+    const manualModel = ctx.choice !== '';
+    if (!manualModel) {
+      ctx.modelOffset += 1;
+      logTask(ctx.task.id, 'retry', `同一個錯誤再次出現，下一輪改成換另一顆模型與修法（上一顆：${prevModel || '未知'}）`);
+    } else {
+      logTask(ctx.task.id, 'retry', '同一個錯誤再次出現，下一輪請換一個完全不同的修法（你手動指定模型，系統不自動換模）');
+    }
   }
   ctx.lastFingerprint = fp;
   const number = ctx.task.attempts;
@@ -1834,9 +1873,13 @@ async function waitForRunCompletion(ctx: RunCtx, run: GhRun, attemptNo: number):
     '1. 改任何檔案前先用 read_file 讀要改的檔案全文（至少看過前後相關段落），確認目前的內容再改。\n' +
     '2. 同一個頂層宣告（fun、val、class、data class、object）在整個專案只能出現一次；補回之前刪掉的內容前，先查其他檔案是否已經有同樣的宣告（例如 list_files＋read_file 或 search_code）。\n' +
     '3. 補上 import 時確認套件名稱正確（Compose 的 collectAsState 在 androidx.compose.runtime；Dialog 在 androidx.compose.ui.window；clip 在 androidx.compose.ui.draw）。\n' +
-    '4. 改完後用 self_check 逐項檢查，把每一條編譯錯誤對應的修正列進去。' +
+    '4. 改完後用 self_check 逐項檢查，把每一條編譯錯誤對應的修正列進去。\n' +
+    '5. 同一個錯誤連續兩輪都修不好時，不要沿著前一次的補丁再補；先重新讀完整個失敗檔案，確認 import、函式簽名與 Compose API 的用法，再換一個完全不同的修法。' +
     (sameError
-      ? '\n注意：這個錯誤跟上一輪一模一樣。請換一個完全不同的修法（例如換寫法、補上缺少的 dependency、改 workflow），不要重複上一次的修改；系統這輪會優先換另一顆模型。'
+      ? `\n注意：這個錯誤跟上一輪一模一樣。上一輪是「${prevModel || '前一顆模型'}」修的，它試過的修法沒有解決問題。` +
+        (ctx.choice === ''
+          ? '系統這一輪會自動換另一顆模型接手；請不要照抄上一輪的改法，重新讀完整個檔案，換一個完全不同的修法（例如換寫法、補上缺少的 dependency、改 workflow）。'
+          : '請不要照抄上一輪的改法，重新讀完整個檔案，換一個完全不同的修法（例如換寫法、補上缺少的 dependency、改 workflow）。')
       : '');
   return { success: false, run: current, log, prompt, sameError };
 }
@@ -1860,7 +1903,7 @@ async function buildAndWait(ctx: RunCtx, commitSha: string): Promise<BuildOutcom
     const fp = 'no-workflow-run';
     const sameError = ctx.lastFingerprint === fp;
     ctx.lastFingerprint = fp;
-    if (sameError) ctx.modelOffset += 1;
+    if (sameError && ctx.choice === '') ctx.modelOffset += 1;
     patchCeoTask(ctx.task.id, { lastFingerprint: fp });
     logTask(ctx.task.id, 'error', '推上 GitHub 後沒有開始編譯');
     return { success: false, prompt, log: '', sameError };
@@ -1952,6 +1995,7 @@ async function executePlanning(ctx: RunCtx, startPrompt: string, isRevision: boo
       maxTokens: 8192,
       images: ctx.images.length ? ctx.images : undefined,
       modelOffset: ctx.modelOffset,
+      coding: ctx.kind === 'app',
       allowLocal: false,
       onDelta: createStreamUpdater(),
     });
@@ -1959,8 +2003,11 @@ async function executePlanning(ctx: RunCtx, startPrompt: string, isRevision: boo
     addCeoUsage(taskId, res.tokens, res.text.length);
     logTask(taskId, 'model', `規劃模型回應（${res.label}，約 ${res.tokens} tokens）`);
     if (!ctx.task.model || ctx.task.model !== res.label) {
-      ctx.task = { ...ctx.task, model: res.label };
-      patchCeoTask(taskId, { model: res.label });
+      const prevLabel = ctx.task.model || '';
+      const nextSwitches = prevLabel ? (ctx.task.modelSwitches || 0) + 1 : ctx.task.modelSwitches || 0;
+      ctx.task = { ...ctx.task, model: res.label, modelSwitches: nextSwitches };
+      patchCeoTask(taskId, { model: res.label, modelSwitches: nextSwitches });
+      if (prevLabel) logTask(taskId, 'model', `已切換模型：${prevLabel} → ${res.label}`);
     }
     checkAbort(ctx.signal);
 
@@ -2158,14 +2205,18 @@ async function executeTask(ctx: RunCtx, startPrompt: string, imagesFirst: boolea
       maxTokens: 8192,
       images: ctx.images.length ? ctx.images : undefined,
       modelOffset: ctx.modelOffset,
+      coding: ctx.kind === 'app',
       allowLocal: ctx.kind === 'assistant',
       onDelta: createStreamUpdater(),
     });
     clearCeoStreaming();
     addCeoUsage(taskId, res.tokens, res.text.length);
     if (!ctx.task.model || ctx.task.model !== res.label) {
-      ctx.task = { ...ctx.task, model: res.label };
-      patchCeoTask(taskId, { model: res.label });
+      const prevLabel = ctx.task.model || '';
+      const nextSwitches = prevLabel ? (ctx.task.modelSwitches || 0) + 1 : ctx.task.modelSwitches || 0;
+      ctx.task = { ...ctx.task, model: res.label, modelSwitches: nextSwitches };
+      patchCeoTask(taskId, { model: res.label, modelSwitches: nextSwitches });
+      if (prevLabel) logTask(taskId, 'model', `已切換模型：${prevLabel} → ${res.label}`);
     }
     checkAbort(ctx.signal);
 
@@ -3745,14 +3796,20 @@ async function retryCeoTaskLocked(taskId: string, input: CeoRunInput): Promise<v
 }
 
 /** 舊的停止／失敗卡片按「重新接手」：沿用原本需求與同一個 repo 開一個乾淨的新任務，從 GitHub 現況繼續 */
-async function takeoverCeoTaskLocked(taskId: string, input: CeoRunInput): Promise<void> {
+async function takeoverCeoTaskLocked(taskId: string, input: CeoRunInput, forcedKeyId = ''): Promise<void> {
   if (getCeoState().busy) {
     addCeoMessage({ role: 'assistant', text: '上一個任務還在跑，請稍等或先按停止。', kind: 'note', taskId });
     return;
   }
   const old = getCeoTask(taskId);
   if (!old) return;
-  const choice = getCeoState().modelChoice;
+  const choice = forcedKeyId ? 'key:' + forcedKeyId : getCeoState().modelChoice;
+  const forcedKey = forcedKeyId ? input.keys.find((k) => k.id === forcedKeyId && usableKeys([k]).length > 0) : undefined;
+  if (forcedKeyId && !forcedKey) {
+    addCeoMessage({ role: 'assistant', text: '指定的模型金鑰還沒填好（key、baseUrl、model 都要有），請換一顆模型或先到「設定」補齊。', kind: 'error', taskId });
+    return;
+  }
+  const forcedLabel = forcedKey ? forcedKey.label || forcedKey.model : '';
   const usable = usableKeys(input.keys);
   if (usable.length === 0 && choice !== 'local') {
     addCeoMessage({ role: 'assistant', text: '還沒有可用的雲端模型金鑰，請先到「設定」新增一組。', kind: 'error', taskId });
@@ -3789,11 +3846,20 @@ async function takeoverCeoTaskLocked(taskId: string, input: CeoRunInput): Promis
     if (images.length) task.images = images.slice();
     if (docsText) task.docsText = docsText;
     if (old.docNames?.length) task.docNames = old.docNames.slice();
+    if (forcedKeyId) task.model = forcedLabel;
     upsertCeoTask(task);
-    logTask(task.id, 'plan', `使用者按「重新接手」：沿用 ${repo} 與原需求開新任務（原任務：${old.title}）`);
+    logTask(
+      task.id,
+      'plan',
+      `使用者按「${forcedKeyId ? '換模型重試' : '重新接手'}」：沿用 ${repo} 與原需求開新任務` +
+        (forcedKeyId ? `，改用模型：${forcedLabel}` : '') +
+        `（原任務：${old.title}）`,
+    );
     addCeoMessage({
       role: 'assistant',
-      text: `好，已開一個新任務重新接手：沿用「${repo}」目前的程式碼，不從零重寫。舊紀錄會留著當歷史。`,
+      text: forcedKeyId
+        ? `好，改用「${forcedLabel}」接手「${repo}」，從目前的程式碼與錯誤接著修，不從零重寫。`
+        : `好，已開一個新任務重新接手：沿用「${repo}」目前的程式碼，不從零重寫。舊紀錄會留著當歷史。`,
       kind: 'note',
       taskId: task.id,
     });
@@ -3818,7 +3884,10 @@ async function takeoverCeoTaskLocked(taskId: string, input: CeoRunInput): Promis
         `這是重新接手既有 repo「${repo}」的任務：\n` +
         '1. 先讀 GitHub 上目前最新的程式碼，以及最近一次 GitHub Actions 編譯結果／錯誤紀錄（check_run、read_run_log 或 list_files／read_file），從現況接著修。\n' +
         '2. 不要重新建立 repo、不要從零重寫，也不要把已經寫好的畫面與資料層刪掉。\n' +
-        '3. 把尚未修完的編譯錯誤修好，commit 推上去，等 GitHub Actions 編譯成功；成功後用 finish 總結給使用者。';
+        '3. 把尚未修完的編譯錯誤修好，commit 推上去，等 GitHub Actions 編譯成功；成功後用 finish 總結給使用者。' +
+        (forcedKeyId
+          ? `\n4. 這個任務原本的模型（${old.model || '前一顆模型'}）已經試過幾輪仍修不好，現在換成你（${forcedLabel}）接手。請重新讀完整個失敗的檔案確認 API、import 與型別，不要照抄前一個模型的改法。`
+          : '');
       await executeTask(ctx, prompt, false);
     } catch (e) {
       await handleTaskError(task.id, e, true);
@@ -4124,6 +4193,24 @@ export async function takeoverCeoTask(taskId: string, input: CeoRunInput): Promi
   }
   try {
     await takeoverCeoTaskLocked(taskId, input);
+  } finally {
+    endRunLock();
+  }
+}
+
+/** 任務卡上的「換模型重試」：用指定的金鑰從目前進度接手重做，不改原本手動選的模型設定 */
+export async function switchModelRetryCeoTask(taskId: string, keyId: string, input: CeoRunInput): Promise<void> {
+  lastRunInput = input;
+  if (getCeoState().busy) {
+    addCeoMessage({ role: 'assistant', text: '上一個任務還在跑，請稍等或先按停止。', kind: 'note', taskId });
+    return;
+  }
+  if (!tryBeginRun()) {
+    addCeoMessage({ role: 'assistant', text: '上一個任務還在收尾，請等幾秒再按一次；如果一直沒反應，請把 App 關掉重開。', kind: 'note', taskId });
+    return;
+  }
+  try {
+    await takeoverCeoTaskLocked(taskId, input, keyId);
   } finally {
     endRunLock();
   }

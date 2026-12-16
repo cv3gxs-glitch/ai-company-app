@@ -30,6 +30,7 @@ import {
   sendCeoMessage,
   stopCeo,
   takeoverCeoTask,
+  switchModelRetryCeoTask,
 } from '../lib/ceoAgent';
 import {
   addCeoGroup,
@@ -259,6 +260,8 @@ export default function CeoPage({ keys, settings }: Props) {
   const [apk, setApk] = useState<Record<string, ApkState>>({});
   const [confirmClear, setConfirmClear] = useState(false);
   const [revertConfirmId, setRevertConfirmId] = useState('');
+  /** 哪張任務卡打開了「換模型重試」的模型清單 */
+  const [switchModelFor, setSwitchModelFor] = useState('');
   /** 模型列展開／收起（跟對談頁一樣） */
   const [headOpen, setHeadOpen] = useState(false);
   const topLeftRef = useRef<HTMLDivElement>(null);
@@ -913,6 +916,7 @@ export default function CeoPage({ keys, settings }: Props) {
             {task.phase}
             {task.kind === 'app' && task.attempts > 0 ? ' · ' + t('ceo_attempts', { n: task.attempts }) : ''}
             {task.model ? ' · ' + task.model : ''}
+            {task.modelSwitches ? ' · 已換模 ' + task.modelSwitches + ' 次' : ''}
             {task.kind === 'app'
               ? task.newApp
                 ? ' · 新建 repo：' + (task.repo || '規劃中')
@@ -1127,6 +1131,12 @@ export default function CeoPage({ keys, settings }: Props) {
                 <button className="primary small" onClick={() => void takeoverCeoTask(task.id, { keys, settings })}>
                   重新接手
                 </button>
+                <button
+                  className="ghost small"
+                  onClick={() => setSwitchModelFor((v) => (v === task.id ? '' : task.id))}
+                >
+                  換模型重試
+                </button>
               </>
             ) : null}
             {task.kind === 'app' && task.commitUrl && !running && !waiting && !state.busy ? (
@@ -1162,6 +1172,42 @@ export default function CeoPage({ keys, settings }: Props) {
               </button>
             ) : null}
           </div>
+          {switchModelFor === task.id && !state.busy ? (
+            <div
+              style={{
+                marginTop: 8,
+                padding: 8,
+                borderRadius: 8,
+                border: '1px solid var(--border, #ddd)',
+              }}
+            >
+              <div style={{ fontSize: 13 }}>要用哪一顆模型接手重新修？會沿用目前的 repo 進度，不會從頭重來。</div>
+              <div className="row wrap" style={{ marginTop: 6, gap: 6 }}>
+                {keys
+                  .filter((k) => !!k.apiKey && !!k.baseUrl && !!k.model)
+                  .map((k) => (
+                    <button
+                      key={k.id}
+                      className="ghost small"
+                      onClick={() => {
+                        setSwitchModelFor('');
+                        void switchModelRetryCeoTask(task.id, k.id, { keys, settings });
+                      }}
+                    >
+                      {k.label} · {k.model}
+                    </button>
+                  ))}
+                {keys.filter((k) => !!k.apiKey && !!k.baseUrl && !!k.model).length === 0 ? (
+                  <span className="muted" style={{ fontSize: 12 }}>
+                    目前沒有可用的雲端模型金鑰，請先到「設定」新增。
+                  </span>
+                ) : null}
+                <button className="ghost small" onClick={() => setSwitchModelFor('')}>
+                  {t('cancel')}
+                </button>
+              </div>
+            </div>
+          ) : null}
         </div>
       );
   };
