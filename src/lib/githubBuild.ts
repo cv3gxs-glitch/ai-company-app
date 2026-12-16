@@ -360,6 +360,19 @@ export async function getRepo(token: string, owner: string, repo: string): Promi
   return gh<GhRepo>(token, `/repos/${owner}/${repo}`);
 }
 
+/** 切換既有 repo 的公開／私有（token 需要 Administration 讀寫權限） */
+export async function setRepoVisibility(
+  token: string,
+  owner: string,
+  repo: string,
+  isPrivate: boolean,
+): Promise<GhRepo> {
+  return gh<GhRepo>(token, `/repos/${owner}/${repo}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ private: isPrivate }),
+  });
+}
+
 export interface GhTreeEntry {
   path: string;
   type: 'blob' | 'tree';

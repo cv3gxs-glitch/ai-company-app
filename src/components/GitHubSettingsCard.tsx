@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { deleteRepo, ensureRepo, getLogin, getRepo, listMyRepos, type GhRepoItem } from '../lib/githubBuild';
+import { deleteRepo, ensureRepo, getLogin, getRepo, listMyRepos, setRepoVisibility, type GhRepoItem } from '../lib/githubBuild';
 import {
   clearRepoMemory,
   deleteRepoMemoryItem,
@@ -51,6 +51,16 @@ export default function GitHubSettingsCard() {
           const user = await getLogin(conn.token);
           setLogin(user.login);
           setVerified(true);
+          if (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo.trim())) {
+            const [own, rep] = repo.trim().split('/');
+            try {
+              const info = await getRepo(conn.token, own, rep);
+              setVisibility(info.private ? 'private' : 'public');
+              await saveGhConn({ token: conn.token, login: user.login, visibility: info.private ? 'private' : 'public' });
+            } catch {
+              /* 查不到就沿用設定值 */
+            }
+          }
           void refreshRepos(conn.token);
         } catch (e) {
           setVerified(false);
@@ -73,6 +83,9 @@ export default function GitHubSettingsCard() {
     try {
       const rows = await listMyRepos(tk);
       setRepos(rows);
+      const cur = repoInput.trim().toLowerCase();
+      const hit = cur ? rows.find((r) => r.full_name.toLowerCase() === cur) : null;
+      if (hit) setVisibility(hit.private ? 'private' : 'public');
     } catch (e) {
       setReposErr(e instanceof Error ? e.message : String(e));
     } finally {
@@ -83,8 +96,14 @@ export default function GitHubSettingsCard() {
   async function pickRepo(full: string): Promise<void> {
     setRepoInput(full);
     setDeleteConfirm('');
+    setErr('');
     try {
       await saveCeoRepo(full);
+      const hit = repos.find((r) => r.full_name.toLowerCase() === full.toLowerCase());
+      if (hit) {
+        setVisibility(hit.private ? 'private' : 'public');
+        await saveGhConn({ token: tokenInput.trim(), login, visibility: hit.private ? 'private' : 'public' });
+      }
       setReposMsg(t('ceo_saved') + '：' + full);
     } catch (e) {
       setReposErr(e instanceof Error ? e.message : String(e));
@@ -181,16 +200,31 @@ export default function GitHubSettingsCard() {
       setVerified(true);
       if (verifyOnly) {
         if (!repo) {
-          setErr(t('ceo_repo_invalid'));
+          setErr(t('ceo_repo_need'));
           return;
         }
         const [owner, name] = repo.split('/');
         const info = await getRepo(token, owner, name);
+        const vis = info.private ? 'private' : 'public';
+        setVisibility(vis);
+        await saveGhConn({ token, login: user.login, visibility: vis });
         setMsg(t('ceo_verified_repo', { repo: info.full_name, branch: info.default_branch }));
         return;
       }
       await saveGhConn({ token, login: user.login, visibility });
       await saveCeoRepo(repo);
+      if (repo) {
+        try {
+          const [owner, name] = repo.split('/');
+          const info = await getRepo(token, owner, name);
+          const vis = info.private ? 'private' : 'public';
+          setVisibility(vis);
+          await saveGhConn({ token, login: user.login, visibility: vis });
+          setRepos((prev) => prev.map((r) => (r.full_name.toLowerCase() === repo.toLowerCase() ? { ...r, private: info.private } : r)));
+        } catch {
+          /* 查不到就沿用下拉值 */
+        }
+      }
       setMsg(t('ceo_saved'));
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
@@ -200,9 +234,33 @@ export default function GitHubSettingsCard() {
   }
 
   async function changeVisibility(v: 'public' | 'private'): Promise<void> {
-    setVisibility(v);
-    if (tokenInput.trim() && login) {
-      await saveGhConn({ token: tokenInput.trim(), login, visibility: v });
+    const tk = tokenInput.trim();
+    const repo = repoInput.trim();
+    setMsg('');
+    setErr('');
+    if (!tk) {
+      setErr(t('ceo_token_needed'));
+      return;
+    }
+    if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) {
+      setErr(t('ceo_repo_need'));
+      return;
+    }
+    const [owner, name] = repo.split('/');
+    const isPrivate = v === 'private';
+    setBusy('vis');
+    try {
+      const info = await setRepoVisibility(tk, owner, name, isPrivate);
+      const vis = info.private ? 'private' : 'public';
+      setVisibility(vis);
+      await saveGhConn({ token: tk, login: login || owner, visibility: vis });
+      setRepos((prev) => prev.map((r) => (r.full_name.toLowerCase() === repo.toLowerCase() ? { ...r, private: info.private } : r)));
+      setMsg(t('ceo_visibility_changed', { repo: info.full_name, vis: info.private ? t('ceo_private') : t('ceo_public') }));
+    } catch (e) {
+      const raw = e instanceof Error ? e.message : String(e);
+      setErr(t('ceo_visibility_failed', { err: raw }));
+    } finally {
+      setBusy('');
     }
   }
 
@@ -312,6 +370,7 @@ export default function GitHubSettingsCard() {
         <span className="muted grow">{verified && login ? t('ceo_login', { login }) : t('ceo_not_verified')}</span>
         <select
           value={visibility}
+          disabled={busy === 'vis'}
           onChange={(e) => void changeVisibility(e.target.value === 'public' ? 'public' : 'private')}
           style={{ width: 120 }}
         >
@@ -327,7 +386,10 @@ export default function GitHubSettingsCard() {
       <input
         type="text"
         value={repoInput}
-        onChange={(e) => setRepoInput(e.target.value)}
+        onChange={(e) => {
+          setRepoInput(e.target.value);
+          setErr('');
+        }}
         placeholder="owner/repo"
         autoCapitalize="off"
         autoCorrect="off"
