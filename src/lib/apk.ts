@@ -1,10 +1,24 @@
 // 新版 APK 下載與安裝：原生負責下載到 App 專屬資料夾，下載完直接開系統安裝畫面。
 import { isNative, LocalModel } from './native';
+import { t } from './i18n';
 
 export interface ApkInstallResult {
   ok: boolean;
   needPermission?: boolean;
+  /** 手機上的舊版和新安裝檔簽章不同，Android 不能直接覆蓋，需要先移除舊版 */
+  needUninstall?: boolean;
+  downgrade?: boolean;
+  /** 已另存到手機下載資料夾的安裝檔路徑 */
+  savedPath?: string;
   error?: string;
+}
+
+/** 簽章不同時的完整白話說明（含安裝檔另存位置） */
+export function apkUninstallNotice(r: ApkInstallResult): string {
+  const where = r.savedPath
+    ? t('update_uninstall_saved', { path: r.savedPath })
+    : t('update_uninstall_nosaved');
+  return t('update_need_uninstall', { where });
 }
 
 /** 下載前先確認載點真的抓得到；回空字串代表可用。私有 repo 的 Release 要帶 token */
@@ -32,9 +46,20 @@ export async function downloadAndInstallApk(
     onPct?.(typeof d.percent === 'number' ? d.percent : -1);
   });
   try {
-    let r = await LocalModel.downloadApk({ url, token });
+    let r: ApkInstallResult = await LocalModel.downloadApk({ url, token });
     // 需要「安裝未知來源」權限：安裝檔已下載好，等使用者允許後回來直接開安裝畫面
     if (r.needPermission) r = await waitForInstallPermission();
+    if (r.needUninstall && (r as { path?: string }).path) {
+      try {
+        const saved = await LocalModel.saveApkToDownloads({
+          path: (r as { path?: string }).path || '',
+          name: 'ai-company-app-update.apk',
+        });
+        if (saved.ok) r = { ...r, savedPath: saved.path || '' };
+      } catch {
+        /* 另存失敗仍要回報簽章不同的原因 */
+      }
+    }
     return r;
   } finally {
     await handle.remove().catch(() => undefined);

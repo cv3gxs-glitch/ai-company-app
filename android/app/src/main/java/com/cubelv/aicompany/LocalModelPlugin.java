@@ -2,12 +2,17 @@ package com.cubelv.aicompany;
 
 import android.Manifest;
 import android.app.ActivityManager;
+import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
+import android.content.pm.Signature;
 import android.database.Cursor;
 import android.net.Uri;
+import android.os.Environment;
+import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -37,15 +42,19 @@ import org.tensorflow.lite.Interpreter;
 import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 
 // requestCodes 一定要列出來：Capacitor 收到系統的權限結果時靠它找到這個外掛，
@@ -2356,10 +2365,151 @@ public class LocalModelPlugin extends Plugin {
         }
     }
 
+    /** 取出這份套件目前的簽章憑證 SHA-256 指紋，用來判斷新舊版是否同一把金鑰簽的 */
+    private List<String> signingFingerprints(PackageInfo info) {
+        List<String> out = new ArrayList<>();
+        if (info == null) return out;
+        Signature[] sigs = null;
+        if (Build.VERSION.SDK_INT >= 28) {
+            if (info.signingInfo != null) {
+                sigs = info.signingInfo.getApkContentsSigners();
+                if (sigs == null || sigs.length == 0) sigs = info.signingInfo.getSigningCertificateHistory();
+            }
+        } else {
+            sigs = info.signatures;
+        }
+        if (sigs == null) return out;
+        for (Signature s : sigs) {
+            try {
+                MessageDigest md = MessageDigest.getInstance("SHA-256");
+                byte[] digest = md.digest(s.toByteArray());
+                StringBuilder sb = new StringBuilder();
+                for (byte b : digest) sb.append(String.format("%02x", b & 0xff));
+                out.add(sb.toString());
+            } catch (Exception ignored) {
+            }
+        }
+        Collections.sort(out);
+        return out;
+    }
+
+    /** 把安裝檔另存到手機「下載」資料夾，移除舊版 App 後仍找得到檔案可以重裝 */
+    @PluginMethod
+    public void saveApkToDownloads(final PluginCall call) {
+        final String path = call.getString("path", "");
+        final String rawName = call.getString("name", "ai-company-app-update.apk");
+        if (path == null || path.isEmpty()) {
+            JSObject ret = new JSObject();
+            ret.put("ok", false);
+            ret.put("error", "找不到安裝檔路徑");
+            call.resolve(ret);
+            return;
+        }
+        final File src = new File(path);
+        if (!src.exists() || src.length() <= 0) {
+            JSObject ret = new JSObject();
+            ret.put("ok", false);
+            ret.put("error", "安裝檔不見了");
+            call.resolve(ret);
+            return;
+        }
+        final Context ctx = getContext();
+        new Thread(() -> {
+            FileInputStream in = null;
+            OutputStream os = null;
+            Uri uri = null;
+            try {
+                String safe = (rawName == null || rawName.trim().isEmpty())
+                        ? "ai-company-app-update.apk"
+                        : rawName.replaceAll("[^A-Za-z0-9._-]", "_");
+                if (Build.VERSION.SDK_INT >= 29) {
+                    ContentValues values = new ContentValues();
+                    values.put(MediaStore.MediaColumns.DISPLAY_NAME, safe);
+                    values.put(MediaStore.MediaColumns.MIME_TYPE, "application/vnd.android.package-archive");
+                    values.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+                    uri = ctx.getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                    if (uri == null) throw new Exception("無法建立下載檔案");
+                    os = ctx.getContentResolver().openOutputStream(uri);
+                } else {
+                    File dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+                    if (!dir.exists()) dir.mkdirs();
+                    os = new FileOutputStream(new File(dir, safe));
+                }
+                if (os == null) throw new Exception("無法寫入下載資料夾");
+                in = new FileInputStream(src);
+                byte[] buf = new byte[65536];
+                int n;
+                while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
+                os.flush();
+                os.close();
+                os = null;
+                in.close();
+                in = null;
+                JSObject ret = new JSObject();
+                ret.put("ok", true);
+                ret.put("name", safe);
+                ret.put("path", "下載/" + safe);
+                call.resolve(ret);
+            } catch (Exception e) {
+                if (uri != null) {
+                    try { ctx.getContentResolver().delete(uri, null, null); } catch (Exception ignored) {}
+                }
+                JSObject ret = new JSObject();
+                ret.put("ok", false);
+                ret.put("error", e.getMessage() == null ? e.toString() : e.getMessage());
+                call.resolve(ret);
+            } finally {
+                try { if (in != null) in.close(); } catch (Exception ignored) {}
+                try { if (os != null) os.close(); } catch (Exception ignored) {}
+            }
+        }).start();
+    }
+
     /** 用 FileProvider 把下載好的 APK 交給系統安裝程式，並把實際結果回給網頁 */
     private void installApk(Context ctx, File apk, final PluginCall call) {
         JSObject ret = new JSObject();
         try {
+            PackageManager pm = ctx.getPackageManager();
+            int flags = Build.VERSION.SDK_INT >= 28
+                    ? PackageManager.GET_SIGNING_CERTIFICATES
+                    : PackageManager.GET_SIGNATURES;
+            PackageInfo installed = pm.getPackageInfo(ctx.getPackageName(), flags);
+            PackageInfo archive = pm.getPackageArchiveInfo(apk.getAbsolutePath(), flags);
+            if (archive == null) {
+                ret.put("ok", false);
+                ret.put("error", "安裝檔讀不出來，可能下載不完整，請重新下載");
+                call.resolve(ret);
+                return;
+            }
+            if (!ctx.getPackageName().equals(archive.packageName)) {
+                ret.put("ok", false);
+                ret.put("error", "這個安裝檔不是 AI智能公司，不能拿來更新");
+                call.resolve(ret);
+                return;
+            }
+            long installedCode = Build.VERSION.SDK_INT >= 28 ? installed.getLongVersionCode() : installed.versionCode;
+            long archiveCode = Build.VERSION.SDK_INT >= 28 ? archive.getLongVersionCode() : archive.versionCode;
+            List<String> installedCerts = signingFingerprints(installed);
+            List<String> archiveCerts = signingFingerprints(archive);
+            if (!installedCerts.isEmpty() && !archiveCerts.isEmpty() && !installedCerts.equals(archiveCerts)) {
+                ret.put("ok", false);
+                ret.put("needUninstall", true);
+                ret.put("path", apk.getAbsolutePath());
+                ret.put("error", "簽章不同");
+                ret.put("installedVersionName", installed.versionName == null ? "" : installed.versionName);
+                ret.put("apkVersionName", archive.versionName == null ? "" : archive.versionName);
+                ret.put("installedSha256", installedCerts.get(0));
+                ret.put("apkSha256", archiveCerts.get(0));
+                call.resolve(ret);
+                return;
+            }
+            if (archiveCode < installedCode) {
+                ret.put("ok", false);
+                ret.put("downgrade", true);
+                ret.put("error", "下載的安裝檔版本比手機上的舊，不能降級安裝");
+                call.resolve(ret);
+                return;
+            }
             android.net.Uri uri = androidx.core.content.FileProvider.getUriForFile(
                     ctx, ctx.getPackageName() + ".fileprovider", apk);
             Intent i = new Intent(Intent.ACTION_VIEW);

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Browser } from '@capacitor/browser';
 import { Preferences } from '@capacitor/preferences';
 import { isNative, LocalModel } from '../lib/native';
-import { downloadAndInstallApk } from '../lib/apk';
+import { apkUninstallNotice, downloadAndInstallApk } from '../lib/apk';
 import {
   grantPaid,
   loadEntitlement,
@@ -367,6 +367,10 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
       const r = await downloadAndInstallApk(latest.apkUrl, setApkPct);
       if (r.needPermission) {
         setApkMsg(t('update_need_permission'));
+        return;
+      }
+      if (r.needUninstall) {
+        setApkMsg(apkUninstallNotice(r));
         return;
       }
       if (!r.ok) {

@@ -8,7 +8,8 @@ import {
   updateRepoMemoryItem,
   type RepoMemory,
 } from '../lib/ceoMemory';
-import { loadCeoRepo, loadGhConn, saveCeoRepo, saveGhConn } from '../lib/ceoStore';
+import { loadCeoRepo, loadGhConn, saveCeoRepo, saveGhConn, loadPendingRepoRestores, removePendingRepoRestore, type PendingRepoRestore } from '../lib/ceoStore';
+import { recoverPendingRepoRestores } from '../lib/ceoAgent';
 import { t } from '../lib/i18n';
 
 /**
@@ -42,6 +43,36 @@ export default function GitHubSettingsCard() {
   const [repoQuery, setRepoQuery] = useState('');
   const [newRepoName, setNewRepoName] = useState('');
   const [deleteConfirm, setDeleteConfirm] = useState('');
+  const [pendingRestores, setPendingRestores] = useState<PendingRepoRestore[]>([]);
+
+  async function refreshPendingRestores(): Promise<void> {
+    setPendingRestores(await loadPendingRepoRestores());
+  }
+
+  async function restorePendingItem(item: PendingRepoRestore): Promise<void> {
+    const tk = tokenInput.trim();
+    if (!tk) {
+      setErr(t('ceo_token_needed'));
+      return;
+    }
+    setBusy('restore');
+    setErr('');
+    setMsg('');
+    try {
+      const info = await setRepoVisibility(tk, item.owner, item.repo, true);
+      if (info && info.private) {
+        await removePendingRepoRestore(item.owner, item.repo);
+        setMsg(t('gh_restore_private_ok', { repo: item.owner + '/' + item.repo }));
+        await refreshPendingRestores();
+      } else {
+        setErr(t('gh_restore_private_failed', { repo: item.owner + '/' + item.repo }));
+      }
+    } catch (e) {
+      setErr(t('gh_restore_private_failed', { repo: item.owner + '/' + item.repo, m: e instanceof Error ? e.message : String(e) }));
+    } finally {
+      setBusy('');
+    }
+  }
 
   useEffect(() => {
     void (async () => {
@@ -55,6 +86,7 @@ export default function GitHubSettingsCard() {
       setAutoDownload(conn.autoDownloadApk !== false);
       if (conn.token) {
         try {
+          void recoverPendingRepoRestores().then(() => refreshPendingRestores());
           const user = await getLogin(conn.token);
           setLogin(user.login);
           setVerified(true);
@@ -437,6 +469,32 @@ export default function GitHubSettingsCard() {
       <div className="muted" style={{ marginBottom: 10 }}>
         {t('gh_visibility_note')}
       </div>
+
+      {pendingRestores.length > 0 ? (
+        <div
+          style={{
+            border: '1px solid var(--danger, #c62828)',
+            borderRadius: 8,
+            padding: 10,
+            marginBottom: 10,
+          }}
+        >
+          <div className="err" style={{ fontSize: 12.5, whiteSpace: 'pre-wrap' }}>
+            {t('gh_pending_restore_warning')}
+          </div>
+          {pendingRestores.map((item) => (
+            <button
+              key={item.owner + '/' + item.repo}
+              className="primary small"
+              style={{ marginTop: 6, marginRight: 6 }}
+              disabled={busy === 'restore'}
+              onClick={() => void restorePendingItem(item)}
+            >
+              {t('gh_restore_private_now', { repo: item.owner + '/' + item.repo })}
+            </button>
+          ))}
+        </div>
+      ) : null}
 
       <label className="row" style={{ alignItems: 'flex-start', gap: 8, marginBottom: 4, cursor: 'pointer' }}>
         <input

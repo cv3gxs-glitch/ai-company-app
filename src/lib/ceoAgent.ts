@@ -57,9 +57,11 @@ import {
   formatModelMemoryPrompt,
   getModelMemory,
   listModelMemories,
+  modelCompileStats,
   modelIdentityOf,
   modelMemoryKey,
   parseTooLargeError,
+  recordModelCompileResult,
   recordModelFailure,
   recordModelSuccess,
   type ModelMemory,
@@ -77,6 +79,10 @@ import {
   saveCeoCheckpoint,
   loadCeoAutoCursor,
   saveCeoAutoCursor,
+  loadPendingRepoRestores,
+  addPendingRepoRestore,
+  removePendingRepoRestore,
+  updatePendingRepoRestoreError,
   loadCeoModelCooldown,
   saveCeoModelCooldown,
   shiftCeoQueue,
@@ -419,20 +425,21 @@ function keyLabelOf(k: KeyEntry): string {
   return k.label || k.model || k.provider || '';
 }
 
-/** 模型記憶對排序的微調：擅長寫程式加分、失敗經驗降權，但不蓋掉基本能力與使用者順序 */
+/** 模型記憶對排序的微調：寫程式只看特性加分／扣分；一般任務才看呼叫成功失敗 */
 function memoryRankAdjust(mem: ModelMemory | undefined, coding: boolean): number {
   if (!mem) return 0;
   let adj = 0;
   if (coding) {
     if (mem.strengths.some((s) => /程式|coding|code|編譯|修錯/i.test(s))) adj += 6;
     if (mem.weaknesses.some((s) => /程式|coding|code|編譯|修錯/i.test(s))) adj -= 6;
+    return adj;
   }
   if (mem.failureCount > 0) adj -= Math.min(4, mem.failureCount * 0.25);
   if (mem.successCount > 0) adj += Math.min(1.5, mem.successCount * 0.05);
   return adj;
 }
 
-/** 自動輪替的固定順序：App 任務照寫程式能力排，一般任務照使用者的模型優先順序排 */
+/** 自動挑模型的順序：寫程式優先看實際編譯成功率，一般任務照使用者的模型優先順序 */
 function autoOrderedKeys(
   keys: KeyEntry[],
   settings: AppSettings,
@@ -447,9 +454,21 @@ function autoOrderedKeys(
   };
   const memOf = (k: KeyEntry) => memories[modelMemoryKey(k)];
   if (coding) {
+    const prefId = (settings.ceoCodingModel || '').startsWith('key:')
+      ? settings.ceoCodingModel.slice(4)
+      : '';
     return usable.slice().sort((a, b) => {
-      const sa = codingScore(a) + memoryRankAdjust(memOf(a), true);
-      const sb = codingScore(b) + memoryRankAdjust(memOf(b), true);
+      const ma = memOf(a);
+      const mb = memOf(b);
+      const ca = modelCompileStats(ma).rank;
+      const cb = modelCompileStats(mb).rank;
+      if (Math.abs(cb - ca) > 0.0001) return cb - ca;
+      if (prefId) {
+        if (a.id === prefId && b.id !== prefId) return -1;
+        if (b.id === prefId && a.id !== prefId) return 1;
+      }
+      const sa = codingScore(a) + memoryRankAdjust(ma, true);
+      const sb = codingScore(b) + memoryRankAdjust(mb, true);
       if (sb !== sa) return sb - sa;
       return idx(a) - idx(b);
     });
@@ -577,24 +596,33 @@ async function initTaskModelOffset(
   const list = autoOrderedKeys(keys, settings, coding, memories);
   if (list.length === 0) return 0;
   const pref = coding && (settings.ceoCodingModel || '').startsWith('key:') ? settings.ceoCodingModel.slice(4) : '';
-  let idx = pref ? list.findIndex((k) => k.id === pref) : -1;
-  if (idx < 0) {
-    const saved = await loadCeoAutoCursor();
-    idx = list.findIndex((k) => k.id === saved);
+  // 寫程式自動模式：每次都從編譯成功率最高的開始，不讓上次輪到的游標把較差的模型帶到前面
+  let idx = -1;
+  if (!coding) {
+    idx = pref ? list.findIndex((k) => k.id === pref) : -1;
+    if (idx < 0) {
+      const saved = await loadCeoAutoCursor();
+      idx = list.findIndex((k) => k.id === saved);
+    }
   }
   if (idx < 0) idx = 0;
   await saveCeoAutoCursor(list[(idx + 1) % list.length].id);
   const mem = memories[modelMemoryKey(list[idx])];
+  const stat = modelCompileStats(mem);
+  const statsNote =
+    stat.total > 0
+      ? `編譯成功 ${stat.success}、失敗 ${stat.failure}${stat.percent !== null ? `，成功率 ${stat.percent}%` : ''}`
+      : '尚無編譯紀錄，依寫程式能力排序';
   const note = mem?.maxRequestTokens ? `（記憶：單次上限約 ${mem.maxRequestTokens.toLocaleString()} tokens）` : '';
   logTask(
     taskId,
     'model',
-    `自動輪替：這件任務從「${keyLabelOf(list[idx])}」${note} 開始（共 ${list.length} 顆可用模型會輪流上場）`,
+    `自動挑模型：這件任務從「${keyLabelOf(list[idx])}」${note} 開始（${statsNote}；共 ${list.length} 顆可用模型）`,
   );
   return idx;
 }
 
-/** 自動模式換下一顆模型（指定模型時不動）；同時把下次任務的起點游標往前移 */
+/** 自動模式換下一顆模型（指定模型時不動）；照最新成功率排序，避開剛失敗的模型 */
 async function advanceAutoModel(ctx: RunCtx, reason: string): Promise<void> {
   if (lockedChoiceKeyId(ctx.choice)) return;
   let memories: Record<string, ModelMemory> = {};
@@ -609,13 +637,30 @@ async function advanceAutoModel(ctx: RunCtx, reason: string): Promise<void> {
     logTask(ctx.task.id, 'model', `${reason}（目前只有一顆可用模型「${keyLabelOf(list[0])}」，繼續使用它）`);
     return;
   }
-  ctx.modelOffset = (ctx.modelOffset + 1) % list.length;
-  const next = list[ctx.modelOffset];
-  await saveCeoAutoCursor(list[(ctx.modelOffset + 1) % list.length].id);
+  const prevId = ctx.activeModelKeyId || '';
+  let startIdx = prevId ? list.findIndex((k) => k.id === prevId) : -1;
+  if (startIdx < 0) startIdx = Math.min(Math.max(0, ctx.modelOffset), list.length - 1);
+  let nextIdx = -1;
+  for (let step = 1; step <= list.length; step++) {
+    const i = (startIdx + step) % list.length;
+    if (!prevId || list[i].id !== prevId) {
+      nextIdx = i;
+      break;
+    }
+  }
+  if (nextIdx < 0) nextIdx = (startIdx + 1) % list.length;
+  ctx.modelOffset = nextIdx;
+  const next = list[nextIdx];
+  await saveCeoAutoCursor(list[(nextIdx + 1) % list.length].id);
+  const stat = modelCompileStats(memories[modelMemoryKey(next)]);
+  const statNote =
+    stat.total > 0
+      ? `（編譯成功 ${stat.success}、失敗 ${stat.failure}${stat.percent !== null ? `，成功率 ${stat.percent}%` : ''}）`
+      : '（尚無編譯紀錄）';
   logTask(
     ctx.task.id,
     'model',
-    `${reason}→ 下一輪改用「${keyLabelOf(next)}」（上一顆：${ctx.task.model || '未知'}）`,
+    `${reason}→ 下一輪改用「${keyLabelOf(next)}」${statNote}（上一顆：${ctx.task.model || '未知'}）`,
   );
 }
 
@@ -1275,9 +1320,13 @@ interface RunCtx {
   selfCheckDone: boolean;
   /** 有沒有實際改過檔案（用來決定 commit 前要不要擋自我檢查） */
   modelDirty: boolean;
-  /** 編譯時自動改公開：這次任務是否已嘗試過、是否真的改成公開（結束要改回私有） */
+  /** 編譯時自動改公開：這次任務是否已嘗試過、是否真的改成公開（每輪編譯結束都要改回私有） */
   autoPublicTried?: boolean;
   autoPublicApplied?: boolean;
+  /** 這次 commit 是哪個模型寫的（用來記編譯成功／失敗） */
+  activeModelKey?: string;
+  activeModelLabel?: string;
+  activeModelKeyId?: string;
   /** 這個 App 任務目前的編譯狀態：none 還沒編過／有新提交待編、ok 成功、failed 失敗、billing 被額度擋住 */
   buildState: 'none' | 'ok' | 'failed' | 'billing';
   /** 編譯失敗後模型只回文字、沒修檔時，連續催促的次數（最多 2 次） */
@@ -1951,6 +2000,8 @@ function recordCommitInfo(
     additions: detail?.stats?.additions,
     deletions: detail?.stats?.deletions,
     at: Date.now(),
+    modelKey: ctx.activeModelKey,
+    modelLabel: ctx.activeModelLabel || ctx.task.model || undefined,
   };
   const commits = [...(taskNow.commits || []), info].slice(-30);
   patchCeoTask(ctx.task.id, { commits });
@@ -1989,28 +2040,82 @@ async function recordTaskHistory(repo: string, title: string, summary: string, s
 
 const MAX_BUILD_ATTEMPTS = 10;
 
-/** 設定有開「編譯時自動切公開」：推程式前若 repo 是私有就先改公開，整個任務結束再改回私有。 */
+/** 改回私有：多次重試並確認真的變回私有；成功才清掉手機端的待還原紀錄 */
+async function restoreRepoToPrivate(
+  token: string,
+  owner: string,
+  repo: string,
+): Promise<{ ok: boolean; error?: string }> {
+  let lastErr = '';
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const r = await setRepoVisibility(token, owner, repo, true);
+      if (r && r.private === true) {
+        await removePendingRepoRestore(owner, repo);
+        return { ok: true };
+      }
+      lastErr = 'GitHub 回應的 repo 狀態不是私有';
+    } catch (e) {
+      lastErr = e instanceof Error ? e.message : String(e);
+    }
+    if (attempt < 3) await new Promise((resolve) => setTimeout(resolve, attempt * 1200));
+  }
+  try {
+    const info = await getRepo(token, owner, repo);
+    if (info.private === true) {
+      await removePendingRepoRestore(owner, repo);
+      return { ok: true };
+    }
+  } catch {
+    /* 查不到就保留待還原紀錄，下次再試 */
+  }
+  const msg = lastErr || '改回私有失敗';
+  await updatePendingRepoRestoreError(owner, repo, msg);
+  return { ok: false, error: msg };
+}
+
+/** 設定有開「編譯時自動切公開」：推程式前若 repo 是私有就先改公開，這一輪編譯結束再改回私有。 */
 async function ensureRepoPublicForBuild(ctx: RunCtx): Promise<void> {
   if (ctx.autoPublicTried) return;
   ctx.autoPublicTried = true;
   const conn = await loadGhConn();
   if (!conn.autoPublicOnBuild) return;
   if (!ctx.token || !ctx.owner || !ctx.repo) return;
+  const pendingList = await loadPendingRepoRestores();
+  const alreadyPending = pendingList.some((x) => x.owner === ctx.owner && x.repo === ctx.repo);
   const info = await getRepo(ctx.token, ctx.owner, ctx.repo);
-  if (!info.private) return;
+  if (!info.private) {
+    // 上次中斷留下的公開狀態也要在這次結束時還原
+    if (alreadyPending) {
+      ctx.autoPublicApplied = true;
+      logTask(ctx.task.id, 'repo', `${ctx.owner}/${ctx.repo} 目前是公開的（上次還沒還原），這次編譯結束會改回私有`);
+    }
+    return;
+  }
+  await addPendingRepoRestore(ctx.owner, ctx.repo);
   try {
     await setRepoVisibility(ctx.token, ctx.owner, ctx.repo, false);
   } catch (e) {
     const raw = e instanceof Error ? e.message : String(e);
-    throw new Error(
-      '設定開啟了「編譯時自動改公開」，但沒辦法把 ' +
-        ctx.owner +
-        '/' +
-        ctx.repo +
-        ' 改成公開：' +
-        raw +
-        '（token 需要 Administration 讀寫權限；不想自動切換請到設定分頁把它關掉）',
-    );
+    let actuallyPublic = false;
+    try {
+      const again = await getRepo(ctx.token, ctx.owner, ctx.repo);
+      actuallyPublic = !again.private;
+    } catch {
+      actuallyPublic = false;
+    }
+    if (!actuallyPublic) {
+      await removePendingRepoRestore(ctx.owner, ctx.repo);
+      throw new Error(
+        '設定開啟了「編譯時自動改公開」，但沒辦法把 ' +
+          ctx.owner +
+          '/' +
+          ctx.repo +
+          ' 改成公開：' +
+          raw +
+          '（token 需要 Administration 讀寫權限；不想自動切換請到設定分頁把它關掉）',
+      );
+    }
   }
   ctx.autoPublicApplied = true;
   logTask(ctx.task.id, 'repo', `依設定暫時把 ${ctx.owner}/${ctx.repo} 改成公開，編譯完成後會改回私有`);
@@ -2019,11 +2124,45 @@ async function ensureRepoPublicForBuild(ctx: RunCtx): Promise<void> {
 async function restoreRepoVisibility(ctx: RunCtx): Promise<void> {
   if (!ctx.autoPublicApplied) return;
   ctx.autoPublicApplied = false;
-  try {
-    await setRepoVisibility(ctx.token, ctx.owner, ctx.repo, true);
+  if (!ctx.token || !ctx.owner || !ctx.repo) return;
+  const r = await restoreRepoToPrivate(ctx.token, ctx.owner, ctx.repo);
+  if (r.ok) {
     logTask(ctx.task.id, 'repo', `已把 ${ctx.owner}/${ctx.repo} 改回私有`);
-  } catch (e) {
-    logTask(ctx.task.id, 'error', '改回私有失敗：' + (e instanceof Error ? e.message : String(e)));
+  } else {
+    logTask(
+      ctx.task.id,
+      'error',
+      `改回私有失敗（已留在待還原清單，下次開 App 或按設定頁按鈕會再試）：${r.error || ''}`,
+    );
+  }
+}
+
+/** App 啟動時補救上次中斷沒改回私有的 repo */
+export async function recoverPendingRepoRestores(): Promise<void> {
+  let pending: Array<{ owner: string; repo: string }> = [];
+  try {
+    pending = await loadPendingRepoRestores();
+  } catch {
+    return;
+  }
+  if (pending.length === 0) return;
+  const conn = await loadGhConn();
+  if (!conn.token) return;
+  for (const item of pending) {
+    const r = await restoreRepoToPrivate(conn.token, item.owner, item.repo);
+    if (r.ok) {
+      addCeoMessage({
+        role: 'assistant',
+        text: `已把上次編譯時暫時公開的 ${item.owner}/${item.repo} 改回私有。`,
+        kind: 'note',
+      });
+    } else {
+      addCeoMessage({
+        role: 'assistant',
+        text: `上次編譯時暫時公開的 ${item.owner}/${item.repo} 還沒改回私有：${r.error || '網路或權限問題'}。請到設定分頁按「立即改回私有」。`,
+        kind: 'error',
+      });
+    }
   }
 }
 
@@ -2113,6 +2252,9 @@ async function commitStaged(ctx: RunCtx, message: string): Promise<{ ok: boolean
         .join(', ')}${changed.length > 12 ? '…' : ''}）`,
     };
   } catch (e) {
+    // commit 沒成功就不用等編譯，馬上把剛才暫時公開的 repo 改回私有
+    await restoreRepoVisibility(ctx);
+    ctx.autoPublicTried = false;
     if (e instanceof GhConflictError) {
       try {
         ctx.headSha = await getBranchHead(ctx.token, ctx.owner, ctx.repo, ctx.branch);
@@ -2358,6 +2500,7 @@ async function waitForRunCompletion(ctx: RunCtx, run: GhRun, attemptNo: number):
   ctx.task = { ...ctx.task, runId: current.id, runUrl: current.html_url, runNumber: current.run_number };
 
   if (current.conclusion === 'success') {
+    await recordCompileOutcome(ctx, { success: true, run: current }, current.head_sha || ctx.headSha);
     let release: GhRelease | null = null;
     const wantTag = `build-${current.run_number}`;
     for (let i = 0; i < 8 && !release; i++) {
@@ -2466,6 +2609,8 @@ async function waitForRunCompletion(ctx: RunCtx, run: GhRun, attemptNo: number):
     };
   }
   const fp = fingerprintOf(log);
+  // 先把這次失敗記到模型名下，下面換模型時才會照最新成功率排序
+  await recordCompileOutcome(ctx, { success: false, run: current }, current.head_sha || ctx.headSha);
   const sameError = !!ctx.lastFingerprint && ctx.lastFingerprint === fp;
   const prevModel = ctx.task.model || '';
   const modelIsLocked = !!lockedChoiceKeyId(ctx.choice);
@@ -2620,6 +2765,17 @@ async function recordModelResult(
   res: { label: string; tokens: number; keyId?: string },
 ): Promise<void> {
   const prevLabel = ctx.task.model || '';
+  const activeKey = res.keyId
+    ? ctx.keys.find((k) => k.id === res.keyId)
+    : ctx.keys.find((k) => keyLabelOf(k) === res.label);
+  if (activeKey) {
+    ctx.activeModelKeyId = activeKey.id;
+    ctx.activeModelKey = modelMemoryKey(activeKey);
+    ctx.activeModelLabel = keyLabelOf(activeKey);
+  } else {
+    ctx.activeModelKeyId = '';
+    ctx.activeModelLabel = res.label;
+  }
   if (!lockedChoiceKeyId(ctx.choice)) {
     let memories: Record<string, ModelMemory> = {};
     try {
@@ -2645,6 +2801,52 @@ async function recordModelResult(
   } else if ((ctx.task.modelsUsed || []).length !== used.length) {
     ctx.task = { ...ctx.task, modelsUsed: used };
     patchCeoTask(taskId, { modelsUsed: used });
+  }
+}
+
+/** 把這次 GitHub Actions 的編譯結果記到負責的模型名下（同一輪用 run id 去重） */
+async function recordCompileOutcome(ctx: RunCtx, outcome: BuildOutcome, sha: string): Promise<void> {
+  const run = outcome.run;
+  if (!run || !ctx.owner || !ctx.repo) return;
+  const conclusion = run.conclusion || '';
+  let result: 'success' | 'failed' | null = null;
+  if (outcome.success || conclusion === 'success') {
+    result = 'success';
+  } else if (conclusion === 'failure' || conclusion === 'timed_out') {
+    // GitHub 額度／付款擋住不是模型程式的問題，不算模型失敗
+    if (outcome.billingBlocked) return;
+    result = 'failed';
+  }
+  if (!result) return;
+  const commit = (ctx.task.commits || []).find((c) => c.sha === sha);
+  let identity: { id?: string; provider?: string; model?: string; label?: string } | null = null;
+  const modelKey = commit?.modelKey || ctx.activeModelKey || '';
+  const label = commit?.modelLabel || ctx.activeModelLabel || '';
+  if (modelKey && modelKey.includes('::')) {
+    const at = modelKey.indexOf('::');
+    identity = {
+      provider: modelKey.slice(0, at),
+      model: modelKey.slice(at + 2),
+      label: label || modelKey.slice(at + 2),
+    };
+  }
+  if (!identity && label && ctx.activeModelKeyId) {
+    const hit = ctx.keys.find((k) => keyLabelOf(k) === label);
+    if (hit) identity = { ...hit, label: keyLabelOf(hit) };
+  }
+  if (!identity) return;
+  const updated = await recordModelCompileResult(identity, result, {
+    repo: `${ctx.owner}/${ctx.repo}`,
+    runKey: `${ctx.owner}/${ctx.repo}#${run.id}`,
+  });
+  if (updated) {
+    const stat = modelCompileStats(updated);
+    logTask(
+      ctx.task.id,
+      'model',
+      `編譯${result === 'success' ? '成功' : '失敗'}已記到「${updated.label}」：累計成功 ${stat.success} 次、失敗 ${stat.failure} 次` +
+        (stat.percent !== null ? `（成功率 ${stat.percent}%）` : ''),
+    );
   }
 }
 
@@ -3608,7 +3810,14 @@ async function executeTask(ctx: RunCtx, startPrompt: string, imagesFirst: boolea
     ctx.messages.push({ role: 'user', content: '【工具結果】\n' + resultLines.join('\n\n') });
 
     if (committedSha) {
-      const outcome = await buildAndWait(ctx, committedSha);
+      let outcome: BuildOutcome;
+      try {
+        outcome = await buildAndWait(ctx, committedSha);
+      } finally {
+        // 這一輪編譯結束（不管成功、失敗、取消或例外）立刻改回私有；下一輪要再推程時會重新改公開
+        await restoreRepoVisibility(ctx);
+        ctx.autoPublicTried = false;
+      }
       if (outcome.success) {
         const taskNow = getCeoTask(taskId) || ctx.task;
         // 這次編譯有上傳產物：讓 CEO 先看過產物再收尾（確認結果正常或發現問題直接修）
@@ -4380,7 +4589,13 @@ async function resumeCeoTaskLocked(taskId: string, input: CeoRunInput): Promise<
     if (!related && !matchSha && fresh.runId) related = runs.find((r) => r.id === fresh.runId) || null;
     const planNote = fresh.plan ? '\n\n【已核准的計畫】\n' + planToText(fresh.plan) : '';
     if (related) {
-      const outcome = await waitForRunCompletion(ctx, related, Math.max(1, fresh.attempts));
+      let outcome: BuildOutcome;
+      try {
+        outcome = await waitForRunCompletion(ctx, related, Math.max(1, fresh.attempts));
+      } finally {
+        await restoreRepoVisibility(ctx);
+        ctx.autoPublicTried = false;
+      }
       if (outcome.success) {
         if (outcome.checkPrompt) {
           await executeTask(
@@ -4677,15 +4892,18 @@ async function revertCeoToStableLocked(taskId: string, input: CeoRunInput): Prom
   const targetSha = mem.stableSha;
   patchCeoTask(taskId, { status: 'running', phase: '還原到上次穩定版…', error: undefined });
   logTask(taskId, 'revert', '開始還原到上次穩定版 ' + targetSha.slice(0, 7));
+  let revertCtx: RunCtx | null = null;
   try {
     const signal = await beginRun(taskId, '還原到上次穩定版…');
     const fresh = getCeoTask(taskId) || task;
     const choice = effectiveChoice(getCeoState().modelChoice, input.keys);
     const ctx = await initRepoCtx(fresh, conn.token, conn.login, input.keys, input.settings, choice, [], input.docsText || '', signal);
+    revertCtx = ctx;
     ctx.mode = 'exec';
     ctx.systemPrompt = buildSystemPrompt(ctx);
     activeCtx = ctx;
     stageOf(ctx, '建立還原 commit…');
+    await ensureRepoPublicForBuild(ctx);
     const msg = `還原到上次穩定版 ${targetSha.slice(0, 7)}`;
     const r = await revertToTree(ctx.token, ctx.owner, ctx.repo, ctx.branch, targetSha, msg);
     ctx.headSha = r.commit;
@@ -4700,7 +4918,13 @@ async function revertCeoToStableLocked(taskId: string, input: CeoRunInput): Prom
     patchCeoTask(taskId, { commitSha: r.commit, commitUrl: url, phase: '等待 GitHub Actions 開始' });
     ctx.task = { ...ctx.task, commitSha: r.commit, commitUrl: url };
     logTask(taskId, 'commit', `已建立還原 commit ${r.commit.slice(0, 7)}`);
-    const outcome = await buildAndWait(ctx, r.commit);
+    let outcome: BuildOutcome;
+    try {
+      outcome = await buildAndWait(ctx, r.commit);
+    } finally {
+      await restoreRepoVisibility(ctx);
+      ctx.autoPublicTried = false;
+    }
     if (outcome.success) {
       const summary = `已還原到上次穩定版 ${targetSha.slice(0, 7)} 並重新編譯成功。`;
       patchCeoTask(taskId, {
@@ -4731,6 +4955,7 @@ async function revertCeoToStableLocked(taskId: string, input: CeoRunInput): Prom
   } catch (e) {
     await handleTaskError(taskId, e, true);
   } finally {
+    if (revertCtx) await restoreRepoVisibility(revertCtx);
     finishRun();
   }
 }
@@ -4787,6 +5012,7 @@ async function handleTaskError(taskId: string, e: unknown, userFacing: boolean):
 /** 頁面打開時確認狀態已從手機儲存載入 */
 export async function ensureCeoHydrated(): Promise<void> {
   await hydrateCeo();
+  void recoverPendingRepoRestores();
 }
 
 // ---------------------------------------------------------------------------

@@ -4,7 +4,7 @@ import { Browser } from '@capacitor/browser';
 import { Share } from '@capacitor/share';
 import { Icon } from '../components/icons';
 import { Markdown } from '../components/Markdown';
-import { downloadAndInstallApk } from '../lib/apk';
+import { apkUninstallNotice, downloadAndInstallApk } from '../lib/apk';
 import { readImageDataUrl } from '../lib/image';
 import { useStickToBottom } from '../lib/useStickToBottom';
 import { useDragOrder } from '../lib/useDragOrder';
@@ -870,9 +870,11 @@ export default function CeoPage({ keys, settings }: Props) {
           ? t('ceo_install_opened')
           : r.needPermission
             ? t('ceo_install_permission')
-            : r.error === 'web'
-              ? t('ceo_install_web')
-              : t('ceo_install_failed', { err: r.error || '' }),
+            : r.needUninstall
+              ? apkUninstallNotice(r)
+              : r.error === 'web'
+                ? t('ceo_install_web')
+                : t('ceo_install_failed', { err: r.error || '' }),
       },
     }));
   }

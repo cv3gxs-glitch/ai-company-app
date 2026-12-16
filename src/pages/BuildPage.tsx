@@ -20,7 +20,7 @@ import {
   type BillingActions,
 } from '../lib/githubBuild';
 import { loadCeoRepo, loadGhConn, useCeoState, type CeoTask } from '../lib/ceoStore';
-import { downloadAndInstallApk } from '../lib/apk';
+import { apkUninstallNotice, downloadAndInstallApk } from '../lib/apk';
 import { isNative } from '../lib/native';
 
 type Mode = 'code' | 'zip' | 'script';
@@ -518,6 +518,8 @@ export default function BuildPage({ onOpenSettings }: { onOpenSettings?: () => v
         setMsg('下載完成，已開啟安裝畫面');
       } else if (r.needPermission) {
         setErr('請先允許這個 App 安裝未知來源的應用程式，再按一次');
+      } else if (r.needUninstall) {
+        setErr(apkUninstallNotice(r));
       } else {
         setErr(r.error || '下載失敗');
       }

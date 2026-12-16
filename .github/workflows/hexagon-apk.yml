@@ -120,6 +120,13 @@ jobs:
           chmod +x gradlew
           ./gradlew assembleDebug -PsdvkPrebuilt=true --no-daemon
 
+      - name: 檢查安裝檔簽章
+        run: |
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner 2>/dev/null | sort | tail -1)
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --print-certs android/app/build/outputs/apk/debug/app-debug.apk | grep -E 'SHA-256|Signer' || true
+          fi
+
       - name: 發佈安裝檔成 Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

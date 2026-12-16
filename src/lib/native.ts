@@ -238,11 +238,31 @@ export interface LocalModelPlugin {
   downloadApk(options: { url: string; versionName?: string; token?: string }): Promise<{
     ok: boolean;
     needPermission?: boolean;
+    needUninstall?: boolean;
+    downgrade?: boolean;
+    path?: string;
+    error?: string;
+    installedVersionName?: string;
+    apkVersionName?: string;
+    installedSha256?: string;
+    apkSha256?: string;
+  }>;
+  /** 允許「安裝未知來源」後回來，安裝剛才下載好的安裝檔 */
+  installPendingApk(): Promise<{
+    ok: boolean;
+    needPermission?: boolean;
+    needUninstall?: boolean;
+    installing?: boolean;
     path?: string;
     error?: string;
   }>;
-  /** 允許「安裝未知來源」後回來，安裝剛才下載好的安裝檔 */
-  installPendingApk(): Promise<{ ok: boolean; needPermission?: boolean; installing?: boolean; error?: string }>;
+  /** 簽章不同時把下載好的安裝檔另存到手機「下載」資料夾，移除舊版後仍能安裝 */
+  saveApkToDownloads(options: { path: string; name?: string }): Promise<{
+    ok: boolean;
+    path?: string;
+    name?: string;
+    error?: string;
+  }>;
   deleteModel(options: { id: string }): Promise<{ ok: boolean }>;
   storageInfo(): Promise<{ usedBytes: number; freeBytes: number }>;
   clearAllModels(): Promise<{ freed: number }>;

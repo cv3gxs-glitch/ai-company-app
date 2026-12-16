@@ -28,7 +28,7 @@ import { route, type ToolName } from '../lib/router';
 import { isNative, LocalModel, nativeDiagnose, type LlmStateEvent, type LlmStatus } from '../lib/native';
 import { keyImage, type AppSettings, type KeyEntry } from '../lib/store';
 import { checkAppUpdate, type AppRelease } from '../lib/updates';
-import { downloadAndInstallApk } from '../lib/apk';
+import { apkUninstallNotice, downloadAndInstallApk } from '../lib/apk';
 import { Icon } from '../components/icons';
 import { Markdown } from '../components/Markdown';
 import MeetingSummaryPanel from '../components/MeetingSummaryPanel';
@@ -746,6 +746,10 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
       const r = await downloadAndInstallApk(appUpdate.apkUrl, setApkPct);
       if (r.needPermission) {
         setApkMsg(t('update_need_permission'));
+        return;
+      }
+      if (r.needUninstall) {
+        setApkMsg(apkUninstallNotice(r));
         return;
       }
       if (!r.ok) {

@@ -75,6 +75,9 @@ export interface CeoCommitInfo {
   additions?: number;
   deletions?: number;
   at: number;
+  /** 這次改動是哪個模型寫的（用來記編譯成功／失敗） */
+  modelKey?: string;
+  modelLabel?: string;
 }
 
 export interface CeoUsage {
@@ -184,6 +187,7 @@ const CHAT_STORAGE = 'ai_company_ceo_chat_v1';
 const TASKS_STORAGE = 'ai_company_ceo_tasks_v1';
 const MODEL_STORAGE = 'ai_company_ceo_model_v1';
 const AUTO_CURSOR_STORAGE = 'ai_company_ceo_auto_cursor_v1';
+const PENDING_REPO_RESTORE_STORAGE = 'ai_company_ceo_pending_repo_restore_v1';
 const MODEL_COOLDOWN_STORAGE = 'ai_company_ceo_model_cooldown_v1';
 const QUEUE_STORAGE = 'ai_company_ceo_queue_v1';
 const CHECKPOINT_STORAGE = 'ai_company_ceo_checkpoints_v1';
@@ -632,6 +636,63 @@ export async function resetCeoAutoCursor(): Promise<void> {
   } catch {
     /* ignore */
   }
+}
+
+/** 編譯時暫時改成公開、但還沒確認改回私有的 repo（放手機端，App 被關掉後仍可補救） */
+export interface PendingRepoRestore {
+  owner: string;
+  repo: string;
+  since: number;
+  lastError?: string;
+}
+
+export async function loadPendingRepoRestores(): Promise<PendingRepoRestore[]> {
+  try {
+    const { value } = await Preferences.get({ key: PENDING_REPO_RESTORE_STORAGE });
+    if (!value) return [];
+    const parsed = JSON.parse(value);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((x) => x && typeof x.owner === 'string' && typeof x.repo === 'string')
+      .map((x) => ({
+        owner: String(x.owner),
+        repo: String(x.repo),
+        since: Number(x.since) || Date.now(),
+        lastError: x.lastError ? String(x.lastError) : undefined,
+      }));
+  } catch {
+    return [];
+  }
+}
+
+async function savePendingRepoRestores(list: PendingRepoRestore[]): Promise<void> {
+  try {
+    await Preferences.set({ key: PENDING_REPO_RESTORE_STORAGE, value: JSON.stringify(list) });
+  } catch {
+    /* 存不起來仍由本次任務的 finally 嘗試還原 */
+  }
+}
+
+export async function addPendingRepoRestore(owner: string, repo: string): Promise<void> {
+  if (!owner || !repo) return;
+  const list = await loadPendingRepoRestores();
+  if (list.some((x) => x.owner === owner && x.repo === repo)) return;
+  list.push({ owner, repo, since: Date.now() });
+  await savePendingRepoRestores(list);
+}
+
+export async function removePendingRepoRestore(owner: string, repo: string): Promise<void> {
+  const list = await loadPendingRepoRestores();
+  const next = list.filter((x) => !(x.owner === owner && x.repo === repo));
+  if (next.length !== list.length) await savePendingRepoRestores(next);
+}
+
+export async function updatePendingRepoRestoreError(owner: string, repo: string, error: string): Promise<void> {
+  const list = await loadPendingRepoRestores();
+  const next = list.map((x) =>
+    x.owner === owner && x.repo === repo ? { ...x, lastError: error.slice(0, 300) } : x,
+  );
+  await savePendingRepoRestores(next);
 }
 
 /** 金鑰暫時冷卻表：keyId → 到期毫秒（金鑰錯誤、被限流或額度用完時跳過一段時間） */

@@ -23,6 +23,14 @@ export interface ModelMemory {
   rules: string[];
   successCount: number;
   failureCount: number;
+  /** 真的送到 GitHub Actions 編譯的結果（只算編譯，不算一般問答或 API 呼叫） */
+  compileSuccessCount: number;
+  compileFailureCount: number;
+  lastCompileAt?: number;
+  lastCompileResult?: 'success' | 'failed';
+  lastCompileRepo?: string;
+  /** 已計入過的編譯執行（避免接續或重試同一輪被重複計算） */
+  compileRecordedRuns?: string[];
   tooLargeCount: number;
   rateLimitCount: number;
   authFailCount: number;
@@ -101,6 +109,15 @@ function normalize(key: string, raw: Partial<ModelMemory> | undefined): ModelMem
     rules: cleanList(m.rules, MAX_RULES),
     successCount: Number(m.successCount) || 0,
     failureCount: Number(m.failureCount) || 0,
+    compileSuccessCount: Number(m.compileSuccessCount) || 0,
+    compileFailureCount: Number(m.compileFailureCount) || 0,
+    lastCompileAt: typeof m.lastCompileAt === 'number' ? m.lastCompileAt : undefined,
+    lastCompileResult:
+      m.lastCompileResult === 'success' || m.lastCompileResult === 'failed' ? m.lastCompileResult : undefined,
+    lastCompileRepo: m.lastCompileRepo ? clean(m.lastCompileRepo) : undefined,
+    compileRecordedRuns: Array.isArray(m.compileRecordedRuns)
+      ? m.compileRecordedRuns.map((x) => clean(String(x))).filter(Boolean).slice(-40)
+      : [],
     tooLargeCount: Number(m.tooLargeCount) || 0,
     rateLimitCount: Number(m.rateLimitCount) || 0,
     authFailCount: Number(m.authFailCount) || 0,
@@ -198,6 +215,58 @@ export async function recordModelSuccess(
       lastErrorKind: undefined,
     };
   });
+}
+
+/** 編譯成功率的排序分數：平滑後 (成功+1)/(總次數+2)，避免只成功 1 次就壓過 9 勝 1 敗 */
+export function modelCompileStats(mem?: ModelMemory | null): {
+  success: number;
+  failure: number;
+  total: number;
+  percent: number | null;
+  rank: number;
+} {
+  const success = Math.max(0, Number(mem?.compileSuccessCount) || 0);
+  const failure = Math.max(0, Number(mem?.compileFailureCount) || 0);
+  const total = success + failure;
+  return {
+    success,
+    failure,
+    total,
+    percent: total > 0 ? Math.round((success * 100) / total) : null,
+    rank: (success + 1) / (total + 2),
+  };
+}
+
+/** 記一筆真正的編譯結果；同一輪 GitHub Actions 用 runKey 去重 */
+export async function recordModelCompileResult(
+  k: { id?: string; provider?: string; model?: string; label?: string },
+  outcome: 'success' | 'failed',
+  info: { repo?: string; runKey?: string } = {},
+): Promise<ModelMemory | null> {
+  const id = modelIdentityOf(k);
+  if (!k.model) return null;
+  let saved: ModelMemory | null = null;
+  await mutate({ ...id, label: k.label }, (cur) => {
+    const runKey = clean(info.runKey || '');
+    const recorded = (cur.compileRecordedRuns || []).slice();
+    if (runKey && recorded.includes(runKey)) {
+      saved = null;
+      return cur;
+    }
+    if (runKey) recorded.push(runKey);
+    const next: ModelMemory = {
+      ...cur,
+      compileSuccessCount: cur.compileSuccessCount + (outcome === 'success' ? 1 : 0),
+      compileFailureCount: cur.compileFailureCount + (outcome === 'failed' ? 1 : 0),
+      lastCompileAt: Date.now(),
+      lastCompileResult: outcome,
+      lastCompileRepo: info.repo ? clean(info.repo) : cur.lastCompileRepo,
+      compileRecordedRuns: recorded.slice(-40),
+    };
+    saved = next;
+    return next;
+  });
+  return saved;
 }
 
 export function parseTooLargeError(text: string): { limit?: number; requested?: number } | null {
@@ -347,6 +416,15 @@ export function formatOneModelMemory(
   if (mem?.strengths.length) parts.push('擅長：' + mem.strengths.join('、'));
   if (mem?.weaknesses.length) parts.push('較弱：' + mem.weaknesses.join('、'));
   if (mem?.maxRequestTokens) parts.push('已知單次請求上限約 ' + fmtTokens(mem.maxRequestTokens) + ' tokens');
+  const cs = modelCompileStats(mem);
+  if (cs.total > 0) {
+    parts.push(
+      `編譯成功 ${cs.success} 次、失敗 ${cs.failure} 次` +
+        (cs.percent !== null ? `（成功率 ${cs.percent}%）` : ''),
+    );
+  } else {
+    parts.push('編譯：尚無紀錄');
+  }
   if (mem && (mem.successCount || mem.failureCount)) {
     const fails: string[] = [];
     if (mem.tooLargeCount) fails.push('內容過大 ' + mem.tooLargeCount);
@@ -354,7 +432,7 @@ export function formatOneModelMemory(
     if (mem.authFailCount) fails.push('金鑰錯誤 ' + mem.authFailCount);
     if (mem.emptyCount) fails.push('空回應 ' + mem.emptyCount);
     parts.push(
-      `成功 ${mem.successCount} 次` +
+      `模型呼叫成功 ${mem.successCount} 次` +
         (mem.failureCount ? `、失敗 ${mem.failureCount} 次` + (fails.length ? '（' + fails.join('、') + '）' : '') : ''),
     );
   }
@@ -382,6 +460,6 @@ export function formatModelMemoryPrompt(
   return (
     '【AI 模型記憶】（CEO 自己累積的模型特性與規定，每次呼叫與任務結果會自動更新；有新發現可用 model_memory 工具寫回，之後的任務都會照著用）\n' +
     (lines.length ? lines.join('\n') : '（目前沒有可用的雲端模型記憶）') +
-    '\n共通原則：模型單次請求內容超過記住的上限時不要硬送；指定模型塞不進去時要清楚告訴使用者需要多少、上限多少與建議；自動模式要依記憶挑當下放得下的模型並直接跳過塞不進去的，不要無謂重試。'
+    '\n共通原則：模型單次請求內容超過記住的上限時不要硬送；指定模型塞不進去時要清楚告訴使用者需要多少、上限多少與建議；自動模式要依記憶挑當下放得下的模型並直接跳過塞不進去的，不要無謂重試。寫程式／修編譯時會優先看「編譯成功率」挑模型。'
   );
 }
