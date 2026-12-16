@@ -22,25 +22,46 @@ export interface PickResult {
   reason: string;
 }
 
-function orderedKeys(keys: KeyEntry[], settings: AppSettings): KeyEntry[] {
-  const order = settings.brainOrder ?? [];
-  const byId = new Map(keys.map((k) => [k.id, k]));
-  const out: KeyEntry[] = [];
-  for (const id of order) {
-    const k = byId.get(id);
-    if (k) {
-      out.push(k);
-      byId.delete(id);
-    }
-  }
-  for (const k of keys) {
-    if (byId.has(k.id)) out.push(k);
-  }
-  return out;
+interface OrderedBrainItem {
+  id: string;
+  kind: 'cloud' | 'local';
+  key?: KeyEntry;
 }
 
 function usable(k: KeyEntry): boolean {
   return !!k.apiKey && !!k.baseUrl && !!k.model;
+}
+
+/** 照設定的大腦優先順序排：地端 'local' 也參與排序，不再固定塞在最後。 */
+function orderedBrainItems(keys: KeyEntry[], settings: AppSettings): OrderedBrainItem[] {
+  const order = settings.brainOrder ?? [];
+  const available = keys.filter(usable);
+  const byId = new Map(available.map((k) => [k.id, k]));
+  const out: OrderedBrainItem[] = [];
+  const seen = new Set<string>();
+  let localAdded = false;
+  for (const id of order) {
+    if (id === 'local') {
+      if (!localAdded) {
+        out.push({ id: 'local', kind: 'local' });
+        localAdded = true;
+      }
+      continue;
+    }
+    const k = byId.get(id);
+    if (k && !seen.has(id)) {
+      out.push({ id: k.id, kind: 'cloud', key: k });
+      seen.add(id);
+    }
+  }
+  for (const k of available) {
+    if (!seen.has(k.id)) {
+      out.push({ id: k.id, kind: 'cloud', key: k });
+      seen.add(k.id);
+    }
+  }
+  if (!localAdded) out.push({ id: 'local', kind: 'local' });
+  return out;
 }
 
 /**
@@ -67,19 +88,25 @@ export function pickBrain(opts: PickOptions): PickResult {
     return { brain: { kind: 'local' }, reason: '目前沒有網路，改用地端大腦' };
   }
 
-  const ordered = orderedKeys(keys, settings).filter(usable);
+  const items = orderedBrainItems(keys, settings);
 
   if (needsImage) {
-    const seeing = ordered.find((k) => keyVision(k));
-    if (seeing) return { brain: { kind: 'cloud', key: seeing }, reason: seeing.label + ' 能看圖' };
+    const seeingItem = items.find((it) => it.kind === 'cloud' && it.key && keyVision(it.key));
+    if (seeingItem?.key) {
+      return { brain: { kind: 'cloud', key: seeingItem.key }, reason: seeingItem.key.label + ' 能看圖' };
+    }
     if (settings.imageLocalFallback) {
       return { brain: { kind: 'local' }, reason: '雲端模型都不看圖，交給地端大腦看' };
     }
     return { brain: null, reason: '目前的雲端模型都不支援看圖，請到設定打開「交給地端大腦」' };
   }
 
-  if (ordered.length > 0) {
-    return { brain: { kind: 'cloud', key: ordered[0] }, reason: '照優先順序用 ' + ordered[0].label };
+  const first = items[0];
+  if (first?.kind === 'cloud' && first.key) {
+    return { brain: { kind: 'cloud', key: first.key }, reason: '照優先順序用 ' + first.key.label };
+  }
+  if (first?.kind === 'local') {
+    return { brain: { kind: 'local' }, reason: '照優先順序用地端大腦' };
   }
   return { brain: { kind: 'local' }, reason: '沒有可用的雲端金鑰，改用地端大腦' };
 }
@@ -142,11 +169,11 @@ export function codingScore(k: KeyEntry): number {
   return score;
 }
 
-/** 設定頁的排序清單：地端大腦＋每個有金鑰的模型 */
+/** 設定頁的排序清單：照實際的大腦優先順序顯示，地端也在其中可上下調整 */
 export function brainList(keys: KeyEntry[], settings: AppSettings): Array<{ id: string; label: string }> {
-  const ordered = orderedKeys(keys, settings).filter(usable);
-  return [
-    ...ordered.map((k) => ({ id: k.id, label: '雲端 · ' + (k.label || k.model) })),
-    { id: 'local', label: '地端 · Gemma 4 E2B' },
-  ];
+  return orderedBrainItems(keys, settings).map((it) =>
+    it.kind === 'local'
+      ? { id: 'local', label: '地端 · Gemma 4 E2B' }
+      : { id: it.id, label: '雲端 · ' + (it.key?.label || it.key?.model || '') },
+  );
 }

@@ -392,6 +392,9 @@ export default function GitHubSettingsCard() {
     { kind: 'notes', title: '決策與注意事項', list: mem?.notes || [] },
     { kind: 'history', title: '做過的任務紀錄', list: (mem?.history || []).slice().reverse() },
   ];
+  const billingLeft = billing ? Math.max(0, billing.included_minutes - billing.total_minutes_used) : null;
+  const actionsZeroWarning =
+    billingChecked && billingLeft !== null && billingLeft <= 0 && visibility === 'private' && !autoPublic;
 
   return (
     <div className="card">
@@ -487,6 +490,27 @@ export default function GitHubSettingsCard() {
           {t('gh_billing_refresh')}
         </button>
       </div>
+      {actionsZeroWarning ? (
+        <div
+          style={{
+            border: '1px solid var(--danger, #c62828)',
+            borderRadius: 8,
+            padding: 10,
+            marginBottom: 10,
+          }}
+        >
+          <div className="err" style={{ fontSize: 12.5, whiteSpace: 'pre-wrap' }}>
+            {t('gh_actions_zero_warning')}
+          </div>
+          <button
+            className="primary small"
+            style={{ marginTop: 6 }}
+            onClick={() => void setAutoPublicFlag(true)}
+          >
+            {t('gh_actions_enable_auto_public')}
+          </button>
+        </div>
+      ) : null}
 
       <label>{t('ceo_repo')}</label>
       <input

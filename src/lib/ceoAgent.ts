@@ -69,6 +69,7 @@ import {
   addCeoTaskLog,
   addCeoUsage,
   clearCeoCheckpoint,
+  discardCeoTask,
   clearCeoStreaming,
   enqueueCeoMessage,
   findWaitingTask,
@@ -182,11 +183,6 @@ function sanitizeRepoName(raw: unknown): string {
     .replace(/[^a-z0-9._-]+/g, '-')
     .replace(/^[-.]+|[-.]+$/g, '')
     .slice(0, 60);
-}
-
-function stripDataUrl(s: string): string {
-  const i = s.indexOf(',');
-  return i >= 0 ? s.slice(i + 1) : s;
 }
 
 function logTask(taskId: string, kind: string, text: string): void {
@@ -405,6 +401,16 @@ function usableKeys(keys: KeyEntry[]): KeyEntry[] {
   return keys.filter((k) => !!k.apiKey && !!k.baseUrl && !!k.model);
 }
 
+/** CEO 只用雲端模型：地端選項與已刪除／未填好的金鑰一律回到自動模式 */
+function effectiveChoice(choice: string, keys: KeyEntry[]): string {
+  if (!choice || choice === 'local') return '';
+  if (choice.startsWith('key:')) {
+    const id = choice.slice(4);
+    return usableKeys(keys).some((k) => k.id === id) ? choice : '';
+  }
+  return '';
+}
+
 function lockedChoiceKeyId(choice: string): string {
   return choice.startsWith('key:') ? choice.slice(4) : '';
 }
@@ -570,13 +576,13 @@ async function initTaskModelOffset(
   // 先記住排序起點（memory 會影響排序），之後 callModel 也照同一份記憶排
   const list = autoOrderedKeys(keys, settings, coding, memories);
   if (list.length === 0) return 0;
-  const saved = await loadCeoAutoCursor();
-  let idx = list.findIndex((k) => k.id === saved);
+  const pref = coding && (settings.ceoCodingModel || '').startsWith('key:') ? settings.ceoCodingModel.slice(4) : '';
+  let idx = pref ? list.findIndex((k) => k.id === pref) : -1;
   if (idx < 0) {
-    const pref = coding && (settings.ceoCodingModel || '').startsWith('key:') ? settings.ceoCodingModel.slice(4) : '';
-    idx = pref ? list.findIndex((k) => k.id === pref) : 0;
-    if (idx < 0) idx = 0;
+    const saved = await loadCeoAutoCursor();
+    idx = list.findIndex((k) => k.id === saved);
   }
+  if (idx < 0) idx = 0;
   await saveCeoAutoCursor(list[(idx + 1) % list.length].id);
   const mem = memories[modelMemoryKey(list[idx])];
   const note = mem?.maxRequestTokens ? `（記憶：單次上限約 ${mem.maxRequestTokens.toLocaleString()} tokens）` : '';
@@ -669,7 +675,6 @@ async function callModel(
     modelOffset?: number;
     /** 寫程式／修編譯任務：自動挑模型時優先選寫程式能力較強的金鑰 */
     coding?: boolean;
-    allowLocal?: boolean;
     /** 串流回呼：只傳給畫面看得到的文字（工具指令已濾掉） */
     onDelta?: (text: string) => void;
     /** 自動模式某顆模型失敗、準備換下一顆時回報（讓執行紀錄看得到原因） */
@@ -706,34 +711,7 @@ async function callModel(
           '請到「設定」補齊或到 CEO 模型選單改選其他模型。',
       );
     }
-    if (opts.allowLocal && isNative() && (opts.choice === 'local' || !opts.images?.length)) {
-      const last = [...messages].reverse().find((m) => m.role === 'user');
-      const text = typeof last?.content === 'string' ? last.content : '';
-      const onAbort = () => {
-        void LocalModel.localChatCancel().catch(() => undefined);
-      };
-      opts.signal?.addEventListener('abort', onAbort, { once: true });
-      try {
-        const r = await LocalModel.localChat({
-          text,
-          system: systemPrompt,
-          maxNumTokens: 8192,
-          imageBase64: opts.images?.[0] ? stripDataUrl(opts.images[0]) : '',
-        });
-        checkAbort(opts.signal);
-        return {
-          text: r.text,
-          label: '地端 · Gemma 4 E2B',
-          tokens: estimateTokens(messages, systemPrompt, r.text),
-        };
-      } catch (e) {
-        if (isAbort(e) || opts.signal?.aborted) throw abortError();
-        throw e;
-      } finally {
-        opts.signal?.removeEventListener('abort', onAbort);
-      }
-    }
-    throw new Error('目前沒有可用的雲端模型金鑰，請先到「設定」新增一組金鑰（寫程式需要雲端模型）。');
+    throw new Error('目前沒有可用的雲端模型金鑰，請先到「設定」新增一組金鑰（CEO 只使用雲端模型；一般對話可到對談頁使用地端模型）。');
   }
 
   const streamOpts = (maxTokens: number, reasoningEffort?: 'low' | 'medium' | 'high') => ({
@@ -1323,6 +1301,61 @@ function makeTask(requirement: string, repo: string, kind: CeoTaskKind): CeoTask
     usage: { calls: 0, tokens: 0, chars: 0 },
     commits: [],
   };
+}
+
+function currentTaskGroupId(): string {
+  return getCeoRunGroup() || getCeoState().activeGroupId || getCeoState().groups[0]?.id || 'g1';
+}
+
+/** 同一組的建置任務只留一張卡：找目前那張用來原地更新 */
+function findReusableAppTask(groupId: string): CeoTask | null {
+  const gid = groupId || currentTaskGroupId();
+  const apps = getCeoState().tasks.filter(
+    (t) => t.kind === 'app' && (t.groupId || getCeoState().groups[0]?.id || 'g1') === gid,
+  );
+  if (!apps.length) return null;
+  return apps.slice().sort((a, b) => (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0))[0];
+}
+
+/** 新的建置需求：沿用同組既有建置卡的 id，卡片原地更新；不同 repo 不沿用舊 commit 清單 */
+function prepareAppTask(requirement: string, repo: string, newApp: boolean): CeoTask {
+  const gid = currentTaskGroupId();
+  const base = makeTask(requirement, repo, 'app');
+  base.groupId = gid;
+  if (newApp) base.newApp = true;
+  const prev = findReusableAppTask(gid);
+  if (!prev) return base;
+  const sameRepo = !!prev.repo && !!repo && prev.repo === repo;
+  return {
+    ...base,
+    id: prev.id,
+    groupId: prev.groupId || gid,
+    createdAt: prev.createdAt || base.createdAt,
+    commits: sameRepo ? (prev.commits || []).slice() : [],
+  };
+}
+
+/** 把同組其他舊建置卡收掉，commit 紀錄併進目前這張卡 */
+function absorbOtherAppTasksInto(taskId: string, groupId: string | undefined, baseCommits: CeoCommitInfo[]): CeoCommitInfo[] {
+  const gid = groupId || currentTaskGroupId();
+  const map = new Map<string, CeoCommitInfo>();
+  for (const c of baseCommits) map.set(c.sha, c);
+  for (const t of getCeoState().tasks) {
+    if (t.id === taskId || t.kind !== 'app') continue;
+    if ((t.groupId || getCeoState().groups[0]?.id || 'g1') !== gid) continue;
+    for (const c of t.commits || []) map.set(c.sha, c);
+    discardCeoTask(t.id);
+  }
+  return Array.from(map.values()).sort((a, b) => (a.at || 0) - (b.at || 0));
+}
+
+/** 簡單助理問答成功後不留紀錄卡（對話訊息仍在）；失敗或需要確認的才保留卡片 */
+function dropFinishedAssistantCard(taskId: string): void {
+  const t = getCeoTask(taskId);
+  if (!t) return;
+  if (t.kind === 'assistant' && t.status === 'success' && !t.plan && !t.commitSha) {
+    discardCeoTask(taskId);
+  }
 }
 
 function stageOf(ctx: RunCtx, text: string): void {
@@ -2638,7 +2671,6 @@ async function executePlanning(ctx: RunCtx, startPrompt: string, isRevision: boo
       images: ctx.images.length ? ctx.images : undefined,
       modelOffset: ctx.modelOffset,
       coding: ctx.kind === 'app',
-      allowLocal: false,
       onDelta: createStreamUpdater(),
       onAttemptFailure: (line) => logTask(taskId, 'model', '自動換模：' + line),
       onInfo: (line) => logTask(taskId, 'model', line),
@@ -2851,7 +2883,6 @@ async function executeTask(ctx: RunCtx, startPrompt: string, imagesFirst: boolea
       images: ctx.images.length ? ctx.images : undefined,
       modelOffset: ctx.modelOffset,
       coding: ctx.kind === 'app',
-      allowLocal: ctx.kind === 'assistant',
       onDelta: createStreamUpdater(),
       onAttemptFailure: (line) => logTask(taskId, 'model', '自動換模：' + line),
       onInfo: (line) => logTask(taskId, 'model', line),
@@ -2945,6 +2976,7 @@ async function executeTask(ctx: RunCtx, startPrompt: string, imagesFirst: boolea
         }
       }
       await recordTaskHistory(ctx.kind === 'app' && ctx.task.repo ? ctx.task.repo : '_assistant', ctx.task.title, prose, '成功');
+      dropFinishedAssistantCard(taskId);
       return;
     }
 
@@ -3528,6 +3560,7 @@ async function executeTask(ctx: RunCtx, startPrompt: string, imagesFirst: boolea
     if (askedQuestion) {
       patchCeoTask(taskId, { status: 'success', phase: '等你回覆', summary: '已詢問使用者' });
       logTask(taskId, 'plan', '執行中詢問使用者');
+      dropFinishedAssistantCard(taskId);
       return;
     }
 
@@ -3564,6 +3597,7 @@ async function executeTask(ctx: RunCtx, startPrompt: string, imagesFirst: boolea
         ctx.task.commitSha ? 'commit ' + ctx.task.commitSha.slice(0, 7) : undefined,
       );
       void notifyDone('CEO 任務完成', '「' + ctx.task.title + '」完成了。');
+      dropFinishedAssistantCard(taskId);
       return;
     }
 
@@ -3613,6 +3647,7 @@ async function executeTask(ctx: RunCtx, startPrompt: string, imagesFirst: boolea
           'commit ' + committedSha.slice(0, 7) + (taskNow.files?.length ? '、' + taskNow.files.length + ' 個檔案' : ''),
         );
         void notifyDone('CEO 任務完成', '「' + ctx.task.title + '」編好了，可以下載安裝。');
+        dropFinishedAssistantCard(taskId);
         return;
       }
       if (outcome.billingBlocked) {
@@ -3794,45 +3829,6 @@ async function pumpQueue(): Promise<void> {
   }
 }
 
-async function answerLocal(requirement: string, images: string[], history: ChatMessage[]): Promise<void> {
-  const signal = await beginRun('', '地端回覆中');
-  const onAbort = () => {
-    void LocalModel.localChatCancel().catch(() => undefined);
-  };
-  signal.addEventListener('abort', onAbort, { once: true });
-  try {
-    const prev = historyToText(history);
-    const prompt = prev
-      ? '【同一段對話前面的內容】\n' + prev + '\n\n【使用者最新訊息】\n' + requirement
-      : requirement;
-    const r = await LocalModel.localChat({
-      text: prompt,
-      system:
-        '你是 AI智能公司的 CEO 助理，用繁體中文簡潔回答。你記得同一段對話前面講過的內容，請直接延續，不要重複問使用者已經講過的事。',
-      maxNumTokens: 4096,
-      imageBase64: images[0] ? stripDataUrl(images[0]) : '',
-    });
-    if (signal.aborted) {
-      addCeoMessage({ role: 'assistant', text: '已停止。', kind: 'note' });
-      return;
-    }
-    addCeoMessage({ role: 'assistant', text: r.text, kind: 'text' });
-  } catch (e) {
-    if (signal.aborted) {
-      addCeoMessage({ role: 'assistant', text: '已停止。', kind: 'note' });
-    } else {
-      addCeoMessage({
-        role: 'assistant',
-        text: '地端模型沒有回覆：' + (e instanceof Error ? e.message : String(e)),
-        kind: 'error',
-      });
-    }
-  } finally {
-    signal.removeEventListener('abort', onAbort);
-    finishRun();
-  }
-}
-
 // ---------------------------------------------------------------------------
 // 對外入口
 // ---------------------------------------------------------------------------
@@ -3878,26 +3874,8 @@ async function sendCeoMessageLocked(firstText: string, input: CeoRunInput): Prom
 
   const conn = await loadGhConn();
   const savedRepo = await loadCeoRepo();
-  const choice = getCeoState().modelChoice;
+  const choice = effectiveChoice(getCeoState().modelChoice, input.keys);
   const usable = usableKeys(input.keys);
-
-  // 地端模型：只做一般問答
-  if (choice === 'local') {
-    if (!isNative()) {
-      addCeoMessage({ role: 'assistant', text: '地端模型只有手機 App 裡能用，請改選雲端模型。', kind: 'note' });
-      return;
-    }
-    if (isAppIntent(requirement, savedRepo)) {
-      addCeoMessage({
-        role: 'assistant',
-        text: '目前選的是地端模型（只適合一般問答，沒有辦法自動寫程式跟推 GitHub）。要我做 App 請在模型選單改選「自動」或某個雲端金鑰。',
-        kind: 'note',
-      });
-      return;
-    }
-    await answerLocal(requirement, images, history);
-    return;
-  }
 
   const explicitRepo = extractExplicitRepo(requirement);
   const newApp = isNewAppIntent(requirement) && !explicitRepo;
@@ -3952,11 +3930,12 @@ async function sendCeoMessageLocked(firstText: string, input: CeoRunInput): Prom
         return;
       }
     }
-    const task = makeTask(requirement, repoSlug, 'app');
+    const task = prepareAppTask(requirement, newApp ? '' : repoSlug, newApp);
     if (newApp) {
       task.newApp = true;
       task.repo = '';
     }
+    await clearCeoCheckpoint(task.id);
     if (input.mode === 'exec') {
       // 執行模式：不等計畫確認，直接動手做 App
       try {
@@ -4020,17 +3999,13 @@ async function sendCeoMessageLocked(firstText: string, input: CeoRunInput): Prom
     return;
   }
 
-  // 助理模式
+  // 助理模式（CEO 只用雲端模型；地端請到對談頁使用）
   if (usable.length === 0) {
-    if (isNative()) {
-      await answerLocal(requirement, images, history);
-    } else {
-      addCeoMessage({
-        role: 'assistant',
-        text: '還沒有可用的雲端模型金鑰。請先到「設定」新增一組（Agnes、Gemini、Groq…都可以）。',
-        kind: 'error',
-      });
-    }
+    addCeoMessage({
+      role: 'assistant',
+      text: '還沒有可用的雲端模型金鑰。請先到「設定」新增一組（Agnes、Gemini、Groq…都可以）。地端模型只在「對話」分頁使用，CEO 不會自動改用。',
+      kind: 'error',
+    });
     return;
   }
 
@@ -4081,9 +4056,9 @@ async function approveCeoPlanLocked(taskId: string, input: CeoRunInput): Promise
   }
   const task = getCeoTask(taskId);
   if (!task || !task.plan) return;
-  const choice = getCeoState().modelChoice;
+  const choice = effectiveChoice(getCeoState().modelChoice, input.keys);
   const usable = usableKeys(input.keys);
-  if (usable.length === 0 && choice !== 'local') {
+  if (usable.length === 0) {
     addCeoMessage({
       role: 'assistant',
       text: '還沒有可用的雲端模型金鑰。請先到「設定」新增一組。',
@@ -4131,15 +4106,18 @@ async function approveCeoPlanLocked(taskId: string, input: CeoRunInput): Promise
         } else if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repoFull)) {
           throw new Error('還沒選定要用的 GitHub repo，請在設定分頁選一個或跟 CEO 說要建在哪個 repo。');
         }
+        const mergedCommits = absorbOtherAppTasksInto(taskId, fresh.groupId, fresh.commits || []);
         const converted = {
           ...fresh,
           kind: 'app' as const,
           repo: repoFull,
+          commits: mergedCommits,
           ...(slug ? { newApp: true, newRepoName: slug } : {}),
         };
         patchCeoTask(taskId, {
           kind: 'app',
           repo: repoFull,
+          commits: mergedCommits,
           ...(slug ? { newApp: true, newRepoName: slug } : {}),
         });
         fresh = converted;
@@ -4200,9 +4178,9 @@ async function reviseCeoPlanLocked(taskId: string, feedback: string, input: CeoR
   const history = conversationHistory();
   addCeoMessage({ role: 'user', text: fb, images: images.length ? images : undefined, docNames: input.docNames?.length ? input.docNames : undefined });
 
-  const choice = getCeoState().modelChoice;
+  const choice = effectiveChoice(getCeoState().modelChoice, input.keys);
   const usable = usableKeys(input.keys);
-  if (usable.length === 0 && choice !== 'local') {
+  if (usable.length === 0) {
     addCeoMessage({ role: 'assistant', text: '還沒有可用的雲端模型金鑰。請先到「設定」新增一組。', kind: 'error' });
     return;
   }
@@ -4285,9 +4263,9 @@ async function resumeCeoTaskLocked(taskId: string, input: CeoRunInput): Promise<
     addCeoMessage({ role: 'assistant', text: '這份計畫還在等你確認：按「開始做」就會開始，或直接打字告訴我要怎麼改。', kind: 'note', taskId });
     return;
   }
-  const choice = getCeoState().modelChoice;
+  const choice = effectiveChoice(getCeoState().modelChoice, input.keys);
   const usable = usableKeys(input.keys);
-  if (usable.length === 0 && choice !== 'local') {
+  if (usable.length === 0) {
     addCeoMessage({ role: 'assistant', text: '還沒有可用的雲端模型金鑰，請先到「設定」新增一組。', kind: 'error' });
     return;
   }
@@ -4434,6 +4412,7 @@ async function resumeCeoTaskLocked(taskId: string, input: CeoRunInput): Promise<
           }
         }
         await notifyDone('CEO 任務完成', '「' + ctx.task.title + '」接續後編譯成功。');
+        dropFinishedAssistantCard(taskId);
         return;
       }
       if (outcome.billingBlocked) {
@@ -4511,7 +4490,7 @@ async function takeoverCeoTaskLocked(taskId: string, input: CeoRunInput, forcedK
   }
   const old = getCeoTask(taskId);
   if (!old) return;
-  const choice = forcedKeyId ? 'key:' + forcedKeyId : getCeoState().modelChoice;
+  const choice = forcedKeyId ? 'key:' + forcedKeyId : effectiveChoice(getCeoState().modelChoice, input.keys);
   const forcedKey = forcedKeyId ? input.keys.find((k) => k.id === forcedKeyId && usableKeys([k]).length > 0) : undefined;
   if (forcedKeyId && !forcedKey) {
     addCeoMessage({ role: 'assistant', text: '指定的模型金鑰還沒填好（key、baseUrl、model 都要有），請換一顆模型或先到「設定」補齊。', kind: 'error', taskId });
@@ -4519,7 +4498,7 @@ async function takeoverCeoTaskLocked(taskId: string, input: CeoRunInput, forcedK
   }
   const forcedLabel = forcedKey ? forcedKey.label || forcedKey.model : '';
   const usable = usableKeys(input.keys);
-  if (usable.length === 0 && choice !== 'local') {
+  if (usable.length === 0) {
     addCeoMessage({ role: 'assistant', text: '還沒有可用的雲端模型金鑰，請先到「設定」新增一組。', kind: 'error', taskId });
     return;
   }
@@ -4545,29 +4524,50 @@ async function takeoverCeoTaskLocked(taskId: string, input: CeoRunInput, forcedK
       });
       return;
     }
-    const task = makeTask(old.requirement, repo, 'app');
-    task.title = old.title;
-    task.groupId = old.groupId || getCeoState().activeGroupId;
-    task.status = 'running';
-    task.planStatus = 'approved';
-    task.phase = '重新接手…';
-    if (images.length) task.images = images.slice();
-    if (docsText) task.docsText = docsText;
-    if (old.docNames?.length) task.docNames = old.docNames.slice();
-    if (forcedKeyId) task.model = forcedLabel;
+    const task: CeoTask = {
+      ...old,
+      title: old.title,
+      groupId: old.groupId || getCeoState().activeGroupId,
+      repo,
+      status: 'running',
+      planStatus: 'approved',
+      phase: '重新接手…',
+      newApp: false,
+      newRepoName: undefined,
+      attempts: 0,
+      lastFingerprint: undefined,
+      error: undefined,
+      summary: undefined,
+      buildStatus: undefined,
+      apkUrl: undefined,
+      apkName: undefined,
+      runId: undefined,
+      runUrl: undefined,
+      runNumber: undefined,
+      releaseUrl: undefined,
+      modelSwitches: 0,
+      modelsUsed: forcedKeyId ? [forcedLabel] : old.modelsUsed,
+      logs: [],
+      usage: { calls: 0, tokens: 0, chars: 0 },
+      updatedAt: Date.now(),
+      ...(images.length ? { images: images.slice() } : {}),
+      ...(docsText ? { docsText } : {}),
+      ...(old.docNames?.length ? { docNames: old.docNames.slice() } : {}),
+      model: forcedKeyId ? forcedLabel : undefined,
+    };
+    await clearCeoCheckpoint(old.id);
     upsertCeoTask(task);
     logTask(
       task.id,
       'plan',
-      `使用者按「${forcedKeyId ? '換模型重試' : '重新接手'}」：沿用 ${repo} 與原需求開新任務` +
-        (forcedKeyId ? `，改用模型：${forcedLabel}` : '') +
-        `（原任務：${old.title}）`,
+      `使用者按「${forcedKeyId ? '換模型重試' : '重新接手'}」：沿用 ${repo} 與原需求，更新同一張建置卡` +
+        (forcedKeyId ? `，改用模型：${forcedLabel}` : ''),
     );
     addCeoMessage({
       role: 'assistant',
       text: forcedKeyId
         ? `好，改用「${forcedLabel}」接手「${repo}」，從目前的程式碼與錯誤接著修，不從零重寫。`
-        : `好，已開一個新任務重新接手：沿用「${repo}」目前的程式碼，不從零重寫。舊紀錄會留著當歷史。`,
+        : `好，沿用「${repo}」目前的程式碼重新接手，不從零重寫；進度會直接更新在這張建置卡。`,
       kind: 'note',
       taskId: task.id,
     });
@@ -4610,16 +4610,28 @@ async function takeoverCeoTaskLocked(taskId: string, input: CeoRunInput, forcedK
     addCeoMessage({ role: 'assistant', text: '這個舊任務需要雲端模型金鑰才能接手，請先到「設定」新增一組。', kind: 'error', taskId });
     return;
   }
-  const task = makeTask(old.requirement, old.repo, 'assistant');
-  task.title = old.title;
-  task.groupId = old.groupId || getCeoState().activeGroupId;
-  task.status = 'running';
-  task.phase = '重新接手…';
-  task.planNeeded = false;
-  if (images.length) task.images = images.slice();
-  if (docsText) task.docsText = docsText;
+  const task: CeoTask = {
+    ...old,
+    title: old.title,
+    groupId: old.groupId || getCeoState().activeGroupId,
+    status: 'running',
+    phase: '重新接手…',
+    planNeeded: false,
+    plan: undefined,
+    planStatus: undefined,
+    newApp: undefined,
+    newRepoName: undefined,
+    error: undefined,
+    summary: undefined,
+    logs: [],
+    usage: { calls: 0, tokens: 0, chars: 0 },
+    updatedAt: Date.now(),
+    ...(images.length ? { images: images.slice() } : {}),
+    ...(docsText ? { docsText } : {}),
+  };
+  await clearCeoCheckpoint(old.id);
   upsertCeoTask(task);
-  logTask(task.id, 'plan', '使用者按「重新接手」：開新助理任務（原任務：' + old.title + '）');
+  logTask(task.id, 'plan', '使用者按「重新接手」：更新原本的助理任務卡');
   try {
     const signal = await beginRun(task.id, '重新接手…');
     const ctx = await initAssistantCtx(task, input.keys, input.settings, choice, images, docsText, signal);
@@ -4668,7 +4680,7 @@ async function revertCeoToStableLocked(taskId: string, input: CeoRunInput): Prom
   try {
     const signal = await beginRun(taskId, '還原到上次穩定版…');
     const fresh = getCeoTask(taskId) || task;
-    const choice = getCeoState().modelChoice;
+    const choice = effectiveChoice(getCeoState().modelChoice, input.keys);
     const ctx = await initRepoCtx(fresh, conn.token, conn.login, input.keys, input.settings, choice, [], input.docsText || '', signal);
     ctx.mode = 'exec';
     ctx.systemPrompt = buildSystemPrompt(ctx);

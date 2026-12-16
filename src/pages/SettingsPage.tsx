@@ -36,8 +36,10 @@ import {
   modelMemoryKey,
   removeModelRule,
   resetModelMemories,
+  setModelMaxRequestTokens,
   type ModelMemory,
 } from '../lib/modelMemory';
+import { resetCeoAutoCursor } from '../lib/ceoStore';
 
 interface Props {
   keys: KeyEntry[];
@@ -127,6 +129,9 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
   const versionTimer = useRef<number | null>(null);
   const [modelMems, setModelMems] = useState<ModelMemory[]>([]);
   const [memRuleDraft, setMemRuleDraft] = useState<Record<string, string>>({});
+  const [memLimitDraft, setMemLimitDraft] = useState<Record<string, string>>({});
+  const [memRuleEdit, setMemRuleEdit] = useState<{ keyId: string; old: string; text: string } | null>(null);
+  const [memConfirm, setMemConfirm] = useState('');
 
   async function refreshModelMems() {
     try {
@@ -153,8 +158,42 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
     await refreshModelMems();
   }
 
+  async function saveMemRuleEdit() {
+    if (!memRuleEdit) return;
+    const k = keys.find((x) => x.id === memRuleEdit.keyId);
+    const next = memRuleEdit.text.trim();
+    if (k && next) {
+      if (next !== memRuleEdit.old) {
+        await removeModelRule(k, memRuleEdit.old);
+        await addModelRule(k, next);
+      }
+    }
+    setMemRuleEdit(null);
+    await refreshModelMems();
+  }
+
+  async function saveMemLimitFor(k: KeyEntry) {
+    const raw = (memLimitDraft[k.id] ?? '').replace(/,/g, '').trim();
+    let limit: number | null = null;
+    if (raw !== '') {
+      const n = Number(raw);
+      if (!Number.isFinite(n) || n <= 0) return;
+      limit = Math.round(n);
+    }
+    await setModelMaxRequestTokens(k, limit);
+    setMemLimitDraft((prev) => ({ ...prev, [k.id]: '' }));
+    await refreshModelMems();
+  }
+
+  async function resetOneModelMem(k: KeyEntry) {
+    await resetModelMemories(modelMemoryKey(k));
+    setMemConfirm('');
+    await refreshModelMems();
+  }
+
   async function clearAllModelMems() {
     await resetModelMemories();
+    setMemConfirm('');
     await refreshModelMems();
   }
 
@@ -634,12 +673,20 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
         <p className="muted" style={{ marginTop: 4 }}>
           {t('img_fallback_off')}
         </p>
-        <div style={{ marginTop: 14 }}>
+      </div>
+
+      <div className="card">
+        <h3>{t('ceo_settings')}</h3>
+        <p className="muted">{t('ceo_settings_block_hint')}</p>
+        <div>
           <div style={{ fontWeight: 600 }}>{t('ceo_coding_model')}</div>
           <p className="muted" style={{ marginTop: 4 }}>{t('ceo_coding_model_hint')}</p>
           <select
             value={settings.ceoCodingModel || ''}
-            onChange={(e) => void patchSettings({ ceoCodingModel: e.target.value })}
+            onChange={(e) => {
+              void patchSettings({ ceoCodingModel: e.target.value });
+              void resetCeoAutoCursor();
+            }}
             style={{ marginTop: 6 }}
           >
             <option value="">{t('ceo_coding_model_auto')}</option>
@@ -664,6 +711,9 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
               .filter((k) => !!k.apiKey && !!k.baseUrl && !!k.model)
               .map((k) => {
                 const mem = modelMems.find((m) => m.key === modelMemoryKey(k)) || null;
+                const memKey = modelMemoryKey(k);
+                const limitVal =
+                  memLimitDraft[k.id] ?? (mem?.maxRequestTokens ? String(mem.maxRequestTokens) : '');
                 return (
                   <div
                     key={k.id}
@@ -678,14 +728,55 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
                     <div className="muted" style={{ fontSize: 12, marginTop: 4, whiteSpace: 'pre-wrap' }}>
                       {formatOneModelMemory(k, mem)}
                     </div>
+                    <div className="row" style={{ marginTop: 8, gap: 6 }}>
+                      <input
+                        className="grow"
+                        inputMode="numeric"
+                        placeholder={t('model_memory_limit_ph')}
+                        value={limitVal}
+                        onChange={(e) => setMemLimitDraft((prev) => ({ ...prev, [k.id]: e.target.value }))}
+                        style={{ marginBottom: 0 }}
+                      />
+                      <button className="ghost small" onClick={() => void saveMemLimitFor(k)}>
+                        {t('model_memory_save_limit')}
+                      </button>
+                    </div>
+                    <div className="muted" style={{ fontSize: 11.5, marginTop: 2 }}>
+                      {t('model_memory_limit_note')}
+                    </div>
                     {mem?.rules?.length ? (
                       <div style={{ marginTop: 6 }}>
                         {mem.rules.map((r, i) => (
                           <div className="row" key={i} style={{ gap: 6, alignItems: 'flex-start' }}>
-                            <div className="grow" style={{ fontSize: 12 }}>・{r}</div>
-                            <button className="ghost small" onClick={() => void removeMemRuleFor(k, r)}>
-                              ×
-                            </button>
+                            {memRuleEdit && memRuleEdit.keyId === k.id && memRuleEdit.old === r ? (
+                              <>
+                                <input
+                                  className="grow"
+                                  value={memRuleEdit.text}
+                                  onChange={(e) => setMemRuleEdit((prev) => (prev ? { ...prev, text: e.target.value } : prev))}
+                                  style={{ marginBottom: 0 }}
+                                />
+                                <button className="primary small" onClick={() => void saveMemRuleEdit()}>
+                                  {t('ceo_save')}
+                                </button>
+                                <button className="ghost small" onClick={() => setMemRuleEdit(null)}>
+                                  {t('cancel')}
+                                </button>
+                              </>
+                            ) : (
+                              <>
+                                <div className="grow" style={{ fontSize: 12 }}>・{r}</div>
+                                <button
+                                  className="ghost small"
+                                  onClick={() => setMemRuleEdit({ keyId: k.id, old: r, text: r })}
+                                >
+                                  ✎
+                                </button>
+                                <button className="ghost small" onClick={() => void removeMemRuleFor(k, r)}>
+                                  ×
+                                </button>
+                              </>
+                            )}
                           </div>
                         ))}
                       </div>
@@ -701,14 +792,45 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
                         {t('model_memory_add')}
                       </button>
                     </div>
+                    {memConfirm === memKey ? (
+                      <div className="row" style={{ marginTop: 8, gap: 6, alignItems: 'center' }}>
+                        <span className="muted grow" style={{ fontSize: 12 }}>{t('model_memory_confirm_reset')}</span>
+                        <button className="danger small" onClick={() => void resetOneModelMem(k)}>
+                          {t('model_memory_reset_yes')}
+                        </button>
+                        <button className="ghost small" onClick={() => setMemConfirm('')}>
+                          {t('cancel')}
+                        </button>
+                      </div>
+                    ) : mem ? (
+                      <button
+                        className="ghost small"
+                        style={{ marginTop: 6 }}
+                        onClick={() => setMemConfirm(memKey)}
+                      >
+                        {t('model_memory_reset_one')}
+                      </button>
+                    ) : null}
                   </div>
                 );
               })
           )}
           {modelMems.length > 0 ? (
-            <button className="ghost small" style={{ marginTop: 8 }} onClick={() => void clearAllModelMems()}>
-              {t('model_memory_reset')}
-            </button>
+            memConfirm === 'all' ? (
+              <div className="row" style={{ marginTop: 8, gap: 6, alignItems: 'center' }}>
+                <span className="muted grow" style={{ fontSize: 12 }}>{t('model_memory_confirm_reset_all')}</span>
+                <button className="danger small" onClick={() => void clearAllModelMems()}>
+                  {t('model_memory_reset_yes')}
+                </button>
+                <button className="ghost small" onClick={() => setMemConfirm('')}>
+                  {t('cancel')}
+                </button>
+              </div>
+            ) : (
+              <button className="ghost small" style={{ marginTop: 8 }} onClick={() => setMemConfirm('all')}>
+                {t('model_memory_reset')}
+              </button>
+            )
           ) : null}
         </div>
       </div>

@@ -878,12 +878,11 @@ export default function CeoPage({ keys, settings }: Props) {
   }
 
   const waitingTask = curTasks.find((x) => x.status === 'waiting' && !!x.plan);
+  const usableKeyList = keys.filter((k) => !!k.apiKey && !!k.baseUrl && !!k.model);
   const modelLabel =
     state.modelChoice === ''
       ? t('auto')
-      : state.modelChoice === 'local'
-        ? t('local_gemma')
-        : keys.find((k) => 'key:' + k.id === state.modelChoice)?.label ?? '';
+      : usableKeyList.find((k) => 'key:' + k.id === state.modelChoice)?.label ?? t('auto');
 
   const renderTaskCard = (task: CeoTask) => {
       const a = apk[task.id];
@@ -1338,16 +1337,12 @@ export default function CeoPage({ keys, settings }: Props) {
                   >
                     {t('ceo_auto_all_models')}
                   </button>
-                  <button
-                    className={'model-option' + (state.modelChoice === 'local' ? ' on' : '')}
-                    onClick={() => {
-                      setCeoModelChoice('local');
-                      setHeadOpen(false);
-                    }}
-                  >
-                    {t('local_gemma')}
-                  </button>
-                  {keys.map((k) => (
+                  {usableKeyList.length === 0 ? (
+                    <div className="muted" style={{ padding: '4px 8px', fontSize: 12 }}>
+                      {t('ceo_model_no_cloud_keys')}
+                    </div>
+                  ) : null}
+                  {usableKeyList.map((k) => (
                     <button
                       key={k.id}
                       className={'model-option' + (state.modelChoice === 'key:' + k.id ? ' on' : '')}

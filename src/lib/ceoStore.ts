@@ -277,6 +277,56 @@ function trimTasks(list: CeoTask[]): CeoTask[] {
   return kept;
 }
 
+/**
+ * 整理舊任務紀錄：簡單助理問答成功後不留卡；同一對話分組的建置任務只留一張，
+ * 其他舊建置卡的 commit 紀錄合併到留下的那張，避免任務紀錄一直增加。
+ */
+function compactCeoTaskHistory(list: CeoTask[]): { list: CeoTask[]; dropped: string[]; changed: boolean } {
+  const dropped: string[] = [];
+  let changed = false;
+  const lightweight = list.filter((t) => {
+    if (t.kind === 'assistant' && t.status === 'success' && !t.plan && !t.commitSha) {
+      dropped.push(t.id);
+      changed = true;
+      return false;
+    }
+    return true;
+  });
+  const byGroup = new Map<string, CeoTask[]>();
+  for (const t of lightweight) {
+    const g = t.groupId || state.activeGroupId || DEFAULT_GROUP.id;
+    const arr = byGroup.get(g) || [];
+    arr.push(t);
+    byGroup.set(g, arr);
+  }
+  const keepIds = new Set<string>();
+  for (const arr of byGroup.values()) {
+    const apps = arr.filter((t) => t.kind === 'app');
+    if (apps.length <= 1) {
+      for (const t of apps) keepIds.add(t.id);
+      continue;
+    }
+    const primary = apps.slice().sort((a, b) => {
+      const aw = a.status === 'waiting' && a.plan ? 1 : 0;
+      const bw = b.status === 'waiting' && b.plan ? 1 : 0;
+      if (aw !== bw) return bw - aw;
+      return (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0);
+    })[0];
+    const commits = new Map<string, CeoCommitInfo>();
+    for (const t of apps) {
+      for (const c of t.commits || []) commits.set(c.sha, c);
+      if (t.id !== primary.id) {
+        dropped.push(t.id);
+        changed = true;
+      }
+    }
+    primary.commits = Array.from(commits.values()).sort((a, b) => (a.at || 0) - (b.at || 0));
+    keepIds.add(primary.id);
+  }
+  const out = lightweight.filter((t) => t.kind !== 'app' || keepIds.has(t.id));
+  return { list: out, dropped, changed };
+}
+
 async function persistMessages(): Promise<void> {
   try {
     await Preferences.set({
@@ -518,13 +568,19 @@ async function hydrateCeoOnce(): Promise<void> {
       ...t,
       groupId: t.groupId && groups.some((g) => g.id === t.groupId) ? t.groupId : groups[0].id,
     }));
+    const compacted = compactCeoTaskHistory(fixedTasks);
+    const rawModel = model.value || '';
+    const normalizedModel = rawModel === 'local' ? '' : rawModel;
+    if (rawModel !== normalizedModel) {
+      void Preferences.set({ key: MODEL_STORAGE, value: normalizedModel }).catch(() => undefined);
+    }
     set({
       groups,
       activeGroupId,
       unread: false,
       messages,
-      tasks: fixedTasks,
-      modelChoice: model.value || '',
+      tasks: compacted.list,
+      modelChoice: normalizedModel,
       busy: false,
       stage: '',
       activeTaskId: '',
@@ -534,6 +590,10 @@ async function hydrateCeoOnce(): Promise<void> {
       saveError: loadError,
     });
     hydrated = true;
+    if (compacted.changed) {
+      void persistTasks();
+      for (const id of compacted.dropped) void clearCeoCheckpoint(id);
+    }
     void migrateOldMedia();
   } catch {
     /* 整個讀不到：仍然要讓畫面能送出訊息，不要卡在沒 hydrate 的狀態 */
@@ -543,8 +603,9 @@ async function hydrateCeoOnce(): Promise<void> {
 }
 
 export function setCeoModelChoice(id: string): void {
-  set({ modelChoice: id });
-  void Preferences.set({ key: MODEL_STORAGE, value: id }).catch(() => undefined);
+  const next = id === 'local' ? '' : id;
+  set({ modelChoice: next });
+  void Preferences.set({ key: MODEL_STORAGE, value: next }).catch(() => undefined);
 }
 
 /** 自動輪替：下一件任務要從哪一顆金鑰開始 */
@@ -562,6 +623,14 @@ export async function saveCeoAutoCursor(keyId: string): Promise<void> {
     await Preferences.set({ key: AUTO_CURSOR_STORAGE, value: keyId || '' });
   } catch {
     /* 記不住游標不影響執行 */
+  }
+}
+
+export async function resetCeoAutoCursor(): Promise<void> {
+  try {
+    await Preferences.set({ key: AUTO_CURSOR_STORAGE, value: '' });
+  } catch {
+    /* ignore */
   }
 }
 
@@ -656,20 +725,18 @@ export function upsertCeoTask(task: CeoTask): void {
 }
 
 export function patchCeoTask(id: string, patch: Partial<CeoTask>): CeoTask | null {
-  let found: CeoTask | null = null;
-  let becameFinal = false;
-  const tasks = state.tasks.map((t) => {
-    if (t.id !== id) return t;
-    found = { ...t, ...patch, updatedAt: Date.now() };
-    if (patch.status && patch.status !== t.status && (patch.status === 'success' || patch.status === 'failed' || patch.status === 'stopped')) {
-      becameFinal = true;
-    }
-    return found;
-  });
-  if (found) {
-    set({ tasks, unread: becameFinal ? true : state.unread });
-    void persistTasks();
-  }
+  const prev = state.tasks.find((t) => t.id === id);
+  if (!prev) return null;
+  const found: CeoTask = { ...prev, ...patch, updatedAt: Date.now() };
+  const becameFinal =
+    !!patch.status &&
+    patch.status !== prev.status &&
+    (patch.status === 'success' || patch.status === 'failed' || patch.status === 'stopped');
+  const tasks = state.tasks.map((t) => (t.id === id ? found : t));
+  const simpleAssistantSuccess =
+    found.kind === 'assistant' && found.status === 'success' && !found.plan && !found.commitSha;
+  set({ tasks, unread: becameFinal && !simpleAssistantSuccess ? true : state.unread });
+  void persistTasks();
   return found;
 }
 
@@ -937,6 +1004,15 @@ export async function clearCeoCheckpoint(taskId: string): Promise<void> {
 export function deleteCeoTask(id: string): void {
   if (state.busy && state.activeTaskId === id) return;
   set({ tasks: state.tasks.filter((t) => t.id !== id) });
+  void persistTasks();
+  void clearCeoCheckpoint(id);
+}
+
+/** 任務剛跑完（還在 busy 收尾中）時直接移除紀錄卡，例如成功的簡單問答 */
+export function discardCeoTask(id: string): void {
+  const next = state.tasks.filter((t) => t.id !== id);
+  if (next.length === state.tasks.length) return;
+  set({ tasks: next });
   void persistTasks();
   void clearCeoCheckpoint(id);
 }
