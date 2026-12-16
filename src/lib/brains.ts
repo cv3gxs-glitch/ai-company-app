@@ -99,7 +99,7 @@ export function codingScore(k: KeyEntry): number {
   else if (/deepseek/.test(model)) score += 86;
   else if (/grok/.test(model)) score += 76;
   else if (/qwen|coder|code/.test(model)) score += 80;
-  else if (/command/.test(model)) score += 55;
+  else if (/command/.test(model)) score += 34;
   else if (/nemotron|gpt-oss/.test(model)) score += 52;
   else if (/agnes/.test(model)) score += 42;
   switch (provider) {
@@ -131,7 +131,7 @@ export function codingScore(k: KeyEntry): number {
       score = Math.max(score, 48);
       break;
     case 'cohere':
-      score = Math.max(score, 45);
+      score = Math.max(score, 34);
       break;
     case 'custom':
       score = Math.max(score, 60);

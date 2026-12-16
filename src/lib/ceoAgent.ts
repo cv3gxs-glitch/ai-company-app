@@ -745,6 +745,10 @@ interface RunCtx {
   /** 編譯時自動改公開：這次任務是否已嘗試過、是否真的改成公開（結束要改回私有） */
   autoPublicTried?: boolean;
   autoPublicApplied?: boolean;
+  /** 這個 App 任務目前的編譯狀態：none 還沒編過／有新提交待編、ok 成功、failed 失敗、billing 被額度擋住 */
+  buildState: 'none' | 'ok' | 'failed' | 'billing';
+  /** 編譯失敗後模型只回文字、沒修檔時，連續催促的次數（最多 2 次） */
+  nudgeCount: number;
 }
 
 function makeTask(requirement: string, repo: string, kind: CeoTaskKind): CeoTask {
@@ -1179,6 +1183,8 @@ async function initRepoCtx(
     chatDigest: earlierDigest(),
     selfCheckDone: restoredSelfCheck,
     modelDirty: restoredSelfCheck || Object.keys(stagedWrites).some((p) => !seeded.includes(p)),
+    buildState: task.buildStatus || 'none',
+    nudgeCount: 0,
   };
   // 讓工具內的進度更新直接反映到這個任務
   ctx.toolCtx.stage = (s: string) => stageOf(ctx, s);
@@ -1242,6 +1248,8 @@ async function initAssistantCtx(
     chatDigest: earlierDigest(),
     selfCheckDone: false,
     modelDirty: false,
+    buildState: 'none',
+    nudgeCount: 0,
   };
   ctx.toolCtx.stage = (s: string) => stageOf(ctx, s);
   return ctx;
@@ -1471,6 +1479,8 @@ async function commitStaged(ctx: RunCtx, message: string): Promise<{ ok: boolean
     ctx.stagedDeletes.clear();
     ctx.modelDirty = false;
     ctx.selfCheckDone = false;
+    ctx.buildState = 'none';
+    ctx.nudgeCount = 0;
     void clearCeoCheckpoint(ctx.task.id);
     const commitUrl = `https://github.com/${ctx.owner}/${ctx.repo}/commit/${r.commit}`;
     let detail: GhCommitDetail | null = null;
@@ -1492,6 +1502,7 @@ async function commitStaged(ctx: RunCtx, message: string): Promise<{ ok: boolean
       commitUrl,
       files: Array.from(ctx.filesTouched),
       lastFingerprint: ctx.lastFingerprint || undefined,
+      buildStatus: undefined,
     });
     ctx.task = { ...ctx.task, commitSha: r.commit, commitUrl };
     return {
@@ -1769,6 +1780,8 @@ async function waitForRunCompletion(ctx: RunCtx, run: GhRun, attemptNo: number):
         '可參考標準 workflow：用 softprops/action-gh-release 或 gh release create "build-${GITHUB_RUN_NUMBER}"）。' +
         '修好 workflow 後再 commit 一次，讓它重新編譯並建立 Release。';
       logTask(ctx.task.id, 'error', `第 ${attemptNo} 次編譯成功但 Release 沒有 APK`);
+      ctx.buildState = 'failed';
+      patchCeoTask(ctx.task.id, { buildStatus: 'failed' });
       return { success: false, run: current, log: '', prompt: msg };
     }
     patchCeoTask(ctx.task.id, {
@@ -1824,6 +1837,8 @@ async function waitForRunCompletion(ctx: RunCtx, run: GhRun, attemptNo: number):
     } catch {
       /* 列不出產物就只回報編譯成功 */
     }
+    ctx.buildState = 'ok';
+    patchCeoTask(ctx.task.id, { buildStatus: 'ok' });
     return { success: true, run: current, summaryLine, checkPrompt };
   }
 
@@ -1832,6 +1847,8 @@ async function waitForRunCompletion(ctx: RunCtx, run: GhRun, attemptNo: number):
   const { log, steps } = await collectFailureLog(ctx, current);
   if (isBillingBlockedText(log) || isBillingBlockedText(steps) || current.conclusion === 'startup_failure') {
     logTask(ctx.task.id, 'error', '編譯被 GitHub 帳號額度／付款設定擋住，停止自動修錯');
+    ctx.buildState = 'billing';
+    patchCeoTask(ctx.task.id, { buildStatus: 'billing' });
     return {
       success: false,
       run: current,
@@ -1853,10 +1870,12 @@ async function waitForRunCompletion(ctx: RunCtx, run: GhRun, attemptNo: number):
     }
   }
   ctx.lastFingerprint = fp;
+  ctx.buildState = 'failed';
   const number = ctx.task.attempts;
   const digest = compileErrorDigest(log);
   patchCeoTask(ctx.task.id, {
     lastFingerprint: fp,
+    buildStatus: 'failed',
     error: `第 ${number} 次編譯失敗：${digest.slice(0, 3).join('；') || log.split('\n').filter((l) => l.trim()).slice(-1)[0] || '請看執行紀錄'}`.slice(0, 500),
   });
   const digestText = digest.length
@@ -1904,7 +1923,8 @@ async function buildAndWait(ctx: RunCtx, commitSha: string): Promise<BuildOutcom
     const sameError = ctx.lastFingerprint === fp;
     ctx.lastFingerprint = fp;
     if (sameError && ctx.choice === '') ctx.modelOffset += 1;
-    patchCeoTask(ctx.task.id, { lastFingerprint: fp });
+    ctx.buildState = 'failed';
+    patchCeoTask(ctx.task.id, { lastFingerprint: fp, buildStatus: 'failed' });
     logTask(ctx.task.id, 'error', '推上 GitHub 後沒有開始編譯');
     return { success: false, prompt, log: '', sameError };
   }
@@ -2178,6 +2198,16 @@ async function executePlanning(ctx: RunCtx, startPrompt: string, isRevision: boo
 // 執行迴圈（app 與 assistant 共用）
 // ---------------------------------------------------------------------------
 
+/** App 任務目前是否還有「沒修好的編譯」：失敗、被額度擋住，或改過檔還沒編出成功結果 */
+function appBuildUnresolved(ctx: RunCtx): boolean {
+  if (ctx.kind !== 'app') return false;
+  if (ctx.buildState === 'ok') return false;
+  if (ctx.buildState === 'failed' || ctx.buildState === 'billing') return true;
+  if (Object.keys(ctx.stagedWrites).length > 0 || ctx.stagedDeletes.size > 0) return true;
+  if ((ctx.task.attempts || 0) > 0) return true;
+  return false;
+}
+
 async function executeTask(ctx: RunCtx, startPrompt: string, imagesFirst: boolean): Promise<void> {
   const taskId = ctx.task.id;
   ctx.messages.push({ role: 'user', content: startPrompt });
@@ -2235,6 +2265,56 @@ async function executeTask(ctx: RunCtx, startPrompt: string, imagesFirst: boolea
 
     if (parsed.actions.length === 0) {
       const prose = parsed.prose || res.text;
+      // App 任務：編譯還沒成功時，模型只回文字不算完成。先自動催修並換下一顆模型，兩次都不動才標失敗。
+      if (appBuildUnresolved(ctx)) {
+        const errLine = (getCeoTask(taskId)?.error || ctx.task.error || '').trim();
+        ctx.messages.push({ role: 'assistant', content: res.text.slice(0, 20000) });
+        if (ctx.nudgeCount >= 2) {
+          const failNote = '模型連續兩次只回覆文字、沒有繼續修改程式，已停止自動修錯。可按「重試」或「換模型重試」。';
+          patchCeoTask(taskId, {
+            status: 'failed',
+            phase: '編譯未成功',
+            summary: prose.slice(0, 300),
+            error: (errLine ? errLine + '\n' : '') + failNote,
+            elapsedMs: Date.now() - ctx.task.createdAt,
+          });
+          addCeoMessage({
+            role: 'assistant',
+            text:
+              `❌ 「${ctx.task.title}」的編譯還沒成功，接手修錯的模型（${ctx.task.model || '目前模型'}）只回覆文字、沒有實際改檔，已經停下來。\n` +
+              '請按任務卡上的「重試」或「換模型重試」，換一顆模型從目前進度接著修。',
+            kind: 'error',
+            taskId,
+          });
+          logTask(taskId, 'error', '編譯未成功，模型只回文字沒有修檔，停止');
+          await recordTaskHistory(
+            ctx.task.repo || '_assistant',
+            ctx.task.title,
+            '編譯未成功（模型只回文字沒有修檔）',
+            '失敗',
+            ctx.task.commitSha ? 'commit ' + ctx.task.commitSha.slice(0, 7) : undefined,
+          );
+          void notifyDone('CEO 任務停止', '編譯還沒成功，需要你看一下。');
+          return;
+        }
+        ctx.nudgeCount += 1;
+        if (ctx.choice === '') ctx.modelOffset += 1;
+        logTask(
+          taskId,
+          'retry',
+          `編譯還沒成功，模型只回文字沒有改檔：第 ${ctx.nudgeCount} 次催促` +
+            (ctx.choice === '' ? '並改用下一顆模型' : ''),
+        );
+        ctx.messages.push({
+          role: 'user',
+          content:
+            `【編譯還沒成功】上一次編譯失敗${errLine ? `，錯誤摘要：${errLine}` : '（請看前面的編譯錯誤訊息）'}。\n` +
+            '你剛才只回覆了文字，沒有用 edit_file／write_file 修改任何檔案，所以編譯錯誤還在。\n' +
+            '請直接讀失敗的檔案、修正後呼叫 self_check 再 commit 推上去；不要只解釋錯誤，也不要呼叫 finish。',
+        });
+        consecutiveNoOp = 0;
+        continue;
+      }
       addCeoMessage({ role: 'assistant', text: prose, kind: 'text', taskId });
       patchCeoTask(taskId, {
         status: 'success',
@@ -2763,6 +2843,14 @@ async function executeTask(ctx: RunCtx, startPrompt: string, imagesFirst: boolea
         continue;
       }
       if (name === 'finish') {
+        if (appBuildUnresolved(ctx)) {
+          resultLines.push(
+            'finish 被擋下：目前編譯還沒成功（或改過的檔案還沒推上去編譯），不能現在結束。' +
+              '請直接用 edit_file／write_file 修好編譯錯誤，commit 推上去等 GitHub Actions 編譯成功，再呼叫 finish。',
+          );
+          logTask(taskId, 'retry', 'finish 被擋下：編譯尚未成功');
+          continue;
+        }
         finishSummary = String(args.summary ?? '').trim() || '完成了。';
         continue;
       }

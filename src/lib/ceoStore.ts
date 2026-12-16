@@ -116,6 +116,8 @@ export interface CeoTask {
   summary?: string;
   /** 上次失敗特徵：同樣的錯一直出現時會換模型 */
   lastFingerprint?: string;
+  /** 這個 App 任務最近一次編譯狀態：ok 成功、failed 失敗、billing 被額度擋住 */
+  buildStatus?: 'ok' | 'failed' | 'billing';
   elapsedMs?: number;
   // ---- 0.42.0 ----
   planStatus?: CeoPlanStatus;
