@@ -171,6 +171,8 @@ export const CEO_REPO_KEY = 'ai_company_ceo_repo_v1';
 export const CEO_TOKEN_KEY = 'ai_company_gh_token_v1';
 export const CEO_LOGIN_KEY = 'ai_company_gh_login_v1';
 export const CEO_VIS_KEY = 'ai_company_gh_vis_v1';
+export const CEO_AUTO_PUBLIC_KEY = 'ai_company_gh_auto_public_v1';
+export const CEO_AUTO_DOWNLOAD_KEY = 'ai_company_gh_auto_download_v1';
 
 const CHAT_STORAGE = 'ai_company_ceo_chat_v1';
 const TASKS_STORAGE = 'ai_company_ceo_tasks_v1';
@@ -903,15 +905,23 @@ export interface GhConn {
   token: string;
   login: string;
   visibility: 'public' | 'private';
+  /** 編譯時自動把私有 repo 改公開，編完改回私有 */
+  autoPublicOnBuild?: boolean;
+  /** 編譯完成自動下載 APK 到手機（預設開） */
+  autoDownloadApk?: boolean;
 }
 
 export async function loadGhConn(): Promise<GhConn> {
-  const [t, l, v] = await Promise.all([
+  const [t, l, v, ap, ad] = await Promise.all([
     Preferences.get({ key: CEO_TOKEN_KEY }),
     Preferences.get({ key: CEO_LOGIN_KEY }),
     Preferences.get({ key: CEO_VIS_KEY }),
+    Preferences.get({ key: CEO_AUTO_PUBLIC_KEY }),
+    Preferences.get({ key: CEO_AUTO_DOWNLOAD_KEY }),
   ]);
   const token = t.value || '';
+  const autoPublicOnBuild = ap.value === '1';
+  const autoDownloadApk = ad.value !== '0';
   if (token.startsWith(STALE_TEMP_TOKEN_PREFIX)) {
     try {
       await Preferences.set({ key: CEO_TOKEN_KEY, value: '' });
@@ -919,19 +929,32 @@ export async function loadGhConn(): Promise<GhConn> {
     } catch {
       /* 清不掉也照空值處理 */
     }
-    return { token: '', login: '', visibility: v.value === 'public' ? 'public' : 'private' };
+    return { token: '', login: '', visibility: v.value === 'public' ? 'public' : 'private', autoPublicOnBuild, autoDownloadApk };
   }
   return {
     token,
     login: token ? l.value || '' : '',
     visibility: v.value === 'public' ? 'public' : 'private',
+    autoPublicOnBuild,
+    autoDownloadApk,
   };
 }
 
 export async function saveGhConn(conn: GhConn): Promise<void> {
-  await Promise.all([
-    Preferences.set({ key: CEO_TOKEN_KEY, value: conn.token }),
-    Preferences.set({ key: CEO_LOGIN_KEY, value: conn.login }),
-    Preferences.set({ key: CEO_VIS_KEY, value: conn.visibility }),
-  ]);
+  const tasks: Promise<void>[] = [
+    Preferences.set({ key: CEO_TOKEN_KEY, value: conn.token }).then(() => undefined),
+    Preferences.set({ key: CEO_LOGIN_KEY, value: conn.login }).then(() => undefined),
+    Preferences.set({ key: CEO_VIS_KEY, value: conn.visibility }).then(() => undefined),
+  ];
+  if (conn.autoPublicOnBuild !== undefined) {
+    tasks.push(
+      Preferences.set({ key: CEO_AUTO_PUBLIC_KEY, value: conn.autoPublicOnBuild ? '1' : '0' }).then(() => undefined),
+    );
+  }
+  if (conn.autoDownloadApk !== undefined) {
+    tasks.push(
+      Preferences.set({ key: CEO_AUTO_DOWNLOAD_KEY, value: conn.autoDownloadApk === false ? '0' : '1' }).then(() => undefined),
+    );
+  }
+  await Promise.all(tasks);
 }

@@ -31,7 +31,9 @@ export type IconName =
   | 'hourglass'
   | 'build'
   | 'ceo'
-  | 'meeting';
+  | 'meeting'
+  | 'plus'
+  | 'send';
 
 const ICONS: Record<IconName, ReactNode> = {
   chat: (
@@ -222,6 +224,13 @@ const ICONS: Record<IconName, ReactNode> = {
       <path className="d" d="M13.4 3.2v3.6h3.8" />
       <path className="d" d="M7.8 11.2h5.2M7.8 14h3.8" />
       <path className="ds" d="M18.6 10.4v3.2M21 8.6v6.8" />
+    </>
+  ),
+  plus: <path className="m" d="M12 5v14M5 12h14" />,
+  send: (
+    <>
+      <path className="m" d="M12 19V5" />
+      <path className="m" d="M6.2 10.8L12 5l5.8 5.8" />
     </>
   ),
 };

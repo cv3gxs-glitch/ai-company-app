@@ -1,4 +1,5 @@
 import { useDragOrder } from '../lib/useDragOrder';
+import { useDictation } from '../lib/useDictation';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Capacitor } from '@capacitor/core';
 import { Browser } from '@capacitor/browser';
@@ -210,9 +211,10 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
   /** 會議摘要面板：從工具列開關，選檔後在背景跑 */
   const [meetingOpen, setMeetingOpen] = useState(false);
   const [headOpen, setHeadOpen] = useState(false);
-  const [toolsOpen, setToolsOpen] = useState(true);
+  const [toolsOpen, setToolsOpen] = useState(false);
   const chatToolsDrag = useDragOrder('chat_tools', ['attach', 'live', 'meeting', 'speak', 'ocr', 'rag', 'genCloud', 'genLocal', 'devVideo', 'devAnim', 'upscale', 'searchImage', 'web', 'trash']);
   const [online, setOnline] = useState(typeof navigator === 'undefined' ? true : navigator.onLine !== false);
+  const { listening, micAvail, toggleMic, stopMic: stopMicDict } = useDictation(input, setInput, (m) => setToolErr(m));
   const [llmMsg, setLlmMsg] = useState('');
   const [choice, setChoice] = useState('');
   const [localStat, setLocalStat] = useState<LlmStatus>({ ready: false, loaded: false, bytes: 0 });
@@ -2287,7 +2289,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
 
         {toolsOpen ? (
           <div className={'tools' + chatToolsDrag.dragClass} {...chatToolsDrag.bind} onTouchStart={onBarTouchStart} onTouchEnd={onBarTouchEnd}>
-            <button data-drag-id="attach" style={chatToolsDrag.styleFor('attach')} className="tool" aria-label={t('attach_image')} title={t('attach_image')} onClick={() => fileRef.current?.click()}>
+            <button data-drag-id="attach" style={chatToolsDrag.styleFor('attach')} className="tool" aria-label={t('attach_image')} title={t('attach_image')} onClick={() => { setToolsOpen(false); fileRef.current?.click(); }}>
               <Icon name="attach" size={24} />
             </button>
             <button data-drag-id="live" style={chatToolsDrag.styleFor('live')}
@@ -2296,7 +2298,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
               title={state.liveActive ? t('live_stop') : t('via_listen')}
               onClick={() => (state.liveActive ? stopListening() : void startListening())}
             >
-              <Icon name={state.liveActive ? 'stop' : 'mic'} size={24} />
+              <Icon name={state.liveActive ? 'stop' : 'bolt'} size={24} />
             </button>
             <button data-drag-id="meeting" style={chatToolsDrag.styleFor('meeting')}
               className={'tool' + (meetingOpen ? ' on' : '')}
@@ -2331,7 +2333,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
               aria-label={t('ocr_tool')}
               title={t('ocr_tool')}
               disabled={ocrBusy}
-              onClick={() => ocrRef.current?.click()}
+              onClick={() => { setToolsOpen(false); ocrRef.current?.click(); }}
             >
               <Icon name="ocr" size={24} />
             </button>
@@ -2340,7 +2342,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
               aria-label={t('rag_tool')}
               title={t('rag_tool')}
               disabled={toolBusy !== ''}
-              onClick={() => void askRecords()}
+              onClick={() => { setToolsOpen(false); void askRecords(); }}
             >
               <Icon name="rag" size={24} />
             </button>
@@ -2349,7 +2351,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
               aria-label={t('gen_cloud')}
               title={t('gen_cloud')}
               disabled={toolBusy !== ''}
-              onClick={() => void runGenerateCloud(input)}
+              onClick={() => { setToolsOpen(false); void runGenerateCloud(input); }}
             >
               <Icon name="genCloud" size={24} />
             </button>
@@ -2358,7 +2360,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
               aria-label={t('gen_local')}
               title={t('gen_local')}
               disabled={toolBusy !== ''}
-              onClick={() => void runGenerateLocal(input)}
+              onClick={() => { setToolsOpen(false); void runGenerateLocal(input); }}
             >
               <Icon name="genLocal" size={24} />
             </button>
@@ -2390,7 +2392,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
               aria-label={t('up_tool')}
               title={t('up_tool')}
               disabled={toolBusy !== ''}
-              onClick={() => upRef.current?.click()}
+              onClick={() => { setToolsOpen(false); upRef.current?.click(); }}
             >
               <Icon name="upscale" size={24} />
             </button>
@@ -2399,7 +2401,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
               aria-label={t('search_from_text')}
               title={t('search_from_text')}
               disabled={toolBusy !== ''}
-              onClick={() => void runImageSearch(input)}
+              onClick={() => { setToolsOpen(false); void runImageSearch(input); }}
             >
               <Icon name="searchImage" size={24} />
             </button>
@@ -2416,34 +2418,54 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
               aria-label={t('clear_chat')}
               title={t('clear_chat')}
               disabled={state.busy || state.messages.length === 0}
-              onClick={() => setConfirmClear(true)}
+              onClick={() => { setToolsOpen(false); setConfirmClear(true); }}
             >
               <Icon name="trash" size={24} />
             </button>
           </div>
         ) : null}
-        <div className="tools-handle" onTouchStart={onBarTouchStart} onTouchEnd={onBarTouchEnd} onClick={onHandleClick} />
         {!online ? (
           <div className="muted center" style={{ marginBottom: 4 }}>
             {t('offline_local')}
           </div>
         ) : null}
-        <div className="row">
+        <div className="composer-box">
           <textarea
             value={input}
             onChange={(e) => setInput(e.target.value)}
+            onFocus={() => setToolsOpen(false)}
             placeholder={animMode ? '打完描述按送出，開始做圖片動畫…' : t('ask_placeholder')}
             rows={1}
+            style={{ resize: 'none', maxHeight: 120, overflowY: 'hidden' }}
           />
-          {state.busy ? (
-            <button className="danger" onClick={stopChat}>
-              {t('stop')}
+          <div className="composer-bar">
+            <button
+              className={'icon-btn' + (toolsOpen ? ' on' : '')}
+              aria-label={t('tools_toggle')}
+              title={t('tools_toggle')}
+              onClick={() => setToolsOpen((v) => !v)}
+            >
+              <Icon name="plus" size={22} />
             </button>
-          ) : (
-            <button className="primary" onClick={() => void send()}>
-              {t('send')}
+            <div className="grow" />
+            <button
+              className={'icon-btn' + (listening ? ' mic-on' : '')}
+              aria-label={listening ? t('ceo_mic_stop') : t('ceo_mic')}
+              title={listening ? t('ceo_mic_stop') : micAvail ? t('ceo_mic') : t('ceo_mic_note')}
+              onClick={() => void toggleMic()}
+            >
+              <Icon name="mic" size={22} />
             </button>
-          )}
+            {state.busy ? (
+              <button className="icon-btn send-btn stop" aria-label={t('stop')} title={t('stop')} onClick={stopChat}>
+                <Icon name="stop" size={20} />
+              </button>
+            ) : (
+              <button className="icon-btn send-btn" aria-label={t('send')} title={t('send')} onClick={() => void send()}>
+                <Icon name="send" size={21} />
+              </button>
+            )}
+          </div>
         </div>
       </div>
 

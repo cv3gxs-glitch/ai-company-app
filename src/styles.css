@@ -289,6 +289,46 @@ label { font-size: 12px; color: var(--muted); display: block; margin-bottom: 4px
 .composer .row { align-items: flex-end; }
 .composer textarea { flex: 1; min-width: 0; width: auto; min-height: 42px; max-height: 120px; padding: 10px 12px; }
 .composer button { height: 42px; }
+
+/* 三頁統一的輸入框：圓角外框，文字在上，工具整合在框內底部 */
+.composer-box {
+  display: flex; flex-direction: column; gap: 2px;
+  background: var(--card); border: 1px solid var(--border);
+  border-radius: 18px; padding: 4px 6px 5px;
+}
+.composer-box:focus-within { border-color: var(--primary); }
+.composer-box textarea {
+  flex: none; width: 100%; min-height: 28px; max-height: 120px;
+  padding: 7px 8px 4px; margin: 0;
+  border: 0 !important; background: transparent !important; outline: none;
+  box-shadow: none; font-size: 15px; line-height: 1.45; color: var(--fg);
+  font-family: inherit; resize: none;
+}
+.composer-bar { display: flex; align-items: center; gap: 4px; }
+.composer .icon-btn {
+  width: 36px; height: 36px; flex: 0 0 auto; padding: 0;
+  display: flex; align-items: center; justify-content: center;
+  border: 0; border-radius: 999px; background: transparent; color: var(--fg);
+}
+.composer .icon-btn:active { background: var(--border); }
+.composer .icon-btn.on { background: var(--border); }
+.composer .icon-btn:disabled { opacity: .35; }
+.composer .icon-btn.send-btn { background: var(--primary); color: var(--primary-fg); }
+.composer .icon-btn.send-btn:disabled { background: var(--primary); opacity: .35; }
+.composer .icon-btn.send-btn.stop { background: var(--danger); color: #fff; opacity: 1; }
+.composer .icon-btn.mic-on { background: var(--primary); color: var(--primary-fg); }
+.mode-toggle {
+  display: flex; gap: 2px; padding: 2px;
+  background: var(--bg); border: 1px solid var(--border); border-radius: 999px;
+  flex: 0 0 auto;
+}
+.composer .mode-toggle button {
+  height: 28px; padding: 0 9px; border: 0; border-radius: 999px;
+  background: transparent; color: var(--muted);
+  font-size: 12.5px; font-weight: 500; font-family: inherit; white-space: nowrap;
+}
+.composer .mode-toggle button.on { background: var(--primary); color: var(--primary-fg); }
+.composer .queue-btn { height: 30px; flex: 0 0 auto; }
 /* 工具列放不下就左右滑，不要擠成一團或折行 */
 .tools {
   display: flex; gap: 8px; flex-wrap: nowrap;

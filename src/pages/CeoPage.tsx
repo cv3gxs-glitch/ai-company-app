@@ -8,6 +8,7 @@ import { downloadAndInstallApk } from '../lib/apk';
 import { readImageDataUrl } from '../lib/image';
 import { useStickToBottom } from '../lib/useStickToBottom';
 import { useDragOrder } from '../lib/useDragOrder';
+import { useDictation } from '../lib/useDictation';
 import { t } from '../lib/i18n';
 import { isNative, LocalModel, SystemSpeech } from '../lib/native';
 import { getCommitDetail, type GhCommitDetail } from '../lib/githubBuild';
@@ -261,8 +262,7 @@ export default function CeoPage({ keys, settings }: Props) {
   const [headOpen, setHeadOpen] = useState(false);
   const topLeftRef = useRef<HTMLDivElement>(null);
   const groupMenuRef = useRef<HTMLDivElement>(null);
-  const ceoToolsDrag = useDragOrder('ceo_tools', ['attach', 'mic', 'trash']);
-  const [micAvail, setMicAvail] = useState(false);
+  const ceoToolsDrag = useDragOrder('ceo_tools', ['attach', 'trash']);
   const [groupMenuOpen, setGroupMenuOpen] = useState(false);
   const [groupDelId, setGroupDelId] = useState('');
   const [groupRenameId, setGroupRenameId] = useState('');
@@ -276,13 +276,27 @@ export default function CeoPage({ keys, settings }: Props) {
   const [searchQuery, setSearchQuery] = useState('');
   const [recordFilter, setRecordFilter] = useState<'all' | 'success' | 'failed' | 'stopped'>('all');
   const swipeStart = useRef<{ x: number; y: number; at: number } | null>(null);
-  const [listening, setListening] = useState(false);
-  const micBaseRef = useRef('');
-  const micRef = useRef<{ stop: () => void } | null>(null);
   const [docBusy, setDocBusy] = useState('');
   const [diff, setDiff] = useState<DiffState | null>(null);
-  /** 工具列展開／收起 */
-  const [toolsOpen, setToolsOpen] = useState(true);
+  /** 工具列展開／收起（按「＋」才展開） */
+  const [toolsOpen, setToolsOpen] = useState(false);
+  /** 輸入列模式：規劃＝先出計畫等確認；執行＝直接動手做 */
+  const [ceoMode, setCeoMode] = useState<'plan' | 'exec'>(() => {
+    try {
+      return window.localStorage.getItem('ai_company_ceo_mode_v1') === 'exec' ? 'exec' : 'plan';
+    } catch {
+      return 'plan';
+    }
+  });
+  function changeCeoMode(next: 'plan' | 'exec'): void {
+    setCeoMode(next);
+    try {
+      window.localStorage.setItem('ai_company_ceo_mode_v1', next);
+    } catch {
+      /* ignore */
+    }
+  }
+  const autoApkDoneRef = useRef<Set<string>>(new Set());
   /** 已完成的任務紀錄面板 */
   const [recordsOpen, setRecordsOpen] = useState(false);
   // 返回鍵先關紀錄面板／差異視窗，不要直接回上一分頁
@@ -334,11 +348,6 @@ export default function CeoPage({ keys, settings }: Props) {
   // 離開頁面時把還在聽的麥克風與朗讀收掉
   useEffect(() => {
     return () => {
-      try {
-        micRef.current?.stop();
-      } catch {
-        /* ignore */
-      }
       if (isNative()) {
         void SystemSpeech.cancel().catch(() => undefined);
         void LocalModel.ttsStop().catch(() => undefined);
@@ -449,121 +458,6 @@ export default function CeoPage({ keys, settings }: Props) {
     };
   }, []);
 
-  // 麥克風：手機 App 走 Android 內建的語音辨識（免下載模型），失敗或網頁環境退回瀏覽器的 Web Speech API
-  useEffect(() => {
-    let alive = true;
-    const handles: Array<{ remove: () => void }> = [];
-    void (async () => {
-      if (isNative()) {
-        try {
-          const h1 = await SystemSpeech.addListener('partial', (d) => {
-            if (!alive) return;
-            setInput((micBaseRef.current + (d.text || '')).slice(0, 6000));
-          });
-          const h2 = await SystemSpeech.addListener('result', (d) => {
-            if (!alive) return;
-            const text = (d.text || '').trim();
-            setListening(false);
-            if (text) setInput((micBaseRef.current + text).slice(0, 6000));
-          });
-          const h3 = await SystemSpeech.addListener('error', (d) => {
-            if (!alive) return;
-            setListening(false);
-            if (d && d.code !== 7) flash(d.message || '語音辨識失敗');
-          });
-          if (alive) handles.push(h1, h2, h3);
-          else [h1, h2, h3].forEach((h) => h.remove());
-          const r = await SystemSpeech.isAvailable();
-          if (alive) setMicAvail(!!r.available);
-        } catch {
-          if (alive) setMicAvail(false);
-        }
-      } else {
-        const w = window as unknown as { SpeechRecognition?: unknown; webkitSpeechRecognition?: unknown };
-        if (alive) setMicAvail(!!(w.SpeechRecognition || w.webkitSpeechRecognition));
-      }
-    })();
-    return () => {
-      alive = false;
-      handles.forEach((h) => h.remove());
-      if (isNative()) void SystemSpeech.cancel().catch(() => undefined);
-    };
-  }, []);
-
-  type SpeechRecLike = {
-    lang: string;
-    interimResults: boolean;
-    continuous: boolean;
-    onresult: (ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void;
-    onerror: (ev: { error?: string }) => void;
-    onend: () => void;
-    start: () => void;
-    stop: () => void;
-  };
-
-  function startWebSpeech(): boolean {
-    const w = window as unknown as {
-      SpeechRecognition?: new () => SpeechRecLike;
-      webkitSpeechRecognition?: new () => SpeechRecLike;
-    };
-    const SR = w.SpeechRecognition || w.webkitSpeechRecognition;
-    if (!SR) return false;
-    try {
-      const rec = new SR();
-      rec.lang = 'zh-TW';
-      rec.interimResults = true;
-      rec.continuous = false;
-      rec.onresult = (ev) => {
-        let text = '';
-        for (let i = 0; i < ev.results.length; i++) text += ev.results[i][0]?.transcript || '';
-        setInput((micBaseRef.current + text).slice(0, 6000));
-      };
-      rec.onerror = (ev) => {
-        setListening(false);
-        const code = ev?.error || '';
-        if (code !== 'aborted' && code !== 'no-speech') flash('語音辨識失敗：' + code);
-      };
-      rec.onend = () => {
-        micRef.current = null;
-        setListening(false);
-      };
-      micRef.current = rec;
-      rec.start();
-      setListening(true);
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  async function toggleMic(): Promise<void> {
-    if (listening) {
-      setListening(false);
-      try {
-        if (isNative()) await SystemSpeech.stop();
-        else micRef.current?.stop();
-      } catch {
-        /* ignore */
-      }
-      return;
-    }
-    const cur = input.replace(/\s+$/, '');
-    micBaseRef.current = cur ? cur + ' ' : '';
-    if (isNative()) {
-      try {
-        await SystemSpeech.start({ lang: 'zh-TW' });
-        setListening(true);
-        return;
-      } catch (e) {
-        const msg = e instanceof Error ? e.message : String(e);
-        if (startWebSpeech()) return;
-        flash('語音輸入打不開：' + msg + '（若手機沒有內建語音辨識服務，可改用鍵盤輸入）');
-        return;
-      }
-    }
-    if (!startWebSpeech()) flash('這台裝置不支援語音辨識');
-  }
-
   async function openDiff(task: CeoTask): Promise<void> {
     if (!task.commitSha || !task.repo) return;
     const [owner, repo] = task.repo.split('/');
@@ -595,6 +489,8 @@ export default function CeoPage({ keys, settings }: Props) {
     if (flashTimer.current) window.clearTimeout(flashTimer.current);
     flashTimer.current = window.setTimeout(() => setFlashMsg(''), 1800);
   }
+
+  const { listening, micAvail, toggleMic, stopMic: stopMicDict } = useDictation(input, setInput, flash);
 
   const stickKey =
     state.messages.length +
@@ -895,22 +791,11 @@ export default function CeoPage({ keys, settings }: Props) {
     el.style.overflowY = el.scrollHeight > max ? 'auto' : 'hidden';
   }
 
-  function stopMic(): void {
-    if (!listening) return;
-    setListening(false);
-    try {
-      if (isNative()) void SystemSpeech.stop();
-      else micRef.current?.stop();
-    } catch {
-      /* ignore */
-    }
-  }
-
   function send(): void {
     const text = input.trim();
     if (!text) return;
     forceScroll();
-    stopMic();
+    void stopMicDict();
     const images = pendingImages;
     const docNames = pendingDocs.map((d) => d.name);
     const docsText = pendingDocs.map((d) => '【' + d.name + '】\n' + d.text).join('\n\n');
@@ -921,7 +806,7 @@ export default function CeoPage({ keys, settings }: Props) {
     }
     setPendingImages([]);
     setPendingDocs([]);
-    const payload = { keys, settings, images, docsText, docNames };
+    const payload = { keys, settings, images, docsText, docNames, mode: ceoMode };
     // 有其他任務在跑時一律排隊，不要誤拿去改等確認的計畫而被拒絕、把手打內容吃掉
     if (state.busy) {
       void sendCeoMessage(text, payload);
@@ -934,6 +819,29 @@ export default function CeoPage({ keys, settings }: Props) {
       void sendCeoMessage(text, payload);
     }
   }
+
+  // 編譯完成自動下載 APK 到手機（每個任務只觸發一次；設定可關）
+  useEffect(() => {
+    void (async () => {
+      const fresh = curTasks.filter(
+        (task) =>
+          task.status === 'success' &&
+          !!task.apkUrl &&
+          task.updatedAt > Date.now() - 15 * 60 * 1000 &&
+          !autoApkDoneRef.current.has(task.id),
+      );
+      if (fresh.length === 0) return;
+      const conn = await loadGhConn();
+      if (conn.autoDownloadApk === false) return;
+      for (const task of fresh) {
+        if (autoApkDoneRef.current.has(task.id)) continue;
+        autoApkDoneRef.current.add(task.id);
+        if (!isNative()) continue;
+        await install(task);
+      }
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [curTasks]);
 
   async function install(task: CeoTask): Promise<void> {
     if (!task.apkUrl) return;
@@ -1741,19 +1649,12 @@ export default function CeoPage({ keys, settings }: Props) {
               style={ceoToolsDrag.styleFor('attach')}
               aria-label={t('ceo_attach_file')}
               title={t('ceo_attach_file')}
-              onClick={() => fileRef.current?.click()}
+              onClick={() => {
+                setToolsOpen(false);
+                fileRef.current?.click();
+              }}
             >
               <Icon name="attach" size={24} />
-            </button>
-            <button
-              className={'tool' + (listening ? ' mic-on' : '')}
-              data-drag-id="mic"
-              style={ceoToolsDrag.styleFor('mic')}
-              aria-label={listening ? '停止語音輸入' : '語音輸入'}
-              title={listening ? '停止語音輸入' : (micAvail ? '語音輸入' : '語音輸入（這台若沒有系統語音辨識會提示）')}
-              onClick={() => void toggleMic()}
-            >
-              <Icon name="mic" size={24} />
             </button>
             <button
               className="tool"
@@ -1762,19 +1663,16 @@ export default function CeoPage({ keys, settings }: Props) {
               aria-label={t('clear_chat')}
               title={t('clear_chat')}
               disabled={state.busy || curMessages.length === 0}
-              onClick={() => setConfirmClear(true)}
+              onClick={() => {
+                setToolsOpen(false);
+                setConfirmClear(true);
+              }}
             >
-              <Icon name="trash" size={24} />
+              <Icon name="trash" size={22} />
             </button>
           </div>
         ) : null}
-        <div
-          className="tools-handle"
-          onTouchStart={onBarTouchStart}
-          onTouchEnd={onBarTouchEnd}
-          onClick={onHandleClick}
-        />
-        <div className="row">
+        <div className="composer-box">
           <textarea
             ref={inputRef}
             value={input}
@@ -1783,6 +1681,7 @@ export default function CeoPage({ keys, settings }: Props) {
               setInput(e.target.value);
               growTextarea(e.currentTarget);
             }}
+            onFocus={() => setToolsOpen(false)}
             onKeyDown={(e) => {
               if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
                 e.preventDefault();
@@ -1793,20 +1692,61 @@ export default function CeoPage({ keys, settings }: Props) {
             rows={1}
             style={{ resize: 'none', maxHeight: 120, overflowY: 'hidden' }}
           />
-          {state.busy ? (
-            <>
-              <button className="ghost" onClick={send} disabled={!input.trim()} title="任務做完後自動處理這則訊息">
-                排隊
-              </button>
-              <button className="danger" onClick={() => stopCeo()}>
-                {t('stop')}
-              </button>
-            </>
-          ) : (
-            <button className="primary" onClick={send} disabled={!input.trim()}>
-              {t('send')}
+          <div className="composer-bar">
+            <button
+              className={'icon-btn' + (toolsOpen ? ' on' : '')}
+              aria-label={t('tools_toggle')}
+              title={t('tools_toggle')}
+              onClick={() => setToolsOpen((v) => !v)}
+            >
+              <Icon name="plus" size={22} />
             </button>
-          )}
+            <div className="mode-toggle" role="group" aria-label={t('ceo_mode_label')}>
+              <button
+                className={ceoMode === 'plan' ? 'on' : ''}
+                title={t('ceo_mode_plan_note')}
+                onClick={() => changeCeoMode('plan')}
+              >
+                {t('ceo_mode_plan')}
+              </button>
+              <button
+                className={ceoMode === 'exec' ? 'on' : ''}
+                title={t('ceo_mode_exec_note')}
+                onClick={() => changeCeoMode('exec')}
+              >
+                {t('ceo_mode_exec')}
+              </button>
+            </div>
+            <div className="grow" />
+            {state.busy && input.trim() ? (
+              <button className="ghost small queue-btn" onClick={send} title="任務做完後自動處理這則訊息">
+                {t('ceo_queue')}
+              </button>
+            ) : null}
+            <button
+              className={'icon-btn' + (listening ? ' mic-on' : '')}
+              aria-label={listening ? t('ceo_mic_stop') : t('ceo_mic')}
+              title={listening ? t('ceo_mic_stop') : micAvail ? t('ceo_mic') : t('ceo_mic_note')}
+              onClick={() => void toggleMic()}
+            >
+              <Icon name="mic" size={22} />
+            </button>
+            {state.busy ? (
+              <button className="icon-btn send-btn stop" aria-label={t('stop')} title={t('stop')} onClick={() => stopCeo()}>
+                <Icon name="stop" size={20} />
+              </button>
+            ) : (
+              <button
+                className="icon-btn send-btn"
+                aria-label={t('send')}
+                title={t('send')}
+                disabled={!input.trim()}
+                onClick={send}
+              >
+                <Icon name="send" size={21} />
+              </button>
+            )}
+          </div>
         </div>
       </div>
 

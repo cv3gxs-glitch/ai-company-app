@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { deleteRepo, ensureRepo, getLogin, getRepo, listMyRepos, setRepoVisibility, type GhRepoItem } from '../lib/githubBuild';
+import { billingActions, deleteRepo, ensureRepo, getLogin, getRepo, listMyRepos, setRepoVisibility, type BillingActions, type GhRepoItem } from '../lib/githubBuild';
 import {
   clearRepoMemory,
   deleteRepoMemoryItem,
@@ -21,6 +21,11 @@ export default function GitHubSettingsCard() {
   const [login, setLogin] = useState('');
   const [verified, setVerified] = useState(false);
   const [visibility, setVisibility] = useState<'public' | 'private'>('private');
+  const [autoPublic, setAutoPublic] = useState(false);
+  const [autoDownload, setAutoDownload] = useState(true);
+  const [billing, setBilling] = useState<BillingActions | null>(null);
+  const [billingBusy, setBillingBusy] = useState(false);
+  const [billingChecked, setBillingChecked] = useState(false);
   const [busy, setBusy] = useState('');
   const [msg, setMsg] = useState('');
   const [err, setErr] = useState('');
@@ -46,11 +51,14 @@ export default function GitHubSettingsCard() {
       setLogin('');
       setVerified(false);
       setVisibility(conn.visibility);
+      setAutoPublic(!!conn.autoPublicOnBuild);
+      setAutoDownload(conn.autoDownloadApk !== false);
       if (conn.token) {
         try {
           const user = await getLogin(conn.token);
           setLogin(user.login);
           setVerified(true);
+          void refreshBilling(conn.token, user.login);
           if (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo.trim())) {
             const [own, rep] = repo.trim().split('/');
             try {
@@ -70,6 +78,50 @@ export default function GitHubSettingsCard() {
       }
     })();
   }, []);
+
+  async function refreshBilling(rawToken?: string, rawLogin?: string): Promise<void> {
+    const tk = (rawToken ?? tokenInput).trim();
+    let lg = (rawLogin ?? login).trim();
+    if (!tk) return;
+    setBillingBusy(true);
+    try {
+      if (!lg) {
+        try {
+          lg = (await getLogin(tk)).login;
+          setLogin(lg);
+        } catch {
+          lg = '';
+        }
+      }
+      const info = lg ? await billingActions(tk, lg) : null;
+      setBilling(info);
+      setBillingChecked(true);
+    } finally {
+      setBillingBusy(false);
+    }
+  }
+
+  async function setAutoPublicFlag(on: boolean): Promise<void> {
+    setAutoPublic(on);
+    await saveGhConn({
+      token: tokenInput.trim(),
+      login: login || repoInput.trim().split('/')[0] || '',
+      visibility,
+      autoPublicOnBuild: on,
+      autoDownloadApk: autoDownload,
+    });
+  }
+
+  async function setAutoDownloadFlag(on: boolean): Promise<void> {
+    setAutoDownload(on);
+    await saveGhConn({
+      token: tokenInput.trim(),
+      login: login || repoInput.trim().split('/')[0] || '',
+      visibility,
+      autoPublicOnBuild: autoPublic,
+      autoDownloadApk: on,
+    });
+  }
 
   async function refreshRepos(rawToken?: string): Promise<void> {
     const tk = (rawToken ?? tokenInput).trim();
@@ -198,6 +250,7 @@ export default function GitHubSettingsCard() {
       const user = await getLogin(token);
       setLogin(user.login);
       setVerified(true);
+      void refreshBilling(token, user.login);
       if (verifyOnly) {
         if (!repo) {
           setErr(t('ceo_repo_need'));
@@ -380,6 +433,59 @@ export default function GitHubSettingsCard() {
       </div>
       <div className="muted" style={{ marginBottom: 10 }}>
         {t('gh_visibility_note')}
+      </div>
+
+      <label className="row" style={{ alignItems: 'flex-start', gap: 8, marginBottom: 4, cursor: 'pointer' }}>
+        <input
+          type="checkbox"
+          checked={autoPublic}
+          onChange={(e) => void setAutoPublicFlag(e.target.checked)}
+          style={{ width: 'auto', marginTop: 3, flex: 'none' }}
+        />
+        <span style={{ flex: 1 }}>
+          <span style={{ fontWeight: 600 }}>{t('gh_auto_public')}</span>
+          <div className="muted" style={{ fontSize: 12, lineHeight: 1.45, marginTop: 2 }}>
+            {t('gh_auto_public_note')}
+          </div>
+        </span>
+      </label>
+
+      <label className="row" style={{ alignItems: 'flex-start', gap: 8, marginBottom: 8, cursor: 'pointer' }}>
+        <input
+          type="checkbox"
+          checked={autoDownload}
+          onChange={(e) => void setAutoDownloadFlag(e.target.checked)}
+          style={{ width: 'auto', marginTop: 3, flex: 'none' }}
+        />
+        <span style={{ flex: 1 }}>
+          <span style={{ fontWeight: 600 }}>{t('gh_auto_download')}</span>
+          <div className="muted" style={{ fontSize: 12, lineHeight: 1.45, marginTop: 2 }}>
+            {t('gh_auto_download_note')}
+          </div>
+        </span>
+      </label>
+
+      <div className="row" style={{ alignItems: 'center', gap: 8, marginBottom: 10 }}>
+        <span className="muted grow" style={{ fontSize: 12.5 }}>
+          {billing
+            ? t('gh_billing_used', {
+                used: billing.total_minutes_used,
+                included: billing.included_minutes,
+                left: Math.max(0, billing.included_minutes - billing.total_minutes_used),
+              })
+            : billingBusy
+              ? t('processing')
+              : billingChecked
+                ? t('gh_billing_unavailable')
+                : ''}
+        </span>
+        <button
+          className="ghost small"
+          disabled={billingBusy || !tokenInput.trim()}
+          onClick={() => void refreshBilling()}
+        >
+          {t('gh_billing_refresh')}
+        </button>
       </div>
 
       <label>{t('ceo_repo')}</label>

@@ -19,6 +19,7 @@ import {
   getReleaseByTag,
   repoExists,
   getRepo,
+  setRepoVisibility,
   getRepoFile,
   getRepoTree,
   getRunJobs,
@@ -714,6 +715,9 @@ interface RunCtx {
   selfCheckDone: boolean;
   /** 有沒有實際改過檔案（用來決定 commit 前要不要擋自我檢查） */
   modelDirty: boolean;
+  /** 編譯時自動改公開：這次任務是否已嘗試過、是否真的改成公開（結束要改回私有） */
+  autoPublicTried?: boolean;
+  autoPublicApplied?: boolean;
 }
 
 function makeTask(requirement: string, repo: string, kind: CeoTaskKind): CeoTask {
@@ -1330,6 +1334,44 @@ async function recordTaskHistory(repo: string, title: string, summary: string, s
 
 const MAX_BUILD_ATTEMPTS = 8;
 
+/** 設定有開「編譯時自動切公開」：推程式前若 repo 是私有就先改公開，整個任務結束再改回私有。 */
+async function ensureRepoPublicForBuild(ctx: RunCtx): Promise<void> {
+  if (ctx.autoPublicTried) return;
+  ctx.autoPublicTried = true;
+  const conn = await loadGhConn();
+  if (!conn.autoPublicOnBuild) return;
+  if (!ctx.token || !ctx.owner || !ctx.repo) return;
+  const info = await getRepo(ctx.token, ctx.owner, ctx.repo);
+  if (!info.private) return;
+  try {
+    await setRepoVisibility(ctx.token, ctx.owner, ctx.repo, false);
+  } catch (e) {
+    const raw = e instanceof Error ? e.message : String(e);
+    throw new Error(
+      '設定開啟了「編譯時自動改公開」，但沒辦法把 ' +
+        ctx.owner +
+        '/' +
+        ctx.repo +
+        ' 改成公開：' +
+        raw +
+        '（token 需要 Administration 讀寫權限；不想自動切換請到設定分頁把它關掉）',
+    );
+  }
+  ctx.autoPublicApplied = true;
+  logTask(ctx.task.id, 'repo', `依設定暫時把 ${ctx.owner}/${ctx.repo} 改成公開，編譯完成後會改回私有`);
+}
+
+async function restoreRepoVisibility(ctx: RunCtx): Promise<void> {
+  if (!ctx.autoPublicApplied) return;
+  ctx.autoPublicApplied = false;
+  try {
+    await setRepoVisibility(ctx.token, ctx.owner, ctx.repo, true);
+    logTask(ctx.task.id, 'repo', `已把 ${ctx.owner}/${ctx.repo} 改回私有`);
+  } catch (e) {
+    logTask(ctx.task.id, 'error', '改回私有失敗：' + (e instanceof Error ? e.message : String(e)));
+  }
+}
+
 async function commitStaged(ctx: RunCtx, message: string): Promise<{ ok: boolean; text: string; sha?: string }> {
   const writes: Record<string, string> = {};
   for (const [path, f] of Object.entries(ctx.stagedWrites)) writes[path] = f.content;
@@ -1349,6 +1391,7 @@ async function commitStaged(ctx: RunCtx, message: string): Promise<{ ok: boolean
   }
   const msg = message.trim() || '更新程式';
   try {
+    await ensureRepoPublicForBuild(ctx);
     const r = await pushChanges(
       ctx.token,
       ctx.owner,
@@ -1924,13 +1967,14 @@ async function executePlanning(ctx: RunCtx, startPrompt: string, isRevision: boo
         }
         const taskNow = getCeoTask(taskId) || ctx.task;
         const fullPlan: CeoPlan = { ...plan, createdAt: taskNow.plan?.createdAt || plan.createdAt, updatedAt: Date.now() };
+        const assistantNewRepo = ctx.kind === 'assistant' && !!plan.newRepo;
         const repoFull = ctx.task.newApp && plan.newRepo ? `${ctx.owner}/${plan.newRepo}` : ctx.task.repo;
         ctx.task = {
           ...ctx.task,
           plan: fullPlan,
           planStatus: 'waiting',
           repo: repoFull,
-          ...(ctx.task.newApp ? { newRepoName: plan.newRepo } : {}),
+          ...(ctx.task.newApp || assistantNewRepo ? { newRepoName: plan.newRepo, newApp: true } : {}),
         };
         patchCeoTask(taskId, {
           plan: fullPlan,
@@ -1940,7 +1984,7 @@ async function executePlanning(ctx: RunCtx, startPrompt: string, isRevision: boo
           summary: fullPlan.goal,
           error: undefined,
           repo: repoFull,
-          ...(ctx.task.newApp ? { newRepoName: plan.newRepo, newApp: true } : {}),
+          ...(ctx.task.newApp || assistantNewRepo ? { newRepoName: plan.newRepo, newApp: true } : {}),
         });
         logTask(taskId, 'plan', (isRevision ? '已更新計畫：' : '已提出計畫：') + fullPlan.goal);
         addCeoMessage({ role: 'assistant', text: planMessageText(fullPlan), kind: 'text', taskId });
@@ -2027,6 +2071,7 @@ async function executeTask(ctx: RunCtx, startPrompt: string, imagesFirst: boolea
   let consecutiveNoOp = 0;
   let iterations = 0;
 
+  try {
   for (;;) {
     checkAbort(ctx.signal);
     iterations += 1;
@@ -2150,6 +2195,10 @@ async function executeTask(ctx: RunCtx, startPrompt: string, imagesFirst: boolea
             await ensureRepo(token, slug, isPrivate);
             const full = `${user.login}/${slug}`;
             await saveCeoRepo(full);
+            if (ctx.kind === 'assistant') {
+              ctx.task = { ...ctx.task, repo: full };
+              patchCeoTask(taskId, { repo: full });
+            }
             resultLines.push(`github_create_repo：已建立 ${full}（${isPrivate ? '私有' : '公開'}），並設為目前預設修改的 repo。`);
             logTask(taskId, 'tool', '建立 GitHub repo：' + full);
             continue;
@@ -2815,6 +2864,9 @@ async function executeTask(ctx: RunCtx, startPrompt: string, imagesFirst: boolea
       consecutiveNoOp = 0;
     }
   }
+  } finally {
+    await restoreRepoVisibility(ctx);
+  }
 }
 
 let doneNotified = false;
@@ -2962,15 +3014,30 @@ export interface CeoRunInput {
   images?: string[];
   docsText?: string;
   docNames?: string[];
+  /** CEO 輸入列的「規劃／執行」模式：plan＝先出計畫等確認；exec＝做 App 直接動手 */
+  mode?: 'plan' | 'exec';
+}
+
+function isAppPlanLike(task: CeoTask): boolean {
+  if (!task.plan) return false;
+  if (task.plan.newRepo) return true;
+  const text = JSON.stringify(task.plan) + ' ' + task.requirement;
+  return /(apk|android|安卓|gradle|room\b|kotlin|activity|fragment|jetpack|網頁\s*app|web\s*app|做.{0,8}(app|應用|程式|記帳|工具|遊戲)|建立.{0,8}(app|應用|程式|記帳|工具|遊戲))/i.test(
+    text,
+  );
 }
 
 async function sendCeoMessageLocked(firstText: string, input: CeoRunInput): Promise<void> {
   const requirement = firstText;
 
-  // 有計畫在等使用者確認：這則訊息當成修改計畫的意見
+  // 有計畫在等使用者確認：打「開始做／核准」就直接核准，其他訊息當成修改計畫的意見
   const waiting = findWaitingTask();
   if (waiting) {
-    await reviseCeoPlanLocked(waiting.id, requirement, input);
+    if (/^\s*(開始做|開始|核准|同意|可以開始|開始執行|執行|go|start)\s*[!！。.~～]*\s*$/i.test(requirement)) {
+      await approveCeoPlanLocked(waiting.id, input);
+    } else {
+      await reviseCeoPlanLocked(waiting.id, requirement, input);
+    }
     return;
   }
 
@@ -3060,6 +3127,44 @@ async function sendCeoMessageLocked(firstText: string, input: CeoRunInput): Prom
     if (newApp) {
       task.newApp = true;
       task.repo = '';
+    }
+    if (input.mode === 'exec') {
+      // 執行模式：不等計畫確認，直接動手做 App
+      try {
+        if (newApp) {
+          const own = repoSlug.split('/')[0];
+          let slug = sanitizeRepoName(requirement) || 'app-' + task.id.slice(-5).toLowerCase();
+          if (await repoExists(conn.token, own, slug)) slug = slug + '-' + task.id.slice(-3);
+          await ensureRepo(conn.token, slug, true);
+          task.newRepoName = slug;
+          task.repo = own + '/' + slug;
+        }
+        task.status = 'running';
+        task.planStatus = 'approved';
+        task.phase = '執行中';
+        if (images.length) task.images = images.slice();
+        if (docsText) task.docsText = docsText;
+        if (docNames.length) task.docNames = docNames.slice();
+        upsertCeoTask(task);
+        logTask(task.id, 'plan', '開始執行（執行模式）：' + cleanIncoming(requirement));
+        const signal = await beginRun(task.id, '執行中');
+        const ctx = await initRepoCtx(task, conn.token, conn.login, input.keys, input.settings, choice, images, docsText, signal);
+        ctx.mode = 'exec';
+        ctx.systemPrompt = buildSystemPrompt(ctx);
+        prependHistory(ctx, history);
+        activeCtx = ctx;
+        const directPrompt =
+          `【使用者需求】\n${requirement}\n` +
+          (images.length ? `\n（使用者附了 ${images.length} 張圖片）\n` : '') +
+          '\n使用者選擇「執行」模式：直接動手做，不用先提出計畫等確認。' +
+          '先看需要的檔案再修改；commit 前照規矩先自我檢查，編譯失敗系統會把紀錄拿回來給你修。做完用 finish 總結。';
+        await executeTask(ctx, directPrompt, images.length > 0);
+      } catch (e) {
+        await handleTaskError(task.id, e, true);
+      } finally {
+        finishRun();
+      }
+      return;
     }
     task.status = 'planning';
     task.planStatus = 'draft';
@@ -3162,7 +3267,10 @@ async function approveCeoPlanLocked(taskId: string, input: CeoRunInput): Promise
   const plan = task.plan;
   const history = conversationHistory();
 
-  if (task.kind === 'app') {
+  const planIsApp =
+    task.kind === 'app' ||
+    (task.kind === 'assistant' && (!!plan.newRepo || (!!task.repo && isAppPlanLike(task))));
+  if (planIsApp) {
     const conn = await loadGhConn();
     if (!conn.token) {
       addCeoMessage({ role: 'assistant', text: '還沒有 GitHub token，請到「設定」分頁的 GitHub 區塊貼上。', kind: 'error' });
@@ -3172,8 +3280,42 @@ async function approveCeoPlanLocked(taskId: string, input: CeoRunInput): Promise
     logTask(taskId, 'plan', '使用者已核准計畫，開始執行');
     try {
       const signal = await beginRun(taskId, '開始執行…');
-      const fresh = getCeoTask(taskId) || task;
-      if (fresh.newApp) {
+      let fresh = getCeoTask(taskId) || task;
+      if (fresh.kind !== 'app') {
+        // 助理任務做出了 App 計畫：自動轉成 App 任務，不用使用者切換任何模式
+        let login = conn.login || '';
+        if (!login) {
+          try {
+            login = (await getLogin(conn.token)).login;
+          } catch {
+            login = '';
+          }
+        }
+        const slug = fresh.newRepoName || fresh.plan?.newRepo || '';
+        const own = fresh.repo && fresh.repo.includes('/') ? fresh.repo.split('/')[0] : login;
+        let repoFull = fresh.repo;
+        if (slug) {
+          if (!own) throw new Error('讀不到你的 GitHub 登入帳號，請到設定分頁的 GitHub 區塊按一次驗證。');
+          await ensureRepo(conn.token, slug, true);
+          repoFull = own + '/' + slug;
+          logTask(taskId, 'repo', `任務轉為 App 並建立新 repo：${repoFull}（私有）`);
+        } else if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repoFull)) {
+          throw new Error('還沒選定要用的 GitHub repo，請在設定分頁選一個或跟 CEO 說要建在哪個 repo。');
+        }
+        const converted = {
+          ...fresh,
+          kind: 'app' as const,
+          repo: repoFull,
+          ...(slug ? { newApp: true, newRepoName: slug } : {}),
+        };
+        patchCeoTask(taskId, {
+          kind: 'app',
+          repo: repoFull,
+          ...(slug ? { newApp: true, newRepoName: slug } : {}),
+        });
+        fresh = converted;
+        logTask(taskId, 'plan', '已把助理任務轉成 App 任務，開始寫程式與編譯');
+      } else if (fresh.newApp) {
         const own = fresh.repo.split('/')[0];
         const slug = fresh.newRepoName || fresh.plan?.newRepo || '';
         if (!own || !slug) throw new Error('新 App 還沒定好新 repo 名稱，請重新整理計畫後再按開始做。');
