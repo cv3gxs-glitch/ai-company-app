@@ -1475,6 +1475,26 @@ function extractErrorLog(log: string): string {
   return out.slice(-15000);
 }
 
+/** 把編譯錯誤（Kotlin 的 e: file://...、Gradle 的 error:、TS 的 error）去重後完整列出，不要只留最後幾行 */
+function compileErrorDigest(log: string): string[] {
+  const clean = (log || '').replace(/\x1b\[[0-9;]*m/g, '');
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of clean.split('\n')) {
+    const l = raw.trim();
+    if (!l) continue;
+    if (!/^e:\s|\berror:\s|^Error:|^\[ERROR\]|Unresolved reference|Type mismatch|Conflicting|Composable invocations|Cannot access|Expecting|\bFAILURE: Build failed|Execution failed for task/i.test(l)) {
+      continue;
+    }
+    const norm = l.replace(/\s+/g, ' ');
+    if (seen.has(norm)) continue;
+    seen.add(norm);
+    out.push(l);
+    if (out.length >= 200) break;
+  }
+  return out;
+}
+
 function fingerprintOf(log: string): string {
   const lines = log.split('\n').map((l) => l.trim());
   const key = lines.filter((l) => /error|failed|exception|unresolved/i.test(l)).slice(-8).join(' | ');
@@ -1765,12 +1785,22 @@ async function waitForRunCompletion(ctx: RunCtx, run: GhRun, attemptNo: number):
   ctx.lastFingerprint = fp;
   patchCeoTask(ctx.task.id, { lastFingerprint: fp });
   const number = ctx.task.attempts;
+  const digest = compileErrorDigest(log);
+  const digestText = digest.length
+    ? `【編譯錯誤清單（去重後全部 ${digest.length} 條，請每一條都修）】\n${digest.join('\n').slice(0, 14000)}\n\n`
+    : '';
   const prompt =
     `【第 ${number} 次編譯失敗】GitHub Actions：${current.html_url}\n` +
     (steps ? `失敗的工作／步驟：${steps}\n` : '') +
-    `【最新 commit】${ctx.headSha}\n【錯誤紀錄摘錄】\n${log || '（沒有 log）'}\n\n` +
-    '請直接判斷原因（哪個檔案、哪一行、什麼錯誤），先看需要看的檔案，再用 edit_file 或 write_file 修正，然後 commit 推上去。' +
-    '不要只講計畫。' +
+    `【最新 commit】${ctx.headSha}\n` +
+    digestText +
+    `【錯誤紀錄摘錄】\n${log || '（沒有 log）'}\n\n` +
+    '請照上面的錯誤清單，一次把每一條錯誤都修好（不要只修最後一條），再用 edit_file 或 write_file 修正，然後 commit 推上去。不要只講計畫。\n' +
+    '修錯規矩：\n' +
+    '1. 改任何檔案前先用 read_file 讀要改的檔案全文（至少看過前後相關段落），確認目前的內容再改。\n' +
+    '2. 同一個頂層宣告（fun、val、class、data class、object）在整個專案只能出現一次；補回之前刪掉的內容前，先查其他檔案是否已經有同樣的宣告（例如 list_files＋read_file 或 search_code）。\n' +
+    '3. 補上 import 時確認套件名稱正確（Compose 的 collectAsState 在 androidx.compose.runtime；Dialog 在 androidx.compose.ui.window；clip 在 androidx.compose.ui.draw）。\n' +
+    '4. 改完後用 self_check 逐項檢查，把每一條編譯錯誤對應的修正列進去。' +
     (sameError
       ? '\n注意：這個錯誤跟上一輪一模一樣。請換一個完全不同的修法（例如換寫法、補上缺少的 dependency、改 workflow），不要重複上一次的修改；系統這輪會優先換另一顆模型。'
       : '');
