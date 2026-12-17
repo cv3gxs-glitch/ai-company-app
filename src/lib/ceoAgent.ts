@@ -71,6 +71,7 @@ import {
   addCeoMessage,
   addCeoTaskLog,
   addCeoUsage,
+  clearCeoActivity,
   clearCeoCheckpoint,
   discardCeoTask,
   clearCeoStreaming,
@@ -98,6 +99,7 @@ import {
   setCeoPlanStep,
   getCeoRunGroup,
   setCeoRunGroup,
+  setCeoActivity,
   setCeoRuntime,
   setCeoStreaming,
   upsertCeoTask,
@@ -129,18 +131,71 @@ function checkAbort(signal?: AbortSignal): void {
   if (signal?.aborted) throw abortError();
 }
 
+interface BgWaiter {
+  timer: number;
+  due: number;
+  done: () => void;
+}
+const bgWaiters = new Set<BgWaiter>();
+let bgPumpCount = 0;
+let lastBgHeartbeatLogAt = 0;
+
+function pumpBgWaiters(): void {
+  const now = Date.now();
+  for (const w of Array.from(bgWaiters)) {
+    if (now >= w.due) {
+      bgWaiters.delete(w);
+      w.done();
+    }
+  }
+}
+
+/** 原生前景服務每秒呼叫一次，讓背景時的等待計時不靠被系統節流的 setTimeout */
+function installCeoBgPump(): void {
+  if (typeof window === 'undefined') return;
+  const w = window as unknown as { __ceoBgPump?: () => void };
+  if (w.__ceoBgPump) return;
+  w.__ceoBgPump = () => {
+    bgPumpCount += 1;
+    pumpBgWaiters();
+    if (activeCtx) {
+      const now = Date.now();
+      if (document.visibilityState === 'hidden' && now - lastBgHeartbeatLogAt >= 60000) {
+        lastBgHeartbeatLogAt = now;
+        logTask(activeCtx.task.id, 'bg', `背景執行心跳正常（已收到 ${bgPumpCount} 次喚醒）`);
+      }
+    }
+  };
+}
+
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) return reject(abortError());
-    const timer = setTimeout(() => {
+    let settled = false;
+    let timer = 0;
+    let waiter: BgWaiter | null = null;
+    let onAbort: () => void = () => undefined;
+    const cleanup = () => {
+      if (waiter) bgWaiters.delete(waiter);
+      if (timer) window.clearTimeout(timer);
       if (signal) signal.removeEventListener('abort', onAbort);
+    };
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
       resolve();
-    }, ms);
-    const onAbort = () => {
-      clearTimeout(timer);
+    };
+    onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
       reject(abortError());
     };
-    signal?.addEventListener('abort', onAbort, { once: true });
+    timer = window.setTimeout(finish, ms);
+    waiter = { timer, due: Date.now() + ms, done: finish };
+    bgWaiters.add(waiter);
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
   });
 }
 
@@ -199,9 +254,29 @@ function sanitizeRepoName(raw: unknown): string {
 function logTask(taskId: string, kind: string, text: string): void {
   try {
     addCeoTaskLog(taskId, kind, text);
+    setCeoActivity({ taskId, kind, text });
   } catch {
     /* 紀錄失敗不影響流程 */
   }
+}
+
+function toolActionLabel(name: string, args: Record<string, unknown>): string {
+  const path = String(args.path ?? '').trim();
+  const pathBit = path ? '：' + path : '';
+  if (name === 'write_file' || name === 'edit_file' || name === 'append_file') return '正在修改程式碼' + pathBit;
+  if (name === 'delete_file') return '正在刪除檔案' + pathBit;
+  if (name === 'read_file') return '正在讀取程式碼' + pathBit;
+  if (name === 'list_files') return '正在查看專案檔案…';
+  if (name === 'search_code') return '正在搜尋程式碼…';
+  if (name === 'self_check') return '正在做交付前自我檢查…';
+  if (name === 'commit') return '正在提交程式碼…';
+  if (name === 'ask_user') return '正在整理要問你的問題…';
+  if (name === 'finish') return '正在整理結果…';
+  if (name === 'propose_plan') return '正在擬定計畫…';
+  if (name === 'check_run' || name === 'read_run_log') return '正在查看 GitHub 編譯狀態…';
+  if (name === 'list_artifacts' || name === 'view_artifact') return '正在檢查編譯產物…';
+  if (name === 'start_workflow') return '正在觸發 GitHub Actions…';
+  return '使用工具：' + name;
 }
 
 /** 判斷是不是要做／改 App（要動 GitHub repo） */
@@ -1515,6 +1590,7 @@ function dropFinishedAssistantCard(taskId: string): void {
 
 function stageOf(ctx: RunCtx, text: string): void {
   setCeoRuntime({ stage: text });
+  setCeoActivity({ taskId: ctx.task.id, kind: 'stage', text });
   patchCeoTask(ctx.task.id, { phase: text });
   ctx.task = { ...ctx.task, phase: text };
   if (isNative()) {
@@ -3144,6 +3220,7 @@ async function executePlanning(
       checkAbort(ctx.signal);
       const name = action.tool;
       const args = action.args || {};
+      stageOf(ctx, toolActionLabel(name, args));
       if (PLAN_BLOCKED_WRITE.has(name)) {
         resultLines.push(`${name}：規劃階段還不能寫檔或 commit，請先用 propose_plan 提出計畫等使用者核准。`);
         continue;
@@ -3438,6 +3515,7 @@ async function executeTask(
       checkAbort(ctx.signal);
       const name = action.tool;
       const args = action.args || {};
+      stageOf(ctx, toolActionLabel(name, args));
       if (name === 'github_status' || name === 'github_list_repos' || name === 'github_create_repo' || name === 'github_set_repo') {
         try {
           const conn = await loadGhConn();
@@ -4293,7 +4371,11 @@ async function cleanupKeepAlive(): Promise<void> {
 async function beginRun(taskId: string, stage: string): Promise<AbortSignal> {
   doneNotified = false;
   stoppedByUser = false;
+  bgPumpCount = 0;
+  lastBgHeartbeatLogAt = 0;
+  installCeoBgPump();
   setCeoRuntime({ busy: true, stage, activeTaskId: taskId });
+  setCeoActivity({ taskId, kind: 'stage', text: stage });
   currentAbort = new AbortController();
   if (isNative()) {
     const task = getCeoTask(taskId);
@@ -4309,6 +4391,7 @@ function finishRun(): void {
   currentAbort = null;
   activeCtx = null;
   clearCeoStreaming();
+  clearCeoActivity();
   // 即時聽譯的監聽留著：任務做完後聽到的句子還是要進對話，等 live_translate stop 或按停止才關麥克風
   setCeoRuntime({ busy: false, stage: '', activeTaskId: '' });
   // 每次任務結束後自動備份到 Google 雲端硬碟（有連接才會執行，做去抖）

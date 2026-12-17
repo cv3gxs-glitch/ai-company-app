@@ -9,10 +9,15 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
 import android.os.Build;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.os.PowerManager;
+import android.webkit.WebView;
 
 import androidx.core.app.NotificationCompat;
+
+import java.lang.ref.WeakReference;
 
 /**
  * CEO 分頁在跑長時間任務（等 GitHub Actions、修錯迴圈）時撐住前景狀態：
@@ -31,6 +36,63 @@ public class CeoService extends Service {
     private static volatile String title = "CEO 工作中";
     private static volatile String text = "";
     private static PowerManager.WakeLock wakeLock;
+
+    private static final Handler heartbeatHandler = new Handler(Looper.getMainLooper());
+    private static volatile boolean heartbeatScheduled = false;
+    private static volatile WeakReference<WebView> webViewRef = null;
+
+    /** MainActivity 建立好 WebView 後交給背景心跳使用 */
+    public static void attachWebView(WebView wv) {
+        webViewRef = wv == null ? null : new WeakReference<>(wv);
+    }
+
+    public static void detachWebView() {
+        webViewRef = null;
+    }
+
+    public static boolean isRunning() {
+        return running;
+    }
+
+    /** 背景時每 1 秒叫一次網頁的 __ceoBgPump，讓等待計時不靠被系統節流的 setTimeout */
+    private static final Runnable heartbeatRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!running || stopRequested) {
+                heartbeatScheduled = false;
+                return;
+            }
+            try {
+                WebView wv = webViewRef == null ? null : webViewRef.get();
+                if (wv != null) {
+                    try {
+                        wv.resumeTimers();
+                    } catch (Throwable ignored) {
+                    }
+                    try {
+                        wv.evaluateJavascript(
+                                "(function(){try{if(window.__ceoBgPump){window.__ceoBgPump();return '1';}}catch(e){}return '0';})()",
+                                null);
+                    } catch (Throwable ignored) {
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            heartbeatHandler.postDelayed(this, 1000);
+        }
+    };
+
+    private static void startHeartbeat() {
+        if (heartbeatScheduled) return;
+        heartbeatScheduled = true;
+        heartbeatHandler.removeCallbacks(heartbeatRunnable);
+        heartbeatHandler.postDelayed(heartbeatRunnable, 500);
+    }
+
+    private static void stopHeartbeat() {
+        heartbeatScheduled = false;
+        heartbeatHandler.removeCallbacks(heartbeatRunnable);
+    }
 
     /** 前景服務本身不會阻止 CPU 休眠；持有 partial wake lock 才能在關螢幕時繼續等編譯、修錯 */
     private static synchronized void acquireWakeLock(Context ctx) {
@@ -76,6 +138,7 @@ public class CeoService extends Service {
         ensureChannels(ctx);
         acquireWakeLock(ctx);
         if (running) {
+            startHeartbeat();
             try {
                 NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
                 if (nm != null) nm.notify(NOTI_ID, build(ctx));
@@ -91,6 +154,7 @@ public class CeoService extends Service {
                 ctx.startService(i);
             }
             running = true;
+            startHeartbeat();
         } catch (Exception ignored) {
             // 起不來不影響網頁層的任務
         }
@@ -99,6 +163,7 @@ public class CeoService extends Service {
     public static synchronized void stop(Context ctx, String notifyTitle, String notifyText) {
         running = false;
         stopRequested = true;
+        stopHeartbeat();
         releaseWakeLock();
         try {
             NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
@@ -162,12 +227,14 @@ public class CeoService extends Service {
         if (stopRequested) {
             // 已被要求停止後服務才晚一步建立：收掉，不要留下常駐通知
             running = false;
+            stopHeartbeat();
             releaseWakeLock();
             stopForeground(STOP_FOREGROUND_REMOVE);
             stopSelf();
             return;
         }
         running = true;
+        startHeartbeat();
     }
 
     @Override
@@ -182,6 +249,7 @@ public class CeoService extends Service {
     @Override
     public void onDestroy() {
         running = false;
+        stopHeartbeat();
         releaseWakeLock();
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {

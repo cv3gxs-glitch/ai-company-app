@@ -173,6 +173,14 @@ export interface CeoQueueItem {
   at: number;
 }
 
+export interface CeoActivity {
+  taskId: string;
+  kind: string;
+  text: string;
+  at: number;
+  seq: number;
+}
+
 export interface CeoState {
   /** 對話分組：每一組各自有訊息、任務與佇列 */
   groups: CeoMetaGroup[];
@@ -184,6 +192,8 @@ export interface CeoState {
   busy: boolean;
   stage: string;
   activeTaskId: string;
+  /** 執行中的即時動作句（只給畫面顯示，不寫進對話或手機儲存） */
+  activity: CeoActivity | null;
   /** 正在串流中的助理回覆文字（只給畫面即時顯示，不存檔） */
   streamingText: string;
   /** ''＝自動、'local'、或 'key:<金鑰 id>' */
@@ -234,6 +244,7 @@ let state: CeoState = {
   busy: false,
   stage: '',
   activeTaskId: '',
+  activity: null,
   streamingText: '',
   modelChoice: '',
   queue: [],
@@ -608,6 +619,7 @@ async function hydrateCeoOnce(): Promise<void> {
       busy: false,
       stage: '',
       activeTaskId: '',
+      activity: null,
       streamingText: '',
       queue: queue.map((q) => ({ ...q, groupId: q.groupId || groups[0].id })),
       hydrated: true,
@@ -842,6 +854,26 @@ export function addCeoTaskLog(taskId: string, kind: string, text: string): void 
   const entry: CeoLogEntry = { at: Date.now(), kind, text: text.replace(/\s+/g, ' ').trim().slice(0, 500) };
   const logs = [...(t.logs || []), entry].slice(-MAX_LOGS);
   patchCeoTask(taskId, { logs });
+  setCeoActivity({ taskId, kind, text: entry.text });
+}
+
+let activitySeq = 0;
+
+/** 更新「思考中」旁邊那一行動作句；只存在記憶體，不存檔 */
+export function setCeoActivity(input: { taskId: string; kind: string; text: string }): void {
+  const text = input.text.replace(/\s+/g, ' ').trim().slice(0, 240);
+  if (!text) return;
+  const cur = state.activity;
+  if (cur && cur.taskId === input.taskId && cur.text === text) return;
+  state = {
+    ...state,
+    activity: { taskId: input.taskId, kind: input.kind, text, at: Date.now(), seq: ++activitySeq },
+  };
+  emit();
+}
+
+export function clearCeoActivity(): void {
+  if (state.activity) set({ activity: null });
 }
 
 /** 累加模型呼叫次數與約略 tokens */
@@ -899,6 +931,7 @@ export function clearCeoChat(): void {
     queue: state.queue.filter((q) => q.groupId !== gid),
     stage: '',
     activeTaskId: '',
+    activity: null,
     streamingText: '',
   });
   void persistMessages();

@@ -153,6 +153,50 @@ label { font-size: 12px; color: var(--muted); display: block; margin-bottom: 4px
 }
 .chat-top .tps:empty { display: none; }
 .chat-top .top-left { flex: 1 1 0; min-width: 0; display: flex; align-items: center; gap: 8px; }
+.ceo-thinking, .ceo-thinking-msg {
+  display: flex; align-items: center; gap: 8px; min-width: 0; font: inherit;
+  text-align: left; cursor: pointer;
+}
+.ceo-thinking {
+  flex: 1 1 auto; max-width: 100%; border: 1px solid var(--border); background: var(--card);
+  color: var(--fg); border-radius: 999px; padding: 7px 10px;
+}
+.ceo-thinking-msg {
+  width: 100%; border: 1px solid var(--border); background: var(--card); color: var(--fg);
+  border-radius: 12px; padding: 10px 12px; margin: 0;
+}
+.ceo-think-dots { flex: none; display: inline-flex; align-items: center; gap: 3px; height: 14px; }
+.ceo-think-dots i {
+  width: 4px; height: 4px; border-radius: 50%; background: var(--primary);
+  animation: ceo-dot-bounce 1.2s infinite ease-in-out;
+}
+.ceo-think-dots i:nth-child(2) { animation-delay: .16s; }
+.ceo-think-dots i:nth-child(3) { animation-delay: .32s; }
+.ceo-thinking-label {
+  flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: 13px;
+}
+.ceo-live-text { animation: ceo-live-in .24s ease both; }
+.ceo-thinking-msg .ceo-live-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
+.ceo-thinking-enter, .ceo-thinking-records { flex: none; color: var(--muted); font-size: 12px; }
+.ceo-bg-warn {
+  display: flex; align-items: center; gap: 8px; margin: 6px 10px 0; padding: 8px 10px;
+  border: 1px solid #d97706; background: color-mix(in srgb, #d97706 12%, var(--bg));
+  border-radius: 10px; font-size: 12.5px;
+}
+.ceo-task-active { box-shadow: 0 0 0 2px var(--primary); }
+@keyframes ceo-dot-bounce {
+  0%, 80%, 100% { transform: translateY(0); opacity: .35; }
+  40% { transform: translateY(-4px); opacity: 1; }
+}
+@keyframes ceo-live-in {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ceo-think-dots i { animation: none; opacity: .8; }
+  .ceo-live-text { animation: none; }
+}
 .chat-top .top-left .chat-head { flex: 1 1 0; min-width: 0; gap: 6px; }
 .chat-top .top-left .chat-head select { flex: 1 1 0; min-width: 0; width: auto; }
 .chat-top .top-left .bar-collapsed { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

@@ -1,7 +1,9 @@
 package com.cubelv.aicompany;
 
 import android.content.Intent;
+import android.os.Build;
 import android.os.Bundle;
+import android.webkit.WebView;
 import android.widget.Toast;
 
 import com.getcapacitor.BridgeActivity;
@@ -14,6 +16,25 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(SystemSpeechPlugin.class);
         super.onCreate(savedInstanceState);
         installCrashLogger();
+        try {
+            WebView wv = getBridge() != null ? getBridge().getWebView() : null;
+            if (wv != null) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false);
+                }
+                CeoService.attachWebView(wv);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    @Override
+    public void onDestroy() {
+        try {
+            CeoService.detachWebView();
+        } catch (Throwable ignored) {
+        }
+        super.onDestroy();
     }
 
     /**

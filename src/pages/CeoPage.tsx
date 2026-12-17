@@ -304,6 +304,66 @@ export default function CeoPage({ keys, settings }: Props) {
   const autoApkDoneRef = useRef<Set<string>>(new Set());
   /** 已完成的任務紀錄面板 */
   const [recordsOpen, setRecordsOpen] = useState(false);
+  /** 思考旁即時動作句：排隊一句一句播，只存在畫面，不寫進紀錄 */
+  const [liveQueue, setLiveQueue] = useState<Array<{ id: number; text: string; kind: string }>>([]);
+  const [liveCur, setLiveCur] = useState<{ id: number; text: string; kind: string } | null>(null);
+  const liveSeqRef = useRef(0);
+  const [bgIgnoring, setBgIgnoring] = useState(true);
+
+  useEffect(() => {
+    if (!isNative()) return;
+    let alive = true;
+    const refresh = () => {
+      void LocalModel.videoBgStatus()
+        .then((r) => {
+          if (alive) setBgIgnoring(!!r.ignoring);
+        })
+        .catch(() => undefined);
+    };
+    refresh();
+    document.addEventListener('visibilitychange', refresh);
+    return () => {
+      alive = false;
+      document.removeEventListener('visibilitychange', refresh);
+    };
+  }, []);
+
+  useEffect(() => {
+    const a = state.activity;
+    if (!a || a.seq <= liveSeqRef.current) return;
+    liveSeqRef.current = a.seq;
+    setLiveQueue((q) => [...q, { id: a.seq, text: a.text, kind: a.kind }].slice(-12));
+  }, [state.activity]);
+
+  useEffect(() => {
+    if (!state.busy) {
+      if (liveQueue.length) setLiveQueue([]);
+      if (liveCur) setLiveCur(null);
+      return;
+    }
+    if (liveCur || liveQueue.length === 0) return;
+    const [first, ...rest] = liveQueue;
+    setLiveQueue(rest);
+    setLiveCur(first);
+    const timer = window.setTimeout(() => setLiveCur(null), 1300);
+    return () => window.clearTimeout(timer);
+  }, [state.busy, liveQueue, liveCur]);
+
+  function openActiveTaskRecords(): void {
+    setRecordFilter('all');
+    setRecordsOpen(true);
+    const tid = state.activeTaskId;
+    if (!tid) return;
+    window.setTimeout(() => {
+      const el = document.getElementById('task-card-' + tid);
+      if (!el) return;
+      el.scrollIntoView({ block: 'start', behavior: 'smooth' });
+      const det = el.querySelector('details.ceo-task-logs') as HTMLDetailsElement | null;
+      if (det) det.open = true;
+    }, 60);
+  }
+
+  const liveText = liveCur?.text || state.stage || t('ceo_thinking');
   // 返回鍵先關紀錄面板／差異視窗，不要直接回上一分頁
   useEffect(() => {
     if (!recordsOpen && !diff) return;
@@ -902,7 +962,12 @@ export default function CeoPage({ keys, settings }: Props) {
             })
           : '';
       return (
-        <div key={task.id} className="card" style={{ margin: '0 0 2px' }}>
+        <div
+          key={task.id}
+          id={'task-card-' + task.id}
+          className={'card' + (state.busy && state.activeTaskId === task.id ? ' ceo-task-active' : '')}
+          style={{ margin: '0 0 2px' }}
+        >
           <div className="row" style={{ alignItems: 'center', gap: 8 }}>
             <div className="grow" style={{ fontWeight: 600, wordBreak: 'break-word' }}>
               {task.title}
@@ -1060,7 +1125,7 @@ export default function CeoPage({ keys, settings }: Props) {
             </div>
           ) : null}
           {task.logs && task.logs.length > 0 ? (
-            <details style={{ marginTop: 6 }}>
+            <details className="ceo-task-logs" style={{ marginTop: 6 }}>
               <summary className="muted" style={{ cursor: 'pointer', fontSize: 12.5 }}>
                 {t('ceo_logs')}（{task.logs.length}）
               </summary>
@@ -1386,7 +1451,22 @@ export default function CeoPage({ keys, settings }: Props) {
       <div className="chat-top">
         <div className="top-left" ref={topLeftRef}>
           {state.busy ? (
-            <span className="tps">{state.stage || t('processing')}</span>
+            <button
+              type="button"
+              className="ceo-thinking"
+              onClick={openActiveTaskRecords}
+              title={t('ceo_thinking_records')}
+            >
+              <span className="ceo-think-dots" aria-hidden="true">
+                <i />
+                <i />
+                <i />
+              </span>
+              <span className="ceo-thinking-label ceo-live-text" key={liveCur?.id ?? 0}>
+                {liveText}
+              </span>
+              <span className="ceo-thinking-enter">›</span>
+            </button>
           ) : (
             <>
               <button
@@ -1524,6 +1604,19 @@ export default function CeoPage({ keys, settings }: Props) {
       {runningOtherTask && runningOtherGroup ? (
         <div className="muted" style={{ padding: '2px 10px', fontSize: 12.5 }}>
           {groupLabel(runningOtherGroup)}的任務正在執行（{runningOtherTask.phase || '處理中'}），可在上方「對話紀錄」切過去查看。
+        </div>
+      ) : null}
+
+      {isNative() && state.busy && !bgIgnoring ? (
+        <div className="ceo-bg-warn">
+          <span className="grow">{t('ceo_bg_warn')}</span>
+          <button
+            type="button"
+            className="primary small"
+            onClick={() => void LocalModel.videoBgRequest().catch(() => undefined)}
+          >
+            {t('ceo_bg_allow')}
+          </button>
         </div>
       ) : null}
 
@@ -1677,9 +1770,17 @@ export default function CeoPage({ keys, settings }: Props) {
         ) : null}
 
         {state.busy && !state.streamingText ? (
-          <div className="msg ai plain muted">
-            <span>{state.stage || t('processing')}</span>
-          </div>
+          <button type="button" className="msg ai plain ceo-thinking-msg" onClick={openActiveTaskRecords}>
+            <span className="ceo-think-dots" aria-hidden="true">
+              <i />
+              <i />
+              <i />
+            </span>
+            <span className="grow ceo-live-text" key={liveCur?.id ?? 0}>
+              {liveText}
+            </span>
+            <span className="ceo-thinking-records">{t('ceo_records')} ›</span>
+          </button>
         ) : null}
 
         {curTasks
