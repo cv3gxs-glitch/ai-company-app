@@ -330,6 +330,7 @@ async function chatCompat(
     const cloudflareReasoning = cloudflare && /openai\/gpt-oss/i.test(entry.model || '');
     // Cohere North Mini Code 是推理模型：思考也算輸出 token，額度太小會只剩 reasoning、沒有正式回答
     const cohereReasoning = /north-mini-code/i.test(entry.model || '');
+    const cohereThinkHigh = cohereReasoning && opts.reasoningEffort === 'high';
     const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
     // Groq 的推理模型（gpt-oss 等）用 max_completion_tokens；額度太小會全花在思考而回傳空的正式內容。
     let body: Record<string, unknown> = {
@@ -345,10 +346,17 @@ async function chatCompat(
       }
     } else {
       body.max_tokens = cohereReasoning
-        ? Math.max(opts.maxTokens ?? 2048, 16384)
+        ? cohereThinkHigh
+          ? Math.max(opts.maxTokens ?? 2048, 64000)
+          : Math.max(opts.maxTokens ?? 2048, 16384)
         : cloudflareReasoning
           ? Math.max(opts.maxTokens ?? 2048, 4096)
           : (opts.maxTokens ?? 2048);
+      if (cohereReasoning) {
+        // Cohere 相容端點只接受 none（關閉思考）與 high（開啟思考）。預設關閉思考：
+        // 長 prompt 下 north-mini-code 會把輸出上限全花在思考，還沒產生正式回答就被截斷。
+        body.reasoning_effort = cohereThinkHigh ? 'high' : 'none';
+      }
     }
     if (hasTools) {
       body.tools = opts.tools;

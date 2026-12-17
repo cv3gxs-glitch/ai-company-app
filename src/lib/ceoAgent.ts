@@ -1038,8 +1038,10 @@ async function callModel(
         if (errCodeOf(e) === 'reasoning_empty' || /推理模型|reasoning_empty|finish_reason=length/i.test(raw)) {
           if (emptyRetries < 2) {
             emptyRetries += 1;
-            maxTokens = Math.max(maxTokens, 32768);
-            if (emptyRetries >= 2) reasoningEffort = 'low';
+            // 第一次重試就把思考關掉（Cohere 對應 reasoning_effort: none），
+            // 不要先再燒一次 32768 token 的思考還沒答案
+            reasoningEffort = 'low';
+            maxTokens = Math.max(maxTokens, emptyRetries === 1 ? 16384 : 32768);
             continue;
           }
           await recordModelFailure(key, 'empty', { message: msg });
