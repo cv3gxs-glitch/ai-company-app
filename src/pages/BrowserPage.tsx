@@ -35,7 +35,7 @@ export default function BrowserPage() {
   const [err, setErr] = useState('');
   const [notice, setNotice] = useState('');
   const [toolsOpen, setToolsOpen] = useState(false);
-  const browserToolsDrag = useDragOrder('browser_tools_v2', ['gen', 'attach', 'history', 'site', 'settings', 'clear', 'mode']);
+  const browserToolsDrag = useDragOrder('browser_tools_v2', ['gen', 'attach', 'history', 'settings', 'clear', 'mode']);
   // 預設單次發送：只送目前這一家
   const [mode, setMode] = useState<SendMode>('single');
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -167,7 +167,38 @@ export default function BrowserPage() {
       const name = img
         ? (file.name || 'image').replace(/\.[^.]+$/, '') + '.jpg'
         : file.name || 'file';
-      const mime = img ? 'image/jpeg' : file.type || 'application/octet-stream';
+      // 手機常常不回報非圖片檔的類型：依副檔名補上，網站才認得出來
+      const ext = (file.name || '').toLowerCase().match(/\.[^.]+$/)?.[0] || '';
+      const mimeMap: Record<string, string> = {
+        '.pdf': 'application/pdf',
+        '.txt': 'text/plain',
+        '.md': 'text/markdown',
+        '.csv': 'text/csv',
+        '.tsv': 'text/tab-separated-values',
+        '.json': 'application/json',
+        '.xml': 'application/xml',
+        '.html': 'text/html',
+        '.htm': 'text/html',
+        '.rtf': 'application/rtf',
+        '.doc': 'application/msword',
+        '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        '.xls': 'application/vnd.ms-excel',
+        '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        '.ppt': 'application/vnd.ms-powerpoint',
+        '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+        '.mp3': 'audio/mpeg',
+        '.wav': 'audio/wav',
+        '.m4a': 'audio/mp4',
+        '.aac': 'audio/aac',
+        '.ogg': 'audio/ogg',
+        '.flac': 'audio/flac',
+        '.mp4': 'video/mp4',
+        '.mov': 'video/quicktime',
+        '.webm': 'video/webm',
+        '.mkv': 'video/x-matroska',
+        '.avi': 'video/x-msvideo',
+      };
+      const mime = img ? 'image/jpeg' : file.type || mimeMap[ext] || 'application/octet-stream';
       if (isNative()) await WebAI.setAttachment({ name, base64: b64, mime });
       setAttach({ name, preview: img ? dataUrl : '', isImage: img });
       setMode('single');
@@ -499,14 +530,6 @@ export default function BrowserPage() {
             </button>
             <button
               className="tool txt"
-              data-drag-id="site"
-              style={browserToolsDrag.styleFor('site')}
-              onClick={() => void openSite(site)}
-            >
-              {t('br_open_site', { n: activeSite.name })}
-            </button>
-            <button
-              className="tool txt"
               data-drag-id="settings"
               style={browserToolsDrag.styleFor('settings')}
               onClick={() => void openSettings()}
@@ -610,10 +633,11 @@ export default function BrowserPage() {
       {/* 這個錨點放在整頁最末端：面板（工具列、設定、清除）出現時才不會被底部輸入框蓋住 */}
       <div ref={bottomRef} />
 
+      {/* 不在前端限制類型：Android 選檔器常因 accept 只開圖片，跟 GPT／Gemini 網站一樣全部檔案都給選 */}
       <input
         ref={fileRef}
         type="file"
-        accept="image/*,.pdf,.txt,.md,.csv,.tsv,.json,.xml,.html,.rtf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.mp3,.wav,.m4a,.aac,.ogg,.flac,.mp4,.mov,.webm,.mkv,.avi"
+        accept="*/*"
         style={{ display: 'none' }}
         onChange={(e) => void pickFile(e)}
       />

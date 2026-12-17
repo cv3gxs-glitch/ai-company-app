@@ -1885,11 +1885,20 @@ public class WebAIPlugin extends Plugin {
                 + "var dt=new DataTransfer();dt.items.add(file);"
                 + "var ins=document.querySelectorAll('input[type=file]');"
                 + "if(!ins.length)return 'nofile';"
-                + "var family=mime.split('/')[0];var pick=null;"
+                + "var family=mime.split('/')[0];var lname=String(name).toLowerCase();"
+                + "var ext=lname.indexOf('.')>=0?lname.slice(lname.lastIndexOf('.')):'';"
+                + "var pick=null,best=-1;"
                 + "for(var j=0;j<ins.length;j++){var el=ins[j];if(el.disabled)continue;"
-                + "var ac=String(el.getAttribute('accept')||'').toLowerCase();"
-                + "if(!ac||ac.indexOf('*')>=0||ac.indexOf(family)>=0){pick=el;}}"
-                + "if(!pick)pick=ins[ins.length-1];"
+                + "var ac=String(el.getAttribute('accept')||'').toLowerCase();var sc=0;"
+                + "if(!ac)sc=3;else{var ts=ac.split(',');"
+                + "for(var ti=0;ti<ts.length;ti++){var tk=ts[ti].replace(/^\\s+|\\s+$/g,'');"
+                + "if(!tk)continue;if(tk==='*/*')sc=Math.max(sc,3);"
+                + "else if(tk===String(mime).toLowerCase())sc=Math.max(sc,6);"
+                + "else if(tk.charAt(tk.length-1)==='*'&&tk.split('/')[0]===family)sc=Math.max(sc,4);"
+                + "else if(ext&&tk===ext)sc=Math.max(sc,6);"
+                + "else if(ext&&tk.indexOf('/')===0&&tk.slice(1).split('.')[0]===ext.slice(1))sc=Math.max(sc,5);}}"
+                + "if(sc>best){best=sc;pick=el;}}"
+                + "if(!pick||best<0)pick=ins[ins.length-1];"
                 + "try{pick.files=dt.files;}catch(e){return 'setfail';}"
                 + "pick.dispatchEvent(new Event('input',{bubbles:true}));"
                 + "pick.dispatchEvent(new Event('change',{bubbles:true}));"
@@ -2207,8 +2216,11 @@ public class WebAIPlugin extends Plugin {
             final boolean thinking = siteBusy
                     || t.contains("正在思考") || t.contains("Thinking")
                     || t.contains("Thought for") || t.contains("思考中")
+                    || t.contains("正在回應") || t.contains("正在回覆")
+                    || t.contains("停止回應") || t.contains("停止串流")
                     || t.contains("搜尋中") || t.contains("Searching")
                     || t.contains("停止生成") || t.contains("Stop generating")
+                    || low.contains("chatgpt is responding")
                     || genBusy;
             final boolean textReady = newTurn && len >= 4 && !thinking;
 
@@ -2233,7 +2245,7 @@ public class WebAIPlugin extends Plugin {
             // 整個頁面結構都認不出來（ChatGPT 常見）：只要整頁文字穩定不再變，就當它講完了
             final int stableAll = (len > 0 && len == st.lastLen) ? st.stableAll + 1 : 0;
             final boolean blindDone = !wantImg && st.baseTurns == 0 && len > 40
-                    && stableAll >= 3 && !thinking;
+                    && stableAll >= 4 && st.polls >= 6 && !thinking;
 
             // 生圖：等滿 120 秒（80 輪）還沒圖才開始考慮收手；網站還在忙就延到 150 秒
             final boolean imageGiveUp = wantImg && !newImg
@@ -2296,7 +2308,10 @@ public class WebAIPlugin extends Plugin {
         String[] junk = {
                 "Gemini 和 Gemini 的對話", "Gemini 和 Gemini 對話",
                 "你說了", "Gemini 說了", "Gemini said", "You said",
+                "你說：", "你說:", "ChatGPT 說：", "ChatGPT 說:", "ChatGPT said", "You said:",
                 "Gemini 是 AI，有時可能會出錯。", "Gemini is AI and can make mistakes.",
+                "ChatGPT 可能會出錯。請查證重要資訊。", "ChatGPT 可能會出錯。", "請查證重要資訊。",
+                "ChatGPT can make mistakes. Check important info.", "ChatGPT 正在回應", "最新回覆",
                 "顯示思考過程", "隱藏思考過程", "Show thinking", "Hide thinking",
                 "你也可以", "You can also", "顯示更多", "Show more",
                 "這則回覆有幫助嗎", "Was this helpful"
@@ -2315,7 +2330,8 @@ public class WebAIPlugin extends Plugin {
         }
         s = s.replaceAll("\\s+", " ").trim();
         s = s.replaceAll("^[，。、：;,.\\s]+", "").trim();
-        return s.length() < 12 ? "" : s;
+        // 短回答（例如「2」）也算答案，只有清完真的沒字才當作沒讀到
+        return s.isEmpty() ? "" : s;
     }
 
     /** 講完了：有圖就先在網頁裡轉成 App 看得到的格式，再交回去 */
@@ -3000,11 +3016,12 @@ public class WebAIPlugin extends Plugin {
             return "['model-response .markdown','message-content .markdown',"
                     + "'model-response','message-content','.model-response-text']";
         }
-        // ChatGPT 的畫面改版過很多次，這裡多準備幾種寫法，最後才退到整篇文章
+        // ChatGPT 的畫面改版過很多次，這裡多準備幾種寫法。
+        // 只認助手回覆本體：markdown 區塊、助手訊息，不再退到整個 article（會把使用者的話和介面字一起讀進來）
         return "['[data-message-author-role=\"assistant\"]',"
-                + "'[data-message-author-role]',"
-                + "'article[data-testid^=\"conversation-turn\"]','article',"
-                + "'div[class*=\"markdown\"]','div.markdown']";
+                + "'[data-turn=\"assistant\"]',"
+                + "'[data-message-author-role=\"assistant\"] .markdown',"
+                + "'div.markdown','div[class*=\"markdown\"]']";
     }
 
     /**
@@ -3020,8 +3037,8 @@ public class WebAIPlugin extends Plugin {
             return "['model-response','message-content','.conversation-container']";
         }
         return "['[data-message-author-role=\"assistant\"]',"
-                + "'[data-message-author-role]',"
-                + "'article[data-testid^=\"conversation-turn\"]','article']";
+                + "'[data-turn=\"assistant\"]',"
+                + "'div.markdown','div[class*=\"markdown\"]']";
     }
 
     /**
@@ -3046,22 +3063,26 @@ public class WebAIPlugin extends Plugin {
                 + "var t='';"
                 + "if(box){var c=box.cloneNode(true);"
                 + "var junk=c.querySelectorAll('button,svg,[aria-hidden=\"true\"],mat-icon,.mat-icon,"
+                + "[class*=\"sr-only\"],[class*=\"visually-hidden\"],[class*=\"screen-reader\"],"
                 + "[class*=\"thought\"],[class*=\"Thought\"],[class*=\"reasoning\"],[class*=\"Reasoning\"],"
                 + "[class*=\"thinking\"],[class*=\"Thinking\"]');"
                 + "for(var k=junk.length-1;k>=0;k--){if(junk[k].parentNode)junk[k].parentNode.removeChild(junk[k]);}"
                 + "t=(c.innerText||c.textContent||'').replace(/\\s+/g,' ').trim();"
-                + "t=t.replace(/Gemini 說了|Gemini said|顯示思考過程|隱藏思考過程|Show thinking|Hide thinking/g,'').trim();}"
+                + "t=t.replace(/Gemini 說了|Gemini said|ChatGPT 說：|ChatGPT 說:|ChatGPT said:?|你說：|你說:|You said:?|顯示思考過程|隱藏思考過程|Show thinking|Hide thinking/g,'').trim();}"
                 // 這一則真的沒有文字（純圖片回覆）時，改讀整個回合
                 + "if(!t&&turns){try{var c2=tn[turns-1].cloneNode(true);"
-                + "var j2=c2.querySelectorAll('button,svg,[aria-hidden=\"true\"],[class*=\"thought\"]');"
+                + "var j2=c2.querySelectorAll('button,svg,[aria-hidden=\"true\"],[class*=\"sr-only\"],[class*=\"visually-hidden\"],[class*=\"thought\"]');"
                 + "for(var m=j2.length-1;m>=0;m--){if(j2[m].parentNode)j2[m].parentNode.removeChild(j2[m]);}"
-                + "t=(c2.innerText||c2.textContent||'').replace(/\\s+/g,' ').trim();}catch(e6){}}"
-                // 整個結構都對不上（ChatGPT 常這樣）：最後退到整頁文字，至少讀得到內容
+                + "t=(c2.innerText||c2.textContent||'').replace(/\\s+/g,' ').trim();"
+                + "t=t.replace(/Gemini 說了|Gemini said|ChatGPT 說：|ChatGPT 說:|ChatGPT said:?|你說：|你說:|You said:?/g,'').trim();}catch(e6){}}"
+                // 整個結構都對不上：最後退到整頁文字，但只取最後一段回答後面，不要把使用者的話和介面字全倒出來
                 + "if(!t){try{var m3=document.querySelector('main')||document.body;"
                 + "if(m3){var c3=m3.cloneNode(true);"
-                + "var j3=c3.querySelectorAll('button,svg,nav,header,aside,form,textarea,[aria-hidden=\"true\"]');"
+                + "var j3=c3.querySelectorAll('button,svg,nav,header,aside,form,textarea,[aria-hidden=\"true\"],[class*=\"sr-only\"],[class*=\"visually-hidden\"],[class*=\"screen-reader\"]');"
                 + "for(var q3=j3.length-1;q3>=0;q3--){if(j3[q3].parentNode)j3[q3].parentNode.removeChild(j3[q3]);}"
                 + "var ft=(c3.innerText||'').replace(/\\s+/g,' ').trim();"
+                + "var mk=ft.match(/ChatGPT 說：|ChatGPT 說:|ChatGPT said:|Gemini 說了|Gemini said/);"
+                + "if(mk&&mk.index>=0)ft=ft.slice(mk.index+mk[0].length);"
                 + "if(ft.length>0)t=ft.slice(-1500);}}catch(e8){}}"
                 // 這些是網站的介面字（建議提示），不是回答；留著會變成假答案
                 + "if(t){var NO=['你也可以','You can also','顯示更多','Show more',"
@@ -3128,9 +3149,9 @@ public class WebAIPlugin extends Plugin {
                 + "if(br2.width<8||br2.height<8)continue;"
                 + "var bn=((bb.getAttribute('aria-label')||'')+' '+(bb.getAttribute('data-testid')||'')"
                 + "+' '+(bb.getAttribute('title')||'')).toLowerCase();"
-                + "if(/stop-button|停止生成|停止回應|停止回答|stop generating|stop response/.test(bn))"
+                + "if(/stop-button|停止生成|停止回應|停止回答|停止串流|停止輸出|stop generating|stop response|stop streaming/.test(bn))"
                 + "{busy=true;break;}}}catch(e9){}"
-                + "if(!busy&&/正在生成|正在建立|生成中|generating|creating image/.test(String(t).toLowerCase()))busy=true;"
+                + "if(!busy&&/正在生成|正在建立|正在回應|正在回覆|正在思考|正在搜尋|生成中|generating|creating image|chatgpt is responding|thinking/.test(String(t).toLowerCase()))busy=true;"
                 // 只檢查清乾淨的答案會漏掉（生圖時答案文字常是 0 字），再看整則回覆的原文
                 + "try{if(turns&&tn){var rawT=String(tn[turns-1].innerText||'');"
                 + "if(/正在生成|正在建立|生成中|generating/i.test(rawT))busy=true;}}catch(e11){}"
