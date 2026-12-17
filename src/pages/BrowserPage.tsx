@@ -35,13 +35,12 @@ export default function BrowserPage() {
   const [err, setErr] = useState('');
   const [notice, setNotice] = useState('');
   const [toolsOpen, setToolsOpen] = useState(false);
-  const browserToolsDrag = useDragOrder('browser_tools', ['history', 'site', 'settings', 'clear', 'mode']);
+  const browserToolsDrag = useDragOrder('browser_tools_v2', ['gen', 'attach', 'history', 'site', 'settings', 'clear', 'mode']);
   // 預設單次發送：只送目前這一家
   const [mode, setMode] = useState<SendMode>('single');
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [siteStates, setSiteStates] = useState<Record<string, SiteState> | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
-  const [plusOpen, setPlusOpen] = useState(false);
   const setAttach = setBrowserAttach;
   // 紀錄：這家網站自己的對話清單
   const [historyOpen, setHistoryOpen] = useState(false);
@@ -50,8 +49,6 @@ export default function BrowserPage() {
 
   const bottomRef = useRef<HTMLDivElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
-  const touchY = useRef(0);
-  const swiped = useRef(false);
 
   const { listening, micAvail, toggleMic } = useDictation(input, setInput, (m) => setErr(m));
 
@@ -100,40 +97,16 @@ export default function BrowserPage() {
 
   // 面板一打開就把畫面推到最底，不然對話滿的時候面板會藏在下面看不到
   useEffect(() => {
-    if (settingsOpen || plusOpen) {
+    if (settingsOpen || toolsOpen) {
       const t = setTimeout(() => {
         bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
       }, 80);
       return () => clearTimeout(t);
     }
     return undefined;
-  }, [settingsOpen, plusOpen]);
+  }, [settingsOpen, toolsOpen]);
 
   const activeSite = useMemo(() => SITES.find((s) => s.id === site) ?? SITES[0], [site]);
-
-  function onBarTouchStart(e: React.TouchEvent) {
-    touchY.current = e.touches[0]?.clientY ?? 0;
-    swiped.current = false;
-  }
-
-  function onBarTouchEnd(e: React.TouchEvent) {
-    const dy = (e.changedTouches[0]?.clientY ?? touchY.current) - touchY.current;
-    if (dy < -24) {
-      swiped.current = true;
-      setToolsOpen(true);
-    } else if (dy > 24) {
-      swiped.current = true;
-      setToolsOpen(false);
-    }
-  }
-
-  function onHandleClick() {
-    if (swiped.current) {
-      swiped.current = false;
-      return;
-    }
-    setToolsOpen((v) => !v);
-  }
 
   async function runAsk(
     text: string,
@@ -166,7 +139,7 @@ export default function BrowserPage() {
   /** ＋ 裡的生成圖片：當成一句話交給目前這家網站，用網站自己的能力做，只送這一家 */
   async function askImage() {
     const p = input.trim();
-    setPlusOpen(false);
+    setToolsOpen(false);
     if (!p) {
       setErr(t('br_gen_need'));
       return;
@@ -180,7 +153,7 @@ export default function BrowserPage() {
   async function pickFile(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     e.target.value = '';
-    setPlusOpen(false);
+    setToolsOpen(false);
     if (!file) return;
     // 檔案內容要整包塞進網頁，太大會拖垮 App
     if (file.size > 8 * 1024 * 1024) {
@@ -488,32 +461,34 @@ export default function BrowserPage() {
         </div>
       ) : null}
 
-      {plusOpen ? (
-        <div className="card plus-menu">
-          <button className="plus-item" onClick={() => void askImage()}>
-            <span className="plus-ico">🖼</span>
-            <span>
-              {t('br_gen_image')}
-              <em>{t('br_gen_hint', { n: activeSite.name })}</em>
-            </span>
-          </button>
-          <button className="plus-item" onClick={() => fileRef.current?.click()}>
-            <span className="plus-ico">📎</span>
-            <span>
-              {t('br_attach')}
-              <em>{t('br_attach_hint', { n: activeSite.name })}</em>
-            </span>
-          </button>
-        </div>
-      ) : null}
-
         {toolsOpen ? (
           <div
             className={'tools' + browserToolsDrag.dragClass}
             {...browserToolsDrag.bind}
-            onTouchStart={onBarTouchStart}
-            onTouchEnd={onBarTouchEnd}
           >
+            <button
+              className="tool"
+              data-drag-id="gen"
+              style={browserToolsDrag.styleFor('gen')}
+              aria-label={t('br_gen_image')}
+              title={t('br_gen_image') + ' · ' + t('br_gen_hint', { n: activeSite.name })}
+              onClick={() => void askImage()}
+            >
+              <Icon name="genCloud" size={24} />
+            </button>
+            <button
+              className="tool"
+              data-drag-id="attach"
+              style={browserToolsDrag.styleFor('attach')}
+              aria-label={t('br_attach')}
+              title={t('br_attach') + ' · ' + t('br_attach_hint', { n: activeSite.name })}
+              onClick={() => {
+                setToolsOpen(false);
+                fileRef.current?.click();
+              }}
+            >
+              <Icon name="attach" size={24} />
+            </button>
             <button
               className="tool txt"
               data-drag-id="history"
@@ -557,29 +532,43 @@ export default function BrowserPage() {
             </button>
           </div>
         ) : null}
-        <div className="tools-handle" onTouchStart={onBarTouchStart} onTouchEnd={onBarTouchEnd} onClick={onHandleClick} />
-        <div className="row">
-          <button className="plus-btn" onClick={() => setPlusOpen((v) => !v)} aria-label={t('br_more')}>
-            ＋
-          </button>
+        <div className="composer-box">
           <textarea
             value={input}
             onChange={(e) => setInput(e.target.value)}
+            onFocus={() => setToolsOpen(false)}
             placeholder={mode === 'single' ? t('br_ph_single', { n: activeSite.name }) : t('br_ph_all')}
             rows={1}
+            style={{ resize: 'none', maxHeight: 120, overflowY: 'hidden' }}
           />
-          <button
-            className={'icon-btn' + (listening ? ' mic-on' : '')}
-            aria-label={listening ? t('ceo_mic_stop') : t('ceo_mic')}
-            title={listening ? t('ceo_mic_stop') : micAvail ? t('ceo_mic') : t('ceo_mic_note')}
-            onClick={() => void toggleMic()}
-            style={{ height: 42, width: 42, flex: '0 0 auto' }}
-          >
-            <Icon name="mic" size={22} />
-          </button>
-          <button className="primary" onClick={() => void send()} disabled={busy}>
-            {busy ? t('br_sending') : t('br_send')}
-          </button>
+          <div className="composer-bar">
+            <button
+              className={'icon-btn' + (toolsOpen ? ' on' : '')}
+              aria-label={t('tools_toggle')}
+              title={t('tools_toggle')}
+              onClick={() => setToolsOpen((v) => !v)}
+            >
+              <Icon name="plus" size={22} />
+            </button>
+            <div className="grow" />
+            <button
+              className={'icon-btn' + (listening ? ' mic-on' : '')}
+              aria-label={listening ? t('ceo_mic_stop') : t('ceo_mic')}
+              title={listening ? t('ceo_mic_stop') : micAvail ? t('ceo_mic') : t('ceo_mic_note')}
+              onClick={() => void toggleMic()}
+            >
+              <Icon name="mic" size={22} />
+            </button>
+            <button
+              className="icon-btn send-btn"
+              aria-label={busy ? t('br_sending') : t('br_send')}
+              title={busy ? t('br_sending') : t('br_send')}
+              onClick={() => void send()}
+              disabled={busy}
+            >
+              <Icon name="send" size={21} />
+            </button>
+          </div>
         </div>
       </div>
 
@@ -618,7 +607,7 @@ export default function BrowserPage() {
         </div>
       ) : null}
 
-      {/* 這個錨點放在整頁最末端：面板（＋、設定、清除）出現時才不會被底部輸入框蓋住 */}
+      {/* 這個錨點放在整頁最末端：面板（工具列、設定、清除）出現時才不會被底部輸入框蓋住 */}
       <div ref={bottomRef} />
 
       <input

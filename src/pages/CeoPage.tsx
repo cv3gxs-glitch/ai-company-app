@@ -351,20 +351,37 @@ export default function CeoPage({ keys, settings }: Props) {
     return () => window.clearTimeout(timer);
   }, [state.busy, liveQueue, liveCur, liveDetailOpen]);
 
-  function openActiveTaskRecords(): void {
+  function openTaskRecords(taskId?: string): void {
     setRecordFilter('all');
     setRecordsOpen(true);
-    const tid = state.activeTaskId;
-    if (!tid) return;
+    if (!taskId) return;
     window.setTimeout(() => {
-      const el = document.getElementById('task-card-' + tid);
+      const box = document.querySelector('.records-box');
+      const el = box?.querySelector('[id="task-card-' + taskId + '"]') as HTMLElement | null;
       if (!el) return;
       el.scrollIntoView({ block: 'start', behavior: 'smooth' });
       const det = el.querySelector('details.ceo-task-logs') as HTMLDetailsElement | null;
       if (det) det.open = true;
-    }, 60);
+    }, 80);
   }
 
+  function openActiveTaskRecords(): void {
+    openTaskRecords(state.activeTaskId || undefined);
+  }
+
+  const recordTasks = curTasks.filter((t) => t.status !== 'waiting');
+  const latestRecordTaskId = [...recordTasks].sort(
+    (a, b) => (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0),
+  )[0]?.id;
+  let lastReplyId = '';
+  for (let i = curMessages.length - 1; i >= 0; i -= 1) {
+    const m = curMessages[i];
+    if (m.role !== 'user' && m.kind !== 'error' && m.kind !== 'note') {
+      lastReplyId = m.id;
+      break;
+    }
+  }
+  const hasTaskRecords = recordTasks.length > 0;
   const liveText = (liveCur?.text || state.stage || '').trim();
   const liveTask =
     curTasks.find((x) => x.id === state.activeTaskId) ||
@@ -1731,6 +1748,14 @@ export default function CeoPage({ keys, settings }: Props) {
                   </button>
                 ) : null}
                 <button onClick={() => setMsgDelId(m.id)}>{t('delete_msg')}</button>
+                {hasTaskRecords && m.id === lastReplyId ? (
+                  <button
+                    style={{ marginLeft: 'auto' }}
+                    onClick={() => openTaskRecords(latestRecordTaskId)}
+                  >
+                    {t('ceo_records')} ›
+                  </button>
+                ) : null}
               </div>
             </div>
           );
@@ -1828,6 +1853,14 @@ export default function CeoPage({ keys, settings }: Props) {
               (latest.status === 'awaiting' && !!latest.pendingQuestion));
           return needsAction ? renderTaskCard(latest) : null;
         })()}
+
+        {hasTaskRecords && !lastReplyId ? (
+          <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+            <button className="ghost small" onClick={() => openTaskRecords(latestRecordTaskId)}>
+              {t('ceo_records')} ›
+            </button>
+          </div>
+        ) : null}
 
         {flashMsg ? <div className="muted center">{flashMsg}</div> : null}
         {state.saveError ? <div className="err">{state.saveError}</div> : null}
