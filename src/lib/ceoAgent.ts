@@ -2408,11 +2408,10 @@ async function ensureRepoPublicForBuild(ctx: RunCtx): Promise<void> {
   const alreadyPending = pendingList.some((x) => x.owner === ctx.owner && x.repo === ctx.repo);
   const info = await getRepo(ctx.token, ctx.owner, ctx.repo);
   if (!info.private) {
-    // 上次中斷留下的公開狀態也要在這次結束時還原
-    if (alreadyPending) {
-      ctx.autoPublicApplied = true;
-      logTask(ctx.task.id, 'repo', `${ctx.owner}/${ctx.repo} 目前是公開的（上次還沒還原），這次編譯結束會改回私有`);
-    }
+    // 不管是自己之前切公開、上次中斷留下的，或本來就公開：這次編譯結束都要改回私有
+    if (!alreadyPending) await addPendingRepoRestore(ctx.owner, ctx.repo);
+    ctx.autoPublicApplied = true;
+    logTask(ctx.task.id, 'repo', `${ctx.owner}/${ctx.repo} 目前是公開的，這次編譯結束會改回私有`);
     return;
   }
   await addPendingRepoRestore(ctx.owner, ctx.repo);
@@ -2445,9 +2444,23 @@ async function ensureRepoPublicForBuild(ctx: RunCtx): Promise<void> {
 }
 
 async function restoreRepoVisibility(ctx: RunCtx): Promise<void> {
-  if (!ctx.autoPublicApplied) return;
+  const applied = !!ctx.autoPublicApplied;
   ctx.autoPublicApplied = false;
   if (!ctx.token || !ctx.owner || !ctx.repo) return;
+  const conn = await loadGhConn();
+  if (!conn.autoPublicOnBuild && !applied) return;
+  // 不只依賴記憶體旗標：實際查一次 repo，現在是公開的就改回私有
+  let needRestore = applied;
+  try {
+    const info = await getRepo(ctx.token, ctx.owner, ctx.repo);
+    needRestore = !info.private;
+    if (!needRestore) {
+      await removePendingRepoRestore(ctx.owner, ctx.repo);
+      return;
+    }
+  } catch {
+    if (!needRestore) return;
+  }
   const r = await restoreRepoToPrivate(ctx.token, ctx.owner, ctx.repo);
   if (r.ok) {
     logTask(ctx.task.id, 'repo', `已把 ${ctx.owner}/${ctx.repo} 改回私有`);
