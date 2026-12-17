@@ -11,7 +11,7 @@ import { useDragOrder } from '../lib/useDragOrder';
 import { useDictation } from '../lib/useDictation';
 import { t } from '../lib/i18n';
 import { isNative, LocalModel, SystemSpeech } from '../lib/native';
-import { getCommitDetail, type GhCommitDetail } from '../lib/githubBuild';
+import { getCommitDetail, getRepo, setRepoVisibility, type GhCommitDetail } from '../lib/githubBuild';
 import { extractTextFromFile, isRichDocFile } from '../lib/extractText';
 import { getModelNumber, getModelSetting } from '../lib/modelPrefs';
 import { copyText, saveImage, shareAudio } from '../lib/save';
@@ -34,6 +34,7 @@ import {
 } from '../lib/ceoAgent';
 import {
   addCeoGroup,
+  addPendingRepoRestore,
   clearCeoChat,
   clearCeoQueue,
   deleteCeoGroup,
@@ -43,6 +44,8 @@ import {
   loadGhConn,
   markCeoSeen,
   removeCeoQueued,
+  removePendingRepoRestore,
+  updatePendingRepoRestoreError,
   renameCeoGroup,
   setActiveCeoGroup,
   setCeoModelChoice,
@@ -75,6 +78,45 @@ interface DiffState {
   err: string;
   detail: GhCommitDetail | null;
   commitUrl: string;
+}
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** 從任務記錄的 repo（owner/名稱）拆出兩段；格式不對回 null */
+function parseRepoFull(full: string | undefined): { owner: string; repo: string } | null {
+  const s = (full || '').trim();
+  const i = s.indexOf('/');
+  if (i <= 0 || i >= s.length - 1) return null;
+  return { owner: s.slice(0, i), repo: s.slice(i + 1) };
+}
+
+/** 改回私有：重試並確認真的變回私有；成功才清掉待還原紀錄 */
+async function restoreRepoPrivateNow(token: string, owner: string, repo: string): Promise<boolean> {
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const r = await setRepoVisibility(token, owner, repo, true);
+      if (r && r.private === true) {
+        await removePendingRepoRestore(owner, repo);
+        return true;
+      }
+    } catch {
+      /* 再試一次 */
+    }
+    if (attempt < 3) await sleepMs(attempt * 1000);
+  }
+  try {
+    const info = await getRepo(token, owner, repo);
+    if (info.private === true) {
+      await removePendingRepoRestore(owner, repo);
+      return true;
+    }
+  } catch {
+    /* 查不到就留在待還原清單 */
+  }
+  await updatePendingRepoRestoreError(owner, repo, '下載完成後改回私有失敗');
+  return false;
 }
 
 function fmtAgo(ts: number): string {
@@ -934,16 +976,66 @@ export default function CeoPage({ keys, settings }: Props) {
     if (!task.apkUrl) return;
     setApk((m) => ({ ...m, [task.id]: { busy: true, pct: -1, msg: '' } }));
     const conn = await loadGhConn();
-    const r = await downloadAndInstallApk(
-      task.apkUrl,
-      (pct) => {
+    const token = conn.token || '';
+    const parts = parseRepoFull(task.repo);
+    // 私有 repo 的 Release 下載網址抓不到：下載前先改成公開，確認真的公開才下載，下載完立刻改回私有
+    let madePublic = false;
+    if (token && parts) {
+      try {
+        const info = await getRepo(token, parts.owner, parts.repo);
+        if (!info.private) {
+          madePublic = true;
+        } else {
+          await addPendingRepoRestore(parts.owner, parts.repo);
+          await setRepoVisibility(token, parts.owner, parts.repo, false);
+          madePublic = true;
+          let isPublic = false;
+          for (let i = 0; i < 12; i++) {
+            await sleepMs(800);
+            try {
+              const g = await getRepo(token, parts.owner, parts.repo);
+              if (!g.private) {
+                isPublic = true;
+                break;
+              }
+            } catch {
+              /* 再等下一輪 */
+            }
+          }
+          if (!isPublic) throw new Error('repo 開放公開逾時');
+        }
+      } catch (e) {
+        if (madePublic) await restoreRepoPrivateNow(token, parts.owner, parts.repo);
         setApk((m) => ({
           ...m,
-          [task.id]: { ...(m[task.id] || { busy: true, pct: -1, msg: '' }), pct },
+          [task.id]: {
+            busy: false,
+            pct: -1,
+            msg: t('ceo_install_failed', {
+              err: e instanceof Error ? e.message : String(e),
+            }),
+          },
         }));
-      },
-      conn.token || undefined,
-    );
+        return;
+      }
+    }
+    let r: Awaited<ReturnType<typeof downloadAndInstallApk>>;
+    try {
+      r = await downloadAndInstallApk(
+        task.apkUrl,
+        (pct) => {
+          setApk((m) => ({
+            ...m,
+            [task.id]: { ...(m[task.id] || { busy: true, pct: -1, msg: '' }), pct },
+          }));
+        },
+        madePublic ? undefined : token || undefined,
+      );
+    } finally {
+      if (madePublic && token && parts) {
+        await restoreRepoPrivateNow(token, parts.owner, parts.repo);
+      }
+    }
     setApk((m) => ({
       ...m,
       [task.id]: {

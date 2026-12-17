@@ -1643,7 +1643,7 @@ public class WebAIPlugin extends Plugin {
                     if (tries++ >= 6) {
                         // 新版 ChatGPT 用網址帶問題只會把字放進輸入框、不會自己送出，
                         // 所以在這裡確認字還在不在，還有一律按一次送出
-                        ensureSentByUrl(site, wv, rid, 0, image);
+                        ensureSentByUrl(site, wv, rid, text, 0, image);
                         return;
                     }
                 } else if (tries++ > 60) {
@@ -1661,7 +1661,7 @@ public class WebAIPlugin extends Plugin {
      * 輸入框裡還有字＝只放進去、沒有送出，就按一次送出鍵；最多試三次。
      */
     private void ensureSentByUrl(final String site, final WebView wv, final String rid,
-                                 final int attempt, final boolean image) {
+                                 final String question, final int attempt, final boolean image) {
         wv.evaluateJavascript(composerLenJs(site), raw -> {
             int len = -1;
             try {
@@ -1674,11 +1674,12 @@ public class WebAIPlugin extends Plugin {
                 wv.evaluateJavascript(sendJs(site, attempt), r -> {
                     dlog("送出第 " + (attempt + 1) + " 招 → " + unquote(r));
                     notifyState(rid, site, "sent", "");
-                    ui.postDelayed(() -> ensureSentByUrl(site, wv, rid, attempt + 1, image), 2200L);
+                    ui.postDelayed(() -> ensureSentByUrl(site, wv, rid, question, attempt + 1, image), 2200L);
                 });
                 return;
             }
-            startPoll(site, wv, rid, "", 0, 0, image);
+            // 把問句帶進讀取流程：整理答案時才知道要把它從開頭去掉
+            startPoll(site, wv, rid, question == null ? "" : question, 0, 0, image);
         });
     }
 
@@ -2320,15 +2321,19 @@ public class WebAIPlugin extends Plugin {
         // 「正在使用 Nano Banana 3 生成圖片」這種狀態句
         s = s.replaceAll("正在使用[^。！？]{0,40}生成圖片", " ");
         s = s.replaceAll("正在生成[^。！？]{0,20}圖片", " ");
-        // 整頁讀取時一定會含到使用者自己問的那句，去掉它
+        s = s.replaceAll("\\s+", " ").trim();
+        // 整頁讀取時可能會含到使用者自己問的那句（常見是一開頭）
+        // 只去掉開頭那段，避免回答中間剛好講到同樣的字被誤刪
         if (question != null) {
             String q = question.trim();
-            if (q.length() >= 4) {
-                s = s.replace(q, " ");
-                if (q.length() > 12) s = s.replace(q.substring(0, 12), " ");
+            if (q.length() >= 2) {
+                if (s.startsWith(q)) {
+                    s = s.substring(q.length()).trim();
+                } else if (q.length() > 12 && s.startsWith(q.substring(0, 12))) {
+                    s = s.substring(12).trim();
+                }
             }
         }
-        s = s.replaceAll("\\s+", " ").trim();
         s = s.replaceAll("^[，。、：;,.\\s]+", "").trim();
         // 短回答（例如「2」）也算答案，只有清完真的沒字才當作沒讀到
         return s.isEmpty() ? "" : s;
