@@ -137,3 +137,5 @@ jobs:
           gh release create "build-${GITHUB_RUN_NUMBER}" /tmp/ai-company-app.apk \
             --title "安裝檔 ${GITHUB_RUN_NUMBER}" \
             --notes "AI智能公司 自動編譯（commit ${GITHUB_SHA:0:7}）"
+
+# trigger 0.50.24 build (2026-12-17)
