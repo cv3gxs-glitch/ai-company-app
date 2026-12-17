@@ -3,7 +3,7 @@
 
 import { isNative, LocalModel } from './native';
 import { chat } from './llm';
-import { keyImage, keyVision, loadFinmind, type AppSettings, type KeyEntry } from './store';
+import { isCodingOnlyKey, keyImage, keyVision, loadFinmind, type AppSettings, type KeyEntry } from './store';
 import { enrichHits, fetchPageText, generateImage, imageSearch, webSearch } from './web';
 import { VIDEO_GEN_ENABLED } from './features';
 import {
@@ -166,7 +166,7 @@ async function requireLocalModel(id: string, label: string): Promise<void> {
 }
 
 function pickCloudKey(keys: KeyEntry[], modelHint: string): KeyEntry | null {
-  const usable = keys.filter((k) => k.apiKey && k.baseUrl && k.model);
+  const usable = keys.filter((k) => k.apiKey && k.baseUrl && k.model && !isCodingOnlyKey(k));
   if (!usable.length) return null;
   const hint = modelHint.trim().toLowerCase();
   if (hint && hint !== 'auto') {
@@ -458,8 +458,8 @@ export async function runCeoTool(
     if (!prompt) return { text: '缺少 prompt。' };
     const forceLocal = name === 'generate_image_local' || a.local === true;
     const imageKey =
-      ctx.keys.find((k) => k.id === ctx.settings.imageKeyId && k.apiKey && keyImage(k)) ||
-      ctx.keys.find((k) => k.apiKey && keyImage(k)) ||
+      ctx.keys.find((k) => k.id === ctx.settings.imageKeyId && k.apiKey && keyImage(k) && !isCodingOnlyKey(k)) ||
+      ctx.keys.find((k) => k.apiKey && keyImage(k) && !isCodingOnlyKey(k)) ||
       null;
     const tryLocal = async (): Promise<CeoToolResult | null> => {
       if (!isNative()) return null;
@@ -702,11 +702,13 @@ export async function runCeoTool(
     // 指定雲端金鑰，沒指定就自動挑（有圖優先看圖模型）
     let key = pickCloudKey(ctx.keys, modelHint);
     if (img && key && !keyVision(key)) {
-      const visionKey = ctx.keys.find((k) => k.apiKey && k.baseUrl && k.model && keyVision(k));
+      const visionKey = ctx.keys.find((k) => k.apiKey && k.baseUrl && k.model && keyVision(k) && !isCodingOnlyKey(k));
       if (visionKey) key = visionKey;
     }
     if (!key) {
-      const labels = ctx.keys.filter((k) => k.apiKey && k.baseUrl && k.model).map((k) => k.label);
+      const labels = ctx.keys
+        .filter((k) => k.apiKey && k.baseUrl && k.model && !isCodingOnlyKey(k))
+        .map((k) => k.label);
       return {
         text:
           labels.length

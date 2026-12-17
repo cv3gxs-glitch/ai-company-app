@@ -199,6 +199,11 @@ export function keyImage(k: KeyEntry): boolean {
   return typeof k.image === 'boolean' ? k.image : DEFAULT_IMAGE[k.provider];
 }
 
+/** 寫程式專用模型（Cohere North Mini Code）：只給 CEO 寫程式任務用，不進一般聊天與自動輪替 */
+export function isCodingOnlyKey(k: KeyEntry): boolean {
+  return k.provider === 'cohereCode' || /north-mini-code/i.test(k.model || '');
+}
+
 // ---- 設定（工具來源、系統提示、背景行為） ----
 
 export interface AppSettings extends WebToolSettings {

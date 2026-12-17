@@ -1,4 +1,4 @@
-import { keyVision, type AppSettings, type KeyEntry } from './store';
+import { isCodingOnlyKey, keyVision, type AppSettings, type KeyEntry } from './store';
 import type { LocalModelId } from './native';
 
 /** 這次要交給誰回答 */
@@ -35,7 +35,7 @@ function usable(k: KeyEntry): boolean {
 /** 照設定的大腦優先順序排：地端 'local' 也參與排序，不再固定塞在最後。 */
 function orderedBrainItems(keys: KeyEntry[], settings: AppSettings): OrderedBrainItem[] {
   const order = settings.brainOrder ?? [];
-  const available = keys.filter(usable);
+  const available = keys.filter((k) => usable(k) && !isCodingOnlyKey(k));
   const byId = new Map(available.map((k) => [k.id, k]));
   const out: OrderedBrainItem[] = [];
   const seen = new Set<string>();
@@ -76,7 +76,7 @@ export function pickBrain(opts: PickOptions): PickResult {
   }
   if (manual.startsWith('key:')) {
     const key = keys.find((k) => k.id === manual.slice(4));
-    if (key && usable(key)) {
+    if (key && usable(key) && !isCodingOnlyKey(key)) {
       if (needsImage && !keyVision(key) && settings.imageLocalFallback) {
         return { brain: { kind: 'local' }, reason: key.label + ' 不看圖，改用地端大腦看' };
       }

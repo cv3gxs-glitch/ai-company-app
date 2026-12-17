@@ -17,7 +17,7 @@ import { getModelNumber, getModelSetting } from '../lib/modelPrefs';
 import { copyText, saveImage, shareAudio } from '../lib/save';
 import { displaySrc, toDataUrl } from '../lib/mediaStore';
 import { pushBackHandler } from '../lib/backHandler';
-import type { AppSettings, KeyEntry } from '../lib/store';
+import { isCodingOnlyKey, type AppSettings, type KeyEntry } from '../lib/store';
 import {
   approveCeoPlan,
   cancelCeoTask,
@@ -1055,7 +1055,7 @@ export default function CeoPage({ keys, settings }: Props) {
   }
 
   const waitingTask = curTasks.find((x) => x.status === 'waiting' && !!x.plan);
-  const usableKeyList = keys.filter((k) => !!k.apiKey && !!k.baseUrl && !!k.model);
+  const usableKeyList = keys.filter((k) => !!k.apiKey && !!k.baseUrl && !!k.model && !isCodingOnlyKey(k));
   const modelLabel =
     state.modelChoice === ''
       ? t('auto')

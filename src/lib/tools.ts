@@ -1,7 +1,7 @@
 // 對談的能力層：把地端模型與網路工具包成「工具」，讓語言模型自己決定什麼時候用。
 // 規則：先用零成本的文字規則判斷（router），判斷不出來才交給模型挑工具。
 
-import { keyImage, type AppSettings, type KeyEntry } from './store';
+import { isCodingOnlyKey, keyImage, type AppSettings, type KeyEntry } from './store';
 import { isNative, LocalModel } from './native';
 import { enrichHits, generateImage, webSearch, type SearchHit } from './web';
 import { t, translateTarget } from './i18n';
@@ -48,8 +48,8 @@ function stripDataUrl(s: string): string {
 
 function imageKeyOf(ctx: ToolCtx): KeyEntry | null {
   return (
-    ctx.keys.find((k) => k.id === ctx.settings.imageKeyId) ??
-    ctx.keys.find((k) => k.apiKey && keyImage(k)) ??
+    ctx.keys.find((k) => k.id === ctx.settings.imageKeyId && !isCodingOnlyKey(k)) ??
+    ctx.keys.find((k) => k.apiKey && keyImage(k) && !isCodingOnlyKey(k)) ??
     null
   );
 }

@@ -4,7 +4,7 @@
 import { chat, pumpLlmTimers, type ChatMessage } from './llm';
 import { codingScore } from './brains';
 import { unzipSync } from 'fflate';
-import { keyVision, type AppSettings, type KeyEntry } from './store';
+import { isCodingOnlyKey, keyVision, type AppSettings, type KeyEntry } from './store';
 import { isNative, LocalModel } from './native';
 import {
   GhConflictError,
@@ -297,8 +297,8 @@ function toolActionLabel(name: string, args: Record<string, unknown>): string {
 function isAppIntent(text: string, savedRepo: string): boolean {
   if (savedRepo && /(?:丟到|推到|推到|放到|上傳到|寫到|存到)\s*[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+/.test(text)) return true;
   if (/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+/i.test(text)) return true;
-  const codeVerb = /(做|寫|改|加|新增|修|修復|刪|移除|優化|製作|開發|編譯|推上去|更新|補|加入|設計|建立|架設|弄|實作|實現)/;
-  const tech = /(app|應用程式|應用|程式|程式碼|原始碼|apk|android|安卓|repo|github|程式庫|bug|畫面|介面|按鈕|分頁|功能|版本|編譯|release|部署|網站)/i;
+  const codeVerb = /(做|寫|改|加|新增|修|修復|刪|移除|優化|製作|開發|編譯|推上去|更新|補|加入|設計|建立|架設|弄|實作|實現|固定|設定|改成|換成|變成|處理|關掉|打開|讓)/;
+  const tech = /(app|應用程式|應用|程式|程式碼|原始碼|apk|android|安卓|repo|github|程式庫|bug|畫面|介面|按鈕|分頁|功能|版本|編譯|release|部署|網站|簽名|簽章|keystore|jks|gradle|workflow|actions|build)/i;
   if (codeVerb.test(text) && tech.test(text)) return true;
   // 使用者常說「做一個記帳本」「建立一個小工具」沒帶 App 這個字：名詞也算
   const makerVerb = /(做|寫|建立|製作|開發|設計|弄|架|實作|實現|想要?一?[個套款]|需要一?[個套款]|幫我(?:做|寫|建立|製作|開發|設計|弄))/;
@@ -306,6 +306,18 @@ function isAppIntent(text: string, savedRepo: string): boolean {
   if (makerVerb.test(text) && productNoun.test(text)) return true;
   if (savedRepo && /(debug|修\s*bug|編譯|commit|push|推送|推上去|修好|繼續做|下一步)/i.test(text)) return true;
   return false;
+}
+
+/** 執行模式下，這句話是不是在承接前文、要求動手修改目前 App 或 repo */
+function looksLikeRepoAction(text: string, contextText = ''): boolean {
+  const action =
+    /(要怎麼|怎麼做|怎麼改|如何|幫我|請你|請幫|直接|改|修|固定|設定|加|新增|更新|移除|刪除|換成|變成|弄|處理|關掉|打開|補|實作|做)/;
+  const repoTerm =
+    /(簽名|簽章|keystore|keystore|jks|gradle|workflow|github\s*actions|apk|release|build|repo|github|android|安卓|程式碼|原始碼|編譯|commit|push|推送|分支|bug|錯誤|版本|檔案)/i;
+  if (!action.test(text)) return false;
+  if (repoTerm.test(text)) return true;
+  const continuation = /(所以|那麼|那要|這樣|這個|這件|繼續|接下來|要怎麼|怎麼做|如何|把它)/;
+  return continuation.test(text) && repoTerm.test(contextText);
 }
 
 /** 助理模式裡比較重的需求，先出計畫等確認 */
@@ -323,6 +335,8 @@ async function classifyCeoIntent(
   keys: KeyEntry[],
   settings: AppSettings,
   savedRepo: string,
+  mode: 'plan' | 'exec' = 'plan',
+  context = '',
 ): Promise<{ mode: CeoIntentMode; confidence: number; reason: string } | null> {
   if (!text.trim() || usableKeys(keys).length === 0) return null;
   const system =
@@ -334,7 +348,11 @@ async function classifyCeoIntent(
     '）。\n' +
     '- assistant_plan：不是做 App，但任務重大、步驟多、會產出完整報告／簡報／影片／研究，需要先規劃再開工。\n' +
     '- assistant：一般問答、查資料、用 App 內工具做小事、討論想法，不需要先規劃。\n' +
-    '注意：只是在問問題、聊天、請你解釋時選 assistant；明確要你動手做或改才選其他類。不確定時 confidence 給低於 0.6。';
+    '注意：只是在問問題、聊天、請你解釋時選 assistant；明確要你動手做或改才選其他類。不確定時 confidence 給低於 0.6。\n' +
+    (mode === 'exec'
+      ? '目前使用者選的是「執行」模式：要直接動手做，不是只回答概念或方法。只要訊息是在問怎麼修改／修好／固定目前選定 repo 的 App（包含承接前文的簽名、APK、Gradle、workflow、版本等），即使句子是「要怎麼做…」也要選 edit_app；只有跟目前 App／repo 無關的聊天或一般知識問答才選 assistant。\n'
+      : '目前使用者選的是「規劃」模式：先提出計畫，不會直接改檔案。\n') +
+    (context ? '最近的對話（供判斷前文，可能只有片段）：\n' + context.slice(0, 2000) + '\n' : '');
   try {
     const res = await callModel([{ role: 'user', content: text.slice(0, 2000) }], system, {
       keys,
@@ -626,7 +644,7 @@ function autoOrderedKeys(
   purpose: ModelPurpose,
   memories: Record<string, ModelMemory> = {},
 ): KeyEntry[] {
-  const usable = usableKeys(keys);
+  const usable = usableKeys(keys).filter((k) => purpose === 'coding' || !isCodingOnlyKey(k));
   const order = settings.brainOrder ?? [];
   const idx = (k: KeyEntry) => {
     const i = order.indexOf(k.id);
@@ -714,7 +732,8 @@ function orderedCandidates(
   if (lockedId) {
     // 指定模型就只用那一顆：不排序、不輪替、不混入其他模型
     const only = usable.find((k) => k.id === lockedId);
-    return only ? [only] : [];
+    // 寫程式專用模型只在寫程式任務生效；一般任務忽略舊的指定，回到自動挑選
+    if (only && (purpose === 'coding' || !isCodingOnlyKey(only))) return [only];
   }
   let list = autoOrderedKeys(keys, settings, purpose, memories);
   if (offset > 0 && list.length > 1) {
@@ -763,12 +782,19 @@ async function initTaskModelOffset(
   const lockedId = lockedChoiceKeyId(choice);
   if (lockedId) {
     const k = usableKeys(keys).find((x) => x.id === lockedId);
-    logTask(
-      taskId,
-      'model',
-      k ? `指定模型：${keyLabelOf(k)}（只用這一顆，失敗時不會自動換成其他模型）` : '指定的模型金鑰尚未填好（API Key、端點或模型名稱缺漏）',
-    );
-    return 0;
+    if (k && (coding || !isCodingOnlyKey(k))) {
+      logTask(
+        taskId,
+        'model',
+        `指定模型：${keyLabelOf(k)}（只用這一顆，失敗時不會自動換成其他模型）`,
+      );
+      return 0;
+    }
+    if (k && isCodingOnlyKey(k)) {
+      logTask(taskId, 'model', `${keyLabelOf(k)} 是寫程式專用模型，這件不是寫程式任務，改用自動挑選`);
+    } else {
+      logTask(taskId, 'model', '指定的模型金鑰尚未填好（API Key、端點或模型名稱缺漏）');
+    }
   }
   let memories: Record<string, ModelMemory> = {};
   try {
@@ -4716,12 +4742,27 @@ async function sendCeoMessageLocked(firstText: string, input: CeoRunInput): Prom
   let newApp = ruleNew;
   let wantsApp = ruleApp;
   let heavy = needsPlanForAssistant(requirement);
+  const recentCtx = history
+    .slice(-4)
+    .map((m) => (m.role === 'user' ? '使用者：' : 'CEO：') + String(m.content || '').slice(0, 400))
+    .join('\n');
+  // 執行模式下，只要是在問怎麼改目前 repo 的 App（含承接前文的簽名等），就當成改 App 任務
+  const execRepoAction =
+    input.mode === 'exec' && !!savedRepo && !explicitRepo && looksLikeRepoAction(requirement, recentCtx);
   // AI 意圖分流：信心夠就用模型的判斷，失敗或信心不足照原本關鍵字規則
-  const intent = explicitRepo ? null : await classifyCeoIntent(requirement, input.keys, input.settings, savedRepo);
+  const intent = explicitRepo
+    ? null
+    : await classifyCeoIntent(requirement, input.keys, input.settings, savedRepo, input.mode || 'plan', recentCtx);
   if (intent && intent.confidence >= 0.6) {
     newApp = intent.mode === 'new_app';
     wantsApp = intent.mode === 'new_app' || intent.mode === 'edit_app';
     heavy = intent.mode === 'assistant_plan';
+  }
+  if ((execRepoAction || (input.mode === 'exec' && ruleApp && !explicitRepo)) && !wantsApp) {
+    // 執行模式不被分流器降級成一般問答；指定既有 repo 直接動手
+    wantsApp = true;
+    newApp = false;
+    heavy = false;
   }
   if (wantsApp) {
     if (!conn.token) {

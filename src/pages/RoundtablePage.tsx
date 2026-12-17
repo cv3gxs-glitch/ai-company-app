@@ -7,7 +7,7 @@ import {
   type RoundtableTranslation,
   type RoundtableTurn,
 } from '../lib/native';
-import { loadFinmind, type KeyEntry } from '../lib/store';
+import { isCodingOnlyKey, loadFinmind, type KeyEntry } from '../lib/store';
 import { t, useLocale } from '../lib/i18n';
 import { copyText } from '../lib/save';
 
@@ -75,7 +75,7 @@ export default function RoundtablePage({ keys, pro, onNeedPro }: Props) {
   const [rewriteMsg, setRewriteMsg] = useState('');
   const mounted = useRef(true);
 
-  const usable = keys.filter((k) => k.apiKey && k.baseUrl && k.model);
+  const usable = keys.filter((k) => k.apiKey && k.baseUrl && k.model && !isCodingOnlyKey(k));
 
   useEffect(() => {
     mounted.current = true;

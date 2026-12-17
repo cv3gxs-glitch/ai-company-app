@@ -14,6 +14,7 @@ import { checkAppUpdate, type AppRelease } from '../lib/updates';
 import {
   PROVIDER_PRESETS,
   cloudflareBaseUrl,
+  isCodingOnlyKey,
   keyVision,
   keyImage,
   loadFinmind,
@@ -570,6 +571,11 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
                 <div className="muted">
                   {entry.model || t('no_model')} · {entry.apiKey ? t('key_filled') : t('key_empty')}
                 </div>
+                {isCodingOnlyKey(entry) ? (
+                  <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
+                    {t('coding_only_note')}
+                  </div>
+                ) : null}
               </div>
               <button className="ghost small" onClick={() => setEditing(open ? null : entry.id)}>
                 {open ? t('collapse') : t('settings_btn')}
@@ -966,7 +972,7 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
         <label>{t('img_key_pick')}</label>
         <select value={settings.imageKeyId} onChange={(e) => void patchSettings({ imageKeyId: e.target.value })}>
           <option value="">{t('img_key_auto')}</option>
-          {keys.map((k) => (
+          {keys.filter((k) => !isCodingOnlyKey(k)).map((k) => (
             <option key={k.id} value={k.id}>
               {k.label} · {k.model}
             </option>

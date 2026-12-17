@@ -26,7 +26,7 @@ import {
 import { pickBrain } from '../lib/brains';
 import { route, type ToolName } from '../lib/router';
 import { isNative, LocalModel, nativeDiagnose, type LlmStateEvent, type LlmStatus } from '../lib/native';
-import { keyImage, type AppSettings, type KeyEntry } from '../lib/store';
+import { isCodingOnlyKey, keyImage, type AppSettings, type KeyEntry } from '../lib/store';
 import { checkAppUpdate, type AppRelease } from '../lib/updates';
 import { apkUninstallNotice, downloadAndInstallApk } from '../lib/apk';
 import { Icon } from '../components/icons';
@@ -372,9 +372,9 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
 
   const imageKey = useMemo(
     () =>
-      keys.find((k) => k.id === settings.imageKeyId) ??
-      keys.find((k) => k.apiKey && keyImage(k)) ??
-      keys.find((k) => k.apiKey) ??
+      keys.find((k) => k.id === settings.imageKeyId && !isCodingOnlyKey(k)) ??
+      keys.find((k) => k.apiKey && keyImage(k) && !isCodingOnlyKey(k)) ??
+      keys.find((k) => k.apiKey && !isCodingOnlyKey(k)) ??
       null,
     [keys, settings.imageKeyId],
   );
@@ -2009,7 +2009,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
                 {t('local_gemma')}
                 {localStat.ready ? '' : t('not_downloaded')}
               </option>
-              {keys.map((k) => (
+              {keys.filter((k) => !isCodingOnlyKey(k)).map((k) => (
                 <option key={k.id} value={k.id}>
                   {k.label} · {k.model || t('no_model')}
                 </option>
