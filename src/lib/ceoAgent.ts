@@ -1,7 +1,7 @@
 // CEO 代理人（0.42.0）：先規劃等使用者按「開始做」→ 執行（寫程式推 GitHub 編譯修錯，或直接用 App 全能力完成）
 // 支援專案記憶、程式碼工具、產物串接、用量與執行紀錄、停止取消編譯、還原到上次穩定版。
 
-import { chat, type ChatMessage } from './llm';
+import { chat, pumpLlmTimers, type ChatMessage } from './llm';
 import { codingScore } from './brains';
 import { unzipSync } from 'fflate';
 import { keyVision, type AppSettings, type KeyEntry } from './store';
@@ -139,6 +139,7 @@ interface BgWaiter {
 const bgWaiters = new Set<BgWaiter>();
 let bgPumpCount = 0;
 let lastBgHeartbeatLogAt = 0;
+let bgVisibilityHooked = false;
 
 function pumpBgWaiters(): void {
   const now = Date.now();
@@ -150,14 +151,27 @@ function pumpBgWaiters(): void {
   }
 }
 
+/** 背景心跳醒來或回到前景時，讓等待與模型請求的逾時計時都往前檢查一次 */
+function pumpAllTimers(): void {
+  pumpBgWaiters();
+  pumpLlmTimers();
+}
+
 /** 原生前景服務每秒呼叫一次，讓背景時的等待計時不靠被系統節流的 setTimeout */
 function installCeoBgPump(): void {
   if (typeof window === 'undefined') return;
   const w = window as unknown as { __ceoBgPump?: () => void };
+  if (!bgVisibilityHooked && typeof document !== 'undefined') {
+    bgVisibilityHooked = true;
+    document.addEventListener('visibilitychange', () => {
+      // 背景時模型串流可能被系統暫停，回到前景先檢查逾時，讓卡住的請求能中止重試
+      pumpAllTimers();
+    });
+  }
   if (w.__ceoBgPump) return;
   w.__ceoBgPump = () => {
     bgPumpCount += 1;
-    pumpBgWaiters();
+    pumpAllTimers();
     if (activeCtx) {
       const now = Date.now();
       if (document.visibilityState === 'hidden' && now - lastBgHeartbeatLogAt >= 60000) {
@@ -892,6 +906,8 @@ async function callModel(
     coding?: boolean;
     /** 這次呼叫的用途：分流挑選模型用（沒給時 coding 為程式、其餘一般） */
     purpose?: ModelPurpose;
+    /** 這一次呼叫要求的思考程度（同一錯誤重複時用來讓 Cohere 寫程式開思考試一次） */
+    reasoningEffort?: 'low' | 'medium' | 'high';
     /** 串流回呼：只傳給畫面看得到的文字（工具指令已濾掉） */
     onDelta?: (text: string) => void;
     /** 自動模式某顆模型失敗、準備換下一顆時回報（讓執行紀錄看得到原因） */
@@ -957,7 +973,7 @@ async function callModel(
     let msgs = messages;
     let compacted = false;
     let maxTokens = opts.maxTokens ?? 8192;
-    let reasoningEffort: 'low' | 'medium' | 'high' | undefined;
+    let reasoningEffort = opts.reasoningEffort;
     let rateRetries = 0;
     let emptyRetries = 0;
     let netRetries = 0;
@@ -1065,6 +1081,7 @@ async function callModel(
         }
         if (netRetries < 1 && /timeout|逾時|network|fetch|failed to fetch|50\d|502|503|504/i.test(msg)) {
           netRetries += 1;
+          opts.onInfo?.(`「${label}」的回應中斷（${msg.slice(0, 100)}），3 秒後自動重試一次`);
           await sleep(3000, opts.signal);
           continue;
         }
@@ -1129,7 +1146,7 @@ async function callModel(
         const maxTokens = tokenSteps[ti];
         try {
           const startedAt = Date.now();
-          const res = await chat(key, msgs, streamOpts(maxTokens));
+          const res = await chat(key, msgs, streamOpts(maxTokens, opts.reasoningEffort));
           if (res.text && res.text.trim()) {
             const outTokens = estimateTokens(msgs, systemPrompt, res.text);
             await recordModelSuccess(key, {
@@ -1514,6 +1531,11 @@ interface RunCtx {
   buildState: 'none' | 'ok' | 'failed' | 'billing';
   /** 編譯失敗後模型只回文字、沒修檔時，連續催促的次數（最多 2 次） */
   nudgeCount: number;
+  /** 這一次執行已經呼叫模型幾次、累計約多少 tokens（到上限先停下來） */
+  callsThisRun: number;
+  tokensThisRun: number;
+  /** 同一個錯誤第二次出現時，下一次呼叫先開啟思考試一次 */
+  forceThinkOnce: boolean;
 }
 
 function makeTask(requirement: string, repo: string, kind: CeoTaskKind): CeoTask {
@@ -2017,6 +2039,9 @@ async function initRepoCtx(
     modelDirty: restoredSelfCheck || Object.keys(stagedWrites).some((p) => !seeded.includes(p)),
     buildState: task.buildStatus || 'none',
     nudgeCount: 0,
+    callsThisRun: 0,
+    tokensThisRun: 0,
+    forceThinkOnce: false,
   };
   // 讓工具內的進度更新直接反映到這個任務
   ctx.toolCtx.stage = (s: string) => stageOf(ctx, s);
@@ -2085,6 +2110,9 @@ async function initAssistantCtx(
     modelDirty: false,
     buildState: 'none',
     nudgeCount: 0,
+    callsThisRun: 0,
+    tokensThisRun: 0,
+    forceThinkOnce: false,
   };
   ctx.toolCtx.stage = (s: string) => stageOf(ctx, s);
   return ctx;
@@ -2331,6 +2359,9 @@ async function refreshRepoProjectMap(ctx: RunCtx, sha?: string): Promise<void> {
 }
 
 const MAX_BUILD_ATTEMPTS = 10;
+/** 一次執行最多呼叫模型幾次、累計約多少 tokens；到頂先停下來免得一直消耗額度 */
+const MAX_CALLS_PER_RUN = 40;
+const MAX_TOKENS_PER_RUN = 2_000_000;
 
 /** 改回私有：多次重試並確認真的變回私有；成功才清掉手機端的待還原紀錄 */
 async function restoreRepoToPrivate(
@@ -2621,6 +2652,17 @@ function fingerprintOf(log: string): string {
   return (key || lines.slice(-8).join(' | ')).slice(0, 500);
 }
 
+/** 這個任務目前是不是在用 Cohere 寫程式（north-mini-code） */
+function isCohereCodeActive(ctx: RunCtx): boolean {
+  const isCohereKey = (k: KeyEntry | undefined) =>
+    !!k && (/north-mini-code/i.test(k.model || '') || k.provider === 'cohereCode');
+  const lockedId = lockedChoiceKeyId(ctx.choice);
+  if (lockedId && isCohereKey(ctx.keys.find((x) => x.id === lockedId))) return true;
+  if (ctx.activeModelKeyId && isCohereKey(ctx.keys.find((x) => x.id === ctx.activeModelKeyId))) return true;
+  if (/north-mini-code|Cohere 寫程式/i.test(ctx.task.model || '')) return true;
+  return false;
+}
+
 interface BuildOutcome {
   success: boolean;
   run?: GhRun;
@@ -2628,6 +2670,8 @@ interface BuildOutcome {
   prompt?: string;
   error?: string;
   sameError?: boolean;
+  /** 同一個錯誤修不好，任務已經標成停止，不用再跑下一輪 */
+  stopTask?: boolean;
   /** 編譯成功後的檢查摘要（工作了幾個、步驟幾個成功） */
   summaryLine?: string;
   /** 編譯成功且有產物時，要 CEO 先看過產物再收尾的提示 */
@@ -2892,7 +2936,8 @@ async function waitForRunCompletion(ctx: RunCtx, run: GhRun, attemptNo: number):
       /* 列不出產物就只回報編譯成功 */
     }
     ctx.buildState = 'ok';
-    patchCeoTask(ctx.task.id, { buildStatus: 'ok' });
+    patchCeoTask(ctx.task.id, { buildStatus: 'ok', sameErrorStreak: undefined });
+    ctx.task = { ...ctx.task, sameErrorStreak: undefined };
     return { success: true, run: current, summaryLine, checkPrompt };
   }
 
@@ -2917,6 +2962,46 @@ async function waitForRunCompletion(ctx: RunCtx, run: GhRun, attemptNo: number):
   const sameError = !!ctx.lastFingerprint && ctx.lastFingerprint === fp;
   const prevModel = ctx.task.model || '';
   const modelIsLocked = !!lockedChoiceKeyId(ctx.choice);
+  const prevStreak = sameError ? ctx.task.sameErrorStreak || 1 : 0;
+  const streak = sameError ? prevStreak + 1 : 1;
+  ctx.lastFingerprint = fp;
+  patchCeoTask(ctx.task.id, { sameErrorStreak: streak });
+  ctx.task = { ...ctx.task, sameErrorStreak: streak };
+  if (streak >= 3) {
+    const digest = compileErrorDigest(log);
+    const errText =
+      `同一個編譯錯誤已經連續出現 ${streak} 次（第 ${attemptNo} 次編譯），先停下來不再自動重試。` +
+      '可以看下面的錯誤後按「重試」或「換模型重試」，也可以換一顆更適合寫程式的模型。' +
+      (digest.length ? '\n\n【編譯錯誤】\n' + digest.slice(0, 8).join('\n') : '');
+    patchCeoTask(ctx.task.id, {
+      status: 'failed',
+      phase: '同一個錯誤修不好，先停下來',
+      summary: errText.slice(0, 300),
+      error: errText.slice(0, 1600),
+      lastFingerprint: fp,
+      elapsedMs: Date.now() - ctx.task.createdAt,
+    });
+    logTask(ctx.task.id, 'error', `同一個編譯錯誤連續出現 ${streak} 次，停止自動修錯`);
+    addCeoMessage({
+      role: 'assistant',
+      text: `❌ 「${ctx.task.title}」${errText}`,
+      kind: 'error',
+      taskId: ctx.task.id,
+    });
+    await recordTaskHistory(
+      ctx.task.repo || '_assistant',
+      ctx.task.title,
+      '同一個編譯錯誤連續出現，停止自動修錯',
+      '失敗',
+      ctx.task.commitSha ? 'commit ' + ctx.task.commitSha.slice(0, 7) : undefined,
+    );
+    void notifyDone('CEO 任務停止', '同一個編譯錯誤修不好，先停下來了。');
+    return { success: false, run: current, log, prompt: '', sameError, stopTask: true };
+  }
+  if (sameError && streak === 2 && isCohereCodeActive(ctx)) {
+    ctx.forceThinkOnce = true;
+    logTask(ctx.task.id, 'model', '同一個錯誤第二次出現：下一次呼叫「Cohere 寫程式」先開啟思考（high）試一次');
+  }
   if (modelIsLocked) {
     if (sameError) {
       logTask(
@@ -2931,7 +3016,6 @@ async function waitForRunCompletion(ctx: RunCtx, run: GhRun, attemptNo: number):
       sameError ? '同一個錯誤再次出現（上一顆模型同樣的錯）' : '編譯失敗要自動修錯',
     );
   }
-  ctx.lastFingerprint = fp;
   ctx.buildState = 'failed';
   const number = ctx.task.attempts;
   const digest = compileErrorDigest(log);
@@ -3397,9 +3481,33 @@ async function executeTask(
     if (iterations > 200) {
       throw new Error('這輪執行的動作次數太多了，先停下來。請再送一次「繼續」或把需求拆小一點。');
     }
+    if (ctx.callsThisRun >= MAX_CALLS_PER_RUN || ctx.tokensThisRun >= MAX_TOKENS_PER_RUN) {
+      const limitMsg =
+        `這個任務這次已經自動呼叫模型 ${ctx.callsThisRun} 次（約 ${(ctx.tokensThisRun / 1_000_000).toFixed(1)}M tokens）還沒完成，先停下來免得一直消耗額度。` +
+        '可以按「重試」或「換模型重試」接著做，或把需求拆成小一點再送。';
+      patchCeoTask(taskId, {
+        status: 'failed',
+        phase: '用量到上限，先停下來',
+        summary: limitMsg.slice(0, 500),
+        error: limitMsg,
+        elapsedMs: Date.now() - ctx.task.createdAt,
+      });
+      addCeoMessage({ role: 'assistant', text: '⏸ ' + limitMsg, kind: 'error', taskId });
+      logTask(taskId, 'error', `模型呼叫已達上限（${ctx.callsThisRun} 次／約 ${Math.round(ctx.tokensThisRun / 1000)}k tokens），先停下來`);
+      await recordTaskHistory(
+        ctx.kind === 'app' && ctx.task.repo ? ctx.task.repo : '_assistant',
+        ctx.task.title,
+        '用量到上限停止',
+        '失敗',
+      );
+      void notifyDone('CEO 任務暫停', '模型呼叫次數到上限，先停下來了。');
+      return;
+    }
     stageOf(ctx, '思考中…');
     const trimmed = trimHistory(ctx.messages);
     setCeoStreaming('');
+    const thinkOnce = ctx.forceThinkOnce;
+    ctx.forceThinkOnce = false;
     const res = await callModel(trimmed, ctx.systemPrompt, {
       keys: ctx.keys,
       settings: ctx.settings,
@@ -3410,11 +3518,14 @@ async function executeTask(
       modelOffset: ctx.modelOffset,
       coding: ctx.kind === 'app',
       purpose: ctx.kind === 'app' ? 'coding' : 'general',
+      reasoningEffort: thinkOnce ? 'high' : undefined,
       onDelta: createStreamUpdater(),
       onAttemptFailure: (line) => logTask(taskId, 'model', '自動換模：' + line),
       onInfo: (line) => logTask(taskId, 'model', line),
     });
     clearCeoStreaming();
+    ctx.callsThisRun += 1;
+    ctx.tokensThisRun += res.tokens;
     addCeoUsage(taskId, res.tokens, res.text.length);
     await recordModelResult(ctx, taskId, res);
     checkAbort(ctx.signal);
@@ -4220,6 +4331,7 @@ async function executeTask(
         await restoreRepoVisibility(ctx);
         ctx.autoPublicTried = false;
       }
+      if (outcome.stopTask) return;
       if (outcome.success) {
         const taskNow = getCeoTask(taskId) || ctx.task;
         // 這次編譯有上傳產物：讓 CEO 先看過產物再收尾（確認結果正常或發現問題直接修）
@@ -5190,6 +5302,7 @@ async function retryCeoTaskLocked(taskId: string, input: CeoRunInput): Promise<v
   patchCeoTask(taskId, {
     attempts: 0,
     lastFingerprint: undefined,
+    sameErrorStreak: undefined,
     error: undefined,
     phase: '重新嘗試…',
   });
@@ -5251,6 +5364,7 @@ async function takeoverCeoTaskLocked(taskId: string, input: CeoRunInput, forcedK
       newRepoName: undefined,
       attempts: 0,
       lastFingerprint: undefined,
+      sameErrorStreak: undefined,
       error: undefined,
       summary: undefined,
       buildStatus: undefined,

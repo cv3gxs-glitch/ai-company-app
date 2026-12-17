@@ -1575,14 +1575,6 @@ export default function CeoPage({ keys, settings }: Props) {
             </div>
           ) : null}
         </div>
-        <button
-          className="ghost small top-btn"
-          onClick={() => setRecordsOpen(true)}
-          title={t('ceo_records')}
-        >
-          <Icon name="history" size={16} />
-          <span>{t('ceo_records')}</span>
-        </button>
       </div>
 
       {runningOtherTask && runningOtherGroup ? (

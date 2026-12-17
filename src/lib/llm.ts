@@ -53,6 +53,13 @@ function joinUrl(base: string, path: string): string {
   return b + path;
 }
 
+/** 背景時 WebView 會節流 setTimeout，前景服務每秒呼叫一次這個函式幫所有模型請求的逾時計時 */
+const inactivityChecks = new Set<() => void>();
+
+export function pumpLlmTimers(): void {
+  for (const check of Array.from(inactivityChecks)) check();
+}
+
 /** 模型請求的總逾時：太久沒有任何進展就中止，不要讓畫面一直轉圈 */
 function withInactivity(signal: AbortSignal | undefined, ms: number): {
   signal: AbortSignal;
@@ -63,12 +70,18 @@ function withInactivity(signal: AbortSignal | undefined, ms: number): {
   const c = new AbortController();
   let timed = false;
   let t: ReturnType<typeof setTimeout> | null = null;
-  const arm = () => {
-    if (t) clearTimeout(t);
-    t = setTimeout(() => {
+  let deadline = Date.now() + ms;
+  const check = () => {
+    if (timed) return;
+    if (Date.now() >= deadline) {
       timed = true;
       c.abort();
-    }, ms);
+    }
+  };
+  const arm = () => {
+    if (t) clearTimeout(t);
+    deadline = Date.now() + ms;
+    t = setTimeout(check, ms);
   };
   const onAbort = () => c.abort();
   if (signal) {
@@ -76,6 +89,7 @@ function withInactivity(signal: AbortSignal | undefined, ms: number): {
     else signal.addEventListener('abort', onAbort, { once: true });
   }
   arm();
+  inactivityChecks.add(check);
   return {
     signal: c.signal,
     touch: () => {
@@ -83,6 +97,7 @@ function withInactivity(signal: AbortSignal | undefined, ms: number): {
     },
     done: () => {
       if (t) clearTimeout(t);
+      inactivityChecks.delete(check);
       signal?.removeEventListener('abort', onAbort);
     },
     timedOut: () => timed,
