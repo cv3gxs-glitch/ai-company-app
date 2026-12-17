@@ -307,6 +307,7 @@ export default function CeoPage({ keys, settings }: Props) {
   /** 思考旁即時動作句：排隊一句一句播，只存在畫面，不寫進紀錄 */
   const [liveQueue, setLiveQueue] = useState<Array<{ id: number; text: string; kind: string }>>([]);
   const [liveCur, setLiveCur] = useState<{ id: number; text: string; kind: string } | null>(null);
+  const [liveDetailOpen, setLiveDetailOpen] = useState(false);
   const liveSeqRef = useRef(0);
   const [bgIgnoring, setBgIgnoring] = useState(true);
 
@@ -339,6 +340,7 @@ export default function CeoPage({ keys, settings }: Props) {
     if (!state.busy) {
       if (liveQueue.length) setLiveQueue([]);
       if (liveCur) setLiveCur(null);
+      if (liveDetailOpen) setLiveDetailOpen(false);
       return;
     }
     if (liveCur || liveQueue.length === 0) return;
@@ -347,7 +349,7 @@ export default function CeoPage({ keys, settings }: Props) {
     setLiveCur(first);
     const timer = window.setTimeout(() => setLiveCur(null), 1300);
     return () => window.clearTimeout(timer);
-  }, [state.busy, liveQueue, liveCur]);
+  }, [state.busy, liveQueue, liveCur, liveDetailOpen]);
 
   function openActiveTaskRecords(): void {
     setRecordFilter('all');
@@ -363,7 +365,10 @@ export default function CeoPage({ keys, settings }: Props) {
     }, 60);
   }
 
-  const liveText = liveCur?.text || state.stage || t('ceo_thinking');
+  const liveText = (liveCur?.text || state.stage || '').trim();
+  const liveTask =
+    curTasks.find((x) => x.id === state.activeTaskId) ||
+    curTasks.find((x) => x.status === 'running' || x.status === 'planning');
   // 返回鍵先關紀錄面板／差異視窗，不要直接回上一分頁
   useEffect(() => {
     if (!recordsOpen && !diff) return;
@@ -1450,66 +1455,45 @@ export default function CeoPage({ keys, settings }: Props) {
     <div className="chat-wrap">
       <div className="chat-top">
         <div className="top-left" ref={topLeftRef}>
-          {state.busy ? (
-            <button
-              type="button"
-              className="ceo-thinking"
-              onClick={openActiveTaskRecords}
-              title={t('ceo_thinking_records')}
-            >
-              <span className="ceo-think-dots" aria-hidden="true">
-                <i />
-                <i />
-                <i />
-              </span>
-              <span className="ceo-thinking-label ceo-live-text" key={liveCur?.id ?? 0}>
-                {liveText}
-              </span>
-              <span className="ceo-thinking-enter">›</span>
-            </button>
-          ) : (
-            <>
+          <button
+            className="bar-collapsed model-toggle"
+            onClick={() => setHeadOpen((v) => !v)}
+            aria-expanded={headOpen}
+            title={t('ceo_model')}
+          >
+            <span className="model-toggle-text">{modelLabel}</span>
+            <span className="model-caret">{headOpen ? '▴' : '▾'}</span>
+          </button>
+          {headOpen ? (
+            <div className="model-menu">
               <button
-                className="bar-collapsed model-toggle"
-                onClick={() => setHeadOpen((v) => !v)}
-                aria-expanded={headOpen}
-                title={t('ceo_model')}
+                className={'model-option' + (state.modelChoice === '' ? ' on' : '')}
+                onClick={() => {
+                  setCeoModelChoice('');
+                  setHeadOpen(false);
+                }}
               >
-                <span className="model-toggle-text">{modelLabel}</span>
-                <span className="model-caret">{headOpen ? '▴' : '▾'}</span>
+                {t('ceo_auto_all_models')}
               </button>
-              {headOpen ? (
-                <div className="model-menu">
-                  <button
-                    className={'model-option' + (state.modelChoice === '' ? ' on' : '')}
-                    onClick={() => {
-                      setCeoModelChoice('');
-                      setHeadOpen(false);
-                    }}
-                  >
-                    {t('ceo_auto_all_models')}
-                  </button>
-                  {usableKeyList.length === 0 ? (
-                    <div className="muted" style={{ padding: '4px 8px', fontSize: 12 }}>
-                      {t('ceo_model_no_cloud_keys')}
-                    </div>
-                  ) : null}
-                  {usableKeyList.map((k) => (
-                    <button
-                      key={k.id}
-                      className={'model-option' + (state.modelChoice === 'key:' + k.id ? ' on' : '')}
-                      onClick={() => {
-                        setCeoModelChoice('key:' + k.id);
-                        setHeadOpen(false);
-                      }}
-                    >
-                      {k.label} · {k.model}
-                    </button>
-                  ))}
+              {usableKeyList.length === 0 ? (
+                <div className="muted" style={{ padding: '4px 8px', fontSize: 12 }}>
+                  {t('ceo_model_no_cloud_keys')}
                 </div>
               ) : null}
-            </>
-          )}
+              {usableKeyList.map((k) => (
+                <button
+                  key={k.id}
+                  className={'model-option' + (state.modelChoice === 'key:' + k.id ? ' on' : '')}
+                  onClick={() => {
+                    setCeoModelChoice('key:' + k.id);
+                    setHeadOpen(false);
+                  }}
+                >
+                  {k.label} · {k.model}
+                </button>
+              ))}
+            </div>
+          ) : null}
         </div>
         <div style={{ position: 'relative' }} ref={groupMenuRef}>
           <button
@@ -1770,17 +1754,67 @@ export default function CeoPage({ keys, settings }: Props) {
         ) : null}
 
         {state.busy && !state.streamingText ? (
-          <button type="button" className="msg ai plain ceo-thinking-msg" onClick={openActiveTaskRecords}>
-            <span className="ceo-think-dots" aria-hidden="true">
-              <i />
-              <i />
-              <i />
-            </span>
-            <span className="grow ceo-live-text" key={liveCur?.id ?? 0}>
-              {liveText}
-            </span>
-            <span className="ceo-thinking-records">{t('ceo_records')} ›</span>
-          </button>
+          <div className="ceo-live-wrap">
+            <button
+              type="button"
+              className="ceo-thinking-msg"
+              onClick={() => setLiveDetailOpen((v) => !v)}
+              aria-expanded={liveDetailOpen}
+              title={t('ceo_thinking_records')}
+            >
+              <span className="ceo-think-dots" aria-hidden="true">
+                <i />
+                <i />
+                <i />
+              </span>
+              <span className="ceo-live-label">{t('ceo_thinking')}</span>
+              {liveText ? (
+                <>
+                  <span className="ceo-live-dot">·</span>
+                  <span className="ceo-live-text" key={liveCur?.id ?? 0}>
+                    {liveText}
+                  </span>
+                </>
+              ) : null}
+              <span className="ceo-thinking-enter">{liveDetailOpen ? '▾' : '▸'}</span>
+            </button>
+            {liveDetailOpen ? (
+              <div className="ceo-live-detail">
+                {liveTask ? (
+                  <>
+                    <div className="ceo-live-detail-title">{liveTask.title}</div>
+                    <div className="muted ceo-live-detail-meta">
+                      {liveTask.phase || liveText || t('ceo_thinking')}
+                      {liveTask.kind === 'app' && liveTask.attempts > 0
+                        ? ' · ' + t('ceo_attempts', { n: liveTask.attempts })
+                        : ''}
+                      {liveTask.model ? ' · ' + liveTask.model : ''}
+                    </div>
+                  </>
+                ) : null}
+                {liveTask?.logs && liveTask.logs.length > 0 ? (
+                  <div className="ceo-live-detail-logs">
+                    {liveTask.logs
+                      .slice(-5)
+                      .reverse()
+                      .map((l, i) => (
+                        <div key={i} className="ceo-live-detail-log">
+                          <span className="muted">{fmtTime(l.at)}</span> {l.text}
+                        </div>
+                      ))}
+                  </div>
+                ) : null}
+                <button
+                  type="button"
+                  className="ghost small"
+                  style={{ marginTop: 6 }}
+                  onClick={openActiveTaskRecords}
+                >
+                  {t('ceo_thinking_records')}
+                </button>
+              </div>
+            ) : null}
+          </div>
         ) : null}
 
         {curTasks
