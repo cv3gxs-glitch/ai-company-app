@@ -2264,7 +2264,7 @@ public class LocalModelPlugin extends Plugin {
                 if (base == null) base = ctx.getCacheDir();
                 File dir = new File(base, "updates");
                 if (!dir.exists() && !dir.mkdirs()) throw new Exception("無法建立下載資料夾");
-                out = new File(dir, "ai-company-app.apk");
+                out = new File(dir, "update.apk");
                 conn = openGithub(url, token, false, 20000, 120000);
                 int code = conn.getResponseCode();
                 if (code < 200 || code >= 300) throw new Exception("HTTP " + code);
@@ -2473,7 +2473,6 @@ public class LocalModelPlugin extends Plugin {
             int flags = Build.VERSION.SDK_INT >= 28
                     ? PackageManager.GET_SIGNING_CERTIFICATES
                     : PackageManager.GET_SIGNATURES;
-            PackageInfo installed = pm.getPackageInfo(ctx.getPackageName(), flags);
             PackageInfo archive = pm.getPackageArchiveInfo(apk.getAbsolutePath(), flags);
             if (archive == null) {
                 ret.put("ok", false);
@@ -2481,34 +2480,43 @@ public class LocalModelPlugin extends Plugin {
                 call.resolve(ret);
                 return;
             }
-            if (!ctx.getPackageName().equals(archive.packageName)) {
-                ret.put("ok", false);
-                ret.put("error", "這個安裝檔不是 AI智能公司，不能拿來更新");
-                call.resolve(ret);
-                return;
+            boolean isOwnApp = ctx.getPackageName().equals(archive.packageName);
+            // 自己的安裝檔要跟手機上的 AI智能公司 比簽章與版本；
+            // CEO 做的其他 App（例如記帳本）是安裝另一個套件，只拿手機上同一個套件的版本來比，沒裝過就直接交給系統安裝。
+            PackageInfo target = null;
+            if (isOwnApp) {
+                target = pm.getPackageInfo(ctx.getPackageName(), flags);
+            } else {
+                try {
+                    target = pm.getPackageInfo(archive.packageName, flags);
+                } catch (PackageManager.NameNotFoundException ignored) {
+                    target = null;
+                }
             }
-            long installedCode = Build.VERSION.SDK_INT >= 28 ? installed.getLongVersionCode() : installed.versionCode;
-            long archiveCode = Build.VERSION.SDK_INT >= 28 ? archive.getLongVersionCode() : archive.versionCode;
-            List<String> installedCerts = signingFingerprints(installed);
-            List<String> archiveCerts = signingFingerprints(archive);
-            if (!installedCerts.isEmpty() && !archiveCerts.isEmpty() && !installedCerts.equals(archiveCerts)) {
-                ret.put("ok", false);
-                ret.put("needUninstall", true);
-                ret.put("path", apk.getAbsolutePath());
-                ret.put("error", "簽章不同");
-                ret.put("installedVersionName", installed.versionName == null ? "" : installed.versionName);
-                ret.put("apkVersionName", archive.versionName == null ? "" : archive.versionName);
-                ret.put("installedSha256", installedCerts.get(0));
-                ret.put("apkSha256", archiveCerts.get(0));
-                call.resolve(ret);
-                return;
-            }
-            if (archiveCode < installedCode) {
-                ret.put("ok", false);
-                ret.put("downgrade", true);
-                ret.put("error", "下載的安裝檔版本比手機上的舊，不能降級安裝");
-                call.resolve(ret);
-                return;
+            if (target != null) {
+                long installedCode = Build.VERSION.SDK_INT >= 28 ? target.getLongVersionCode() : target.versionCode;
+                long archiveCode = Build.VERSION.SDK_INT >= 28 ? archive.getLongVersionCode() : archive.versionCode;
+                List<String> installedCerts = signingFingerprints(target);
+                List<String> archiveCerts = signingFingerprints(archive);
+                if (!installedCerts.isEmpty() && !archiveCerts.isEmpty() && !installedCerts.equals(archiveCerts)) {
+                    ret.put("ok", false);
+                    ret.put("needUninstall", true);
+                    ret.put("path", apk.getAbsolutePath());
+                    ret.put("error", "簽章不同");
+                    ret.put("installedVersionName", target.versionName == null ? "" : target.versionName);
+                    ret.put("apkVersionName", archive.versionName == null ? "" : archive.versionName);
+                    ret.put("installedSha256", installedCerts.get(0));
+                    ret.put("apkSha256", archiveCerts.get(0));
+                    call.resolve(ret);
+                    return;
+                }
+                if (archiveCode < installedCode) {
+                    ret.put("ok", false);
+                    ret.put("downgrade", true);
+                    ret.put("error", "下載的安裝檔版本比手機上的舊，不能降級安裝");
+                    call.resolve(ret);
+                    return;
+                }
             }
             android.net.Uri uri = androidx.core.content.FileProvider.getUriForFile(
                     ctx, ctx.getPackageName() + ".fileprovider", apk);
