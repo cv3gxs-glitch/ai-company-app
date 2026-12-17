@@ -948,7 +948,7 @@ async function callModel(
     throw new Error('目前沒有可用的雲端模型金鑰，請先到「設定」新增一組金鑰（CEO 只使用雲端模型；一般對話可到對談頁使用地端模型）。');
   }
 
-  const streamOpts = (maxTokens: number, reasoningEffort?: 'low' | 'medium' | 'high') => ({
+  const streamOpts = (maxTokens: number, reasoningEffort?: 'low' | 'medium' | 'high', label = '') => ({
     systemPrompt,
     images: opts.images,
     maxTokens,
@@ -960,6 +960,10 @@ async function callModel(
           if (visible) opts.onDelta?.(visible);
         }
       : undefined,
+    onWaitSeconds:
+      label && opts.onInfo
+        ? (sec: number) => opts.onInfo?.(`「${label}」已 ${sec} 秒沒有新內容，最長 2 分鐘沒進展會中止這次呼叫`)
+        : undefined,
   });
 
   const single = candidates.length === 1;
@@ -991,11 +995,16 @@ async function callModel(
         }
       }
     }
+    let announcedWait = false;
     for (;;) {
       checkAbort(opts.signal);
       try {
+        if (!announcedWait) {
+          announcedWait = true;
+          opts.onInfo?.(`正在等「${label}」回覆…`);
+        }
         const startedAt = Date.now();
-        const res = await chat(key, msgs, streamOpts(maxTokens, reasoningEffort));
+        const res = await chat(key, msgs, streamOpts(maxTokens, reasoningEffort, label));
         if (res.text && res.text.trim()) {
           const outTokens = estimateTokens(msgs, systemPrompt, res.text);
           await recordModelSuccess(key, {
@@ -1142,11 +1151,12 @@ async function callModel(
       }
       triedAny = true;
       let reasoningRetried = 0;
+      opts.onInfo?.(`正在等「${label}」回覆…`);
       for (let ti = 0; ti < tokenSteps.length; ti++) {
         const maxTokens = tokenSteps[ti];
         try {
           const startedAt = Date.now();
-          const res = await chat(key, msgs, streamOpts(maxTokens, opts.reasoningEffort));
+          const res = await chat(key, msgs, streamOpts(maxTokens, opts.reasoningEffort, label));
           if (res.text && res.text.trim()) {
             const outTokens = estimateTokens(msgs, systemPrompt, res.text);
             await recordModelSuccess(key, {
@@ -1190,7 +1200,7 @@ async function callModel(
               reasoningRetried += 1;
               try {
                 const retryStartedAt = Date.now();
-                const res2 = await chat(key, msgs, streamOpts(Math.max(maxTokens, 32768), 'low'));
+                const res2 = await chat(key, msgs, streamOpts(Math.max(maxTokens, 32768), 'low', label));
                 if (res2.text && res2.text.trim()) {
                   const outTokens = estimateTokens(msgs, systemPrompt, res2.text);
                   await recordModelSuccess(key, {

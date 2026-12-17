@@ -40,6 +40,8 @@ export interface ChatOptions {
   tools?: unknown[];
   /** 推理模型的思考程度（Groq gpt-oss 等支援的模型才用得到） */
   reasoningEffort?: 'low' | 'medium' | 'high';
+  /** 等模型時每 60 秒沒有新內容回報一次（讓執行紀錄看得出還在等） */
+  onWaitSeconds?: (sec: number) => void;
 }
 
 type LlmError = Error & {
@@ -61,7 +63,11 @@ export function pumpLlmTimers(): void {
 }
 
 /** 模型請求的總逾時：太久沒有任何進展就中止，不要讓畫面一直轉圈 */
-function withInactivity(signal: AbortSignal | undefined, ms: number): {
+function withInactivity(
+  signal: AbortSignal | undefined,
+  ms: number,
+  opts?: { hardMs?: number; onSlow?: (sec: number) => void },
+): {
   signal: AbortSignal;
   touch: () => void;
   done: () => void;
@@ -70,12 +76,22 @@ function withInactivity(signal: AbortSignal | undefined, ms: number): {
   const c = new AbortController();
   let timed = false;
   let t: ReturnType<typeof setTimeout> | null = null;
-  let deadline = Date.now() + ms;
+  const startedAt = Date.now();
+  let deadline = startedAt + ms;
+  const hardDeadline = opts?.hardMs ? startedAt + opts.hardMs : 0;
+  let lastProgressAt = startedAt;
+  let lastSlowLogAt = startedAt;
   const check = () => {
     if (timed) return;
-    if (Date.now() >= deadline) {
+    const now = Date.now();
+    if (now >= deadline || (hardDeadline && now >= hardDeadline)) {
       timed = true;
       c.abort();
+      return;
+    }
+    if (opts?.onSlow && now - lastProgressAt >= 60000 && now - lastSlowLogAt >= 60000) {
+      lastSlowLogAt = now;
+      opts.onSlow(Math.round((now - lastProgressAt) / 1000));
     }
   };
   const arm = () => {
@@ -93,7 +109,11 @@ function withInactivity(signal: AbortSignal | undefined, ms: number): {
   return {
     signal: c.signal,
     touch: () => {
-      if (!timed) arm();
+      if (!timed) {
+        lastProgressAt = Date.now();
+        lastSlowLogAt = lastProgressAt;
+        arm();
+      }
     },
     done: () => {
       if (t) clearTimeout(t);
@@ -178,7 +198,7 @@ async function geminiNative(
   let lastErr: unknown = null;
   for (let i = 0; i < models.length; i++) {
     const model = models[i];
-    const guard = withInactivity(opts.signal, 116000);
+    const guard = withInactivity(opts.signal, 116000, { hardMs: 300000, onSlow: opts.onWaitSeconds });
     try {
     const action = streaming ? 'streamGenerateContent' : 'generateContent';
     const url =
@@ -218,7 +238,6 @@ async function geminiNative(
       let usage = 0;
       let done = false;
       while (!done) {
-        guard.touch();
         const { value, done: end } = await reader.read();
         if (end) break;
         buffer += decoder.decode(value, { stream: true });
@@ -234,21 +253,27 @@ async function geminiNative(
           }
           try {
             const json = JSON.parse(payload);
-            const parts = json?.candidates?.[0]?.content?.parts ?? [];
+            const cand = json?.candidates?.[0];
+            const parts = cand?.content?.parts ?? [];
+            let gotText = false;
             for (const p of parts) {
               if (p?.thought) continue;
               if (typeof p?.text === 'string' && p.text) {
                 text += p.text;
                 chunks += 1;
+                gotText = true;
               }
             }
+            if (gotText) guard.touch();
             if (json?.usageMetadata?.candidatesTokenCount) {
               usage = Number(json.usageMetadata.candidatesTokenCount);
             }
+            if (cand?.finishReason) done = true;
             if (text) {
               const sec = elapsed();
               opts.onDelta?.(text, sec > 0 ? Math.round((chunks / sec) * 10) / 10 : 0);
             }
+            if (done) break;
           } catch {
             // 不完整的一段先跳過
           }
@@ -331,7 +356,7 @@ async function chatCompat(
   if (!entry.baseUrl) throw new Error(entry.label + ' 還沒填端點位址');
   if (!entry.model) throw new Error(entry.label + ' 還沒填模型名稱');
 
-  const guard = withInactivity(opts.signal, 116000);
+  const guard = withInactivity(opts.signal, 116000, { hardMs: 300000, onSlow: opts.onWaitSeconds });
   try {
     const full: ChatMessage[] = [];
     if (opts.systemPrompt) full.push({ role: 'system', content: opts.systemPrompt });
@@ -451,7 +476,6 @@ async function chatCompat(
       let done = false;
 
       while (!done) {
-        guard.touch();
         const { value, done: end } = await reader.read();
         if (end) break;
         buffer += decoder.decode(value, { stream: true });
@@ -469,16 +493,31 @@ async function chatCompat(
             const json = JSON.parse(payload);
             const choice = json?.choices?.[0];
             const delta = choice?.delta;
-            if (typeof delta?.reasoning === 'string') reasoningChars += delta.reasoning.length;
-            if (typeof delta?.reasoning_content === 'string') reasoningChars += delta.reasoning_content.length;
+            let gotProgress = false;
+            if (typeof delta?.reasoning === 'string' && delta.reasoning.length > 0) {
+              reasoningChars += delta.reasoning.length;
+              gotProgress = true;
+            }
+            if (typeof delta?.reasoning_content === 'string' && delta.reasoning_content.length > 0) {
+              reasoningChars += delta.reasoning_content.length;
+              gotProgress = true;
+            }
             if (typeof delta?.content === 'string' && delta.content.length > 0) {
               text += delta.content;
               chunks += 1;
+              gotProgress = true;
               const sec = elapsed();
               opts.onDelta?.(text, sec > 0 ? Math.round((chunks / sec) * 10) / 10 : 0);
             }
-            if (choice?.finish_reason) finishReason = String(choice.finish_reason);
+            // 只有真的收到內容才算有進展；keep-alive、空的角色事件不算
+            if (gotProgress) guard.touch();
+            if (choice?.finish_reason) {
+              finishReason = String(choice.finish_reason);
+              // 有些模型送出結束標記後不關閉串流、也不送 [DONE]：收到就直接收尾
+              done = true;
+            }
             if (json?.usage?.completion_tokens) usageTokens = Number(json.usage.completion_tokens);
+            if (done) break;
           } catch {
             // 不是完整的一段就先跳過
           }
