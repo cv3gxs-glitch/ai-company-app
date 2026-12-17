@@ -8,6 +8,7 @@ import { looksLikeAction, parseToolJson, runTool, toolPrompt, toolSpecs } from '
 import type { AppSettings, KeyEntry } from './store';
 import { replyLanguagePrompt, t } from './i18n';
 import { offloadMediaList } from './mediaStore';
+import { recordPerf } from './perf';
 
 export interface ChatMsg {
   id: string;
@@ -379,6 +380,8 @@ function buildSystem(settings: AppSettings, sources: SearchHit[]): string {
 export async function sendMessage(brain: Brain | null, settings: AppSettings, opts: SendOptions): Promise<void> {
   const text = opts.text.trim();
   if (!text || state.busy) return;
+  const turnStartedAt = Date.now();
+  let lastStreamPaint = 0;
   const images = opts.images ?? [];
 
   const userMsg: ChatMsg = {
@@ -465,6 +468,9 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
     let handle: { remove: () => void } | null = null;
     try {
       handle = await LocalModel.addListener('llmToken', (d) => {
+        const now = Date.now();
+        if (now - lastStreamPaint < 50) return;
+        lastStreamPaint = now;
         set({ streaming: d.text, tps: d.tps });
       });
     } catch {
@@ -527,6 +533,7 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
           ' · ' + (r.ms / 1000).toFixed(1) + 's' + (tps > 0 ? ' · ' + tps + ' tok/s' : ''),
       };
       set({ messages: [...state.messages, aiMsg], busy: false, stage: '', streaming: '', tps });
+      recordPerf('AI 回覆', Date.now() - turnStartedAt, '地端');
       await persist();
       indexLine(r.text, 'chat');
     } catch (e) {
@@ -563,7 +570,7 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
 
     const history: ChatMessage[] = state.messages
       .filter((m) => !m.failed)
-      .slice(-12)
+      .slice(settings.fastMode === false ? -12 : -8)
       .map((m) => ({ role: m.role, content: m.text }));
 
     // 先讓模型挑工具（只在這句話像要動手時才花這一次呼叫）
@@ -616,11 +623,22 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
 
     set({ stage: t('stage_think'), streamingVia: opts.via || entry.label || entry.model });
 
+    let firstDeltaAt = 0;
     const res = await chat(entry, history, {
       systemPrompt: buildSystem(settings, sources),
       images,
       signal,
-      onDelta: (acc, tps) => set({ streaming: acc, tps, stage: t('stage_reply') }),
+      reasoningEffort: settings.fastMode === false ? undefined : 'low',
+      onDelta: (acc, tps) => {
+        const now = Date.now();
+        if (!firstDeltaAt) {
+          firstDeltaAt = now;
+          recordPerf('首次回覆', now - turnStartedAt, entry.label || entry.model);
+        }
+        if (now - lastStreamPaint < 50) return;
+        lastStreamPaint = now;
+        set({ streaming: acc, tps, stage: t('stage_reply') });
+      },
     });
 
     const aiMsg: ChatMsg = {
@@ -640,6 +658,7 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
       streaming: '',
       tps: res.tps ?? 0,
     });
+    recordPerf('AI 回覆', Date.now() - turnStartedAt, entry.label || entry.model);
     await persist();
     indexLine(res.text, 'chat');
   } catch (e) {

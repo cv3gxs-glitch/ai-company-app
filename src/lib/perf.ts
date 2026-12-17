@@ -1,0 +1,88 @@
+// 輕量效能紀錄：只存在本機，不上傳；用來比較優化前後與顯示在設定頁。
+export interface PerfMark {
+  name: string;
+  ms: number;
+  at: number;
+  detail?: string;
+}
+
+const PERF_KEY = 'ai_company_perf_v1';
+let marks: PerfMark[] = loadMarks();
+let saveTimer: number | null = null;
+const latency = new Map<string, number[]>();
+
+function loadMarks(): PerfMark[] {
+  try {
+    const raw = localStorage.getItem(PERF_KEY);
+    if (!raw) return [];
+    const list = JSON.parse(raw);
+    return Array.isArray(list) ? (list as PerfMark[]).slice(-200) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveSoon(): void {
+  try {
+    if (saveTimer != null) return;
+    saveTimer = window.setTimeout(() => {
+      saveTimer = null;
+      try {
+        localStorage.setItem(PERF_KEY, JSON.stringify(marks.slice(-200)));
+      } catch {
+        /* 空間不足就只留記憶體 */
+      }
+    }, 400);
+  } catch {
+    /* 非瀏覽器環境忽略 */
+  }
+}
+
+export function recordPerf(name: string, ms: number, detail?: string): void {
+  if (!Number.isFinite(ms) || ms < 0) return;
+  marks.push({ name, ms: Math.round(ms), at: Date.now(), detail: detail ? detail.slice(0, 40) : undefined });
+  if (marks.length > 200) marks = marks.slice(-200);
+  saveSoon();
+}
+
+/** 每個模型最近實測的延遲（毫秒），只影響速度優先模式且使用者沒手動排優先順序時的取捨 */
+export function recordModelLatency(label: string, ms: number): void {
+  if (!label || !Number.isFinite(ms) || ms <= 0) return;
+  const arr = latency.get(label) || [];
+  arr.push(ms);
+  if (arr.length > 8) arr.shift();
+  latency.set(label, arr);
+}
+
+export function avgModelLatency(label: string): number | null {
+  const arr = latency.get(label);
+  if (!arr || arr.length === 0) return null;
+  return arr.reduce((a, b) => a + b, 0) / arr.length;
+}
+
+export function perfSummary(): string[] {
+  const group = new Map<string, PerfMark[]>();
+  for (const m of marks) {
+    const arr = group.get(m.name) || [];
+    arr.push(m);
+    group.set(m.name, arr);
+  }
+  return Array.from(group.entries())
+    .map(([name, arr]) => {
+      const last = arr[arr.length - 1];
+      const avg = arr.reduce((s, x) => s + x.ms, 0) / arr.length;
+      const msText = (v: number) => (v >= 1000 ? (v / 1000).toFixed(1) + ' 秒' : Math.round(v) + ' 毫秒');
+      return `${name}：最近 ${msText(last.ms)} · 平均 ${msText(avg)}（${arr.length} 次）${last.detail ? ' · ' + last.detail : ''}`;
+    })
+    .sort((a, b) => a.localeCompare(b, 'zh-Hant'));
+}
+
+export function clearPerf(): void {
+  marks = [];
+  latency.clear();
+  try {
+    localStorage.removeItem(PERF_KEY);
+  } catch {
+    /* ignore */
+  }
+}

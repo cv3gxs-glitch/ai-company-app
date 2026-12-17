@@ -1,4 +1,5 @@
 import type { KeyEntry } from './store';
+import { recordModelLatency, recordPerf } from './perf';
 
 export type ContentPart =
   | { type: 'text'; text: string }
@@ -596,25 +597,35 @@ export async function chat(
   messages: ChatMessage[],
   opts: ChatOptions = {},
 ): Promise<ChatResult> {
-  const hasTools = Array.isArray(opts.tools) && opts.tools.length > 0;
-  const useGeminiNative =
-    entry.provider === 'gemini' &&
-    entry.baseUrl.includes('generativelanguage.googleapis.com') &&
-    !hasTools;
-  if (useGeminiNative) {
-    try {
-      return await geminiNative(entry, messages, opts);
-    } catch (nativeErr) {
-      if (opts.signal?.aborted) throw nativeErr;
-      if (nativeErr instanceof Error && /逾時/.test(nativeErr.message)) throw nativeErr;
+  const perfStart = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  const startedAt = Date.now();
+  try {
+    const hasTools = Array.isArray(opts.tools) && opts.tools.length > 0;
+    const useGeminiNative =
+      entry.provider === 'gemini' &&
+      entry.baseUrl.includes('generativelanguage.googleapis.com') &&
+      !hasTools;
+    if (useGeminiNative) {
       try {
-        return await chatCompat(entry, messages, opts);
-      } catch {
-        throw nativeErr;
+        return await geminiNative(entry, messages, opts);
+      } catch (nativeErr) {
+        if (opts.signal?.aborted) throw nativeErr;
+        if (nativeErr instanceof Error && /逾時/.test(nativeErr.message)) throw nativeErr;
+        try {
+          return await chatCompat(entry, messages, opts);
+        } catch {
+          throw nativeErr;
+        }
       }
     }
+    return await chatCompat(entry, messages, opts);
+  } finally {
+    const wall = Date.now() - startedAt;
+    const ms = typeof performance !== 'undefined' ? performance.now() - perfStart : wall;
+    const label = entry.label || entry.model || entry.provider || '';
+    recordPerf('模型呼叫', ms, label);
+    recordModelLatency(label, ms);
   }
-  return chatCompat(entry, messages, opts);
 }
 
 export async function testKey(entry: KeyEntry): Promise<string> {

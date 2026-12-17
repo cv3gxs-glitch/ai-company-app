@@ -5,6 +5,7 @@ import { chat, pumpLlmTimers, type ChatMessage } from './llm';
 import { codingScore } from './brains';
 import { unzipSync } from 'fflate';
 import { isCodingOnlyKey, keyVision, type AppSettings, type KeyEntry } from './store';
+import { recordPerf } from './perf';
 import { isNative, LocalModel } from './native';
 import {
   GhConflictError,
@@ -339,6 +340,7 @@ async function classifyCeoIntent(
   context = '',
 ): Promise<{ mode: CeoIntentMode; confidence: number; reason: string } | null> {
   if (!text.trim() || usableKeys(keys).length === 0) return null;
+  const intentStartedAt = Date.now();
   const system =
     '你是任務分流器。依使用者最新的這則訊息，判斷它屬於哪一類，只回傳一個 JSON，不要有其他文字或 code fence：\n' +
     '{"mode":"new_app|edit_app|assistant_plan|assistant","confidence":0到1的小數,"reason":"20字內原因"}\n' +
@@ -361,6 +363,7 @@ async function classifyCeoIntent(
       maxTokens: 400,
       purpose: 'light',
     });
+    recordPerf('意圖判斷', Date.now() - intentStartedAt);
     const raw = (res.text || '').trim();
     const m = /\{[\s\S]*\}/.exec(raw);
     if (!m) return null;
@@ -2870,7 +2873,9 @@ async function waitForRunCompletion(ctx: RunCtx, run: GhRun, attemptNo: number):
       throw new Error(`等 GitHub Actions 編譯超過 30 分鐘還沒有結果（${current.html_url}），先停下來。可以點進去看是不是卡住了，好了再按「繼續」。`);
     }
     stageOf(ctx, `GitHub 編譯中（第 ${attemptNo} 次，已等 ${Math.floor(elapsed / 60)} 分 ${elapsed % 60} 秒）…`);
-    await sleep(15000, ctx.signal);
+    // 前面先密一點看，超過半分鐘後放慢，減少不必要的 GitHub 查詢
+    const waitMs = ctx.settings.fastMode === false ? 15000 : elapsed < 30 ? 5000 : 12000;
+    await sleep(waitMs, ctx.signal);
     checkAbort(ctx.signal);
     try {
       const runs = await listRuns(ctx.token, ctx.owner, ctx.repo, ctx.branch, 10);
@@ -2888,6 +2893,7 @@ async function waitForRunCompletion(ctx: RunCtx, run: GhRun, attemptNo: number):
   }
 
   ctx.activeRunId = null;
+  recordPerf('GitHub 編譯', Date.now() - started, `第 ${attemptNo} 次`);
   patchCeoTask(ctx.task.id, {
     runId: current.id,
     runUrl: current.html_url,
@@ -4749,8 +4755,10 @@ async function sendCeoMessageLocked(firstText: string, input: CeoRunInput): Prom
   // 執行模式下，只要是在問怎麼改目前 repo 的 App（含承接前文的簽名等），就當成改 App 任務
   const execRepoAction =
     input.mode === 'exec' && !!savedRepo && !explicitRepo && looksLikeRepoAction(requirement, recentCtx);
+  // 速度優先：明顯是要做／改 App 的指令直接照規則走，不多等一輪 AI 意圖判斷
+  const fastAppRoute = input.settings.fastMode !== false && ruleApp && !explicitRepo;
   // AI 意圖分流：信心夠就用模型的判斷，失敗或信心不足照原本關鍵字規則
-  const intent = explicitRepo
+  const intent = explicitRepo || fastAppRoute
     ? null
     : await classifyCeoIntent(requirement, input.keys, input.settings, savedRepo, input.mode || 'plan', recentCtx);
   if (intent && intent.confidence >= 0.6) {

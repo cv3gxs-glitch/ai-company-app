@@ -1,4 +1,5 @@
 import { isCodingOnlyKey, keyVision, type AppSettings, type KeyEntry } from './store';
+import { avgModelLatency } from './perf';
 import type { LocalModelId } from './native';
 
 /** 這次要交給誰回答 */
@@ -36,6 +37,14 @@ function usable(k: KeyEntry): boolean {
 function orderedBrainItems(keys: KeyEntry[], settings: AppSettings): OrderedBrainItem[] {
   const order = settings.brainOrder ?? [];
   const available = keys.filter((k) => usable(k) && !isCodingOnlyKey(k));
+  // 速度優先且使用者沒手動排優先順序：照最近實測回應速度排（沒量到的排後面）
+  if (settings.fastMode !== false && order.length === 0) {
+    available.sort((a, b) => {
+      const la = avgModelLatency(a.label || a.model) ?? Number.MAX_SAFE_INTEGER;
+      const lb = avgModelLatency(b.label || b.model) ?? Number.MAX_SAFE_INTEGER;
+      return la - lb;
+    });
+  }
   const byId = new Map(available.map((k) => [k.id, k]));
   const out: OrderedBrainItem[] = [];
   const seen = new Set<string>();

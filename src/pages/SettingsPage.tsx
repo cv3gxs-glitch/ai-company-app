@@ -29,6 +29,7 @@ import {
 import { brainList } from '../lib/brains';
 import { copyText } from '../lib/save';
 import { testKey } from '../lib/llm';
+import { clearPerf, perfSummary } from '../lib/perf';
 import { LOCALES, setLocale, t, useLocale, type Locale } from '../lib/i18n';
 import { Icon, type IconName } from '../components/icons';
 import GitHubSettingsCard from '../components/GitHubSettingsCard';
@@ -295,6 +296,7 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
   /** 剛按下複製的那一筆（顯示「已複製」） */
   const [copiedKey, setCopiedKey] = useState('');
   const [versionText, setVersionText] = useState('');
+  const [perfVersion, setPerfVersion] = useState(0);
   const [latest, setLatest] = useState<AppRelease | null>(null);
   const [checking, setChecking] = useState(false);
   const [updateMsg, setUpdateMsg] = useState('');
@@ -1181,6 +1183,37 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
             );
           })}
         </div>
+      </div>
+      <div className="card">
+        <div className="row" style={{ alignItems: 'center' }}>
+          <div className="grow">
+            <h3 style={{ margin: 0 }}>{t('fast_mode_title')}</h3>
+            <p className="muted" style={{ marginTop: 6 }}>{t('fast_mode_note')}</p>
+          </div>
+          <input
+            type="checkbox"
+            style={{ width: 22, height: 22 }}
+            checked={settings.fastMode !== false}
+            onChange={(e) => void patchSettings({ fastMode: e.target.checked })}
+          />
+        </div>
+      </div>
+      <div className="card">
+        <h3>{t('perf_title')}</h3>
+        <p className="muted">{t('perf_note')}</p>
+        <div key={perfVersion} className="muted" style={{ whiteSpace: 'pre-line', marginTop: 6 }}>
+          {perfSummary().length ? perfSummary().join('\n') : t('perf_empty')}
+        </div>
+        <button
+          className="ghost small"
+          style={{ marginTop: 8 }}
+          onClick={() => {
+            clearPerf();
+            setPerfVersion((v) => v + 1);
+          }}
+        >
+          {t('perf_clear')}
+        </button>
       </div>
       <div className="card">
         <h3>{t('app_version')}</h3>

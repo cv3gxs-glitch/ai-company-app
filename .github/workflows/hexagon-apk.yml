@@ -13,6 +13,13 @@ on:
       - 'android/app/src/main/cpp/**'
       - 'android/app/src/main/java/**'
       - 'src/**'
+      - 'package.json'
+      - 'package-lock.json'
+
+# 新 push 進來時取消還在排隊／編譯的舊工作，避免重複等待
+concurrency:
+  group: hexagon-apk-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: write
@@ -95,10 +102,23 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
+          cache: npm
+          cache-dependency-path: package-lock.json
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "21"
+          cache: gradle
+      - name: 快取 Gradle 與 npm
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+            ~/.npm
+          key: deps-${{ runner.os }}-${{ hashFiles('package-lock.json', 'android/**/*.gradle*', 'android/gradle.properties') }}
+          restore-keys: |
+            deps-${{ runner.os }}-
 
       - name: 安裝依賴並打包網頁
         run: |

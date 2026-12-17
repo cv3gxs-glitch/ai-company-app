@@ -84,7 +84,7 @@ public class WebAIPlugin extends Plugin {
                     + "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
 
     private static final String[] SITES = {"chatgpt", "gemini"};
-    private static final long POLL_MS = 1500L;
+    private static final long POLL_MS = 800L;
     private static final long TIMEOUT_MS = 180000L;
     private static final int MAX_POLLS = 120;
     private static final int RESEND_AFTER_POLLS = 6;

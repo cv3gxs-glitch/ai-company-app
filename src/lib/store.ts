@@ -209,6 +209,8 @@ export function isCodingOnlyKey(k: KeyEntry): boolean {
 export interface AppSettings extends WebToolSettings {
   /** 每次送出前自動查網路（也可以只針對單次按一下 🔍） */
   autoWeb: boolean;
+  /** 速度優先（預設開啟）：開啟時優先挑最快模型、關閉多餘思考、縮短上下文、雲端優先；關掉就回到原本行為 */
+  fastMode: boolean;
   /** 系統提示：App 每次都會帶在對話最前面 */
   systemPrompt: string;
   /** 需要看圖、去背這類工作時，先試地端模型 */
@@ -239,6 +241,7 @@ export interface AppSettings extends WebToolSettings {
 export const DEFAULT_SETTINGS: AppSettings = {
   ...DEFAULT_WEB_SETTINGS,
   autoWeb: false,
+  fastMode: true,
   systemPrompt: '',
   preferLocal: true,
   autoRoute: true,

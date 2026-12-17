@@ -1,14 +1,17 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { Capacitor } from '@capacitor/core';
 import ChatPage from './pages/ChatPage';
-import RoundtablePage from './pages/RoundtablePage';
-import LocalModelsPage from './pages/LocalModelsPage';
-import BrowserPage from './pages/BrowserPage';
-import RecordsPage from './pages/RecordsPage';
-import SettingsPage, { type SetTab } from './pages/SettingsPage';
-import BuildPage from './pages/BuildPage';
-import CeoPage from './pages/CeoPage';
 import Onboarding, { onboardingDone } from './pages/Onboarding';
+import type { SetTab } from './pages/SettingsPage';
+import { recordPerf } from './lib/perf';
+// 其他分頁按需載入，減少第一次開啟要解析的程式量
+const RoundtablePage = lazy(() => import('./pages/RoundtablePage'));
+const LocalModelsPage = lazy(() => import('./pages/LocalModelsPage'));
+const BrowserPage = lazy(() => import('./pages/BrowserPage'));
+const RecordsPage = lazy(() => import('./pages/RecordsPage'));
+const SettingsPage = lazy(() => import('./pages/SettingsPage'));
+const BuildPage = lazy(() => import('./pages/BuildPage'));
+const CeoPage = lazy(() => import('./pages/CeoPage'));
 import { Icon, type IconName } from './components/icons';
 import { hydrateChat } from './lib/chatStore';
 import { hydrateCeo, useCeoState } from './lib/ceoStore';
@@ -147,6 +150,7 @@ export default function App() {
       setEnt(toStatus(e));
       setOnboard(!done);
       setReady(true);
+      recordPerf('冷啟動', typeof performance !== 'undefined' ? performance.now() : 0);
     });
   }, []);
 
@@ -194,6 +198,7 @@ export default function App() {
   return (
     <div className={'app' + (canCollapse && !barOpen ? ' tb-hidden' : '')}>
       <div className="app-main" ref={mainRef}>
+        <Suspense fallback={<div className="page muted">{t('br_loading')}</div>}>
         {!ready || !settings ? null : tab === 'chat' ? (
           <ChatPage
             keys={keys}
@@ -239,6 +244,7 @@ export default function App() {
             onTabApplied={() => setSettingsInitialTab(null)}
           />
         )}
+        </Suspense>
       </div>
 
       {onboard ? (
