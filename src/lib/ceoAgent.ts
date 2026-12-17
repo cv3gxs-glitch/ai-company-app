@@ -52,7 +52,8 @@ import {
   type CeoToolResult,
 } from './ceoTools';
 import { formatCapabilitySnapshot, snapshotCapabilities } from './ceoCapabilities';
-import { addRepoHistory, addRepoNote, formatRepoMemory, getRepoMemory, rememberRepoSummary } from './ceoMemory';
+import { scheduleAutoBackup } from './gdriveBackup';
+import { addRepoHistory, addRepoNote, formatProjectMap, formatRepoMemory, getRepoMemory, rememberRepoSummary, updateRepoProjectMap, type ProjectMap } from './ceoMemory';
 import {
   formatModelMemoryPrompt,
   getModelMemory,
@@ -74,6 +75,7 @@ import {
   discardCeoTask,
   clearCeoStreaming,
   enqueueCeoMessage,
+  findAskingTask,
   findWaitingTask,
   loadCeoCheckpoint,
   saveCeoCheckpoint,
@@ -100,6 +102,9 @@ import {
   setCeoStreaming,
   upsertCeoTask,
   type CeoCommitInfo,
+  type CeoCheckpoint,
+  type CeoRequirementCheck,
+  type CeoVerification,
   type CeoPlan,
   type CeoPlanOption,
   type CeoPlanStep,
@@ -219,6 +224,51 @@ function needsPlanForAssistant(text: string): boolean {
   return /(影片|動畫|圓桌|下載.{0,8}模型|會議摘要|音檔摘要|批次|大量|多張|完整.{0,6}(報告|分析|簡報)|做.{0,6}(報告|簡報|分析)|研究報告|深入分析|創業計畫|行銷企劃)/i.test(
     text,
   );
+}
+
+type CeoIntentMode = 'new_app' | 'edit_app' | 'assistant_plan' | 'assistant';
+
+/** 用快速便宜的模型判斷這則訊息要交給哪一種流程；失敗或信心不足回 null 用關鍵字規則 */
+async function classifyCeoIntent(
+  text: string,
+  keys: KeyEntry[],
+  settings: AppSettings,
+  savedRepo: string,
+): Promise<{ mode: CeoIntentMode; confidence: number; reason: string } | null> {
+  if (!text.trim() || usableKeys(keys).length === 0) return null;
+  const system =
+    '你是任務分流器。依使用者最新的這則訊息，判斷它屬於哪一類，只回傳一個 JSON，不要有其他文字或 code fence：\n' +
+    '{"mode":"new_app|edit_app|assistant_plan|assistant","confidence":0到1的小數,"reason":"20字內原因"}\n' +
+    '- new_app：要從零做一個全新的 App／網站／工具／遊戲（要新建專案寫程式、最後可能產生 APK）。\n' +
+    '- edit_app：要修改或修好已經存在的 App／專案程式（目前選定的 repo：' +
+    (savedRepo || '尚未選定') +
+    '）。\n' +
+    '- assistant_plan：不是做 App，但任務重大、步驟多、會產出完整報告／簡報／影片／研究，需要先規劃再開工。\n' +
+    '- assistant：一般問答、查資料、用 App 內工具做小事、討論想法，不需要先規劃。\n' +
+    '注意：只是在問問題、聊天、請你解釋時選 assistant；明確要你動手做或改才選其他類。不確定時 confidence 給低於 0.6。';
+  try {
+    const res = await callModel([{ role: 'user', content: text.slice(0, 2000) }], system, {
+      keys,
+      settings,
+      choice: 'auto',
+      maxTokens: 400,
+      purpose: 'light',
+    });
+    const raw = (res.text || '').trim();
+    const m = /\{[\s\S]*\}/.exec(raw);
+    if (!m) return null;
+    const data = JSON.parse(m[0]) as { mode?: string; confidence?: number; reason?: string };
+    const mode = data.mode as CeoIntentMode;
+    if (!['new_app', 'edit_app', 'assistant_plan', 'assistant'].includes(mode)) return null;
+    const conf = typeof data.confidence === 'number' && isFinite(data.confidence) ? data.confidence : 0;
+    return {
+      mode,
+      confidence: Math.max(0, Math.min(1, conf)),
+      reason: String(data.reason || '').slice(0, 60),
+    };
+  } catch {
+    return null;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -425,6 +475,9 @@ function keyLabelOf(k: KeyEntry): string {
   return k.label || k.model || k.provider || '';
 }
 
+/** 模型要拿來做哪一類工作：分流挑選用 */
+type ModelPurpose = 'coding' | 'planning' | 'light' | 'general';
+
 /** 模型記憶對排序的微調：寫程式只看特性加分／扣分；一般任務才看呼叫成功失敗 */
 function memoryRankAdjust(mem: ModelMemory | undefined, coding: boolean): number {
   if (!mem) return 0;
@@ -439,11 +492,49 @@ function memoryRankAdjust(mem: ModelMemory | undefined, coding: boolean): number
   return adj;
 }
 
-/** 自動挑模型的順序：寫程式優先看實際編譯成功率，一般任務照使用者的模型優先順序 */
+/** 靜態的快慢估計（沒量到實際回應時間時用）：越小越快 */
+function staticLightScore(k: KeyEntry): number {
+  const provider = (k.provider || '').toLowerCase();
+  const model = (k.model || '').toLowerCase();
+  let score = 60;
+  if (/flash-lite|mini|lite|nano|haiku|small|instant|turbo/i.test(model)) score -= 25;
+  if (/flash/.test(model)) score -= 15;
+  if (provider === 'groq') score -= 20;
+  if (provider === 'agnes') score -= 12;
+  if (provider === 'gemini') score -= 8;
+  if (/reasoning|thinking|pro\b|opus|sonnet|large|120b|235b/i.test(model)) score += 25;
+  return score;
+}
+
+/** 輕量工作（意圖判斷、更新專案地圖）優先選快又穩的模型 */
+function lightOrderedKeys(
+  usable: KeyEntry[],
+  settings: AppSettings,
+  memories: Record<string, ModelMemory>,
+): KeyEntry[] {
+  const order = settings.brainOrder ?? [];
+  const idx = (k: KeyEntry) => {
+    const i = order.indexOf(k.id);
+    return i < 0 ? 1000 : i;
+  };
+  const speedOf = (k: KeyEntry): number => {
+    const mem = memories[modelMemoryKey(k)];
+    if (mem && (mem.latencySamples || 0) >= 2 && mem.avgLatencyMs) return mem.avgLatencyMs;
+    return 5000 + idx(k) * 120 + staticLightScore(k) * 50;
+  };
+  return usable.slice().sort((a, b) => {
+    const sa = speedOf(a);
+    const sb = speedOf(b);
+    if (Math.abs(sa - sb) > 1) return sa - sb;
+    return idx(a) - idx(b);
+  });
+}
+
+/** 自動挑模型的順序：寫程式看實際編譯成功率，規劃與一般任務照專長／優先順序，輕量工作挑快的 */
 function autoOrderedKeys(
   keys: KeyEntry[],
   settings: AppSettings,
-  coding: boolean,
+  purpose: ModelPurpose,
   memories: Record<string, ModelMemory> = {},
 ): KeyEntry[] {
   const usable = usableKeys(keys);
@@ -453,16 +544,19 @@ function autoOrderedKeys(
     return i < 0 ? 1000 : i;
   };
   const memOf = (k: KeyEntry) => memories[modelMemoryKey(k)];
-  if (coding) {
+  if (purpose === 'light') return lightOrderedKeys(usable, settings, memories);
+  if (purpose === 'coding' || purpose === 'planning') {
     const prefId = (settings.ceoCodingModel || '').startsWith('key:')
       ? settings.ceoCodingModel.slice(4)
       : '';
     return usable.slice().sort((a, b) => {
       const ma = memOf(a);
       const mb = memOf(b);
-      const ca = modelCompileStats(ma).rank;
-      const cb = modelCompileStats(mb).rank;
-      if (Math.abs(cb - ca) > 0.0001) return cb - ca;
+      if (purpose === 'coding') {
+        const ca = modelCompileStats(ma).rank;
+        const cb = modelCompileStats(mb).rank;
+        if (Math.abs(cb - ca) > 0.0001) return cb - ca;
+      }
       if (prefId) {
         if (a.id === prefId && b.id !== prefId) return -1;
         if (b.id === prefId && a.id !== prefId) return 1;
@@ -522,7 +616,7 @@ function orderedCandidates(
   choice: string,
   needVision: boolean,
   offset: number,
-  coding = false,
+  purpose: ModelPurpose = 'general',
   cooldowns: Record<string, number> = {},
   memories: Record<string, ModelMemory> = {},
 ): KeyEntry[] {
@@ -533,7 +627,7 @@ function orderedCandidates(
     const only = usable.find((k) => k.id === lockedId);
     return only ? [only] : [];
   }
-  let list = autoOrderedKeys(keys, settings, coding, memories);
+  let list = autoOrderedKeys(keys, settings, purpose, memories);
   if (offset > 0 && list.length > 1) {
     const n = ((offset % list.length) + list.length) % list.length;
     list = [...list.slice(n), ...list.slice(0, n)];
@@ -574,8 +668,9 @@ async function initTaskModelOffset(
   keys: KeyEntry[],
   settings: AppSettings,
   choice: string,
-  coding: boolean,
+  purpose: ModelPurpose,
 ): Promise<number> {
+  const coding = purpose === 'coding';
   const lockedId = lockedChoiceKeyId(choice);
   if (lockedId) {
     const k = usableKeys(keys).find((x) => x.id === lockedId);
@@ -593,7 +688,7 @@ async function initTaskModelOffset(
     memories = {};
   }
   // 先記住排序起點（memory 會影響排序），之後 callModel 也照同一份記憶排
-  const list = autoOrderedKeys(keys, settings, coding, memories);
+  const list = autoOrderedKeys(keys, settings, purpose, memories);
   if (list.length === 0) return 0;
   const pref = coding && (settings.ceoCodingModel || '').startsWith('key:') ? settings.ceoCodingModel.slice(4) : '';
   // 寫程式自動模式：每次都從編譯成功率最高的開始，不讓上次輪到的游標把較差的模型帶到前面
@@ -631,7 +726,7 @@ async function advanceAutoModel(ctx: RunCtx, reason: string): Promise<void> {
   } catch {
     memories = {};
   }
-  const list = autoOrderedKeys(ctx.keys, ctx.settings, ctx.kind === 'app', memories);
+  const list = autoOrderedKeys(ctx.keys, ctx.settings, ctx.kind === 'app' ? 'coding' : 'general', memories);
   if (list.length === 0) return;
   if (list.length === 1) {
     logTask(ctx.task.id, 'model', `${reason}（目前只有一顆可用模型「${keyLabelOf(list[0])}」，繼續使用它）`);
@@ -720,6 +815,8 @@ async function callModel(
     modelOffset?: number;
     /** 寫程式／修編譯任務：自動挑模型時優先選寫程式能力較強的金鑰 */
     coding?: boolean;
+    /** 這次呼叫的用途：分流挑選模型用（沒給時 coding 為程式、其餘一般） */
+    purpose?: ModelPurpose;
     /** 串流回呼：只傳給畫面看得到的文字（工具指令已濾掉） */
     onDelta?: (text: string) => void;
     /** 自動模式某顆模型失敗、準備換下一顆時回報（讓執行紀錄看得到原因） */
@@ -738,13 +835,14 @@ async function callModel(
   }
   const memoryRecord = memoryMapOf(Array.from(memoryByKey.values()));
   const lockedId = lockedChoiceKeyId(opts.choice);
+  const purpose: ModelPurpose = opts.purpose || (opts.coding ? 'coding' : 'general');
   const candidates = orderedCandidates(
     opts.keys,
     opts.settings,
     opts.choice,
     (opts.images?.length ?? 0) > 0,
     opts.modelOffset ?? 0,
-    !!opts.coding,
+    purpose,
     cooldowns,
     memoryRecord,
   );
@@ -805,6 +903,7 @@ async function callModel(
     for (;;) {
       checkAbort(opts.signal);
       try {
+        const startedAt = Date.now();
         const res = await chat(key, msgs, streamOpts(maxTokens, reasoningEffort));
         if (res.text && res.text.trim()) {
           const outTokens = estimateTokens(msgs, systemPrompt, res.text);
@@ -812,6 +911,7 @@ async function callModel(
             requestTokens: estimateTokens(msgs, systemPrompt, ''),
             responseTokens: outTokens,
             task: opts.coding ? 'coding' : 'general',
+            durationMs: Date.now() - startedAt,
           });
           return {
             text: res.text,
@@ -951,6 +1051,7 @@ async function callModel(
       for (let ti = 0; ti < tokenSteps.length; ti++) {
         const maxTokens = tokenSteps[ti];
         try {
+          const startedAt = Date.now();
           const res = await chat(key, msgs, streamOpts(maxTokens));
           if (res.text && res.text.trim()) {
             const outTokens = estimateTokens(msgs, systemPrompt, res.text);
@@ -958,6 +1059,7 @@ async function callModel(
               requestTokens: estimateTokens(msgs, systemPrompt, ''),
               responseTokens: outTokens,
               task: opts.coding ? 'coding' : 'general',
+              durationMs: Date.now() - startedAt,
             });
             return {
               text: res.text,
@@ -993,6 +1095,7 @@ async function callModel(
             if (reasoningRetried < 1) {
               reasoningRetried += 1;
               try {
+                const retryStartedAt = Date.now();
                 const res2 = await chat(key, msgs, streamOpts(Math.max(maxTokens, 32768), 'low'));
                 if (res2.text && res2.text.trim()) {
                   const outTokens = estimateTokens(msgs, systemPrompt, res2.text);
@@ -1000,6 +1103,7 @@ async function callModel(
                     requestTokens: estimateTokens(msgs, systemPrompt, ''),
                     responseTokens: outTokens,
                     task: opts.coding ? 'coding' : 'general',
+                    durationMs: Date.now() - retryStartedAt,
                   });
                   return {
                     text: res2.text,
@@ -1318,6 +1422,8 @@ interface RunCtx {
   chatDigest: string;
   /** 這一輪檔案改動後有沒有做過 self_check */
   selfCheckDone: boolean;
+  /** 交付前驗收：需求對照與檢查結果 */
+  verification?: CeoVerification;
   /** 有沒有實際改過檔案（用來決定 commit 前要不要擋自我檢查） */
   modelDirty: boolean;
   /** 編譯時自動改公開：這次任務是否已嘗試過、是否真的改成公開（每輪編譯結束都要改回私有） */
@@ -1763,7 +1869,7 @@ async function initRepoCtx(
     }
   }
 
-  const memKey = task.newApp ? '_newapp:' + task.id : task.repo;
+  const memKey = task.newApp && !task.repo ? '_newapp:' + task.id : task.repo;
   const { capText, memoryText, modelMemoryText } = await prepareContextText(keys, settings, memKey, 'app');
   const artifacts: CeoArtifact[] = [];
   const toolCtx = makeToolCtx(task, keys, settings, images, docsText, signal, artifacts, memKey);
@@ -1793,7 +1899,7 @@ async function initRepoCtx(
     /* 讀不到中斷點就當沒有 */
   }
 
-  const initialModelOffset = await initTaskModelOffset(task.id, keys, settings, choice, true);
+  const initialModelOffset = await initTaskModelOffset(task.id, keys, settings, choice, 'coding');
   const ctx: RunCtx = {
     task: { ...task, branch },
     kind: 'app',
@@ -1829,6 +1935,7 @@ async function initRepoCtx(
     modelMemoryText,
     chatDigest: earlierDigest(),
     selfCheckDone: restoredSelfCheck,
+    verification: task.verification,
     modelDirty: restoredSelfCheck || Object.keys(stagedWrites).some((p) => !seeded.includes(p)),
     buildState: task.buildStatus || 'none',
     nudgeCount: 0,
@@ -1860,7 +1967,7 @@ async function initAssistantCtx(
   const { capText, memoryText, modelMemoryText } = await prepareContextText(keys, settings, repo, 'assistant');
   const artifacts: CeoArtifact[] = [];
   const toolCtx = makeToolCtx(task, keys, settings, images, docsText, signal, artifacts, '_assistant');
-  const initialModelOffset = await initTaskModelOffset(task.id, keys, settings, choice, false);
+  const initialModelOffset = await initTaskModelOffset(task.id, keys, settings, choice, 'general');
   const ctx: RunCtx = {
     task: { ...task },
     kind: 'assistant',
@@ -1896,6 +2003,7 @@ async function initAssistantCtx(
     modelMemoryText,
     chatDigest: earlierDigest(),
     selfCheckDone: false,
+    verification: task.verification,
     modelDirty: false,
     buildState: 'none',
     nudgeCount: 0,
@@ -2019,6 +2127,63 @@ function persistCheckpoint(ctx: RunCtx): void {
   });
 }
 
+/** 執行中提問暫停：把暫存修改、對話與狀態一起存起來，回答後從原地接續 */
+async function savePauseCheckpoint(
+  ctx: RunCtx,
+  extra: {
+    savedSummary?: string;
+    iterations?: number;
+    consecutiveNoOp?: number;
+  } = {},
+): Promise<void> {
+  const writes: Record<string, string> = {};
+  for (const [path, f] of Object.entries(ctx.stagedWrites)) writes[path] = f.content;
+  const recent: Array<{ role: 'user' | 'assistant'; content: string }> = [];
+  for (const m of ctx.messages.slice(-60)) {
+    const c = typeof m.content === 'string' ? m.content : '';
+    if (!c) continue;
+    recent.push({ role: m.role === 'assistant' ? 'assistant' : 'user', content: c.slice(0, 12000) });
+  }
+  await saveCeoCheckpoint(ctx.task.id, {
+    stagedWrites: writes,
+    stagedDeletes: Array.from(ctx.stagedDeletes),
+    filesTouched: Array.from(ctx.filesTouched),
+    selfChecked: ctx.selfCheckDone,
+    messages: recent,
+    mode: ctx.mode,
+    state: {
+      buildState: ctx.buildState,
+      lastFingerprint: ctx.lastFingerprint,
+      nudgeCount: ctx.nudgeCount,
+      savedSummary: extra.savedSummary || '',
+      iterations: extra.iterations || 0,
+      consecutiveNoOp: extra.consecutiveNoOp || 0,
+      activeModelKey: ctx.activeModelKey,
+      activeModelLabel: ctx.activeModelLabel,
+      activeModelKeyId: ctx.activeModelKeyId,
+      modelDirty: ctx.modelDirty,
+    },
+  });
+}
+
+/** 回答問題續跑時，把上次的對話與狀態放回新的執行環境 */
+function restorePauseState(ctx: RunCtx, cp: CeoCheckpoint | null): void {
+  if (!cp) return;
+  if (Array.isArray(cp.messages) && cp.messages.length) {
+    ctx.messages = cp.messages.map((m) => ({ role: m.role, content: m.content }));
+  }
+  if (cp.mode === 'plan' || cp.mode === 'exec' || cp.mode === 'assistant') ctx.mode = cp.mode;
+  const st = cp.state;
+  if (!st) return;
+  if (st.buildState) ctx.buildState = st.buildState;
+  if (st.lastFingerprint !== undefined) ctx.lastFingerprint = st.lastFingerprint;
+  if (st.nudgeCount !== undefined) ctx.nudgeCount = st.nudgeCount;
+  if (st.modelDirty !== undefined) ctx.modelDirty = st.modelDirty;
+  if (st.activeModelKey !== undefined) ctx.activeModelKey = st.activeModelKey;
+  if (st.activeModelLabel !== undefined) ctx.activeModelLabel = st.activeModelLabel;
+  if (st.activeModelKeyId !== undefined) ctx.activeModelKeyId = st.activeModelKeyId;
+}
+
 /** 任務結束時記一筆歷史到專案記憶（自動，不必靠模型記得呼叫 remember） */
 async function recordTaskHistory(repo: string, title: string, summary: string, status: '成功' | '失敗', extra?: string): Promise<void> {
   try {
@@ -2035,6 +2200,55 @@ async function recordTaskHistory(repo: string, title: string, summary: string, s
     await addRepoHistory(repo, line);
   } catch {
     /* ignore */
+  }
+}
+
+/** 成功編譯後，用輕量快速的模型把這個專案的結構整理成專案地圖，下次任務不用重讀全部 */
+async function refreshRepoProjectMap(ctx: RunCtx, sha?: string): Promise<void> {
+  if (ctx.kind !== 'app' || !ctx.owner || !ctx.repo) return;
+  if (usableKeys(ctx.keys).length === 0) return;
+  const repo = `${ctx.owner}/${ctx.repo}`;
+  try {
+    const prev = await getRepoMemory(repo);
+    const oldMap = formatProjectMap(prev?.projectMap, 2200) || '（尚無）';
+    const fileList = Array.from(ctx.treePaths)
+      .filter((p) => !ctx.stagedDeletes.has(p))
+      .sort()
+      .slice(0, 120)
+      .join('\n');
+    const planText = ctx.task.plan
+      ? [ctx.task.plan.goal, ...(ctx.task.plan.steps || []).map((s) => s.title || s.detail || '')].filter(Boolean).join('\n').slice(0, 1200)
+      : '';
+    const system =
+      '你是專案文件維護員。請根據現有專案地圖與這次任務的資訊，更新這個 App 的「專案地圖」。\n' +
+      '只回傳一個 JSON，不要其他文字或 code fence，格式：\n' +
+      '{"overview":"一兩句這個 App 做什麼","stack":["技術與版本"],"screens":["畫面或入口：用途"],"files":["路徑：用途"],"flows":["資料或互動流程"],"pitfalls":["限制或地雷"],"verify":["怎麼驗證"]}\n' +
+      '每個陣列最多 8 條、每條短句、不要重複、不要寫這次任務的流水帳；只保留仍然正確的重要資訊，舊的若已不對就改掉。' +
+      '沒有把握的欄位可以省略，但 overview 盡量保留/更新。';
+    const user =
+      `【現有專案地圖】\n${oldMap}\n\n` +
+      `【這次任務】\n${ctx.task.title}\n${planText}\n` +
+      (ctx.task.summary ? `成果：${ctx.task.summary.slice(0, 500)}\n` : '') +
+      (ctx.filesTouched.size ? `這次動到的檔案：${Array.from(ctx.filesTouched).slice(0, 20).join('、')}\n` : '') +
+      `\n【目前檔案清單】\n${fileList || '（空）'}`;
+    const res = await callModel([{ role: 'user', content: user.slice(0, 12000) }], system, {
+      keys: ctx.keys,
+      settings: ctx.settings,
+      choice: 'auto',
+      maxTokens: 1600,
+      purpose: 'light',
+      signal: ctx.signal,
+    });
+    const raw = (res.text || '').trim();
+    const m = /\{[\s\S]*\}/.exec(raw);
+    if (!m) return;
+    const parsed = JSON.parse(m[0]) as Partial<ProjectMap>;
+    const updated = await updateRepoProjectMap(repo, parsed, sha || ctx.headSha || undefined);
+    if (updated) {
+      logTask(ctx.task.id, 'memory', `專案地圖已自動更新（${keyLabelOf(Array.from(usableKeys(ctx.keys)).find((k) => k.id === res.keyId) || usableKeys(ctx.keys)[0])}）`);
+    }
+  } catch {
+    /* 地圖更新失敗不影響任務結果 */
   }
 }
 
@@ -2180,7 +2394,18 @@ async function commitStaged(ctx: RunCtx, message: string): Promise<{ ok: boolean
       text:
         'commit 被擋下：改完檔案後要先呼叫 self_check 做自我檢查，才能 commit。' +
         '請照步驟逐項確認（語法與括號完整、import／符號都有定義、參照的 ID 與字串存在、沒有截斷或省略、照需求逐項對過），' +
-        '把檢查結果放進 items 再呼叫 self_check，通過後再 commit。',
+        '把檢查結果放進 items，並附上 requirements（每項需要的功能與是否通過）再呼叫 self_check，全部通過後再 commit。',
+    };
+  }
+  const reqs = ctx.task.verification?.requirements || [];
+  if (ctx.kind === 'app' && (reqs.length === 0 || reqs.some((r) => !r.passed))) {
+    ctx.selfCheckDone = false;
+    logTask(ctx.task.id, 'file', 'commit 被擋下：需求對照還沒全部通過');
+    return {
+      ok: false,
+      text:
+        'commit 被擋下：self_check 要附上「需求對照」（requirements），逐條寫出使用者要的每一項、做了什麼修改、怎麼確認的，' +
+        '並確認每一項 passed 都是 true 才能 commit。請先修正還沒通過的項目，再重新呼叫 self_check。',
     };
   }
   const msg = message.trim() || '更新程式';
@@ -2783,7 +3008,7 @@ async function recordModelResult(
     } catch {
       memories = {};
     }
-    const list = autoOrderedKeys(ctx.keys, ctx.settings, ctx.kind === 'app', memories);
+    const list = autoOrderedKeys(ctx.keys, ctx.settings, ctx.kind === 'app' ? 'coding' : 'general', memories);
     const idx = res.keyId
       ? list.findIndex((k) => k.id === res.keyId)
       : list.findIndex((k) => keyLabelOf(k) === res.label);
@@ -2850,10 +3075,15 @@ async function recordCompileOutcome(ctx: RunCtx, outcome: BuildOutcome, sha: str
   }
 }
 
-async function executePlanning(ctx: RunCtx, startPrompt: string, isRevision: boolean): Promise<void> {
+async function executePlanning(
+  ctx: RunCtx,
+  startPrompt: string,
+  isRevision: boolean,
+  resumeCp?: CeoCheckpoint | null,
+): Promise<void> {
   const taskId = ctx.task.id;
-  ctx.messages.push({ role: 'user', content: startPrompt });
-  let iterations = 0;
+  if (startPrompt) ctx.messages.push({ role: 'user', content: startPrompt });
+  let iterations = resumeCp?.state?.iterations || 0;
 
   for (;;) {
     checkAbort(ctx.signal);
@@ -2873,6 +3103,7 @@ async function executePlanning(ctx: RunCtx, startPrompt: string, isRevision: boo
       images: ctx.images.length ? ctx.images : undefined,
       modelOffset: ctx.modelOffset,
       coding: ctx.kind === 'app',
+      purpose: ctx.kind === 'app' ? 'planning' : 'general',
       onDelta: createStreamUpdater(),
       onAttemptFailure: (line) => logTask(taskId, 'model', '自動換模：' + line),
       onInfo: (line) => logTask(taskId, 'model', line),
@@ -2906,7 +3137,7 @@ async function executePlanning(ctx: RunCtx, startPrompt: string, isRevision: boo
 
     const resultLines: string[] = [];
     let proposed: CeoPlan | null = null;
-    let askedQuestion = false;
+    let askedQuestion = '';
 
     for (let ai = 0; ai < parsed.actions.length; ai++) {
       const action = parsed.actions[ai];
@@ -2981,8 +3212,10 @@ async function executePlanning(ctx: RunCtx, startPrompt: string, isRevision: boo
       }
       if (name === 'ask_user') {
         const q = String(args.question ?? '').trim();
-        if (q) addCeoMessage({ role: 'assistant', text: q, kind: 'text', taskId });
-        askedQuestion = true;
+        if (q) {
+          addCeoMessage({ role: 'assistant', text: q, kind: 'text', taskId });
+          askedQuestion = q;
+        }
         continue;
       }
       if (name === 'remember') {
@@ -3034,8 +3267,15 @@ async function executePlanning(ctx: RunCtx, startPrompt: string, isRevision: boo
     ctx.messages.push({ role: 'assistant', content: res.text.slice(0, 20000) });
     if (proposed) return;
     if (askedQuestion) {
-      patchCeoTask(taskId, { status: 'stopped', phase: '等你回覆', summary: '規劃前提問' });
-      logTask(taskId, 'plan', '規劃前提問使用者');
+      await savePauseCheckpoint(ctx, { iterations });
+      patchCeoTask(taskId, {
+        status: 'awaiting',
+        phase: '等你回答',
+        summary: askedQuestion.slice(0, 500),
+        pendingQuestion: { question: askedQuestion, askedAt: Date.now() },
+      });
+      logTask(taskId, 'plan', '規劃前提問，等你回答後會接續規劃');
+      void notifyDone('CEO 有問題要問你', askedQuestion.slice(0, 160));
       return;
     }
     resultLines.push('請繼續規劃：需要再看資料就用唯讀工具；準備好就呼叫 propose_plan 提出完整計畫。');
@@ -3057,14 +3297,19 @@ function appBuildUnresolved(ctx: RunCtx): boolean {
   return ctx.buildState !== 'ok';
 }
 
-async function executeTask(ctx: RunCtx, startPrompt: string, imagesFirst: boolean): Promise<void> {
+async function executeTask(
+  ctx: RunCtx,
+  startPrompt: string,
+  imagesFirst: boolean,
+  resumeCp?: CeoCheckpoint | null,
+): Promise<void> {
   const taskId = ctx.task.id;
-  ctx.messages.push({ role: 'user', content: startPrompt });
+  if (startPrompt) ctx.messages.push({ role: 'user', content: startPrompt });
   void imagesFirst;
 
-  let savedSummary = '';
-  let consecutiveNoOp = 0;
-  let iterations = 0;
+  let savedSummary = resumeCp?.state?.savedSummary || '';
+  let consecutiveNoOp = resumeCp?.state?.consecutiveNoOp || 0;
+  let iterations = resumeCp?.state?.iterations || 0;
 
   try {
   for (;;) {
@@ -3085,6 +3330,7 @@ async function executeTask(ctx: RunCtx, startPrompt: string, imagesFirst: boolea
       images: ctx.images.length ? ctx.images : undefined,
       modelOffset: ctx.modelOffset,
       coding: ctx.kind === 'app',
+      purpose: ctx.kind === 'app' ? 'coding' : 'general',
       onDelta: createStreamUpdater(),
       onAttemptFailure: (line) => logTask(taskId, 'model', '自動換模：' + line),
       onInfo: (line) => logTask(taskId, 'model', line),
@@ -3185,7 +3431,7 @@ async function executeTask(ctx: RunCtx, startPrompt: string, imagesFirst: boolea
     const resultLines: string[] = [];
     let committedSha: string | null = null;
     let finishSummary: string | null = null;
-    let askedQuestion = false;
+    let askedQuestion = '';
 
     for (let ai = 0; ai < parsed.actions.length; ai++) {
       const action = parsed.actions[ai];
@@ -3640,24 +3886,81 @@ async function executeTask(ctx: RunCtx, startPrompt: string, imagesFirst: boolea
             checks.push(i + 1 + '. ' + check + (result ? ' → ' + result : '') + (bad ? '（未通過）' : ''));
           }
         });
+        const rawReqs = Array.isArray(args.requirements) ? args.requirements : [];
+        const reqChecks: CeoRequirementCheck[] = [];
+        let reqFailed = 0;
+        rawReqs.forEach((it) => {
+          if (typeof it === 'string') {
+            const reqText = it.trim();
+            if (reqText) {
+              reqChecks.push({ requirement: reqText, changes: '', verification: '', passed: false });
+              reqFailed += 1;
+            }
+            return;
+          }
+          if (it && typeof it === 'object') {
+            const r = it as Record<string, unknown>;
+            const reqText = String(r.requirement ?? r.need ?? r.item ?? r.feature ?? r.title ?? '').trim();
+            if (!reqText) return;
+            const changes = String(r.changes ?? r.change ?? r.changed ?? r.implementation ?? '').trim();
+            const verification = String(r.verification ?? r.verify ?? r.evidence ?? r.check ?? '').trim();
+            const pv = r.passed ?? r.pass ?? r.ok;
+            const passed = pv === true || /^(true|通過|已完成|完成|pass|passed|ok|是)$/i.test(String(pv ?? '').trim());
+            if (!passed) reqFailed += 1;
+            reqChecks.push({ requirement: reqText, changes, verification, passed });
+          }
+        });
+        if (ctx.kind === 'app' && reqChecks.length === 0) {
+          failed += 1;
+          checks.push(
+            '需求對照：self_check 缺少 requirements。請逐條列出使用者的每一個需求，每項包含 requirement、changes、verification、passed（全部 true 才能 commit）。',
+          );
+        }
+        failed += reqFailed;
         if (failed > 0) {
           ctx.selfCheckDone = false;
+          ctx.verification = undefined;
+          ctx.task = { ...ctx.task, verification: undefined };
+          patchCeoTask(taskId, { verification: undefined });
           logTask(taskId, 'check', `自我檢查有 ${failed} 項未通過：` + checks.join('；').slice(0, 200));
+          const reqLines = reqChecks.map(
+            (r, i) =>
+              `${i + 1}. ${r.passed ? '通過' : '未通過'}：${r.requirement}` +
+              (r.changes ? `｜修改：${r.changes}` : '') +
+              (r.verification ? `｜驗證：${r.verification}` : ''),
+          );
           resultLines.push(
             'self_check：有 ' +
               failed +
               ' 項未通過，還不能 commit。請先把這些問題修好（edit_file／write_file），修正後再重新呼叫 self_check。\n' +
-              checks.join('\n').slice(0, 2000),
+              checks.join('\n').slice(0, 1800) +
+              (reqLines.length ? '\n需求對照：\n' + reqLines.join('\n').slice(0, 1800) : ''),
           );
         } else {
           ctx.selfCheckDone = true;
+          const verification: CeoVerification = {
+            at: Date.now(),
+            requirements: reqChecks,
+            notes: notes || undefined,
+            files: Array.from(ctx.filesTouched),
+            buildAttempts: ctx.task.attempts || 0,
+          };
+          ctx.verification = verification;
+          ctx.task = { ...ctx.task, verification };
+          patchCeoTask(taskId, { verification });
           persistCheckpoint(ctx);
-          logTask(taskId, 'check', `自我檢查完成（${checks.length} 項）` + (notes ? '：' + notes.slice(0, 100) : ''));
+          logTask(
+            taskId,
+            'check',
+            `自我檢查完成（${checks.length} 項${reqChecks.length ? `、需求對照 ${reqChecks.length} 項全數通過` : ''}）` +
+              (notes ? '：' + notes.slice(0, 100) : ''),
+          );
           resultLines.push(
             'self_check：已記下這次檢查（' +
               checks.length +
               ' 項）' +
-              (checks.length ? '\n' + checks.join('\n').slice(0, 2000) : '') +
+              (reqChecks.length ? '，需求對照 ' + reqChecks.length + ' 項全部通過' : '') +
+              (checks.length ? '\n' + checks.join('\n').slice(0, 1600) : '') +
               (notes ? '\n發現與修正：' + notes.slice(0, 800) : '') +
               '\n現在可以呼叫 commit 了。',
           );
@@ -3699,13 +4002,26 @@ async function executeTask(ctx: RunCtx, startPrompt: string, imagesFirst: boolea
           logTask(taskId, 'retry', 'finish 被擋下：編譯尚未成功');
           continue;
         }
+        if (
+          ctx.kind === 'app' &&
+          (ctx.modelDirty || Object.keys(ctx.stagedWrites).length > 0 || ctx.stagedDeletes.size > 0)
+        ) {
+          resultLines.push(
+            'finish 被擋下：還有改過但沒 commit 的檔案（或暫存修改還沒推上 GitHub）。' +
+              '請先呼叫 self_check 確認全部通過，再呼叫 commit 推上去，等編譯成功後才能 finish。',
+          );
+          logTask(taskId, 'retry', 'finish 被擋下：還有未提交的修改');
+          continue;
+        }
         finishSummary = String(args.summary ?? '').trim() || '完成了。';
         continue;
       }
       if (name === 'ask_user') {
         const q = String(args.question ?? '').trim();
-        if (q) addCeoMessage({ role: 'assistant', text: q, kind: 'text', taskId });
-        askedQuestion = true;
+        if (q) {
+          addCeoMessage({ role: 'assistant', text: q, kind: 'text', taskId });
+          askedQuestion = q;
+        }
         continue;
       }
       // 其他 App 內建能力（連續的唯讀工具並行跑，結果照原順序放回）
@@ -3760,9 +4076,15 @@ async function executeTask(ctx: RunCtx, startPrompt: string, imagesFirst: boolea
     ctx.messages.push({ role: 'assistant', content: res.text.slice(0, 20000) });
 
     if (askedQuestion) {
-      patchCeoTask(taskId, { status: 'success', phase: '等你回覆', summary: '已詢問使用者' });
-      logTask(taskId, 'plan', '執行中詢問使用者');
-      dropFinishedAssistantCard(taskId);
+      await savePauseCheckpoint(ctx, { savedSummary, iterations, consecutiveNoOp });
+      patchCeoTask(taskId, {
+        status: 'awaiting',
+        phase: '等你回答',
+        summary: askedQuestion.slice(0, 500),
+        pendingQuestion: { question: askedQuestion, askedAt: Date.now() },
+      });
+      logTask(taskId, 'plan', '執行中提問，等你回答後會接著做');
+      void notifyDone('CEO 有問題要問你', askedQuestion.slice(0, 160));
       return;
     }
 
@@ -3848,6 +4170,7 @@ async function executeTask(ctx: RunCtx, startPrompt: string, imagesFirst: boolea
         } catch {
           /* ignore */
         }
+        await refreshRepoProjectMap(ctx, committedSha);
         await recordTaskHistory(
           taskNow.repo || '_assistant',
           ctx.task.title,
@@ -3988,6 +4311,8 @@ function finishRun(): void {
   clearCeoStreaming();
   // 即時聽譯的監聽留著：任務做完後聽到的句子還是要進對話，等 live_translate stop 或按停止才關麥克風
   setCeoRuntime({ busy: false, stage: '', activeTaskId: '' });
+  // 每次任務結束後自動備份到 Google 雲端硬碟（有連接才會執行，做去抖）
+  scheduleAutoBackup();
   const notified = doneNotified;
   doneNotified = false;
   const wasStopped = stoppedByUser;
@@ -4061,6 +4386,78 @@ function isAppPlanLike(task: CeoTask): boolean {
   );
 }
 
+/** 任務執行中提問暫停後，收到使用者的回答：接回上次的對話與狀態繼續做 */
+async function answerCeoQuestionLocked(taskId: string, answer: string, input: CeoRunInput): Promise<void> {
+  if (getCeoState().busy) {
+    addCeoMessage({ role: 'assistant', text: '上一個任務還在跑，請稍等或先按停止。', kind: 'note', taskId });
+    return;
+  }
+  const task = getCeoTask(taskId);
+  if (!task) return;
+  const choice = effectiveChoice(getCeoState().modelChoice, input.keys);
+  const usable = usableKeys(input.keys);
+  if (usable.length === 0) {
+    addCeoMessage({ role: 'assistant', text: '還沒有可用的雲端模型金鑰，請先到「設定」新增一組。', kind: 'error' });
+    return;
+  }
+  const images = input.images?.length ? input.images : task.images ?? [];
+  const docsText = input.docsText || task.docsText || '';
+  addCeoMessage({
+    role: 'user',
+    text: answer,
+    images: images.length && input.images?.length ? input.images : undefined,
+    docNames: input.docNames?.length ? input.docNames : undefined,
+  });
+  const cp = await loadCeoCheckpoint(taskId);
+  const resumeMode: 'plan' | 'exec' | 'assistant' =
+    cp?.mode ||
+    (task.kind === 'app'
+      ? task.planStatus === 'approved' || task.commitSha || !task.plan
+        ? 'exec'
+        : 'plan'
+      : task.planNeeded && task.planStatus !== 'approved'
+        ? 'plan'
+        : 'assistant');
+  patchCeoTask(taskId, {
+    status: resumeMode === 'plan' ? 'planning' : 'running',
+    phase: resumeMode === 'plan' ? '接續規劃中…' : '接續執行中…',
+    pendingQuestion: undefined,
+    error: undefined,
+  });
+  logTask(taskId, 'plan', '收到你的回答，接續剛才的工作');
+  try {
+    const signal = await beginRun(taskId, resumeMode === 'plan' ? '接續規劃…' : '接續執行…');
+    const fresh = getCeoTask(taskId) || task;
+    let ctx: RunCtx;
+    if (fresh.kind === 'app') {
+      const conn = await loadGhConn();
+      if (!conn.token) {
+        addCeoMessage({ role: 'assistant', text: '還沒有 GitHub token，請先到「設定」分頁的 GitHub 區塊貼上。', kind: 'error' });
+        return;
+      }
+      const login = await resolveGhLogin(conn.token, conn.login, fresh.repo.split('/')[0] || '');
+      ctx = await initRepoCtx(fresh, conn.token, login, input.keys, input.settings, choice, images, docsText, signal);
+    } else {
+      ctx = await initAssistantCtx(fresh, input.keys, input.settings, choice, images, docsText, signal);
+    }
+    restorePauseState(ctx, cp);
+    ctx.systemPrompt = buildSystemPrompt(ctx);
+    activeCtx = ctx;
+    ctx.messages.push({
+      role: 'user',
+      content:
+        `【使用者的回答】\n${answer}\n\n` +
+        '請接續剛才中斷的工作，不要重做已完成的部分；先看前文的進度與工具結果，直接照中斷前的方向繼續。',
+    });
+    if (ctx.mode === 'plan') await executePlanning(ctx, '', false, cp);
+    else await executeTask(ctx, '', false, cp);
+  } catch (e) {
+    await handleTaskError(taskId, e, true);
+  } finally {
+    finishRun();
+  }
+}
+
 async function sendCeoMessageLocked(firstText: string, input: CeoRunInput): Promise<void> {
   const requirement = firstText;
 
@@ -4072,6 +4469,13 @@ async function sendCeoMessageLocked(firstText: string, input: CeoRunInput): Prom
     } else {
       await reviseCeoPlanLocked(waiting.id, requirement, input);
     }
+    return;
+  }
+
+  // 有任務正在等你回答剛才的問題：這一則就是回答，接回同一個任務續跑
+  const asking = findAskingTask();
+  if (asking && asking.pendingQuestion) {
+    await answerCeoQuestionLocked(asking.id, requirement, input);
     return;
   }
 
@@ -4087,8 +4491,18 @@ async function sendCeoMessageLocked(firstText: string, input: CeoRunInput): Prom
   const usable = usableKeys(input.keys);
 
   const explicitRepo = extractExplicitRepo(requirement);
-  const newApp = isNewAppIntent(requirement) && !explicitRepo;
-  const wantsApp = newApp || isAppIntent(requirement, savedRepo);
+  const ruleNew = isNewAppIntent(requirement) && !explicitRepo;
+  const ruleApp = ruleNew || isAppIntent(requirement, savedRepo);
+  let newApp = ruleNew;
+  let wantsApp = ruleApp;
+  let heavy = needsPlanForAssistant(requirement);
+  // AI 意圖分流：信心夠就用模型的判斷，失敗或信心不足照原本關鍵字規則
+  const intent = explicitRepo ? null : await classifyCeoIntent(requirement, input.keys, input.settings, savedRepo);
+  if (intent && intent.confidence >= 0.6) {
+    newApp = intent.mode === 'new_app';
+    wantsApp = intent.mode === 'new_app' || intent.mode === 'edit_app';
+    heavy = intent.mode === 'assistant_plan';
+  }
   if (wantsApp) {
     if (!conn.token) {
       addCeoMessage({
@@ -4219,7 +4633,6 @@ async function sendCeoMessageLocked(firstText: string, input: CeoRunInput): Prom
   }
 
   const repoForMemory = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(savedRepo) ? savedRepo : '';
-  const heavy = needsPlanForAssistant(requirement);
   const task = makeTask(requirement, repoForMemory, 'assistant');
   task.planNeeded = heavy;
   if (images.length) task.images = images.slice();
@@ -4443,6 +4856,7 @@ export async function cancelCeoTask(taskId: string): Promise<void> {
     phase: '已取消',
     plan: undefined,
     planStatus: undefined,
+    pendingQuestion: undefined,
     error: undefined,
   });
   logTask(taskId, 'stop', '使用者取消任務');
@@ -4625,6 +5039,7 @@ async function resumeCeoTaskLocked(taskId: string, input: CeoRunInput): Promise<
           } catch {
             /* ignore */
           }
+          await refreshRepoProjectMap(ctx, now.commitSha);
         }
         await notifyDone('CEO 任務完成', '「' + ctx.task.title + '」接續後編譯成功。');
         dropFinishedAssistantCard(taskId);

@@ -100,6 +100,7 @@ function fmtTime(ts: number): string {
 function statusLabel(s: CeoTask['status']): string {
   if (s === 'planning') return t('ceo_status_planning');
   if (s === 'waiting') return t('ceo_status_waiting');
+  if (s === 'awaiting') return t('ceo_status_awaiting');
   if (s === 'running') return t('ceo_status_running');
   if (s === 'success') return t('ceo_status_success');
   if (s === 'failed') return t('ceo_status_failed');
@@ -110,7 +111,7 @@ function statusColor(s: CeoTask['status']): string {
   if (s === 'success') return 'var(--ok, #15803d)';
   if (s === 'failed') return 'var(--danger)';
   if (s === 'running' || s === 'planning') return 'var(--primary)';
-  if (s === 'waiting') return '#d97706';
+  if (s === 'waiting' || s === 'awaiting') return '#d97706';
   return 'var(--muted)';
 }
 
@@ -937,6 +938,69 @@ export default function CeoPage({ keys, settings }: Props) {
             </div>
           ) : null}
           {task.plan ? <PlanBlock plan={task.plan} /> : null}
+          {task.pendingQuestion ? (
+            <div
+              style={{
+                marginTop: 8,
+                padding: 10,
+                borderRadius: 8,
+                border: '1px solid #d97706',
+                background: 'color-mix(in srgb, #d97706 8%, transparent)',
+                fontSize: 13,
+              }}
+            >
+              <div style={{ fontWeight: 600 }}>❓ {t('ceo_pending_question')}</div>
+              <div style={{ marginTop: 4, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
+                {task.pendingQuestion.question}
+              </div>
+              <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
+                {t('ceo_awaiting_hint')}
+              </div>
+            </div>
+          ) : null}
+          {task.verification && task.verification.requirements && task.verification.requirements.length > 0 ? (
+            <details style={{ marginTop: 8 }} open>
+              <summary className="muted" style={{ cursor: 'pointer', fontSize: 12.5, fontWeight: 600 }}>
+                {t('ceo_verification_title')}（{task.verification.requirements.filter((r) => r.passed).length}/
+                {task.verification.requirements.length}）
+              </summary>
+              <div style={{ marginTop: 4, display: 'flex', flexDirection: 'column', gap: 4 }}>
+                {task.verification.requirements.map((r, i) => (
+                  <div
+                    key={i}
+                    style={{
+                      fontSize: 12.5,
+                      padding: '4px 8px',
+                      borderRadius: 6,
+                      border: '1px solid var(--border, #ddd)',
+                    }}
+                  >
+                    <div style={{ fontWeight: 600, wordBreak: 'break-word' }}>
+                      <span style={{ color: r.passed ? 'var(--ok, #15803d)' : 'var(--danger)' }}>
+                        {r.passed ? '✓' : '✗'}{' '}
+                      </span>
+                      {r.requirement}
+                    </div>
+                    {r.changes ? (
+                      <div className="muted" style={{ marginTop: 2, wordBreak: 'break-word' }}>
+                        {t('ceo_verification_changes')}：{r.changes}
+                      </div>
+                    ) : null}
+                    {r.verification ? (
+                      <div className="muted" style={{ marginTop: 2, wordBreak: 'break-word' }}>
+                        {t('ceo_verification_method')}：{r.verification}
+                      </div>
+                    ) : null}
+                  </div>
+                ))}
+                {task.verification.notes ? (
+                  <div className="muted" style={{ fontSize: 12, whiteSpace: 'pre-wrap' }}>
+                    {t('ceo_verification_notes')}：{task.verification.notes}
+                  </div>
+                ) : null}
+              </div>
+            </details>
+          ) : null}
           {task.error ? (
             <>
               <div className="err" style={{ marginTop: 6, whiteSpace: 'pre-wrap' }}>
@@ -1120,6 +1184,11 @@ export default function CeoPage({ keys, settings }: Props) {
                 {t('stop')}
               </button>
             ) : null}
+            {task.status === 'awaiting' && !state.busy ? (
+              <button className="ghost small" onClick={() => void cancelCeoTask(task.id)}>
+                {t('ceo_plan_cancel')}
+              </button>
+            ) : null}
             {interrupted && !state.busy ? (
               <>
                 {task.status === 'stopped' || staleRunning ? (
@@ -1168,7 +1237,7 @@ export default function CeoPage({ keys, settings }: Props) {
                 複製結果
               </button>
             ) : null}
-            {!running && !waiting ? (
+            {!running && !waiting && task.status !== 'awaiting' ? (
               <button className="ghost small" onClick={() => setTaskDelId(task.id)}>
                 {t('delete')}
               </button>
@@ -1293,6 +1362,7 @@ export default function CeoPage({ keys, settings }: Props) {
     parts.push(nm + ' 則');
     const tks = state.tasks.filter((x) => (x.groupId || state.groups[0]?.id) === gid);
     if (state.busy && tks.some((x) => x.status === 'running' || x.status === 'planning')) parts.push('⏳ 執行中');
+    if (tks.some((x) => x.status === 'awaiting')) parts.push('❓ 等你回答');
     if (tks.some((x) => x.status === 'waiting' && !!x.plan)) parts.push('💬 待確認');
     const qn = state.queue.filter((q) => (q.groupId || state.groups[0]?.id) === gid).length;
     if (qn > 0) parts.push('佇列 ' + qn);
@@ -1625,7 +1695,10 @@ export default function CeoPage({ keys, settings }: Props) {
           const staleRunning = (latest.status === 'running' || latest.status === 'planning') && !state.busy;
           const needsAction =
             !state.busy &&
-            (latest.status === 'stopped' || latest.status === 'failed' || staleRunning);
+            (latest.status === 'stopped' ||
+              latest.status === 'failed' ||
+              staleRunning ||
+              (latest.status === 'awaiting' && !!latest.pendingQuestion));
           return needsAction ? renderTaskCard(latest) : null;
         })()}
 

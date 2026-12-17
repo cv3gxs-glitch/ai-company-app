@@ -2,10 +2,15 @@ import { useEffect, useState } from 'react';
 import { billingActions, deleteRepo, ensureRepo, getLogin, getRepo, listMyRepos, setRepoVisibility, type BillingActions, type GhRepoItem } from '../lib/githubBuild';
 import {
   clearRepoMemory,
+  clearRepoProjectMap,
   deleteRepoMemoryItem,
+  formatMapForEditor,
+  formatProjectMap,
   getRepoMemory,
+  parseMapFromEditor,
   setRepoLastSummary,
   updateRepoMemoryItem,
+  updateRepoProjectMap,
   type RepoMemory,
 } from '../lib/ceoMemory';
 import { loadCeoRepo, loadGhConn, saveCeoRepo, saveGhConn, loadPendingRepoRestores, removePendingRepoRestore, type PendingRepoRestore } from '../lib/ceoStore';
@@ -36,6 +41,9 @@ export default function GitHubSettingsCard() {
   const [summaryEditing, setSummaryEditing] = useState<string | null>(null);
   const [memAddKind, setMemAddKind] = useState<'notes' | 'conventions'>('notes');
   const [memAdd, setMemAdd] = useState('');
+  const [mapEditing, setMapEditing] = useState(false);
+  const [mapText, setMapText] = useState('');
+  const [mapMsg, setMapMsg] = useState('');
   const [repos, setRepos] = useState<GhRepoItem[]>([]);
   const [reposBusy, setReposBusy] = useState(false);
   const [reposErr, setReposErr] = useState('');
@@ -419,6 +427,36 @@ export default function GitHubSettingsCard() {
     }
   }
 
+  async function saveProjectMap(): Promise<void> {
+    const repo = repoInput.trim() || '_assistant';
+    setMapMsg('');
+    try {
+      const parsed = parseMapFromEditor(mapText);
+      const updated = await updateRepoProjectMap(repo, parsed, mem?.projectMap?.sha);
+      if (!updated && Object.keys(parsed).length === 0) {
+        await clearRepoProjectMap(repo);
+      }
+      setMapEditing(false);
+      setMapMsg(t('gh_map_saved'));
+      await reloadMemory();
+    } catch (e) {
+      setMapMsg(t('gh_map_save_failed', { m: e instanceof Error ? e.message : String(e) }));
+    }
+  }
+
+  async function resetProjectMap(): Promise<void> {
+    const repo = repoInput.trim() || '_assistant';
+    setMapMsg('');
+    try {
+      await clearRepoProjectMap(repo);
+      setMapEditing(false);
+      setMapMsg(t('gh_map_reset_done'));
+      await reloadMemory();
+    } catch (e) {
+      setMapMsg(t('gh_map_save_failed', { m: e instanceof Error ? e.message : String(e) }));
+    }
+  }
+
   const memGroups: Array<{ kind: 'conventions' | 'notes' | 'history'; title: string; list: string[] }> = [
     { kind: 'conventions', title: '慣例與規則', list: mem?.conventions || [] },
     { kind: 'notes', title: '決策與注意事項', list: mem?.notes || [] },
@@ -717,6 +755,71 @@ export default function GitHubSettingsCard() {
           <button className="ghost small" disabled={!mem} onClick={() => void clearMemory()}>
             {t('ceo_memory_clear')}
           </button>
+        </div>
+        <div style={{ marginTop: 8 }}>
+          <div className="row" style={{ alignItems: 'center', gap: 6 }}>
+            <span className="muted grow" style={{ fontSize: 12.5, fontWeight: 600 }}>
+              {t('gh_map_title')}
+            </span>
+            {!mapEditing ? (
+              <>
+                <button
+                  className="ghost small"
+                  onClick={() => {
+                    setMapMsg('');
+                    setMapText(formatMapForEditor(mem?.projectMap));
+                    setMapEditing(true);
+                  }}
+                >
+                  {t('gh_map_edit')}
+                </button>
+                {mem?.projectMap ? (
+                  <button className="ghost small" onClick={() => void resetProjectMap()}>
+                    {t('gh_map_reset')}
+                  </button>
+                ) : null}
+              </>
+            ) : null}
+          </div>
+          {mapEditing ? (
+            <>
+              <div className="muted" style={{ fontSize: 12, marginTop: 4, lineHeight: 1.5 }}>
+                {t('gh_map_edit_hint')}
+              </div>
+              <textarea
+                value={mapText}
+                onChange={(e) => setMapText(e.target.value)}
+                rows={9}
+                placeholder={t('gh_map_edit_ph')}
+                style={{ width: '100%', fontSize: 12.5, marginTop: 4 }}
+              />
+              <div className="row" style={{ gap: 6, marginTop: 4 }}>
+                <button className="primary small" onClick={() => void saveProjectMap()}>
+                  {t('gh_map_save')}
+                </button>
+                <button className="ghost small" onClick={() => setMapEditing(false)}>
+                  {t('cancel')}
+                </button>
+              </div>
+            </>
+          ) : mem?.projectMap ? (
+            <div
+              style={{
+                marginTop: 4,
+                fontSize: 12.5,
+                whiteSpace: 'pre-wrap',
+                wordBreak: 'break-word',
+                background: 'var(--bg-soft, transparent)',
+              }}
+            >
+              {formatProjectMap(mem.projectMap)}
+            </div>
+          ) : (
+            <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
+              {t('gh_map_empty')}
+            </div>
+          )}
+          {mapMsg ? <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>{mapMsg}</div> : null}
         </div>
         {!mem ? (
           <div className="muted" style={{ fontSize: 12.5, marginTop: 4 }}>（這個 repo 還沒有記憶）</div>

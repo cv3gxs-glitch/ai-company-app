@@ -29,6 +29,7 @@ import { testKey } from '../lib/llm';
 import { LOCALES, setLocale, t, useLocale, type Locale } from '../lib/i18n';
 import { Icon, type IconName } from '../components/icons';
 import GitHubSettingsCard from '../components/GitHubSettingsCard';
+import GoogleBackupCard from '../components/GoogleBackupCard';
 import {
   addModelRule,
   formatOneModelMemory,
@@ -471,7 +472,12 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
         </div>
       </div>
 
-      {tab === 'github' ? <GitHubSettingsCard /> : null}
+      {tab === 'github' ? (
+        <>
+          <GitHubSettingsCard />
+          <GoogleBackupCard />
+        </>
+      ) : null}
 
       {tab === 'guide' ? (
       <div className="card">

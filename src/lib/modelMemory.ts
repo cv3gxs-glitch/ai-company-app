@@ -42,6 +42,10 @@ export interface ModelMemory {
   lastUsedAt?: number;
   lastSuccessAt?: number;
   lastFailAt?: number;
+  /** 模型實際回應速度（只計成功的呼叫，用來讓輕量工作挑快的模型） */
+  latencySamples?: number;
+  avgLatencyMs?: number;
+  lastLatencyMs?: number;
   updatedAt: number;
 }
 
@@ -129,6 +133,9 @@ function normalize(key: string, raw: Partial<ModelMemory> | undefined): ModelMem
     lastUsedAt: typeof m.lastUsedAt === 'number' ? m.lastUsedAt : undefined,
     lastSuccessAt: typeof m.lastSuccessAt === 'number' ? m.lastSuccessAt : undefined,
     lastFailAt: typeof m.lastFailAt === 'number' ? m.lastFailAt : undefined,
+    latencySamples: typeof m.latencySamples === 'number' ? Math.max(0, Math.round(m.latencySamples)) : 0,
+    avgLatencyMs: typeof m.avgLatencyMs === 'number' && m.avgLatencyMs > 0 ? Math.round(m.avgLatencyMs) : undefined,
+    lastLatencyMs: typeof m.lastLatencyMs === 'number' && m.lastLatencyMs > 0 ? Math.round(m.lastLatencyMs) : undefined,
     updatedAt: typeof m.updatedAt === 'number' ? m.updatedAt : Date.now(),
   };
 }
@@ -198,12 +205,17 @@ export async function getModelMemory(
 
 export async function recordModelSuccess(
   k: { id?: string; provider?: string; model?: string; label?: string },
-  info: { requestTokens?: number; responseTokens?: number; task?: string } = {},
+  info: { requestTokens?: number; responseTokens?: number; task?: string; durationMs?: number } = {},
 ): Promise<void> {
   const id = modelIdentityOf(k);
   await mutate({ ...id, label: k.label }, (cur) => {
     const resp = info.responseTokens || 0;
     const req = info.requestTokens || 0;
+    const samples = Math.max(0, Math.round(cur.latencySamples || 0));
+    const dur = info.durationMs && info.durationMs > 0 ? Math.round(info.durationMs) : 0;
+    const nextAvg = dur
+      ? Math.round(((cur.avgLatencyMs || 0) * samples + dur) / (samples + 1))
+      : cur.avgLatencyMs;
     return {
       ...cur,
       successCount: cur.successCount + 1,
@@ -213,6 +225,9 @@ export async function recordModelSuccess(
       lastSuccessAt: Date.now(),
       lastError: undefined,
       lastErrorKind: undefined,
+      ...(dur
+        ? { latencySamples: samples + 1, avgLatencyMs: nextAvg, lastLatencyMs: dur }
+        : {}),
     };
   });
 }

@@ -26,9 +26,25 @@ export interface CeoMsg {
   taskId?: string;
 }
 
-export type CeoTaskStatus = 'planning' | 'waiting' | 'running' | 'success' | 'failed' | 'stopped';
+export type CeoTaskStatus = 'planning' | 'waiting' | 'awaiting' | 'running' | 'success' | 'failed' | 'stopped';
 export type CeoPlanStatus = 'draft' | 'waiting' | 'approved';
 export type CeoTaskKind = 'app' | 'assistant';
+
+export interface CeoRequirementCheck {
+  requirement: string;
+  changes: string;
+  verification: string;
+  passed: boolean;
+}
+
+export interface CeoVerification {
+  at: number;
+  requirements: CeoRequirementCheck[];
+  notes?: string;
+  files?: string[];
+  buildAttempts?: number;
+  artifacts?: string;
+}
 
 export interface CeoPlanStep {
   id: string;
@@ -124,6 +140,10 @@ export interface CeoTask {
   /** 這個 App 任務最近一次編譯狀態：ok 成功、failed 失敗、billing 被額度擋住 */
   buildStatus?: 'ok' | 'failed' | 'billing';
   elapsedMs?: number;
+  /** 執行中反問使用者：等你回答後接回同一輪 */
+  pendingQuestion?: { question: string; askedAt: number } | null;
+  /** 最近一次交付前驗收摘要 */
+  verification?: CeoVerification;
   // ---- 0.42.0 ----
   planStatus?: CeoPlanStatus;
   plan?: CeoPlan;
@@ -311,8 +331,8 @@ function compactCeoTaskHistory(list: CeoTask[]): { list: CeoTask[]; dropped: str
       continue;
     }
     const primary = apps.slice().sort((a, b) => {
-      const aw = a.status === 'waiting' && a.plan ? 1 : 0;
-      const bw = b.status === 'waiting' && b.plan ? 1 : 0;
+      const aw = (a.status === 'waiting' && a.plan) || a.status === 'awaiting' ? 1 : 0;
+      const bw = (b.status === 'waiting' && b.plan) || b.status === 'awaiting' ? 1 : 0;
       if (aw !== bw) return bw - aw;
       return (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0);
     })[0];
@@ -810,6 +830,11 @@ export function findWaitingTask(groupId?: string): CeoTask | null {
   return state.tasks.find((t) => t.status === 'waiting' && t.plan && (!gid || !t.groupId || t.groupId === gid)) || null;
 }
 
+export function findAskingTask(groupId?: string): CeoTask | null {
+  const gid = groupId || runGroup || state.activeGroupId;
+  return state.tasks.find((t) => t.status === 'awaiting' && !!t.pendingQuestion && (!gid || !t.groupId || t.groupId === gid)) || null;
+}
+
 /** 記一行執行紀錄（時間軸），最多留 120 行 */
 export function addCeoTaskLog(taskId: string, kind: string, text: string): void {
   const t = getCeoTask(taskId);
@@ -1006,11 +1031,31 @@ export function clearCeoQueue(groupId?: string): void {
 
 // ---- 執行中斷點：暫存的檔案修改存起來，App 被關掉或停止後「繼續」不用從頭 ----
 
+export interface CeoCheckpointMessage {
+  role: 'user' | 'assistant';
+  content: string;
+}
+
 export interface CeoCheckpoint {
   stagedWrites: Record<string, string>;
   stagedDeletes: string[];
   filesTouched: string[];
   selfChecked: boolean;
+  /** 執行中提問暫停時保存的對話與狀態，回答後接續 */
+  messages?: CeoCheckpointMessage[];
+  mode?: 'plan' | 'exec' | 'assistant';
+  state?: {
+    buildState?: 'none' | 'ok' | 'failed' | 'billing';
+    lastFingerprint?: string;
+    nudgeCount?: number;
+    savedSummary?: string;
+    iterations?: number;
+    consecutiveNoOp?: number;
+    activeModelKey?: string;
+    activeModelLabel?: string;
+    activeModelKeyId?: string;
+    modelDirty?: boolean;
+  };
   updatedAt: number;
 }
 
