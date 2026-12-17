@@ -13,6 +13,7 @@ import {
 import { checkAppUpdate, type AppRelease } from '../lib/updates';
 import {
   PROVIDER_PRESETS,
+  cloudflareBaseUrl,
   keyVision,
   keyImage,
   loadFinmind,
@@ -65,8 +66,15 @@ const PROVIDERS: Array<{ id: ProviderId; label: string }> = [
   { id: 'cohere', label: 'Cohere' },
   { id: 'groq', label: 'Groq' },
   { id: 'nvidia', label: 'NVIDIA' },
+  { id: 'cloudflare', label: 'Cloudflare' },
   { id: 'openrouter', label: 'OpenRouter' },
   { id: 'custom', label: 'Custom' },
+];
+
+const CLOUDFLARE_MODELS = [
+  '@cf/openai/gpt-oss-20b',
+  '@cf/openai/gpt-oss-120b',
+  '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
 ];
 
 export type SetTab = 'sub' | 'ai' | 'chat' | 'app' | 'github' | 'guide';
@@ -554,9 +562,11 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
                     onChange={(e) => {
                       const p = e.target.value as ProviderId;
                       const preset = p === 'custom' ? null : PROVIDER_PRESETS[p];
+                      const baseUrl =
+                        p === 'cloudflare' ? cloudflareBaseUrl(entry.accountId || '') : preset?.baseUrl;
                       void updateKey(entry.id, {
                         provider: p,
-                        ...(preset ? { baseUrl: preset.baseUrl, model: preset.model } : {}),
+                        ...(preset ? { baseUrl: baseUrl || '', model: preset.model } : {}),
                       });
                     }}
                   >
@@ -567,14 +577,57 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
                     ))}
                   </select>
                 </div>
+                {entry.provider === 'cloudflare' ? (
+                  <div>
+                    <label>{t('cloudflare_account_id')}</label>
+                    <input
+                      value={entry.accountId || ''}
+                      placeholder={t('cloudflare_account_ph')}
+                      onChange={(e) => {
+                        const accountId = e.target.value.trim();
+                        void updateKey(entry.id, {
+                          accountId,
+                          baseUrl: cloudflareBaseUrl(accountId),
+                        });
+                      }}
+                    />
+                    <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
+                      {t('cloudflare_hint')}
+                    </div>
+                    {entry.baseUrl ? (
+                      <div className="muted" style={{ fontSize: 11.5, marginTop: 3, wordBreak: 'break-all' }}>
+                        {entry.baseUrl}
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
                 <div>
                   <label>{t('model_name')}</label>
                   <input value={entry.model} onChange={(e) => void updateKey(entry.id, { model: e.target.value })} />
+                  {entry.provider === 'cloudflare' ? (
+                    <div className="row wrap" style={{ gap: 4, marginTop: 5 }}>
+                      {CLOUDFLARE_MODELS.map((m) => (
+                        <button
+                          key={m}
+                          type="button"
+                          className="ghost small"
+                          onClick={() => void updateKey(entry.id, { model: m })}
+                        >
+                          {m.replace('@cf/', '')}
+                        </button>
+                      ))}
+                    </div>
+                  ) : null}
                 </div>
-                <div>
-                  <label>{t('endpoint')}</label>
-                  <input value={entry.baseUrl} onChange={(e) => void updateKey(entry.id, { baseUrl: e.target.value })} />
-                </div>
+                {entry.provider !== 'cloudflare' ? (
+                  <div>
+                    <label>{t('endpoint')}</label>
+                    <input
+                      value={entry.baseUrl}
+                      onChange={(e) => void updateKey(entry.id, { baseUrl: e.target.value })}
+                    />
+                  </div>
+                ) : null}
                 <div>
                   <label>{t('api_key')}</label>
                   <input
@@ -612,7 +665,13 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
                       onClick={() => {
                         if (entry.provider === 'custom') return;
                         const p = PROVIDER_PRESETS[entry.provider];
-                        if (p) void updateKey(entry.id, { baseUrl: p.baseUrl, model: p.model });
+                        if (p) {
+                          const baseUrl =
+                            entry.provider === 'cloudflare'
+                              ? cloudflareBaseUrl(entry.accountId || '')
+                              : p.baseUrl;
+                          void updateKey(entry.id, { baseUrl, model: p.model });
+                        }
                       }}
                     >
                       {t('apply_preset')}

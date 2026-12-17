@@ -7,6 +7,7 @@ export type ProviderId =
   | 'groq'
   | 'nvidia'
   | 'cohere'
+  | 'cloudflare'
   | 'openai'
   | 'anthropic'
   | 'deepseek'
@@ -20,6 +21,8 @@ export interface KeyEntry {
   provider: ProviderId;
   model: string;
   baseUrl: string;
+  /** Cloudflare Workers AI 的 Account ID（端點位址會由它組出來） */
+  accountId?: string;
   apiKey: string;
   createdAt: number;
   /** 這個模型能不能看圖；沒填就照 provider 預設 */
@@ -35,6 +38,7 @@ export const DEFAULT_IMAGE: Record<ProviderId, boolean> = {
   groq: false,
   nvidia: false,
   cohere: false,
+  cloudflare: false,
   openai: true,
   anthropic: false,
   deepseek: false,
@@ -50,6 +54,7 @@ export const DEFAULT_VISION: Record<ProviderId, boolean> = {
   groq: false,
   nvidia: false,
   cohere: false,
+  cloudflare: false,
   openai: true,
   anthropic: true,
   deepseek: false,
@@ -74,12 +79,23 @@ export const PROVIDER_PRESETS: Record<Exclude<ProviderId, 'custom'>, { name: str
     model: 'nvidia/nemotron-3.5-lightning-30b-a3b',
   },
   cohere: { name: 'Cohere', baseUrl: 'https://api.cohere.ai/compatibility/v1', model: 'command-a-plus-05-2026' },
+  cloudflare: {
+    name: 'Cloudflare',
+    // Account ID 會由 cloudflareBaseUrl() 組出完整端點位址
+    baseUrl: '',
+    model: '@cf/openai/gpt-oss-20b',
+  },
   openai: { name: 'OpenAI', baseUrl: 'https://api.openai.com/v1', model: 'gpt-5.1-mini' },
   anthropic: { name: 'Claude', baseUrl: 'https://api.anthropic.com/v1', model: 'claude-sonnet-5-5' },
   deepseek: { name: 'DeepSeek', baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
   xai: { name: 'Grok', baseUrl: 'https://api.x.ai/v1', model: 'grok-4' },
   openrouter: { name: 'OpenRouter', baseUrl: 'https://openrouter.ai/api/v1', model: 'anthropic/claude-sonnet-5-5' },
 };
+
+export function cloudflareBaseUrl(accountId: string): string {
+  const id = (accountId || '').trim();
+  return id ? 'https://api.cloudflare.com/client/v4/accounts/' + id + '/ai/v1' : '';
+}
 
 const KEYS_STORAGE = 'ai_company_keys_v1';
 const SETTINGS_STORAGE = 'ai_company_settings_v1';
@@ -124,6 +140,13 @@ function migrateKeys(list: KeyEntry[]): { list: KeyEntry[]; changed: boolean } {
       next = { ...next, model: p.model };
       changed = true;
     }
+    if (k.provider === 'cloudflare' && k.accountId) {
+      const cfUrl = cloudflareBaseUrl(k.accountId);
+      if (cfUrl && k.baseUrl !== cfUrl) {
+        next = { ...next, baseUrl: cfUrl };
+        changed = true;
+      }
+    }
     return next;
   });
   return { list: out, changed };
@@ -155,6 +178,7 @@ export function newKeyEntry(provider: ProviderId): KeyEntry {
     provider,
     model: preset ? preset.model : '',
     baseUrl: preset ? preset.baseUrl : '',
+    accountId: '',
     apiKey: '',
     createdAt: Date.now(),
     vision: DEFAULT_VISION[provider],

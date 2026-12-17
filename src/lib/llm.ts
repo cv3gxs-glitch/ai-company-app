@@ -326,6 +326,8 @@ async function chatCompat(
     const streaming = !!opts.onDelta && !hasTools;
     const groq = isGroqEntry(entry);
     const groqReasoning = isGroqReasoningModel(entry);
+    const cloudflare = entry.provider === 'cloudflare' || /api\.cloudflare\.com/i.test(entry.baseUrl || '');
+    const cloudflareReasoning = cloudflare && /openai\/gpt-oss/i.test(entry.model || '');
     const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
     // Groq 的推理模型（gpt-oss 等）用 max_completion_tokens；額度太小會全花在思考而回傳空的正式內容。
     let body: Record<string, unknown> = {
@@ -340,7 +342,9 @@ async function chatCompat(
         body.reasoning_effort = opts.reasoningEffort ?? 'medium';
       }
     } else {
-      body.max_tokens = opts.maxTokens ?? 2048;
+      body.max_tokens = cloudflareReasoning
+        ? Math.max(opts.maxTokens ?? 2048, 4096)
+        : (opts.maxTokens ?? 2048);
     }
     if (hasTools) {
       body.tools = opts.tools;
@@ -439,6 +443,7 @@ async function chatCompat(
             const choice = json?.choices?.[0];
             const delta = choice?.delta;
             if (typeof delta?.reasoning === 'string') reasoningChars += delta.reasoning.length;
+            if (typeof delta?.reasoning_content === 'string') reasoningChars += delta.reasoning_content.length;
             if (typeof delta?.content === 'string' && delta.content.length > 0) {
               text += delta.content;
               chunks += 1;
@@ -489,7 +494,11 @@ async function chatCompat(
     }
     if (!text.trim() && toolCalls.length === 0) {
       const finishReason = String(choice?.finish_reason || '');
-      if (finishReason === 'length' || (typeof msg?.reasoning === 'string' && msg.reasoning.length > 0)) {
+      if (
+        finishReason === 'length' ||
+        (typeof msg?.reasoning === 'string' && msg.reasoning.length > 0) ||
+        (typeof msg?.reasoning_content === 'string' && msg.reasoning_content.length > 0)
+      ) {
         throw reasoningEmptyError(entry.label, maxSent, finishReason);
       }
       throw new Error(entry.label + ' 沒有回傳內容');
