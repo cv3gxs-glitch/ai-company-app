@@ -7,6 +7,7 @@ export type ProviderId =
   | 'groq'
   | 'nvidia'
   | 'cohere'
+  | 'cohereCode'
   | 'cloudflare'
   | 'openai'
   | 'anthropic'
@@ -38,6 +39,7 @@ export const DEFAULT_IMAGE: Record<ProviderId, boolean> = {
   groq: false,
   nvidia: false,
   cohere: false,
+  cohereCode: false,
   cloudflare: false,
   openai: true,
   anthropic: false,
@@ -54,6 +56,7 @@ export const DEFAULT_VISION: Record<ProviderId, boolean> = {
   groq: false,
   nvidia: false,
   cohere: false,
+  cohereCode: false,
   cloudflare: false,
   openai: true,
   anthropic: true,
@@ -79,6 +82,8 @@ export const PROVIDER_PRESETS: Record<Exclude<ProviderId, 'custom'>, { name: str
     model: 'nvidia/nemotron-3.5-lightning-30b-a3b',
   },
   cohere: { name: 'Cohere', baseUrl: 'https://api.cohere.ai/compatibility/v1', model: 'command-a-plus-05-2026' },
+  // 同一個 Cohere 端點與金鑰，模型換成專門寫程式的 North Mini Code（設定頁新增時會自動沿用 Cohere 金鑰）
+  cohereCode: { name: 'Cohere 寫程式', baseUrl: 'https://api.cohere.ai/compatibility/v1', model: 'north-mini-code-1.0' },
   cloudflare: {
     name: 'Cloudflare',
     // Account ID 會由 cloudflareBaseUrl() 組出完整端點位址

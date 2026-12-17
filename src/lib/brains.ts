@@ -125,6 +125,7 @@ export function codingScore(k: KeyEntry): number {
   else if (/gemini.*(pro|2\.5|3)/.test(model)) score += 88;
   else if (/deepseek/.test(model)) score += 86;
   else if (/grok/.test(model)) score += 76;
+  else if (/north-mini-code/.test(model)) score += 92;
   else if (/qwen|coder|code/.test(model)) score += 80;
   else if (/command/.test(model)) score += 34;
   else if (/nemotron|gpt-oss/.test(model)) score += 52;
@@ -159,6 +160,9 @@ export function codingScore(k: KeyEntry): number {
       break;
     case 'cohere':
       score = Math.max(score, 34);
+      break;
+    case 'cohereCode':
+      score = Math.max(score, 92);
       break;
     case 'custom':
       score = Math.max(score, 60);

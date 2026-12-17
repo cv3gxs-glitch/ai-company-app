@@ -26,6 +26,7 @@ import {
   type ProviderId,
 } from '../lib/store';
 import { brainList } from '../lib/brains';
+import { copyText } from '../lib/save';
 import { testKey } from '../lib/llm';
 import { LOCALES, setLocale, t, useLocale, type Locale } from '../lib/i18n';
 import { Icon, type IconName } from '../components/icons';
@@ -64,6 +65,7 @@ const PROVIDERS: Array<{ id: ProviderId; label: string }> = [
   { id: 'deepseek', label: 'DeepSeek' },
   { id: 'xai', label: 'Grok' },
   { id: 'cohere', label: 'Cohere' },
+  { id: 'cohereCode', label: 'Cohere 寫程式' },
   { id: 'groq', label: 'Groq' },
   { id: 'nvidia', label: 'NVIDIA' },
   { id: 'cloudflare', label: 'Cloudflare' },
@@ -287,6 +289,10 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
   const [editing, setEditing] = useState<string | null>(null);
   const [testing, setTesting] = useState('');
   const [testResult, setTestResult] = useState<Record<string, string>>({});
+  /** 哪些金鑰欄位目前顯示明文（眼睛按鈕切換） */
+  const [shownKeys, setShownKeys] = useState<Record<string, boolean>>({});
+  /** 剛按下複製的那一筆（顯示「已複製」） */
+  const [copiedKey, setCopiedKey] = useState('');
   const [versionText, setVersionText] = useState('');
   const [latest, setLatest] = useState<AppRelease | null>(null);
   const [checking, setChecking] = useState(false);
@@ -405,10 +411,31 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
     await saveSettings(next);
   }
 
+  /** 找手機上已填好的 Cohere 金鑰（新增「Cohere 寫程式」時自動沿用、不用重貼） */
+  function existingCohereKey(): string {
+    const src = keys.find((k) => k.provider === 'cohere' && k.apiKey.trim());
+    return src ? src.apiKey : '';
+  }
+
   async function addKey(provider: ProviderId) {
     const entry = newKeyEntry(provider);
+    if (provider === 'cohereCode') {
+      const key = existingCohereKey();
+      if (key) entry.apiKey = key;
+    }
     await persist([...keys, entry]);
     setEditing(entry.id);
+  }
+
+  async function copyKey(entry: KeyEntry) {
+    if (!entry.apiKey) return;
+    try {
+      await copyText(entry.apiKey);
+      setCopiedKey(entry.id);
+      window.setTimeout(() => setCopiedKey((v) => (v === entry.id ? '' : v)), 1500);
+    } catch {
+      setTestResult((r) => ({ ...r, [entry.id]: t('copy_failed') }));
+    }
   }
 
   async function removeKey(id: string) {
@@ -567,6 +594,9 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
                       void updateKey(entry.id, {
                         provider: p,
                         ...(preset ? { baseUrl: baseUrl || '', model: preset.model } : {}),
+                        ...(p === 'cohereCode' && !entry.apiKey
+                          ? { apiKey: existingCohereKey() }
+                          : {}),
                       });
                     }}
                   >
@@ -630,12 +660,38 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
                 ) : null}
                 <div>
                   <label>{t('api_key')}</label>
-                  <input
-                    type="password"
-                    value={entry.apiKey}
-                    onChange={(e) => void updateKey(entry.id, { apiKey: e.target.value })}
-                    placeholder={t('paste_key')}
-                  />
+                  <div className="row" style={{ gap: 6 }}>
+                    <input
+                      className="grow"
+                      type={shownKeys[entry.id] ? 'text' : 'password'}
+                      value={entry.apiKey}
+                      onChange={(e) => void updateKey(entry.id, { apiKey: e.target.value })}
+                      placeholder={t('paste_key')}
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                    />
+                    <button
+                      type="button"
+                      className="ghost small"
+                      onClick={() =>
+                        setShownKeys((s) => ({ ...s, [entry.id]: !s[entry.id] }))
+                      }
+                      title={t(shownKeys[entry.id] ? 'hide_key' : 'show_key')}
+                      aria-label={t(shownKeys[entry.id] ? 'hide_key' : 'show_key')}
+                    >
+                      {shownKeys[entry.id] ? '🙈' : '👁'}
+                    </button>
+                    <button
+                      type="button"
+                      className="ghost small"
+                      disabled={!entry.apiKey}
+                      onClick={() => void copyKey(entry)}
+                      title={t('copy')}
+                      aria-label={t('copy')}
+                    >
+                      {copiedKey === entry.id ? t('copied') : '⧉'}
+                    </button>
+                  </div>
                 </div>
                 <div className="row">
                   <div className="grow">{t('vision_capable')}</div>

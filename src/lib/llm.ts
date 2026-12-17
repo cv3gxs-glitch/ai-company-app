@@ -328,6 +328,8 @@ async function chatCompat(
     const groqReasoning = isGroqReasoningModel(entry);
     const cloudflare = entry.provider === 'cloudflare' || /api\.cloudflare\.com/i.test(entry.baseUrl || '');
     const cloudflareReasoning = cloudflare && /openai\/gpt-oss/i.test(entry.model || '');
+    // Cohere North Mini Code 是推理模型：思考也算輸出 token，額度太小會只剩 reasoning、沒有正式回答
+    const cohereReasoning = /north-mini-code/i.test(entry.model || '');
     const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
     // Groq 的推理模型（gpt-oss 等）用 max_completion_tokens；額度太小會全花在思考而回傳空的正式內容。
     let body: Record<string, unknown> = {
@@ -342,9 +344,11 @@ async function chatCompat(
         body.reasoning_effort = opts.reasoningEffort ?? 'medium';
       }
     } else {
-      body.max_tokens = cloudflareReasoning
-        ? Math.max(opts.maxTokens ?? 2048, 4096)
-        : (opts.maxTokens ?? 2048);
+      body.max_tokens = cohereReasoning
+        ? Math.max(opts.maxTokens ?? 2048, 16384)
+        : cloudflareReasoning
+          ? Math.max(opts.maxTokens ?? 2048, 4096)
+          : (opts.maxTokens ?? 2048);
     }
     if (hasTools) {
       body.tools = opts.tools;
