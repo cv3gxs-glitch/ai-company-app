@@ -2321,6 +2321,12 @@ public class WebAIPlugin extends Plugin {
         // 「正在使用 Nano Banana 3 生成圖片」這種狀態句
         s = s.replaceAll("正在使用[^。！？]{0,40}生成圖片", " ");
         s = s.replaceAll("正在生成[^。！？]{0,20}圖片", " ");
+        // ChatGPT 在回答後面接的免費版升級提示：從這段開始整段切掉，不是回答內容
+        s = s.replaceAll("(?s)你目前使用的是\\s*ChatGPT\\s*(?:免費版|免费版).*$", " ");
+        s = s.replaceAll("(?i)(?s)you[’']?re (?:currently )?using ChatGPT (?:Free|Plus).*$", " ");
+        s = s.replaceAll("(?i)(?s)upgrade (?:to|for) (?:ChatGPT )?Plus.*$", " ");
+        s = s.replaceAll("(?s)升級即可使用[^。！？]{0,80}.*$", " ");
+        s = s.replaceAll("(?s)升級方案[^。！？]{0,80}.*$", " ");
         s = s.replaceAll("\\s+", " ").trim();
         // 整頁讀取時可能會含到使用者自己問的那句（常見是一開頭）
         // 只去掉開頭那段，避免回答中間剛好講到同樣的字被誤刪
