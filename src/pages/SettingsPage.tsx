@@ -49,6 +49,7 @@ import {
   type ModelMemory,
 } from '../lib/modelMemory';
 import { resetCeoAutoCursor } from '../lib/ceoStore';
+import { showCeoBrowser } from '../lib/ceoBrowser';
 import { listSchedules, removeSchedule } from '../lib/scheduleStore';
 import {
   hasNativeAlarms,
@@ -990,6 +991,26 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
             onChange={(e) => void patchSettings({ ceoPlanningRoundtable: e.target.checked })}
           />
         </div>
+      </SettingsCard>
+      <SettingsCard title={t('ceo_browser_title')} open={!!ceoOpen['browser']} onToggle={() => toggleCeoCard('browser')}>
+        <div className="row" style={{ alignItems: 'center' }}>
+          <div className="grow" style={{ minWidth: 0 }}>
+            <div style={{ fontWeight: 600 }}>{t('ceo_browser_toggle')}</div>
+            <p className="muted" style={{ marginTop: 4 }}>{t('ceo_browser_hint')}</p>
+          </div>
+          <input
+            type="checkbox"
+            checked={settings.ceoBrowserEnabled !== false}
+            onChange={(e) => void patchSettings({ ceoBrowserEnabled: e.target.checked })}
+          />
+        </div>
+        <button
+          className="ghost small"
+          style={{ marginTop: 10 }}
+          onClick={() => void showCeoBrowser()}
+        >
+          {t('ceo_browser_open')}
+        </button>
       </SettingsCard>
       <SettingsCard title={t('sched_title')} open={!!ceoOpen['sched']} onToggle={() => toggleCeoCard('sched')}>
         <p className="muted">{t('sched_note')}</p>

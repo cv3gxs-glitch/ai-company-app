@@ -85,6 +85,7 @@ export const TOOL_DEFS: ToolDef[] = [
   { name: "local_chat", group: 4, owner: 'tools', promptLine: "- local_chat：用地端 Gemma 4 E2B 回答（離線），參數 {\"text\":\"問題\",\"from_artifact\":\"可選圖片\"}", heavyLocal: true, parallelReadonly: true, planAllowed: true },
   { name: "web_search", group: 4, owner: 'tools', promptLine: "- web_search：上網查資料，參數 {\"query\":\"關鍵字\"}", parallelReadonly: true, planAllowed: true },
   { name: "web_fetch", group: 4, owner: 'tools', promptLine: "- web_fetch：讀網頁正文，參數 {\"url\":\"網址\"}", parallelReadonly: true, planAllowed: true },
+  { name: "browse_web", group: 4, owner: 'tools', promptLine: "- browse_web：操作 App 內建瀏覽器（背景 WebView，登入狀態會保留）：開網頁、讀內容、點按鈕、填表單、送出、捲動、截圖。需要登入、互動或填表時用這個；只是讀公開文章用 web_fetch 就好。參數 {\"action\":\"open|read|click|fill|submit|scroll|back|screenshot|wait|show|hide\",\"url\":\"open 時的網址（只允許 http/https）\",\"elementId\":\"read 結果裡的 [eN] 編號，click/fill/submit 用\",\"text\":\"或用元素文字找，例如「搜尋」\",\"value\":\"fill 要填入的文字\",\"direction\":\"scroll 用 down|up|top|bottom\",\"seconds\":\"wait 秒數\"}。open/read/click/submit/back/wait 會直接回傳頁面正文與可互動元素清單。範例：查訂單先 {\"action\":\"open\",\"url\":\"https://example.com/orders\"}，看到清單後 {\"action\":\"click\",\"text\":\"訂單詳情\"}，要搜尋就 {\"action\":\"fill\",\"elementId\":\"e3\",\"value\":\"關鍵字\"} 再 {\"action\":\"submit\",\"elementId\":\"e3\"}。安全規則：密碼與付款欄位 CEO 不能填、含密碼/付款的表單不能送出，遇到 captcha 或登入牆系統會把瀏覽器打開交給使用者處理並暫停任務，使用者回覆後先 read 確認狀態再繼續", actionLabel: "正在操作瀏覽器…" },
   { name: "image_search", group: 4, owner: 'tools', promptLine: "- image_search：上網找圖，參數 {\"query\":\"關鍵字\"}", parallelReadonly: true, planAllowed: true },
   { name: "generate_image", group: 4, owner: 'tools', promptLine: "- generate_image：生成圖片（有生圖金鑰走雲端，否則走地端 iris），參數 {\"prompt\":\"完整描述\"}；generate_image_local：強制地端生圖，同參數" },
   { name: "generate_image_local", group: 4, owner: 'tools', promptLine: "", heavyLocal: true },
@@ -260,6 +261,7 @@ const TOOL_INTENT_MAP: Record<string, ToolIntentGroup[]> = {
   local_chat: ['research'],
   web_search: ['research', 'code'],
   web_fetch: ['research', 'code'],
+  browse_web: ['research', 'life'],
   rag_search: ['research'],
   rag_add: ['research'],
   roundtable: ['research'],
@@ -283,8 +285,8 @@ export function isToolLoaded(name: string, groups: readonly ToolIntentGroup[]): 
 }
 const CODE_INTENT_RE = /(程式|寫碼|code|app|apk|github|repo|編譯|bug|修好|網站|遊戲|小工具|gradle|workflow|commit|push|腳本|script|python|javascript|kotlin)/i;
 const MEDIA_INTENT_RE = /(圖|照片|圖片|畫|影片|視頻|語音|聲音|唸|念|翻譯|聽譯|錄音|會議|ocr|辨識文字|放大|海報|頭像|插圖|動畫)/i;
-const LIFE_INTENT_RE = /(提醒|行事曆|日曆|排程|通知|信件|郵件|email|gmail|寄信|目標|待辦|鬧鐘|生日|會議邀請|約|行程)/i;
-const RESEARCH_INTENT_RE = /(查|搜尋|研究|報告|簡報|比較|新聞|資料|圓桌|討論|分析|摘要|整理|紀錄|知識|為什麼|怎麼|如何|是什麼|介紹|推薦|價格|天氣)/i;
+const LIFE_INTENT_RE = /(提醒|行事曆|日曆|排程|通知|信件|郵件|email|gmail|寄信|目標|待辦|鬧鐘|生日|會議邀請|約|行程|訂票|訂位|預約|購物|下單|訂單)/i;
+const RESEARCH_INTENT_RE = /(查|搜尋|研究|報告|簡報|比較|新聞|資料|圓桌|討論|分析|摘要|整理|紀錄|知識|為什麼|怎麼|如何|是什麼|介紹|推薦|價格|天氣|網站|網頁|瀏覽器|登入|填表)/i;
 const SYSTEM_INTENT_RE = /(模型|下載|技能|能力|金鑰|額度|設定|狀態|記憶)/i;
 /**
  * 依任務種類與需求文字挑要載入的意圖組（core 不用列，永遠載入）。

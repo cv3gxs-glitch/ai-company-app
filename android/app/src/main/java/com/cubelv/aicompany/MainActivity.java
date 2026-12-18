@@ -18,6 +18,7 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(CalendarPlugin.class);
         registerPlugin(NotificationPlugin.class);
         registerPlugin(GmailPlugin.class);
+        registerPlugin(CeoBrowserPlugin.class);
         super.onCreate(savedInstanceState);
         captureScheduleLaunch(getIntent());
         installCrashLogger();
@@ -128,6 +129,7 @@ public class MainActivity extends BridgeActivity {
      */
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        if (CeoBrowserPlugin.deliverActivityResult(requestCode, resultCode, data)) return;
         if (WebAIPlugin.deliverActivityResult(requestCode, resultCode, data)) return;
         super.onActivityResult(requestCode, resultCode, data);
     }

@@ -161,6 +161,11 @@ export function codingScore(k: KeyEntry): number {
   else if (/command/.test(model)) score += 34;
   else if (/nemotron|gpt-oss/.test(model)) score += 52;
   else if (/agnes/.test(model)) score += 42;
+  // provider 已 toLowerCase：'cohereCode' 執行期是 'coherecode'，switch 的 case 對不到，
+  // 沒填模型名稱時在這裡補（預設模型 north-mini-code-1.0，寫程式強）
+  if ((provider as string) === 'coherecode' && !/north-mini-code|command/.test(model)) {
+    score = Math.max(score, 92);
+  }
   switch (provider) {
     case 'anthropic':
       score = Math.max(score, 95);
@@ -190,10 +195,14 @@ export function codingScore(k: KeyEntry): number {
       score = Math.max(score, 48);
       break;
     case 'cohere':
-      score = Math.max(score, 34);
-      break;
     case 'cohereCode':
-      score = Math.max(score, 92);
+      // Cohere 兩顆模型分開看 model id（v0.50.65）：north-mini-code-1.0 寫程式強，
+      // command 家族（command-a-plus-05-2026 等）一般用途、寫程式弱；
+      // 不因掛在 cohereCode 條目下就把 command 當寫程式專家。
+      if (/north-mini-code/.test(model)) score = Math.max(score, 92);
+      else if (/command/.test(model)) score = Math.max(score, 34);
+      // provider 已 toLowerCase，執行期是 'coherecode'（型別仍是 ProviderId 聯集）
+      else score = Math.max(score, (provider as string) === 'coherecode' ? 92 : 34);
       break;
     case 'custom':
       score = Math.max(score, 60);

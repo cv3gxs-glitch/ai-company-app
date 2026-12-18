@@ -2723,8 +2723,12 @@ async function commitStaged(ctx: RunCtx, message: string): Promise<{ ok: boolean
 
 /** 這個任務目前是不是在用 Cohere 寫程式（north-mini-code） */
 function isCohereCodeActive(ctx: RunCtx): boolean {
+  // 以 model id 為準（v0.50.65）：north-mini-code-1.0 才是寫程式專家；
+  // command 家族就算掛在 cohereCode 條目下也是一般模型，不套寫程式思考開關
   const isCohereKey = (k: KeyEntry | undefined) =>
-    !!k && (/north-mini-code/i.test(k.model || '') || k.provider === 'cohereCode');
+    !!k &&
+    (/north-mini-code/i.test(k.model || '') ||
+      (k.provider === 'cohereCode' && !/command/i.test(k.model || '')));
   const lockedId = lockedChoiceKeyId(ctx.choice);
   if (lockedId && isCohereKey(ctx.keys.find((x) => x.id === lockedId))) return true;
   if (ctx.activeModelKeyId && isCohereKey(ctx.keys.find((x) => x.id === ctx.activeModelKeyId))) return true;
@@ -4442,6 +4446,8 @@ async function executeTask(
     let committedSha: string | null = null;
     let finishSummary: string | null = null;
     let askedQuestion = '';
+    // browse_web 交接（captcha／登入牆／密碼或付款送出）：與 ask_user 一樣暫停等使用者
+    let handoffQuestion = '';
     const agentEnv: AgentToolEnv = { ctx, taskId, resultLines, committedSha, finishSummary, askedQuestion };
     const agentHandlers = createAgentToolHandlers(agentEnv);
 
@@ -4512,6 +4518,12 @@ async function executeTask(
         postToolAttachments(tr, tr.text.split('\n')[0].slice(0, 120) || name, taskId);
         resultLines.push(name + '：\n' + maybeToolFailureText(name, tr.text).slice(0, 20000));
         logTask(taskId, 'tool', name + ' 完成：' + tr.text.replace(/\s+/g, ' ').slice(0, 120));
+        if (tr.handoff) {
+          handoffQuestion = tr.handoff.question;
+          addCeoMessage({ role: 'assistant', text: tr.handoff.question, kind: 'text', taskId });
+          logTask(taskId, 'plan', '瀏覽器交給使用者處理：' + tr.handoff.reason);
+          break;
+        }
       } catch (e) {
         if (isAbort(e) || ctx.signal.aborted) throw abortError();
         resultLines.push(name + ' 失敗：' + (e instanceof Error ? e.message : String(e)));
@@ -4526,16 +4538,29 @@ async function executeTask(
     const repeatWarn = noteActionRepeat(ctx, parsed.actions);
     ctx.messages.push({ role: 'assistant', content: res.text.slice(0, 20000) });
 
-    if (askedQuestion) {
+    if (askedQuestion || handoffQuestion) {
+      const question = handoffQuestion || askedQuestion;
+      if (handoffQuestion) {
+        // 交接暫停前把工具結果寫進對話，checkpoint 才留得住頁面狀態，
+        // 使用者回覆續跑時模型知道剛才看到什麼、不用重開頁面
+        ctx.messages.push({
+          role: 'user',
+          content:
+            '【工具結果】\n' + withToolFailureFeedback(resultLines).join('\n\n') +
+            '\n\n【瀏覽器交接】已把瀏覽器畫面交給使用者處理，任務暫停。' +
+            '使用者回覆後，先用 browse_web 的 read 確認目前頁面狀態再繼續，不要重做已完成的步驟。' +
+            taskStateSuffix(ctx),
+        });
+      }
       await savePauseCheckpoint(ctx, { savedSummary, iterations, consecutiveNoOp });
       patchCeoTask(taskId, {
         status: 'awaiting',
-        phase: '等你回答',
-        summary: askedQuestion.slice(0, 500),
-        pendingQuestion: { question: askedQuestion, askedAt: Date.now() },
+        phase: handoffQuestion ? '等你在瀏覽器處理' : '等你回答',
+        summary: question.slice(0, 500),
+        pendingQuestion: { question, askedAt: Date.now() },
       });
-      logTask(taskId, 'plan', '執行中提問，等你回答後會接著做');
-      void notifyDone('CEO 有問題要問你', askedQuestion.slice(0, 160));
+      logTask(taskId, 'plan', handoffQuestion ? '瀏覽器交接，等你處理後回覆會接著做' : '執行中提問，等你回答後會接著做');
+      void notifyDone(handoffQuestion ? 'CEO 瀏覽器需要你處理' : 'CEO 有問題要問你', question.slice(0, 160));
       return;
     }
 

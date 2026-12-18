@@ -127,7 +127,19 @@ export function purposesForModel(
 ): ModelPurposeTag[] {
   const m = (model || '').toLowerCase();
   const p = (provider || '').toLowerCase();
-  if (p === 'coherecode' || /north-mini-code/.test(m)) return ['coding'];
+  // Cohere 有兩顆不同的模型，用途以 model id 為準、不是 provider-wide 鎖（v0.50.65 核對）：
+  // north-mini-code-1.0 是寫程式專家，鎖死 coding（不論掛在哪個 provider 條目下）；
+  // command 家族（command-a-plus-05-2026／command-a-03-2025）是一般模型，
+  // chat/general/planning/light/roundtable 都能進、不進 coding 自動路由，
+  // 就算使用者把 command 填進 cohereCode 條目也照 model id 判定。
+  if (/north-mini-code/.test(m)) return ['coding'];
+  if (/^command[-_]/.test(m) || m === 'command') {
+    const tags: ModelPurposeTag[] = ['chat', 'general', 'planning', 'light', 'roundtable'];
+    if (vision === true) tags.push('vision');
+    return tags;
+  }
+  // 沒填模型名稱時才用 provider 條目推斷（cohereCode 條目預設就是 north-mini-code-1.0）
+  if (p === 'coherecode' && !m) return ['coding'];
   if (NON_TEXT_MODEL.test(m)) return [];
   if (CODING_ONLY_MODEL.test(m)) return ['coding'];
   if (VISION_ONLY_MODEL.test(m)) return ['vision', 'chat'];

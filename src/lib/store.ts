@@ -244,6 +244,8 @@ export interface AppSettings extends WebToolSettings {
   ceoCodingModel: string;
   /** 規劃圓桌（v0.50.62，預設開）：全新 App／大型修改在 propose_plan 前先讓 2–3 顆模型批評盲點 */
   ceoPlanningRoundtable: boolean;
+  /** CEO 瀏覽器（v0.50.65，預設開）：browse_web 工具操作背景 WebView；關掉後 CEO 只能用 web_search/web_fetch */
+  ceoBrowserEnabled: boolean;
   /** 選到的雲端模型不能看圖時，交給地端大腦看 */
   imageLocalFallback: boolean;
   /** 即時聽譯的來源語言：auto 自動偵測，其餘指定語言 */
@@ -268,6 +270,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   brainOrder: [],
   ceoCodingModel: '',
   ceoPlanningRoundtable: true,
+  ceoBrowserEnabled: true,
   imageLocalFallback: true,
   liveFrom: 'auto',
   autoUpdateCheck: true,
