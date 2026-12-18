@@ -65,7 +65,7 @@ export async function snapshotCapabilities(keys: KeyEntry[], settings: AppSettin
     hasFinmind = false;
   }
   const cloudKeys = keys
-    .filter((k) => !!k.apiKey && !!k.baseUrl && !!k.model)
+    .filter((k) => !!k.apiKey && !!k.baseUrl && !!k.model && !k.paidIsolated)
     .map((k) => ({
       id: k.id,
       label: k.label || k.model,

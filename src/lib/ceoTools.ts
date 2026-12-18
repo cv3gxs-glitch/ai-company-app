@@ -232,7 +232,7 @@ async function requireLocalModel(id: string, label: string): Promise<void> {
 }
 
 function pickCloudKey(keys: KeyEntry[], modelHint: string): KeyEntry | null {
-  const usable = keys.filter((k) => k.apiKey && k.baseUrl && k.model && !isCodingOnlyKey(k) && !isNonTextKey(k));
+  const usable = keys.filter((k) => k.apiKey && k.baseUrl && k.model && !k.paidIsolated && !isCodingOnlyKey(k) && !isNonTextKey(k));
   if (!usable.length) return null;
   const hint = modelHint.trim().toLowerCase();
   if (hint && hint !== 'auto') {
@@ -587,7 +587,7 @@ async function runCeoToolInner(
     const list = await localModels();
     const lines: string[] = [];
     lines.push('手機環境：' + (isNative() ? '是' : '否（網頁）') + '，連網：' + (onLine() ? '是' : '否'));
-    const usable = ctx.keys.filter((k) => k.apiKey && k.baseUrl && k.model);
+    const usable = ctx.keys.filter((k) => k.apiKey && k.baseUrl && k.model && !k.paidIsolated);
     lines.push('雲端金鑰（' + usable.length + '）：' + (usable.map((k) => k.label + '（' + k.model + '·用途:' + (keyPurposes(k).join('/') || '非文字') + (keyVision(k) ? '·看圖' : '') + (keyImage(k) ? '·生圖' : '') + '）').join('、') || '沒有'));
     if (isNative()) {
       lines.push('地端模型：' + (list.map((m) => m.name + (m.downloaded ? '（已下載）' : '（未下載）')).join('、') || '查不到'));
@@ -610,7 +610,7 @@ async function runCeoToolInner(
   }
   if (name === 'model_memory') {
     const action = String(a.action || (a.rule ? 'rule' : 'list')).trim().toLowerCase();
-    const usable = ctx.keys.filter((k) => k.apiKey && k.baseUrl && k.model);
+    const usable = ctx.keys.filter((k) => k.apiKey && k.baseUrl && k.model && !k.paidIsolated);
     if (action === 'list' || action === 'show') {
       const memories = await listModelMemories();
       return { text: formatModelMemoryPrompt(usable, memories) };
@@ -1047,12 +1047,12 @@ async function runCeoToolInner(
     // 指定雲端金鑰，沒指定就自動挑（有圖優先看圖模型）
     let key = pickCloudKey(ctx.keys, modelHint);
     if (img && key && !keyVision(key)) {
-      const visionKey = ctx.keys.find((k) => k.apiKey && k.baseUrl && k.model && keyVision(k) && !isCodingOnlyKey(k));
+      const visionKey = ctx.keys.find((k) => k.apiKey && k.baseUrl && k.model && !k.paidIsolated && keyVision(k) && !isCodingOnlyKey(k));
       if (visionKey) key = visionKey;
     }
     if (!key) {
       const labels = ctx.keys
-        .filter((k) => k.apiKey && k.baseUrl && k.model && !isCodingOnlyKey(k))
+        .filter((k) => k.apiKey && k.baseUrl && k.model && !k.paidIsolated && !isCodingOnlyKey(k))
         .map((k) => k.label);
       return {
         text:
@@ -1094,7 +1094,7 @@ async function runCeoToolInner(
     // 圓桌是一般討論：寫程式專用／非文字模型不進；Groq 有 8000 TPM 預算，
     // 多輪圓桌很容易爆，有其他模型時先不用它（只剩它時照用）
     const roundtableKeys = ctx.keys.filter(
-      (k) => k.apiKey && k.baseUrl && k.model && !isCodingOnlyKey(k) && !isNonTextKey(k),
+      (k) => k.apiKey && k.baseUrl && k.model && !k.paidIsolated && !isCodingOnlyKey(k) && !isNonTextKey(k),
     );
     const withoutBudget = roundtableKeys.filter((k) => !tpmBudgetFor(k.provider, k.baseUrl));
     const models = (withoutBudget.length >= 2 ? withoutBudget : roundtableKeys).map((k) => ({

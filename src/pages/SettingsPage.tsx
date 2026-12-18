@@ -2100,10 +2100,12 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
             {scoutMsg}
           </div>
         ) : null}
-        {scoutList.length === 0 ? (
-          <p className="muted" style={{ marginTop: 8 }}>{t('scout_empty')}</p>
-        ) : (
-          scoutList.slice(0, 20).map((c) => (
+        {(() => {
+          const active = scoutList.filter((c) => c.status !== 'dismissed');
+          const dismissed = scoutList.filter((c) => c.status === 'dismissed');
+          const dismissedOpen = !!ceoOpen['scout-dismissed'];
+          const renderCandidate = (c: ProviderCandidate) => (
+
             <div
               key={c.id}
               style={{ border: '1px solid var(--border)', borderRadius: 8, padding: 10, marginTop: 8 }}
@@ -2117,7 +2119,7 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
                       ? t('scout_card')
                       : t('scout_card_unknown')}
                   {c.openAiCompatible === true ? ' · OpenAI' : ''}
-                  {' · ' + c.score}
+                  {c.status !== 'dismissed' && c.score > 0 ? ' · ' + c.score : ''}
                 </span>
                 {c.status === 'registered' ? (
                   <span className="muted" style={{ fontSize: 12 }}>{t('scout_registered')}</span>
@@ -2143,7 +2145,7 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
               <div className="muted" style={{ fontSize: 12, marginTop: 2, overflowWrap: 'anywhere' }}>
                 {c.signupUrl}
               </div>
-              {c.note && c.status === 'failed' ? (
+              {c.note && (c.status === 'failed' || c.status === 'dismissed') ? (
                 <div className="muted" style={{ fontSize: 12, marginTop: 2, overflowWrap: 'anywhere' }}>
                   {c.note}
                 </div>
@@ -2205,8 +2207,31 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
                 ) : null}
               </div>
             </div>
-          ))
-        )}
+          );
+          return (
+            <>
+              {active.length === 0 && dismissed.length === 0 ? (
+                <p className="muted" style={{ marginTop: 8 }}>{t('scout_empty')}</p>
+              ) : (
+                active.slice(0, 20).map(renderCandidate)
+              )}
+              {dismissed.length ? (
+                <>
+                  <button
+                    type="button"
+                    className="ghost small"
+                    style={{ marginTop: 8 }}
+                    aria-expanded={dismissedOpen}
+                    onClick={() => toggleCeoCard('scout-dismissed')}
+                  >
+                    {t('scout_dismissed_section', { n: dismissed.length })} {dismissedOpen ? '▾' : '▸'}
+                  </button>
+                  {dismissedOpen ? dismissed.slice(0, 20).map(renderCandidate) : null}
+                </>
+              ) : null}
+            </>
+          );
+        })()}
         <AdvancedSection open={!!ceoOpen['scout-adv']} onToggle={() => toggleCeoCard('scout-adv')}>
         <div className="row time-row" style={{ marginTop: 8, gap: 8, alignItems: 'center' }}>
           <div className="grow">{t('scout_enable')}</div>
@@ -2427,7 +2452,9 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
             </button>
             {groupOpen
               ? (() => {
-                  const { newest, older } = splitSeries(group);
+                  const paid = group.filter((k) => k.paidIsolated);
+                  const { newest, older } = splitSeries(group.filter((k) => !k.paidIsolated));
+                  const paidOpen = !!modelOpen['paid:' + prov.id];
                   const olderOpen = !!modelOpen['older:' + prov.id];
                   const renderEntry = (entry: KeyEntry) => {
         const open = !!modelOpen['key:' + entry.id] || editing === entry.id;
@@ -2445,9 +2472,9 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
                 >
                   {keyPurposes(entry).join(' · ') || 'non-text'}
                 </div>
-                {entry.autoManaged || entry.quarantine || entry.demoted || entry.manualModel ? (
+                {entry.autoManaged || entry.quarantine || entry.demoted || entry.manualModel || entry.paidIsolated || entry.paidWarning ? (
                   <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
-                    {[entry.autoManaged ? t('model_auto_badge') : '', entry.quarantine ? t('model_quarantine_badge') : '', entry.demoted ? t('model_demoted_badge') : '', entry.manualModel ? t('model_manual_badge') : ''].filter(Boolean).join(' · ')}
+                    {[entry.paidIsolated ? t('model_paid_badge') + (entry.paidReason ? '（' + entry.paidReason + '）' : '') : '', entry.paidWarning ? t('model_paid_warning') : '', entry.autoManaged ? t('model_auto_badge') : '', entry.quarantine ? t('model_quarantine_badge') : '', entry.demoted ? t('model_demoted_badge') : '', entry.manualModel ? t('model_manual_badge') : ''].filter(Boolean).join(' · ')}
                   </div>
                 ) : null}
                 {isCodingOnlyKey(entry) ? (
@@ -2655,6 +2682,20 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
                             {t('models_older_backup', { n: older.length })} {olderOpen ? '▾' : '▸'}
                           </button>
                           {olderOpen ? older.map(renderEntry) : null}
+                        </>
+                      ) : null}
+                      {paid.length ? (
+                        <>
+                          <button
+                            type="button"
+                            className="ghost small"
+                            style={{ marginTop: 8 }}
+                            aria-expanded={paidOpen}
+                            onClick={() => toggleModelCard('paid:' + prov.id)}
+                          >
+                            {t('models_paid_isolated', { n: paid.length })} {paidOpen ? '▾' : '▸'}
+                          </button>
+                          {paidOpen ? paid.map(renderEntry) : null}
                         </>
                       ) : null}
                     </>

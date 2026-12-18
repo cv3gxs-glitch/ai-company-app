@@ -49,6 +49,8 @@ export interface RouteCandidate {
   healthScore?: number | null;
   /** 已從清單消失降權（v0.50.73 系列備援判定用） */
   demoted?: boolean;
+  /** v0.50.83 付費隔離：非免費模型永不自動路由（手動指定才可用） */
+  paidIsolated?: boolean;
   /** 用途標籤（v0.50.64）：沒給時由 provider+model 推導；任務用途不在標籤內就排到備援 */
   purposes?: ModelPurposeTag[];
   /** 這顆模型的 TPM 預算覆寫；沒給時照 PROVIDER_TPM_BUDGETS */
@@ -422,6 +424,10 @@ export function rankCandidates(
     const unmeasured = !(typeof avg === 'number' && Number.isFinite(avg) && avg > 0);
 
     let eligible = true;
+    if (candidate.paidIsolated && !candidate.manual) {
+      eligible = false;
+      reasons.push('付費隔離（非免費模型，不自動路由）');
+    }
     if (task.needsVision && !candidate.vision) {
       eligible = false;
       reasons.push('不支援看圖');

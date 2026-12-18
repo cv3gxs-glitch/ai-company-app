@@ -40,7 +40,7 @@ function usable(k: KeyEntry): boolean {
 /** 照設定的大腦優先順序排：地端 'local' 也參與排序，不再固定塞在最後。 */
 function orderedBrainItems(keys: KeyEntry[], settings: AppSettings, estimatedPromptTokens?: number): OrderedBrainItem[] {
   const order = settings.brainOrder ?? [];
-  const available = keys.filter((k) => usable(k) && !isCodingOnlyKey(k));
+  const available = keys.filter((k) => usable(k) && !k.paidIsolated && !isCodingOnlyKey(k));
   // 使用者沒手動排優先順序：交給統一 ModelRouter 依路由偏好評分
   // （速度／均衡／品質；手動排序存在時完全照手動順序，偏好不覆蓋）
   if (order.length === 0) {

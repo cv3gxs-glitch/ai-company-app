@@ -6,6 +6,7 @@
 // 純邏輯（parse/merge/晉升判定）與 fetch 分開，方便 runtime 測試。
 
 import { recordDiag } from './diagnostics';
+import { isPaymentErrorText, shouldIsolateFromHistory } from './paidModelCore';
 import { listModelMemories, modelMemoryKey, recordModelSuccess } from './modelMemory';
 import { PROVIDER_PRESETS, type KeyEntry, type ProviderId } from './store';
 import {
@@ -38,6 +39,7 @@ export interface ModelSyncState {
   removed: string[];
   demoted: string[];
   promoted: string[];
+  paidIsolated: string[];
   errors: string[];
 }
 
@@ -54,6 +56,7 @@ export function loadModelSyncState(): ModelSyncState {
         added: Array.isArray(p.added) ? p.added : [],
         removed: Array.isArray(p.removed) ? p.removed : [],
         demoted: Array.isArray(p.demoted) ? p.demoted : [],
+        paidIsolated: Array.isArray(p.paidIsolated) ? p.paidIsolated : [],
         promoted: Array.isArray(p.promoted) ? p.promoted : [],
         errors: Array.isArray(p.errors) ? p.errors : [],
       };
@@ -61,7 +64,7 @@ export function loadModelSyncState(): ModelSyncState {
   } catch {
     /* 讀不到就當沒同步過 */
   }
-  return { lastSyncAt: 0, added: [], removed: [], demoted: [], promoted: [], errors: [] };
+  return { lastSyncAt: 0, added: [], removed: [], demoted: [], promoted: [], paidIsolated: [], errors: [] };
 }
 
 function saveModelSyncState(s: ModelSyncState): void {
@@ -105,6 +108,7 @@ export async function syncModels(keys: KeyEntry[], opts: SyncOptions = {}): Prom
   const removed: string[] = [];
   const demoted: string[] = [];
   const promoted: string[] = [];
+  const paidIsolated: string[] = [];
   const errors: string[] = [];
 
   // 每家 canonical provider＋端點＋金鑰只同步一次（cohere/cohereCode 同一家，
@@ -136,15 +140,31 @@ export async function syncModels(keys: KeyEntry[], opts: SyncOptions = {}): Prom
       added.push(...merged.added.map((m) => canon + ':' + m));
       removed.push(...merged.removed.map((m) => canon + ':' + m));
       demoted.push(...merged.demoted.map((m) => canon + ':' + m));
+      paidIsolated.push(...merged.paidIsolated.map((m) => canon + ':' + m));
     } catch (e) {
       errors.push(source.provider + '：' + (e instanceof Error ? e.message : String(e)).slice(0, 80));
     }
   }
 
-  // 探測隔離模型：小請求成功會寫進模型記憶，下面晉升判定就看得到
+  // 一次性清理（每次同步順便跑，冪等）：從未成功且失敗是付費類的既有條目直接隔離；
+  // 手動/釘選只標警告。付費隔離的永不探測。
+  try {
+    const mems0 = await listModelMemories();
+    const byKey0 = new Map(mems0.map((m) => [m.key, m]));
+    next = next.map((k) => {
+      if (k.paidIsolated || !k.model) return k;
+      const mem = byKey0.get(modelMemoryKey(k));
+      if (!mem || !shouldIsolateFromHistory(mem)) return k;
+      if (k.manualModel || protectedIds.has(k.id)) return { ...k, paidWarning: true, paidReason: '曾回付費錯誤' };
+      paidIsolated.push(k.provider + ':' + k.model);
+      return { ...k, paidIsolated: true, paidReason: '曾回付費錯誤且從未成功', quarantine: false };
+    });
+  } catch { /* 記憶讀不到就不清理 */ }
+
+  // 探測隔離試用模型（免費的才試）：小請求成功會寫進模型記憶，下面晉升判定就看得到
   const probeLimit = opts.probeLimit ?? 2;
   if (probeLimit > 0) {
-    const quarantined = next.filter((k) => k.quarantine && k.autoManaged && k.apiKey && k.baseUrl);
+    const quarantined = next.filter((k) => k.quarantine && !k.paidIsolated && k.autoManaged && k.apiKey && k.baseUrl);
     if (quarantined.length) {
       try {
         const { testKey } = await import('./llm');
@@ -152,8 +172,14 @@ export async function syncModels(keys: KeyEntry[], opts: SyncOptions = {}): Prom
           try {
             await testKey(k);
             await recordModelSuccess(k, { task: 'model-sync-probe' });
-          } catch {
-            /* 探測失敗就繼續隔離，router 備援位置還會自然試到 */
+          } catch (e) {
+            const msg = e instanceof Error ? e.message : String(e);
+            if (isPaymentErrorText(msg)) {
+              // 探測撞付費牆：立刻永久隔離，之後不再試
+              next = next.map((x) => x.id === k.id ? { ...x, paidIsolated: true, paidReason: '探測回付費錯誤', quarantine: false } : x);
+              paidIsolated.push(k.provider + ':' + k.model);
+            }
+            /* 其他探測失敗就繼續隔離試用 */
           }
         }
       } catch {
@@ -167,7 +193,7 @@ export async function syncModels(keys: KeyEntry[], opts: SyncOptions = {}): Prom
     const mems = await listModelMemories();
     const byKey = new Map(mems.map((m) => [m.key, m]));
     next = next.map((k) => {
-      if (!k.quarantine || k.demoted) return k;
+      if (!k.quarantine || k.demoted || k.paidIsolated) return k;
       const mem = byKey.get(modelMemoryKey(k));
       if (mem && shouldPromote(mem.successCount, mem.failureCount)) {
         promoted.push(k.provider + ':' + k.model);
@@ -179,14 +205,14 @@ export async function syncModels(keys: KeyEntry[], opts: SyncOptions = {}): Prom
     /* 記憶讀不到就不晉升 */
   }
 
-  const state: ModelSyncState = { lastSyncAt: now, added, removed, demoted, promoted, errors };
+  const state: ModelSyncState = { lastSyncAt: now, added, removed, demoted, promoted, paidIsolated, errors };
   saveModelSyncState(state);
-  if (added.length || removed.length || demoted.length || promoted.length || errors.length) {
+  if (added.length || removed.length || demoted.length || promoted.length || paidIsolated.length || errors.length) {
     recordDiag({
       category: 'tool',
       source: 'model-sync',
       message:
-        `模型自動迭代：新增 ${added.length}、移除 ${removed.length}、降權 ${demoted.length}、` +
+        `模型自動迭代：新增 ${added.length}、移除 ${removed.length}、降權 ${demoted.length}、付費隔離 ${paidIsolated.length}、` +
         `晉升 ${promoted.length}、失敗 ${errors.length}` +
         (added.length ? '；新模型 ' + added.slice(0, 6).join('、') : '') +
         (removed.length ? '；移除 ' + removed.slice(0, 6).join('、') : ''),

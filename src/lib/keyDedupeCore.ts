@@ -21,6 +21,9 @@ export interface DedupeEntry {
   lastSeenAt?: number;
   missCount?: number;
   demoted?: boolean;
+  paidIsolated?: boolean;
+  paidReason?: string;
+  paidWarning?: boolean;
 }
 
 /** 同一家供應商的 provider id 正規化（cohereCode 是 Cohere 的寫程式模型入口） */
@@ -97,6 +100,10 @@ export function dedupeKeyEntries<T extends DedupeEntry>(
       autoManaged: winner.manualModel || loser.manualModel ? undefined : winner.autoManaged && loser.autoManaged ? true : winner.autoManaged,
       quarantine: winner.manualModel || loser.manualModel ? false : winner.quarantine && loser.quarantine ? true : winner.quarantine,
       demoted: winner.demoted && loser.demoted ? true : winner.demoted,
+      // 付費隔離：任一邊隔離就隔離（手動條目只警告不隔離）
+      paidIsolated: winner.manualModel || loser.manualModel ? undefined : winner.paidIsolated || loser.paidIsolated || undefined,
+      paidReason: winner.paidReason || loser.paidReason,
+      paidWarning: winner.paidWarning || loser.paidWarning || undefined,
       vision: winner.vision || loser.vision,
       image: winner.image || loser.image,
       createdAt: Math.min(winner.createdAt || loser.createdAt, loser.createdAt || winner.createdAt),

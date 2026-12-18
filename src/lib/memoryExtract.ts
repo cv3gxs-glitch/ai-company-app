@@ -33,7 +33,7 @@ const EXTRACT_SYSTEM =
 async function pickLightKeys(): Promise<KeyEntry[]> {
   const [keys, settings] = await Promise.all([loadKeys(), loadSettings()]);
   void settings;
-  const usable = keys.filter((k) => k.apiKey && k.baseUrl && k.model && !isCodingOnlyKey(k) && !isNonTextKey(k));
+  const usable = keys.filter((k) => k.apiKey && k.baseUrl && k.model && !k.paidIsolated && !isCodingOnlyKey(k) && !isNonTextKey(k));
   if (!usable.length) return [];
   const ranked = rankCandidates(
     usable.map((k, i) => ({

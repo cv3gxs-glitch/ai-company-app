@@ -48,6 +48,11 @@ export interface KeyEntry {
   missCount?: number;
   /** 已從清單消失、降權待移除 */
   demoted?: boolean;
+  /** v0.50.83 付費隔離：非免費模型直接隔離，不試用、不探測、不路由 */
+  paidIsolated?: boolean;
+  paidReason?: string;
+  /** 手動/釘選但疑似付費：保留可用，只在設定頁警告 */
+  paidWarning?: boolean;
 }
 
 /** 預設哪些服務的金鑰能生圖（只有使用者按過開關才會蓋掉） */

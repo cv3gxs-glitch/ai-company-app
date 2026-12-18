@@ -3,6 +3,7 @@
 import { purposesForModel } from './modelRouter.ts';
 import type { KeyEntry } from './store.ts';
 import { canonicalProviderId, dedupeKeyEntries, normalizeEndpoint } from './keyDedupeCore.ts';
+import { classifyDiscoveredModel } from './paidModelCore.ts';
 
 export { canonicalProviderId, dedupeKeyEntries };
 
@@ -137,6 +138,8 @@ export interface MergeResult {
   added: string[];
   removed: string[];
   demoted: string[];
+  /** v0.50.83 新隔離的付費/未知價格模型（不試用、不路由） */
+  paidIsolated: string[];
 }
 
 /**
@@ -155,7 +158,8 @@ export function mergeDiscovered(
   const added: string[] = [];
   const removed: string[] = [];
   const demoted: string[] = [];
-  if (!discovered.length) return { keys, added, removed, demoted };
+  const paidIsolated: string[] = [];
+  if (!discovered.length) return { keys, added, removed, demoted, paidIsolated };
 
   const provider = canonicalProviderId(source.provider);
   const discoveredIds = new Set(discovered.map((m) => m.id));
@@ -173,6 +177,23 @@ export function mergeDiscovered(
       continue;
     }
     if (discoveredIds.has(k.model)) {
+      const disc = discovered.find((m) => m.id === k.model);
+      const verdict = classifyDiscoveredModel(provider, k.model, disc?.free);
+      if (verdict.verdict !== 'free' && !k.paidIsolated) {
+        if (k.manualModel || protectedIds.has(k.id)) {
+          // 手動/釘選保留可用，只標警告
+          next.push({ ...k, paidWarning: true, paidReason: verdict.reason });
+        } else {
+          paidIsolated.push(k.model);
+          next.push({ ...k, paidIsolated: true, paidReason: verdict.reason, quarantine: false, lastSeenAt: now, missCount: 0 });
+        }
+        continue;
+      }
+      if (verdict.verdict === 'free' && k.paidIsolated && k.autoManaged) {
+        // 後來變免費（價格歸零/加 :free）：解除隔離回隔離試用
+        next.push({ ...k, paidIsolated: undefined, paidReason: undefined, quarantine: true, lastSeenAt: now, missCount: 0, demoted: false });
+        continue;
+      }
       next.push(
         k.autoManaged ? { ...k, lastSeenAt: now, missCount: 0, demoted: false } : k,
       );
@@ -192,13 +213,43 @@ export function mergeDiscovered(
     next.push({ ...k, missCount: miss, demoted: true, quarantine: true });
   }
 
-  // 2) 新模型：挑分數最高、未存在的加入，隔離試用；總量有上限
-  const autoCount = next.filter((k) => sameProvider(k) && k.autoManaged).length;
+  // 2) 新模型：只有判定免費的才加入隔離試用；付費/未知價格直接隔離、不試用
+  const presetModel = preset?.model ?? '';
+  const fresh = discovered.filter((m) => !existingModels.has(m.id));
+  const paidFresh = fresh.filter(
+    (m) => classifyDiscoveredModel(provider, m.id, m.free).verdict !== 'free' && m.id !== presetModel,
+  );
+  const paidRoom = Math.max(0, 40 - next.filter((k) => sameProvider(k) && k.paidIsolated).length);
+  for (const m of paidFresh.slice(0, paidRoom)) {
+    if (!purposesForModel(provider, m.id).length) continue;
+    const verdict = classifyDiscoveredModel(provider, m.id, m.free);
+    const entry: KeyEntry = {
+      id: 'auto_' + provider + '_' + hashId((provider === 'custom' ? source.baseUrl + ':' : '') + m.id),
+      label: (preset?.name ?? source.label ?? provider) + ' · ' + m.id.split('/').pop(),
+      provider: provider as KeyEntry['provider'],
+      model: m.id,
+      baseUrl: source.baseUrl,
+      accountId: source.accountId || '',
+      apiKey: source.apiKey,
+      createdAt: now,
+      vision: keyVisionOf(source),
+      image: false,
+      autoManaged: true,
+      paidIsolated: true,
+      paidReason: verdict.reason,
+      discoveredAt: now,
+      lastSeenAt: now,
+      missCount: 0,
+    };
+    if (next.some((k) => k.id === entry.id)) continue;
+    next = [...next, entry];
+    paidIsolated.push(m.id);
+  }
+  const autoCount = next.filter((k) => sameProvider(k) && k.autoManaged && !k.paidIsolated).length;
   const room = Math.max(0, MAX_AUTO_PER_PROVIDER - autoCount);
   if (room > 0) {
-    const presetModel = preset?.model ?? '';
-    const candidates = discovered
-      .filter((m) => !existingModels.has(m.id))
+    const candidates = fresh
+      .filter((m) => classifyDiscoveredModel(provider, m.id, m.free).verdict === 'free' || m.id === presetModel)
       .map((m) => ({ m, score: discoveredScore(provider, m) + (m.id === presetModel ? 100 : 0) }))
       .filter((x) => x.score > -Infinity)
       .sort((a, b) => b.score - a.score)
@@ -228,7 +279,7 @@ export function mergeDiscovered(
     }
   }
   const deduped = dedupeKeyEntries(next, protectedIds);
-  return { keys: deduped.keys, added, removed, demoted };
+  return { keys: deduped.keys, added, removed, demoted, paidIsolated };
 }
 
 /** 隔離晉升判定：成功次數夠且成功率不差就解除隔離 */

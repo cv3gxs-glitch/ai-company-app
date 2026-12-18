@@ -136,7 +136,7 @@ export default function RoundtablePage({ keys, pro, onNeedPro }: Props) {
     }
   }
 
-  const usable = keys.filter((k) => k.apiKey && k.baseUrl && k.model && !isCodingOnlyKey(k));
+  const usable = keys.filter((k) => k.apiKey && k.baseUrl && k.model && !k.paidIsolated && !isCodingOnlyKey(k));
 
   useEffect(() => {
     mounted.current = true;

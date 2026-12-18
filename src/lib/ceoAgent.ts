@@ -13,7 +13,8 @@ import { formatMemoryPrompt } from './memoryProfile';
 import { formatSkillsPrompt } from './skillStore';
 import { formatGoalsPrompt } from './goalStore';
 import { scheduleMemoryExtraction } from './memoryExtract';
-import { loadKeys, loadSettings } from './store';
+import { loadKeys, loadSettings, saveKeys } from './store';
+import { isPaymentErrorText } from './paidModelCore';
 import { compileErrorDigest, extractErrorLog } from './buildLog';
 import { isAbortError, makeAbortError } from './appError';
 import {
@@ -997,7 +998,8 @@ async function classifyCeoIntent(
 // ---------------------------------------------------------------------------
 
 function usableKeys(keys: KeyEntry[]): KeyEntry[] {
-  return keys.filter((k) => !!k.apiKey && !!k.baseUrl && !!k.model);
+  // v0.50.83 付費隔離模型不進自動路由；使用者手動指定（locked）走 orderedCandidates 特例
+  return keys.filter((k) => !!k.apiKey && !!k.baseUrl && !!k.model && !k.paidIsolated);
 }
 
 /** CEO 只用雲端模型：地端選項與已刪除／未填好的金鑰一律回到自動模式 */
@@ -1005,7 +1007,7 @@ function effectiveChoice(choice: string, keys: KeyEntry[]): string {
   if (!choice || choice === 'local') return '';
   if (choice.startsWith('key:')) {
     const id = choice.slice(4);
-    return usableKeys(keys).some((k) => k.id === id) ? choice : '';
+    return keys.some((k) => k.id === id && !!k.apiKey && !!k.baseUrl && !!k.model) ? choice : '';
   }
   return '';
 }
@@ -1151,6 +1153,20 @@ async function markKeyCooldown(keyId: string, ms: number): Promise<void> {
   await saveCeoModelCooldown(cachedCooldowns);
 }
 
+/** v0.50.83 執行期撞付費牆：立刻永久隔離並持久化，之後永不自動路由/重試 */
+async function isolatePaidKey(key: KeyEntry, reason: string): Promise<void> {
+  try {
+    const all = await loadKeys();
+    let changed = false;
+    const next = all.map((k) => {
+      if (k.id !== key.id || k.paidIsolated || k.manualModel) return k;
+      changed = true;
+      return { ...k, paidIsolated: true, paidReason: reason, quarantine: false };
+    });
+    if (changed) await saveKeys(next);
+  } catch { /* 持久化失敗不擋任務；本次已用 deadKeys 排除 */ }
+}
+
 function orderedCandidates(
   keys: KeyEntry[],
   settings: AppSettings,
@@ -1166,7 +1182,7 @@ function orderedCandidates(
   const lockedId = lockedChoiceKeyId(choice);
   if (lockedId) {
     // 使用者手動指定就只用那一顆：覆蓋用途標籤與 TPM 預算，不排序、不輪替
-    const only = usable.find((k) => k.id === lockedId);
+    const only = keys.find((k) => k.id === lockedId && !!k.apiKey && !!k.baseUrl && !!k.model);
     if (only) return [only];
   }
   let list = autoOrderedKeys(keys, settings, purpose, memories, budgetOpts);
@@ -1566,6 +1582,11 @@ async function callModel(
           }
           await recordModelFailure(key, 'empty', { message: msg });
         }
+        if (isPaymentErrorText(msg, errStatusOf(e))) {
+          await recordModelFailure(key, 'auth', { message: msg });
+          if (!lockedId) await isolatePaidKey(key, '執行期回付費錯誤');
+          throw new Error(`${who} 是付費模型（${msg.slice(0, 160)}），已直接隔離、不再試用。請改用「自動」讓免費模型接手。`);
+        }
         if (isRateLimitText(msg) || errStatusOf(e) === 429) {
           if (rateRetries < 2) {
             rateRetries += 1;
@@ -1721,6 +1742,13 @@ async function callModel(
             break;
           }
           const status = errStatusOf(e);
+          if (isPaymentErrorText(msg, status)) {
+            await recordModelFailure(key, 'auth', { message: msg });
+            await isolatePaidKey(key, '執行期回付費錯誤');
+            deadKeys.add(keyId);
+            opts.onAttemptFailure?.(`「${label}」是付費模型，已直接隔離不再試用：${msg.slice(0, 160)}`);
+            break;
+          }
           if (isAuthErrorText(msg) || status === 401 || status === 403) {
             await recordModelFailure(key, 'auth', { message: msg });
             await markKeyCooldown(keyId, 60 * 60 * 1000);
