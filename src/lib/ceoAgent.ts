@@ -207,6 +207,23 @@ import {
   type DifficultyTier,
   type RepeatState,
 } from './ceoGuards';
+import {
+  VERIFIER_MAX_ATTEMPTS,
+  VERIFIER_TIMEOUT_MS,
+  blockingIssues,
+  buildVerifierInput,
+  decideVerifier,
+  formatIssueLine,
+  formatVerificationBadge,
+  parseVerifierVerdict,
+  rankVerifierCandidates,
+  verifierBounceLine,
+  verifierGate,
+  verifierSystemPrompt,
+  type ImportantKind,
+  type VerificationBadge,
+} from './verifierCore';
+import { healthRecordFor } from './failureLearningCore';
 
 // 取消錯誤已一般化到 appError（強化階段 4）：共用 '__APP_ABORT__'，
 // 舊 '__CEO_ABORT__' 仍被 isAbortError 認得，CEO 行為不變。
@@ -428,6 +445,183 @@ function taskStateSuffix(ctx: RunCtx): string {
   );
 }
 
+
+type FinishCheckOutcome = {
+  decision: 'accept' | 'bounce';
+  summary: string;
+  bounceLine?: string;
+  verification?: VerificationBadge;
+};
+
+/**
+ * 跨模型驗證（v0.50.81 驗證分離）：重要產出（報告／計畫／長答覆／hard）
+ * 交給與作者不同供應商的模型照 checklist 驗證，取代原本的 finish 自檢／
+ * 反思（同一個檢查點、共用 ctx.finishBounces 退回計數，上限 2，不雙重檢查）。
+ * 驗證模型經 ModelRouter 能力排序＋排除作者供應商挑選（排不到才退同供應商
+ * 不同模型）；輸入智慧截斷封頂；驗證不可用／逾時／解析失敗一律 fail-open
+ * 照常交付，只在診斷與徽章註明，不擋使用者。
+ */
+async function runCrossModelVerification(
+  ctx: RunCtx,
+  output: string,
+  opts: { isPlan?: boolean; important?: ImportantKind },
+): Promise<FinishCheckOutcome> {
+  const taskId = ctx.task.id;
+  const authorKey = ctx.keys.find((k) => k.id === ctx.activeModelKeyId);
+  const authorProvider = (authorKey?.provider || '').toLowerCase();
+  const plan = getCeoTask(taskId)?.plan || ctx.task.plan;
+  const input = buildVerifierInput({
+    requirement: ctx.task.requirement,
+    output,
+    planSteps: opts.isPlan ? undefined : plan?.steps?.map((st) => st.title + '（' + st.status + '）'),
+    actions: ctx.recentActions,
+    outputLabel: opts.isPlan ? '助理提出的計畫' : '助理的完成總結／答覆',
+  });
+  const failOpen = (reason: string): FinishCheckOutcome => {
+    const badge: VerificationBadge = { status: 'unavailable', notes: [] };
+    recordDiag({
+      category: 'tool',
+      source: 'ceo.verifier',
+      message: '跨模型驗證未完成，照常交付（fail-open）：' + reason,
+      meta: { bounces: ctx.finishBounces, tier: ctx.tier, important: opts.important || '', isPlan: !!opts.isPlan },
+    });
+    logTask(taskId, 'retry', '跨模型驗證未完成（' + reason.slice(0, 80) + '），照常交付');
+    return { decision: 'accept', summary: output + formatVerificationBadge(badge), verification: badge };
+  };
+  let attemptKeys: KeyEntry[] = [];
+  try {
+    const usable = usableKeys(ctx.keys).filter((k) => !isNonTextKey(k) && !isCodingOnlyKey(k));
+    let memories: Record<string, ModelMemory> = {};
+    try {
+      memories = memoryMapOf(await listModelMemories());
+    } catch {
+      memories = {};
+    }
+    const cooldowns = await currentCooldowns();
+    const order = ctx.settings.brainOrder ?? [];
+    const ranked = rankVerifierCandidates(
+      usable.map((k, i) => {
+        const stats = modelStats(modelStatsKey(k.provider, k.model), k.label || k.model);
+        const health = healthRecordFor(k.provider, k.model);
+        return {
+          id: k.id,
+          provider: k.provider,
+          model: k.model,
+          label: k.label,
+          vision: keyVision(k),
+          purposes: keyPurposes(k),
+          quarantine: !!k.quarantine || !!k.demoted || !!health?.demoted,
+          healthScore: health?.score ?? null,
+          priority: order.indexOf(k.id) < 0 ? 1000 + i : order.indexOf(k.id),
+          capabilityScore:
+            capabilityPriorForModel(k.provider, k.model) +
+            memoryRankAdjust(memories[modelMemoryKey(k)], false),
+          stats: { ...stats, cooldownUntil: cooldowns[k.id] || null },
+        };
+      }),
+      { provider: authorKey?.provider, id: ctx.activeModelKeyId || authorKey?.id },
+      { estimatedPromptTokens: estimatePromptTokens(input, verifierSystemPrompt()) },
+    );
+    const byId = new Map(usable.map((k) => [k.id, k]));
+    attemptKeys = ranked
+      .map((r) => byId.get(r.candidate.id))
+      .filter((k): k is KeyEntry => !!k)
+      .slice(0, VERIFIER_MAX_ATTEMPTS);
+  } catch (e) {
+    if (isAbort(e) || ctx.signal.aborted) throw abortError();
+    return failOpen('挑選驗證模型失敗：' + (e instanceof Error ? e.message : String(e)));
+  }
+  if (!attemptKeys.length) return failOpen('沒有可用的驗證模型（只有作者本人或無雲端金鑰）');
+  stageOf(ctx, '跨模型驗證中…');
+  let lastError = '';
+  for (const key of attemptKeys) {
+    checkAbort(ctx.signal);
+    const label = keyLabelOf(key);
+    const differentProvider = authorProvider
+      ? (key.provider || '').toLowerCase() !== authorProvider
+      : undefined;
+    try {
+      const res = await callModelWithTimeout(ctx.signal, VERIFIER_TIMEOUT_MS, (signal) =>
+        callModel([{ role: 'user', content: input }], verifierSystemPrompt(), {
+          keys: ctx.keys,
+          settings: ctx.settings,
+          choice: 'key:' + key.id,
+          signal,
+          maxTokens: 800,
+          purpose: 'general',
+        }),
+      );
+      ctx.callsThisRun += 1;
+      ctx.tokensThisRun += res.tokens;
+      const verdict = parseVerifierVerdict(res.text);
+      if (!verdict) {
+        lastError = label + ' 回覆無法解析';
+        recordDiag({
+          category: 'parse',
+          source: 'ceo.verifier',
+          message: '跨模型驗證回覆無法解析，換下一顆或照常交付',
+          meta: { verifier: label, bounces: ctx.finishBounces, tier: ctx.tier, important: opts.important || '' },
+        });
+        continue;
+      }
+      const blocking = blockingIssues(verdict);
+      const lowNotes = verdict.issues.filter((i) => i.severity === 'low').map(formatIssueLine);
+      const decision = decideVerifier(ctx.finishBounces, verdict);
+      if (decision === 'bounce') {
+        ctx.finishBounces += 1;
+        recordDiag({
+          category: 'tool',
+          source: 'ceo.verifier',
+          message:
+            '跨模型驗證未通過（' + label + (differentProvider ? '，不同供應商' : '，同供應商') +
+            '），第 ' + ctx.finishBounces + ' 次退回：' + blocking.map(formatIssueLine).join('；'),
+          meta: { verifier: label, differentProvider: !!differentProvider, bounces: ctx.finishBounces, issues: verdict.issues.length, tier: ctx.tier, important: opts.important || '' },
+        });
+        logTask(taskId, 'retry', '跨模型驗證未通過（第 ' + ctx.finishBounces + ' 次退回）：' + blocking.map((i) => i.detail).join('；').slice(0, 160));
+        return {
+          decision: 'bounce',
+          summary: output,
+          bounceLine: verifierBounceLine(blocking, ctx.finishBounces, !!opts.isPlan),
+        };
+      }
+      const badge: VerificationBadge = {
+        status: decision === 'accept-with-note' ? 'issues-accepted' : 'pass',
+        verifierLabel: label,
+        differentProvider,
+        notes: decision === 'accept-with-note' ? verdict.issues.map(formatIssueLine) : lowNotes,
+      };
+      recordDiag({
+        category: 'tool',
+        source: 'ceo.verifier',
+        message:
+          decision === 'accept-with-note'
+            ? '跨模型驗證退回達上限，接受並註明（' + label + '）：' + blocking.map(formatIssueLine).join('；')
+            : '跨模型驗證通過（' + label + (differentProvider ? '，不同供應商' : '，同供應商') + '）' +
+              (lowNotes.length ? '，低嚴重度提醒 ' + lowNotes.length + ' 項' : ''),
+        meta: { verifier: label, differentProvider: !!differentProvider, bounces: ctx.finishBounces, issues: verdict.issues.length, tier: ctx.tier, important: opts.important || '' },
+      });
+      logTask(
+        taskId,
+        'check',
+        decision === 'accept-with-note'
+          ? '跨模型驗證仍有問題（達退回上限），照常交付並註明'
+          : '跨模型驗證通過（驗證：' + label + (differentProvider ? '，與作者不同供應商' : '') + '）',
+      );
+      return { decision: 'accept', summary: output + formatVerificationBadge(badge), verification: badge };
+    } catch (e) {
+      if (isAbort(e) || ctx.signal.aborted) throw abortError();
+      lastError = label + ' 呼叫失敗：' + (e instanceof Error ? e.message : String(e));
+      recordDiag({
+        category: 'tool',
+        source: 'ceo.verifier',
+        message: '跨模型驗證呼叫失敗，換下一顆或照常交付：' + lastError,
+        meta: { verifier: label, bounces: ctx.finishBounces, tier: ctx.tier, important: opts.important || '' },
+      });
+    }
+  }
+  return failOpen(lastError || '驗證模型不可用');
+}
+
 /**
  * finish 檢查（v0.50.61 自檢＋v0.50.62 難度分級反思，共用同一個檢查點
  * 與退回計數，不重複檢查兩次）：hard 任務用反思 prompt 嚴格批評成果 vs
@@ -438,8 +632,22 @@ function taskStateSuffix(ctx: RunCtx): string {
 async function runFinishSelfCheck(
   ctx: RunCtx,
   summary: string,
-): Promise<{ decision: 'accept' | 'bounce'; summary: string; bounceLine?: string }> {
+): Promise<FinishCheckOutcome> {
   const taskId = ctx.task.id;
+  // v0.50.81 驗證分離：重要產出（hard／報告／計畫型任務／長答覆）改由不同
+  // 供應商模型驗證，取代下面的自檢／反思（同一檢查點、共用退回計數）；
+  // 一般任務維持輕量自檢、simple 跳過，設定關閉時回到原本行為。
+  const vGate = verifierGate({
+    enabled: ctx.settings.ceoVerifierEnabled !== false,
+    tier: ctx.tier,
+    kind: ctx.kind,
+    requirement: ctx.task.requirement,
+    output: summary,
+    planNeeded: !!ctx.task.planNeeded,
+  });
+  if (vGate.mode === 'verify') {
+    return runCrossModelVerification(ctx, summary, { important: vGate.important });
+  }
   const gate = finishCheckGate({
     tier: ctx.tier,
     kind: ctx.kind,
@@ -4055,6 +4263,21 @@ function createPlanningToolHandlers(env: PlanningToolEnv): Record<string, Planni
       }
       const taskNow = getCeoTask(taskId) || ctx.task;
       const fullPlan: CeoPlan = { ...plan, createdAt: taskNow.plan?.createdAt || plan.createdAt, updatedAt: Date.now() };
+      // v0.50.81 驗證分離：計畫是重要產出，提出前先由不同供應商模型照
+      // checklist 對照原始需求驗證；有實質問題退回修正（與 finish 自檢共用
+      // 退回計數上限 2），驗證不可用 fail-open 照常提出並在訊息附徽章。
+      let planVerification: VerificationBadge | undefined;
+      let planBadgeText = '';
+      if (ctx.settings.ceoVerifierEnabled !== false) {
+        const planText = planToText(fullPlan);
+        const check = await runCrossModelVerification(ctx, planText, { isPlan: true, important: 'plan' });
+        if (check.decision === 'bounce') {
+          resultLines.push(check.bounceLine || '跨模型驗證未通過，請修正計畫後重新提出。');
+          return;
+        }
+        planVerification = check.verification;
+        planBadgeText = check.summary.slice(planText.length);
+      }
       const assistantNewRepo = ctx.kind === 'assistant' && !!plan.newRepo;
       const repoFull = ctx.task.newApp && plan.newRepo ? `${ctx.owner}/${plan.newRepo}` : ctx.task.repo;
       ctx.task = {
@@ -4075,7 +4298,13 @@ function createPlanningToolHandlers(env: PlanningToolEnv): Record<string, Planni
         ...(ctx.task.newApp || assistantNewRepo ? { newRepoName: plan.newRepo, newApp: true } : {}),
       });
       logTask(taskId, 'plan', (isRevision ? '已更新計畫：' : '已提出計畫：') + fullPlan.goal);
-      addCeoMessage({ role: 'assistant', text: planMessageText(fullPlan), kind: 'text', taskId });
+      addCeoMessage({
+        role: 'assistant',
+        text: planMessageText(fullPlan) + planBadgeText,
+        kind: 'text',
+        taskId,
+        verification: planVerification,
+      });
       env.proposed = fullPlan;
       return 'break';
     },
@@ -4449,7 +4678,9 @@ async function executeTask(
         consecutiveNoOp = 0;
         continue;
       }
-      // v0.50.61/62：直接回文字收尾做 finish 檢查（hard 反思／normal 助理自檢／simple 跳過，gate 決定）
+      // v0.50.61/62/81：直接回文字收尾做 finish 檢查（重要產出跨模型驗證／
+      // normal 輕量自檢／simple 跳過，gate 決定；驗證徽章附在訊息尾端）
+      let proseVerification: VerificationBadge | undefined;
       {
         const check = await runFinishSelfCheck(ctx, prose);
         if (check.decision === 'bounce') {
@@ -4462,8 +4693,9 @@ async function executeTask(
           continue;
         }
         prose = check.summary;
+        proseVerification = check.verification;
       }
-      addCeoMessage({ role: 'assistant', text: prose, kind: 'text', taskId });
+      addCeoMessage({ role: 'assistant', text: prose, kind: 'text', taskId, verification: proseVerification });
       patchCeoTask(taskId, {
         status: 'success',
         phase: '已回覆',
@@ -4606,7 +4838,9 @@ async function executeTask(
     }
 
     if (finishSummary !== null && !committedSha) {
-      // v0.50.61/62：finish 前檢查（hard 反思／normal 助理自檢／simple 跳過，gate 決定；共用退回計數）
+      // v0.50.61/62/81：finish 前檢查（重要產出跨模型驗證／normal 輕量自檢／
+      // simple 跳過，gate 決定；共用退回計數，驗證徽章附在訊息尾端）
+      let finishVerification: VerificationBadge | undefined;
       {
         const check = await runFinishSelfCheck(ctx, finishSummary);
         if (check.decision === 'bounce') {
@@ -4624,11 +4858,12 @@ async function executeTask(
           continue;
         }
         finishSummary = check.summary;
+        finishVerification = check.verification;
       }
       const taskNow = getCeoTask(taskId) || ctx.task;
       const shown =
         ctx.kind === 'app' && taskNow.apkUrl ? finalMessage(taskNow, finishSummary) : finishSummary;
-      addCeoMessage({ role: 'assistant', text: shown, kind: 'text', taskId });
+      addCeoMessage({ role: 'assistant', text: shown, kind: 'text', taskId, verification: finishVerification });
       patchCeoTask(taskId, {
         status: 'success',
         phase: '完成',
@@ -4696,10 +4931,11 @@ async function executeTask(
           continue;
         }
         let summary = finishSummary || savedSummary || '程式已推上 GitHub，編譯成功。';
-        // v0.50.62：hard App 任務編譯成功後、交付前做一次反思（批評成果 vs 原始需求）；
-        // 有缺口退回迴圈補做（與 finish 自檢共用退回計數），只做一次避免反思迴圈。
-        if (ctx.tier === 'hard' && !ctx.reflectionBuildDone) {
-          ctx.reflectionBuildDone = true;
+        // v0.50.62/81：編譯成功後、交付前做 finish 檢查（hard／重要產出跨模型
+        // 驗證，取代反思；normal App 由 gate 跳過，編譯結果即驗證）。有缺口退回
+        // 補做後會再驗證修正版（共用退回計數上限 2），接受後才標記完成。
+        let buildVerification: VerificationBadge | undefined;
+        if (!ctx.reflectionBuildDone) {
           const check = await runFinishSelfCheck(ctx, summary);
           if (check.decision === 'bounce') {
             savedSummary = summary;
@@ -4712,12 +4948,15 @@ async function executeTask(
             continue;
           }
           summary = check.summary;
+          buildVerification = check.verification;
+          ctx.reflectionBuildDone = true;
         }
         addCeoMessage({
           role: 'assistant',
           text: finalMessage(taskNow, summary) + (outcome.summaryLine ? '\n' + outcome.summaryLine : ''),
           kind: 'text',
           taskId,
+          verification: buildVerification,
         });
         patchCeoTask(taskId, {
           status: 'success',
