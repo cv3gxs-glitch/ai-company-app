@@ -97,8 +97,13 @@ function save(records: ArtifactRecord[]): void {
   try {
     const out = records.length > MAX_RECORDS ? records.slice(records.length - MAX_RECORDS) : records;
     localStorage.setItem(STORE_KEY, JSON.stringify(out));
-  } catch {
-    /* 存不下就算了，產物索引不能影響主流程 */
+  } catch (e) {
+    // 存不下不能影響主流程，但要留診斷，否則索引悄悄消失無從查起
+    recordDiag({
+      category: 'unknown',
+      source: 'artifactBus.save',
+      message: '產物索引寫入失敗：' + (e instanceof Error ? e.message : String(e)),
+    });
   }
 }
 
@@ -160,7 +165,12 @@ export function registerArtifact(input: ArtifactInput): RegisterResult {
     records.push(rec);
     save(records);
     return { ok: true, record: rec, deduped: false };
-  } catch {
+  } catch (e) {
+    recordDiag({
+      category: 'unknown',
+      source: 'artifactBus.register',
+      message: '產物登記失敗：' + (e instanceof Error ? e.message : String(e)),
+    });
     return { ok: false, reason: '登記失敗' };
   }
 }
@@ -182,7 +192,12 @@ export function listArtifacts(query: ArtifactQuery = {}): ArtifactRecord[] {
     out = out.slice().reverse();
     if (typeof query.limit === 'number' && query.limit > 0) out = out.slice(0, query.limit);
     return out;
-  } catch {
+  } catch (e) {
+    recordDiag({
+      category: 'parse',
+      source: 'artifactBus.list',
+      message: '產物索引查詢失敗：' + (e instanceof Error ? e.message : String(e)),
+    });
     return [];
   }
 }

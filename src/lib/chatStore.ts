@@ -15,6 +15,7 @@ import { isAbortError, makeAbortError } from './appError';
 import { cancelTaskRecord, failTaskRecord, startTaskRecord, succeedTaskRecord } from './taskMachine';
 import { createStreamThrottle } from './streamThrottle';
 import { formatMemoryPrompt } from './memoryProfile';
+import { ARTIFACT_FORMAT_PROMPT } from './artifactCardCore';
 import { scheduleMemoryExtraction } from './memoryExtract';
 
 export interface ChatMsg {
@@ -407,6 +408,7 @@ function buildSystem(settings: AppSettings, sources: SearchHit[], query = '', st
       '不確定的地方直接說不確定，不要編造數字或來源。' +
       '使用者如果明確要求換一種語言，照他的要求，之後再回到介面語言。',
   );
+  parts.push(ARTIFACT_FORMAT_PROMPT);
   // 結構化長期記憶（v0.50.52）：與這句話相關者優先，字數預算 800
   try {
     const mem = formatMemoryPrompt(800, query);

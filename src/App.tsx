@@ -19,7 +19,8 @@ import { useDragOrder } from './lib/useDragOrder';
 import { initLocale, t, useLocale } from './lib/i18n';
 import { loadEntitlement, toStatus, type Entitlement, type ProStatus } from './lib/entitle';
 import { handleAppBack } from './lib/backHandler';
-import { loadKeys, loadSettings, saveKeys, saveSettings, type AppSettings, type KeyEntry } from './lib/store';
+import { DEFAULT_SETTINGS, loadKeys, loadSettings, saveKeys, saveSettings, type AppSettings, type KeyEntry } from './lib/store';
+import { recordDiag } from './lib/diagnostics';
 import { VIDEO_GEN_ENABLED } from './lib/features';
 import { initScheduleRuntime } from './lib/scheduleRuntime';
 import { maybeAutoUploadSync } from './lib/encryptedSync';
@@ -94,9 +95,9 @@ export default function App() {
 
   /** v0.50.70 一次性清理：刪掉舊 Google Drive 備份留在裝置上的連線憑證 */
   useEffect(() => {
-    void cleanupLegacyDriveCredentials();
+    void cleanupLegacyDriveCredentials().catch(() => undefined);
     // v0.50.75 一次性遷移：專案記憶併入長期記憶（編輯 UI 已移除）
-    void migrateProjectMemoryToLongTerm();
+    void migrateProjectMemoryToLongTerm().catch(() => undefined);
   }, []);
 
   /** 回到前景或每分鐘重新讀一次資格：試用到期、付款剛好過期時不用重開 App 才生效 */
@@ -149,23 +150,23 @@ export default function App() {
   // 加密跨裝置同步自動上傳（v0.50.57）：每 30 秒檢查內容有沒有變，
   // 有開開關＋本次開啟填過同步密碼才會上傳，內部有節流；沒開就幾乎零成本
   useEffect(() => {
-    const timer = window.setInterval(() => void maybeAutoUploadSync(), 30000);
+    const timer = window.setInterval(() => void maybeAutoUploadSync().catch(() => undefined), 30000);
     return () => window.clearInterval(timer);
   }, []);
 
   // 排程／提醒執行層（v0.50.52）：同步原生鬧鐘、浮現錯過的提醒與排程任務
   useEffect(() => {
-    void initScheduleRuntime();
+    void initScheduleRuntime().catch(() => undefined);
     const onOpenTab = (e: Event) => {
       const detail = (e as CustomEvent<string>).detail;
-      if (detail === 'ceo' || detail === 'chat' || detail === 'settings' || detail === 'local') setTab(detail);
+      if (detail === 'ceo' || detail === 'chat' || detail === 'settings' || detail === 'local' || detail === 'records') setTab(detail);
     };
     window.addEventListener('ai-company:open-tab', onOpenTab);
     return () => window.removeEventListener('ai-company:open-tab', onOpenTab);
   }, []);
 
   useEffect(() => {
-    void hydrateCeo();
+    void hydrateCeo().catch(() => undefined);
     void Promise.all([
       loadKeys(),
       loadSettings(),
@@ -191,10 +192,20 @@ export default function App() {
         .then((r) => {
           if (r.changed) {
             setKeys(r.keys);
-            void saveKeys(r.keys);
+            void saveKeys(r.keys).catch(() => undefined);
           }
         })
         .catch(() => undefined);
+    }).catch((e: unknown) => {
+      // 穩定性：啟動讀取任一步失敗也不能白屏卡死——用預設設定先進 App，
+      // 使用者至少能進設定頁檢查／重填；失敗原因進診斷紀錄。
+      recordDiag({
+        category: 'unknown',
+        source: 'App.hydrate',
+        message: '啟動讀取失敗，已用預設設定進入：' + (e instanceof Error ? e.message : String(e)),
+      });
+      setSettings((prev) => prev ?? { ...DEFAULT_SETTINGS });
+      setReady(true);
     });
   }, []);
 

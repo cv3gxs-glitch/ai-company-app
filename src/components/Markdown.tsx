@@ -1,5 +1,21 @@
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { beautifyPlain } from '../lib/plainLayout';
+import {
+  barWidthPct,
+  chartFromKv,
+  chartFromTable,
+  hashText,
+  kvFromListItems,
+  kvFromParagraph,
+  kvToText,
+  reportInfoOf,
+  stripInline,
+  tableToMarkdown,
+  type BarChart,
+  type KvPair,
+} from '../lib/artifactCardCore';
+import { registerArtifact, type ArtifactSource } from '../lib/artifactBus';
+import { t, useLocale } from '../lib/i18n';
 
 /**
  * 把模型回覆當 Markdown 畫成有層次的版面：標題、清單、表格、程式碼、引用。
@@ -266,11 +282,14 @@ async function copyToClipboard(text: string): Promise<boolean> {
     ta.style.left = '0';
     ta.style.opacity = '0';
     document.body.appendChild(ta);
-    ta.focus();
-    ta.select();
-    const ok = document.execCommand('copy');
-    document.body.removeChild(ta);
-    return ok;
+    try {
+      ta.focus();
+      ta.select();
+      return document.execCommand('copy');
+    } finally {
+      // 穩定性：focus/select/execCommand 任一步拋錯也要清掉暫時 textarea，不留 DOM 殘留
+      ta.remove();
+    }
   } catch {
     return false;
   }
@@ -349,60 +368,337 @@ function CodeBlock({ text, lang }: { text: string; lang?: string }) {
   );
 }
 
-function MarkdownImpl({ text }: { text: string }) {
+// ---- Artifact 互動卡片（v0.50.82）----
+// 表格／key-value／數字圖表變成可點卡片：複製、分享、跳產物紀錄；
+// 辨識不到的區塊照原樣畫，不影響一般文字與程式碼。
+
+async function shareText(title: string, text: string): Promise<boolean> {
+  try {
+    // 動態載入：分享外掛不進首屏 bundle，按下去才載
+    const { Share } = await import('@capacitor/share');
+    await Share.share({ title, text, dialogTitle: title });
+    return true;
+  } catch {
+    /* 原生分享不可用／使用者取消，換 Web Share */
+  }
+  try {
+    if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+      await navigator.share({ title, text });
+      return true;
+    }
+  } catch {
+    /* 使用者取消分享不是錯誤，靜默結束 */
+    return true;
+  }
+  return copyToClipboard(text);
+}
+
+function openRecordsTab(): void {
+  try {
+    window.dispatchEvent(new CustomEvent('ai-company:open-tab', { detail: 'records' }));
+  } catch {
+    /* 非瀏覽器環境忽略 */
+  }
+}
+
+function CardShell({
+  title,
+  copyText,
+  children,
+}: {
+  title: string;
+  copyText: string;
+  children: ReactNode;
+}) {
+  const [state, setState] = useState<'idle' | 'ok'>('idle');
+  const timer = useRef<number | null>(null);
+  useEffect(
+    () => () => {
+      if (timer.current) window.clearTimeout(timer.current);
+    },
+    [],
+  );
+  async function onCopy(): Promise<void> {
+    if (await copyToClipboard(copyText)) {
+      setState('ok');
+      if (timer.current) window.clearTimeout(timer.current);
+      timer.current = window.setTimeout(() => setState('idle'), 1600);
+    }
+  }
+  return (
+    <div className="art-card">
+      <div className="art-card-head">
+        <span className="art-card-title">{title}</span>
+        <span className="art-card-actions">
+          <button type="button" className="art-btn" onClick={() => void onCopy()}>
+            {state === 'ok' ? t('card_copied') : t('card_copy')}
+          </button>
+          <button
+            type="button"
+            className="art-btn"
+            onClick={() => void shareText(title, copyText)}
+          >
+            {t('card_share')}
+          </button>
+          <button type="button" className="art-btn" onClick={openRecordsTab}>
+            {t('card_records')}
+          </button>
+        </span>
+      </div>
+      {children}
+    </div>
+  );
+}
+
+function BarChartView({ chart }: { chart: BarChart }) {
+  return (
+    <div className="art-chart" role="img" aria-label={chart.title || t('card_chart')}>
+      {chart.points.map((pt, i) => (
+        <div className="art-bar-row" key={i}>
+          <span className="art-bar-label">{pt.label}</span>
+          <span className="art-bar-track">
+            <span
+              className={'art-bar' + (pt.value < 0 ? ' neg' : '')}
+              style={{ width: barWidthPct(pt.value, chart.maxAbs) + '%' }}
+            />
+          </span>
+          <span className="art-bar-value">{pt.display}</span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+const TABLE_SHOW_ROWS = 8;
+const TABLE_MAX_ROWS = 200;
+
+function TableCard({ block }: { block: Extract<Block, { t: 'table' }> }) {
+  const chart = useMemo(() => chartFromTable(block.head, block.rows), [block]);
+  const [view, setView] = useState<'table' | 'chart'>('table');
+  const [open, setOpen] = useState(false);
+  const long = block.rows.length > TABLE_SHOW_ROWS;
+  const shownRows = (open ? block.rows : block.rows.slice(0, TABLE_SHOW_ROWS)).slice(
+    0,
+    TABLE_MAX_ROWS,
+  );
+  return (
+    <CardShell title={t('card_table')} copyText={tableToMarkdown(block.head, block.rows)}>
+      {chart ? (
+        <div className="art-view-toggle">
+          <button
+            type="button"
+            className={'art-btn' + (view === 'table' ? ' active' : '')}
+            onClick={() => setView('table')}
+          >
+            {t('card_view_table')}
+          </button>
+          <button
+            type="button"
+            className={'art-btn' + (view === 'chart' ? ' active' : '')}
+            onClick={() => setView('chart')}
+          >
+            {t('card_view_chart')}
+            {chart.title ? ' · ' + chart.title : ''}
+          </button>
+        </div>
+      ) : null}
+      {view === 'chart' && chart ? (
+        <BarChartView chart={chart} />
+      ) : (
+        <>
+          <div className="md-table">
+            <table>
+              <thead>
+                <tr>
+                  {block.head.map((c, j) => (
+                    <th key={j} style={{ textAlign: block.align[j] ?? 'left' }}>
+                      {inline(c)}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {shownRows.map((row, r) => (
+                  <tr key={r}>
+                    {row.map((c, j) => (
+                      <td key={j} style={{ textAlign: block.align[j] ?? 'left' }}>
+                        {inline(c)}
+                      </td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          {long ? (
+            <button type="button" className="code-toggle" onClick={() => setOpen((v) => !v)}>
+              {open
+                ? t('card_collapse')
+                : t('card_expand') + '（' + block.rows.length + '）'}
+            </button>
+          ) : null}
+        </>
+      )}
+    </CardShell>
+  );
+}
+
+function KvCard({ pairs }: { pairs: KvPair[] }) {
+  const chart = useMemo(() => chartFromKv(pairs), [pairs]);
+  const [view, setView] = useState<'kv' | 'chart'>('kv');
+  return (
+    <CardShell title={t('card_kv')} copyText={kvToText(pairs)}>
+      {chart ? (
+        <div className="art-view-toggle">
+          <button
+            type="button"
+            className={'art-btn' + (view === 'kv' ? ' active' : '')}
+            onClick={() => setView('kv')}
+          >
+            {t('card_kv')}
+          </button>
+          <button
+            type="button"
+            className={'art-btn' + (view === 'chart' ? ' active' : '')}
+            onClick={() => setView('chart')}
+          >
+            {t('card_view_chart')}
+          </button>
+        </div>
+      ) : null}
+      {view === 'chart' && chart ? (
+        <BarChartView chart={chart} />
+      ) : (
+        <dl className="art-kv">
+          {pairs.slice(0, 40).map((p, i) => (
+            <div className="art-kv-row" key={i}>
+              <dt>{p.key}</dt>
+              <dd>{inline(p.value)}</dd>
+            </div>
+          ))}
+        </dl>
+      )}
+    </CardShell>
+  );
+}
+
+function renderBlock(b: Block, idx: number): ReactNode {
+  switch (b.t) {
+    case 'h': {
+      const Tag = ('h' + Math.min(6, b.level + 1)) as 'h2' | 'h3' | 'h4' | 'h5' | 'h6';
+      return <Tag key={idx}>{inline(b.text)}</Tag>;
+    }
+    case 'code':
+      return <CodeBlock key={idx} text={b.text} lang={b.lang} />;
+    case 'quote':
+      return <blockquote key={idx}>{lines(b.text)}</blockquote>;
+    case 'hr':
+      return <hr key={idx} />;
+    case 'ul': {
+      // 無縮排的 key-value 清單變重點資訊卡；有縮排層級照原清單
+      const kv = b.items.every((it) => it.depth === 0)
+        ? kvFromListItems(b.items.map((it) => it.text))
+        : null;
+      return kv ? <KvCard key={idx} pairs={kv} /> : <ListBlock key={idx} block={b} />;
+    }
+    case 'ol':
+      return <ListBlock key={idx} block={b} />;
+    case 'table':
+      return <TableCard key={idx} block={b} />;
+    default: {
+      const kv = kvFromParagraph(b.text);
+      return kv ? <KvCard key={idx} pairs={kv} /> : <p key={idx}>{lines(b.text)}</p>;
+    }
+  }
+}
+
+/** 標題章節：點標題收合／展開，預設展開不藏內容 */
+function SectionBlock({
+  title,
+  level,
+  blocks,
+}: {
+  title: string;
+  level: number;
+  blocks: Block[];
+}) {
+  const [open, setOpen] = useState(true);
+  return (
+    <div className="art-section">
+      <button
+        type="button"
+        className={'art-section-head lv' + level}
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+      >
+        <span className="art-section-title">{inline(title)}</span>
+        <span className="art-section-arrow">{open ? '▾' : '▸'}</span>
+      </button>
+      {open ? blocks.map((b, i) => renderBlock(b, i)) : null}
+    </div>
+  );
+}
+
+/** 同一 session 已登記的報告雜湊，避免歷史訊息重複渲染時反覆寫索引 */
+const registeredReports = new Set<string>();
+
+function MarkdownImpl({
+  text,
+  artifactSource,
+}: {
+  text: string;
+  /** 給了才把報告型訊息登記 ArtifactBus（串流中不要給，定稿訊息才給） */
+  artifactSource?: ArtifactSource;
+}) {
+  // 換語言時卡片按鈕文字要跟著換（memo 只看 text，這裡訂閱 locale）
+  useLocale();
   // 沒有格式的純文字（網站抓回來的、地端小模型寫的）先整理成段落與清單
   const blocks = useMemo(() => parse(beautifyPlain(text)), [text]);
 
-  return (
-    <div className="md">
-      {blocks.map((b, idx) => {
-        switch (b.t) {
-          case 'h': {
-            const Tag = ('h' + Math.min(6, b.level + 1)) as 'h2' | 'h3' | 'h4' | 'h5' | 'h6';
-            return <Tag key={idx}>{inline(b.text)}</Tag>;
-          }
-          case 'code':
-            return <CodeBlock key={idx} text={b.text} lang={b.lang} />;
-          case 'quote':
-            return <blockquote key={idx}>{lines(b.text)}</blockquote>;
-          case 'hr':
-            return <hr key={idx} />;
-          case 'ul':
-          case 'ol':
-            return <ListBlock key={idx} block={b} />;
-          case 'table':
-            return (
-              <div className="md-table" key={idx}>
-                <table>
-                  <thead>
-                    <tr>
-                      {b.head.map((c, j) => (
-                        <th key={j} style={{ textAlign: b.align[j] ?? 'left' }}>
-                          {inline(c)}
-                        </th>
-                      ))}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {b.rows.map((row, r) => (
-                      <tr key={r}>
-                        {row.map((c, j) => (
-                          <td key={j} style={{ textAlign: b.align[j] ?? 'left' }}>
-                            {inline(c)}
-                          </td>
-                        ))}
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            );
-          default:
-            return <p key={idx}>{lines(b.text)}</p>;
-        }
-      })}
-    </div>
-  );
+  useEffect(() => {
+    if (!artifactSource) return;
+    const info = reportInfoOf(text);
+    if (!info.isReport) return;
+    const locator = 'report:' + artifactSource + ':' + hashText(text);
+    if (registeredReports.has(locator)) return;
+    // 防抖：訊息還在被改寫（串流收尾、驗證徽章補上）時等它穩定再登記一次
+    const timer = window.setTimeout(() => {
+      registeredReports.add(locator);
+      registerArtifact({
+        kind: 'text',
+        source: artifactSource,
+        tool: 'artifact-card',
+        label: info.title || stripInline(text).slice(0, 80),
+        locatorType: 'storage-ref',
+        locator,
+        sizeBytes: text.length,
+        mime: 'text/markdown',
+      });
+    }, 2500);
+    return () => window.clearTimeout(timer);
+  }, [text, artifactSource]);
+
+  // 標題（#／##）+ 後續區塊組成可收合章節；單一區塊的章節照原樣畫，避免多一層殼
+  const nodes: ReactNode[] = [];
+  for (let i = 0; i < blocks.length; i += 1) {
+    const b = blocks[i];
+    if (b.t === 'h' && b.level <= 2) {
+      const inner: Block[] = [];
+      let j = i + 1;
+      while (j < blocks.length && !(blocks[j].t === 'h' && (blocks[j] as { level: number }).level <= b.level)) {
+        inner.push(blocks[j]);
+        j += 1;
+      }
+      if (inner.length >= 2) {
+        nodes.push(<SectionBlock key={i} title={b.text} level={b.level} blocks={inner} />);
+        i = j - 1;
+        continue;
+      }
+    }
+    nodes.push(renderBlock(b, i));
+  }
+
+  return <div className="md">{nodes}</div>;
 }
 
 export const Markdown = memo(MarkdownImpl);

@@ -361,6 +361,36 @@ label { font-size: 12px; color: var(--muted); display: block; margin-bottom: 4px
 .md th, .md td { border: 1px solid var(--border); padding: 6px 9px; vertical-align: top; }
 .md th { background: var(--bg); font-weight: 600; white-space: nowrap; }
 .md td { word-break: break-word; }
+
+/* Artifact 互動卡片（v0.50.82）：表格／KV／圖表／章節，360–430px 不擠壓 */
+.art-card { margin: 0 0 10px; border: 1px solid var(--border); border-radius: 12px; background: var(--card, var(--bg)); overflow: hidden; max-width: 100%; }
+.art-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; padding: 7px 8px 7px 12px; border-bottom: 1px solid var(--border); }
+.art-card-title { font-size: 12.5px; font-weight: 600; color: var(--muted); min-width: 0; }
+.art-card-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-left: auto; }
+.art-btn { background: transparent; color: var(--primary); border: 1px solid var(--border); border-radius: 8px; padding: 5px 10px; font-size: 12px; font-family: inherit; white-space: nowrap; min-height: 30px; }
+.art-btn.active { background: var(--primary); color: var(--primary-fg, #fff); border-color: var(--primary); }
+.art-view-toggle { display: flex; gap: 6px; flex-wrap: wrap; padding: 8px 10px 0; }
+.art-card .md-table { margin: 0; padding: 8px 10px; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+.art-card table { min-width: 260px; }
+.art-card .code-toggle { border-top: 1px solid var(--border); }
+.art-kv { margin: 0; padding: 6px 12px 10px; }
+.art-kv-row { display: flex; gap: 12px; padding: 6px 0; border-bottom: 1px dashed var(--border); }
+.art-kv-row:last-child { border-bottom: 0; }
+.art-kv dt { flex: 0 1 38%; min-width: 0; color: var(--muted); font-size: 13px; word-break: break-word; }
+.art-kv dd { flex: 1 1 auto; min-width: 0; margin: 0; font-size: 13.5px; word-break: break-word; }
+.art-chart { padding: 10px 12px 12px; display: flex; flex-direction: column; gap: 7px; }
+.art-bar-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.art-bar-label { flex: 0 1 30%; min-width: 0; font-size: 12.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.art-bar-track { flex: 1 1 auto; min-width: 40px; height: 14px; background: var(--bg); border: 1px solid var(--border); border-radius: 7px; overflow: hidden; }
+.art-bar { display: block; height: 100%; background: var(--primary); border-radius: 7px; }
+.art-bar.neg { background: var(--danger, #dc2626); }
+.art-bar-value { flex: 0 0 auto; font-size: 12.5px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.art-section { margin: 0 0 6px; }
+.art-section-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; background: transparent; border: 0; padding: 10px 2px 6px; font-family: inherit; color: inherit; text-align: left; cursor: pointer; }
+.art-section-head.lv1 .art-section-title { font-size: 17px; font-weight: 600; }
+.art-section-head.lv2 .art-section-title { font-size: 15.5px; font-weight: 600; }
+.art-section-title { min-width: 0; word-break: break-word; }
+.art-section-arrow { flex: 0 0 auto; color: var(--muted); font-size: 13px; }
 .msg-images { display: flex; flex-direction: column; gap: 6px; margin-bottom: 6px; }
 .msg-image { position: relative; }
 .msg-image img { width: 100%; border-radius: 10px; display: block; background: #fff; }
