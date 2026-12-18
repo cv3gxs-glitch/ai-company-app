@@ -1825,7 +1825,7 @@ export default function CeoPage({ keys, settings }: Props) {
                 </div>
               ) : null}
               <div className="msg-text md">
-                <Markdown text={m.text} />
+                <Markdown text={m.text} artifactSource="ceo" />
               </div>
               <div className="cite">{fmtAgo(m.at)}</div>
               <div className="msg-actions">

@@ -2074,7 +2074,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
             {shown ? (
               m.role === 'assistant' ? (
                 <div className="msg-text md">
-                  <Markdown text={shown} />
+                  <Markdown text={shown} artifactSource="chat" />
                 </div>
               ) : (
                 <div className="msg-text">{shown}</div>
