@@ -37,7 +37,7 @@ import { artifactSummary, listArtifacts } from '../lib/artifactBus';
 import { LOCALES, setLocale, t, useLocale, type Locale } from '../lib/i18n';
 import { Icon, type IconName } from '../components/icons';
 import GitHubSettingsCard from '../components/GitHubSettingsCard';
-import GoogleBackupCard from '../components/GoogleBackupCard';
+import LegacyDriveRestore from '../components/LegacyDriveRestore';
 import {
   addModelRule,
   formatOneModelMemory,
@@ -127,6 +127,7 @@ import {
   setSessionPassphrase,
   uploadSync,
   validateSyncPath,
+  type RestoreMode,
   type SyncConfig,
 } from '../lib/encryptedSync';
 import { loadKeys } from '../lib/store';
@@ -571,6 +572,8 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
   const [syncBusy, setSyncBusy] = useState(false);
   const [syncClearConfirm, setSyncClearConfirm] = useState(false);
   const [syncVersion, setSyncVersion] = useState(0);
+  const [restoreMode, setRestoreMode] = useState<RestoreMode>('merge');
+  const [overwriteConfirm, setOverwriteConfirm] = useState(false);
   const [notifCfg, setNotifCfg] = useState<NotificationConfig>(() => loadNotificationConfig());
   const [notifStatus, setNotifStatus] = useState<NotificationStatus | null>(null);
   const [notifRecent, setNotifRecent] = useState<PhoneNotification[]>([]);
@@ -673,7 +676,7 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
     persistSyncCfg({ repo, path: syncPathDraft.trim() });
     setSyncBusy(true);
     setSyncMsg(t('sync_busy'));
-    void (direction === 'upload' ? uploadSync() : downloadSync())
+    void (direction === 'upload' ? uploadSync() : downloadSync(restoreMode))
       .then((r) => {
         const vars = {
           repo: r.repo,
@@ -683,10 +686,18 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
           r: r.counts.schedules,
           k: r.counts.keys,
         };
+        const sizeText =
+          r.sizeBytes >= 1024 * 1024
+            ? (r.sizeBytes / 1024 / 1024).toFixed(1) + ' MB'
+            : Math.max(1, Math.round(r.sizeBytes / 1024)) + ' KB';
         setSyncMsg(
           t(direction === 'upload' ? 'sync_done_upload' : 'sync_done_download', vars) +
+            '\n' +
+            t('backup_done_extra', { p: r.prefsCount, size: sizeText }) +
+            (r.sizeWarn ? '\n' + t('backup_size_warn', { size: sizeText, n: r.strippedMedia }) : '') +
             (r.repoPublic ? '\n' + t('sync_public_warn') : ''),
         );
+        setOverwriteConfirm(false);
         refreshAfterSync();
       })
       .catch((e: unknown) => setSyncMsg(e instanceof Error ? e.message : String(e)))
@@ -925,7 +936,6 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
       {tab === 'github' ? (
         <>
           <GitHubSettingsCard />
-          <GoogleBackupCard />
         </>
       ) : null}
 
@@ -1652,6 +1662,7 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
           </SettingsCard>
       <SettingsCard title={t('sync_title')} open={!!ceoOpen['sync']} onToggle={() => toggleCeoCard('sync')}>
             <p className="muted">{t('sync_note')}</p>
+            <p className="muted" style={{ marginTop: 6, fontSize: 13 }}>{t('backup_migration_note')}</p>
             <div className="muted" style={{ margin: '8px 0 6px', fontSize: 13 }}>{t('sync_repo_label')}</div>
             <input
               className="grow"
@@ -1711,16 +1722,45 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
                 onChange={(e) => persistSyncCfg({ includeKeys: e.target.checked })}
               />
             </div>
-            {syncCfg.includeKeys ? (
-              <p className="muted" style={{ marginTop: 4, fontSize: 13 }}>{t('sync_include_keys_warn')}</p>
-            ) : null}
+            <p className="muted" style={{ marginTop: 4, fontSize: 13 }}>{t('sync_include_keys_warn')}</p>
+            <div className="row wrap" style={{ marginTop: 10, gap: 6 }}>
+              <button
+                className={restoreMode === 'merge' ? 'primary small' : 'ghost small'}
+                onClick={() => { setRestoreMode('merge'); setOverwriteConfirm(false); }}
+              >
+                {t('backup_mode_merge')}
+              </button>
+              <button
+                className={restoreMode === 'overwrite' ? 'primary small' : 'ghost small'}
+                onClick={() => setRestoreMode('overwrite')}
+              >
+                {t('backup_mode_overwrite')}
+              </button>
+            </div>
+            <p className="muted" style={{ marginTop: 4, fontSize: 13 }}>{t('backup_mode_hint')}</p>
             <div className="row wrap" style={{ marginTop: 10, gap: 6 }}>
               <button className="primary small" disabled={syncBusy} onClick={() => runSync('upload')}>
-                {t('sync_upload')}
+                {t('backup_now')}
               </button>
-              <button className="ghost small" disabled={syncBusy} onClick={() => runSync('download')}>
-                {t('sync_download')}
-              </button>
+              {restoreMode === 'overwrite' && !overwriteConfirm ? (
+                <button className="ghost small" disabled={syncBusy} onClick={() => setOverwriteConfirm(true)}>
+                  {t('backup_restore')}
+                </button>
+              ) : restoreMode === 'overwrite' ? (
+                <>
+                  <span className="muted grow" style={{ fontSize: 13 }}>{t('backup_overwrite_confirm')}</span>
+                  <button className="ghost small" disabled={syncBusy} onClick={() => runSync('download')}>
+                    {t('backup_mode_overwrite')}
+                  </button>
+                  <button className="ghost small" onClick={() => setOverwriteConfirm(false)}>
+                    {t('cancel')}
+                  </button>
+                </>
+              ) : (
+                <button className="ghost small" disabled={syncBusy} onClick={() => runSync('download')}>
+                  {t('backup_restore')}
+                </button>
+              )}
               <button
                 className="ghost small"
                 disabled={syncBusy}
@@ -1761,6 +1801,15 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
                     dir: t(syncCfg.lastDirection === 'download' ? 'sync_last_download' : 'sync_last_upload'),
                   })
                 : t('sync_never')}
+              {syncCfg.lastSizeBytes > 0
+                ? ' · ' +
+                  t('backup_last_size', {
+                    size:
+                      syncCfg.lastSizeBytes >= 1024 * 1024
+                        ? (syncCfg.lastSizeBytes / 1024 / 1024).toFixed(1) + ' MB'
+                        : Math.max(1, Math.round(syncCfg.lastSizeBytes / 1024)) + ' KB',
+                  })
+                : ''}
             </div>
             {(() => {
               void syncVersion;
@@ -1827,6 +1876,7 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
                 </button>
               )}
             </div>
+                      <LegacyDriveRestore />
           </SettingsCard>
       <SettingsCard title={t('diag_title')} open={!!ceoOpen['diag']} onToggle={() => toggleCeoCard('diag')}>
         <p className="muted">{t('diag_note')}</p>

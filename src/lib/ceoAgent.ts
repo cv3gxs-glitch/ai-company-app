@@ -85,7 +85,6 @@ import {
   type CeoToolResult,
 } from './ceoTools';
 import { formatCapabilitySnapshot, snapshotCapabilities } from './ceoCapabilities';
-import { scheduleAutoBackup } from './gdriveBackup';
 import { addRepoHistory, addRepoNote, formatProjectMap, formatRepoMemory, getRepoMemory, rememberRepoSummary, updateRepoProjectMap, type ProjectMap } from './ceoMemory';
 import {
   formatModelMemoryPrompt,
@@ -4869,7 +4868,7 @@ function finishRun(): void {
   // 即時聽譯的監聽留著：任務做完後聽到的句子還是要進對話，等 live_translate stop 或按停止才關麥克風
   setCeoRuntime({ busy: false, stage: '', activeTaskId: '' });
   // 每次任務結束後自動備份到 Google 雲端硬碟（有連接才會執行，做去抖）
-  scheduleAutoBackup();
+  // v0.50.69：Drive 自動備份退場，完整備份自動上傳走 encryptedSync
   // 背景萃取長期記憶（v0.50.52）：輕量模型、節流、失敗靜默，不擋主流程
   try {
     const doneTask = finishedTaskId ? getCeoTask(finishedTaskId) : null;

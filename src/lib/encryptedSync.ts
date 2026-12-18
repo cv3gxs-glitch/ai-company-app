@@ -1,7 +1,9 @@
-// 加密跨裝置同步（v0.50.57，roadmap 最終版）：
-// 把長期記憶／目標／技能／排程／相關設定打包，用使用者自訂的同步密碼
-// （passphrase）以 PBKDF2 + AES-GCM 加密後，存成一個檔案放在 GitHub repo。
-// 換手機／重裝後填同一個 repo 與密碼就能下載還原。
+// 備份與同步（v0.50.57 加密跨裝置同步；v0.50.69 與 Drive 備份合併成完整備份）：
+// 把長期記憶／目標／技能／排程／設定／對話與任務紀錄／模型排序釘選／
+// 產物索引／供應商註冊表（以及可選的 API 金鑰）打包，gzip 壓縮後用使用者
+// 自訂的密碼（passphrase）以 PBKDF2 + AES-GCM 加密，存成一個檔案放在
+// GitHub repo。換手機／重裝後填同一個 repo 與密碼就能下載還原。
+// 舊 Google Drive 備份已退場（不再產生新備份），舊備份仍可從設定進階區還原。
 //
 // 為什麼選 GitHub 而不是 Google Drive：App 已經有 GitHub token 流程
 // （CEO／雲端腳本／編譯都在用 loadGhConn），同步直接沿用、零新設定；
@@ -18,8 +20,11 @@
 //   310,000 次迭代衍生 AES-GCM-256 金鑰（WebCrypto）。
 // - 信封 JSON 帶 format／version／kdf 參數，未來升級可辨識舊格式；
 //   version 比本機支援的新就明確報錯，不亂猜。
-// - API 金鑰預設不進同步包；使用者主動打開「包含金鑰」才會帶（加密後），
-//   設定頁有警告。GitHub token 本身永遠不進同步包（新裝置自己貼一次）。
+// - API 金鑰由「包含金鑰」開關控制（預設開，使用者走免費服務策略；
+//   加密後才上傳，設定頁有清楚標示）。GitHub token 本身永遠不進備份包
+//   （新裝置自己貼一次），Drive 連線與訂閱狀態也不進包（見 backupCore）。
+// - 大型媒體本體（dataURL／base64）不進包，只留中繼資料與產物索引；
+//   紀錄頁的地端模型紀錄存在原生儲存，不在備份範圍。
 // - 衝突處理：記憶／目標／技能／排程逐筆以 updatedAt 最新勝合併
 //   （同 id 或同主題／同標題／同名視為同一筆），不是整包覆蓋；
 //   設定（簡報／夜間整理／通知規則／雲端腳本 repo）以操作來源邊為準
@@ -53,10 +58,21 @@ import {
 import { loadCloudScriptRepo, parseRepoSlug, saveCloudScriptRepo } from './cloudScript';
 import { loadCeoRepo, loadGhConn } from './ceoStore';
 import { loadKeys, saveKeys, type KeyEntry } from './store';
+import { Preferences } from '@capacitor/preferences';
+import {
+  BACKUP_LOCAL_KEYS,
+  BACKUP_SIZE_WARN_BYTES,
+  gunzipToText,
+  gzipText,
+  isBackupPrefKey,
+  mergePrefValue,
+  planPrefRestore,
+  stripMediaFromPrefValue,
+} from './backupCore';
 
 export const SYNC_FORMAT = 'ai-company-sync';
 export const SYNC_ENVELOPE_VERSION = 1;
-export const SYNC_PAYLOAD_VERSION = 1;
+export const SYNC_PAYLOAD_VERSION = 2;
 export const SYNC_PBKDF2_ITERATIONS = 310_000;
 export const SYNC_DEFAULT_PATH = 'ai-company-sync.enc.json';
 export const SYNC_MIN_PASSPHRASE = 8;
@@ -93,6 +109,12 @@ export interface SyncPayload {
   settings: SyncSettings;
   /** 只有使用者打開「包含金鑰」才有；預設 undefined */
   keys?: KeyEntry[];
+  /** v2 完整備份：Preferences 全量快照（設定／對話／任務／排序釘選…，已剝媒體、已排除 token） */
+  prefs?: Record<string, string>;
+  /** v2 完整備份：localStorage 索引／註冊表快照（產物索引、供應商註冊表、模型迭代狀態） */
+  local?: Record<string, string>;
+  /** 打包時剝除的大型媒體本體筆數 */
+  strippedMedia?: number;
 }
 
 export interface SyncEnvelope {
@@ -101,6 +123,8 @@ export interface SyncEnvelope {
   createdAt: number;
   kdf: { name: 'PBKDF2'; hash: 'SHA-256'; iterations: number; salt: string };
   cipher: { name: 'AES-GCM'; iv: string };
+  /** v2 起明文先 gzip 再加密；舊信封沒有這個欄位＝未壓縮 */
+  compression?: 'gzip';
   ciphertext: string;
 }
 
@@ -112,6 +136,8 @@ export interface SyncConfig {
   includeKeys: boolean;
   lastSyncAt: number;
   lastDirection: 'upload' | 'download' | '';
+  /** 上次備份檔大小（bytes，加密後） */
+  lastSizeBytes: number;
   /** 上次成功同步時的內容指紋（自動上傳偵測變更用；只是雜湊，不是內容） */
   lastFingerprint: string;
 }
@@ -120,9 +146,11 @@ export const DEFAULT_SYNC_CONFIG: SyncConfig = {
   repo: '',
   path: SYNC_DEFAULT_PATH,
   autoUpload: false,
-  includeKeys: false,
+  // 預設包含金鑰（免費服務策略，完整備份換機不用重貼）；可在卡片關掉
+  includeKeys: true,
   lastSyncAt: 0,
   lastDirection: '',
+  lastSizeBytes: 0,
   lastFingerprint: '',
 };
 
@@ -158,6 +186,12 @@ export interface SyncResult {
   repoPublic: boolean;
   at: number;
   counts: { memory: number; goals: number; skills: number; schedules: number; keys: number };
+  /** 完整備份內容統計（v2） */
+  prefsCount: number;
+  strippedMedia: number;
+  /** 加密後檔案大小（bytes）與是否超過警告門檻 */
+  sizeBytes: number;
+  sizeWarn: boolean;
   /** 被覆蓋邊的備份有沒有存好（上傳＝遠端舊包；下載＝本機舊包） */
   backupSaved: boolean;
   /** 上傳時遠端原本就有檔案（合併過） */
@@ -177,9 +211,10 @@ export function loadSyncConfig(): SyncConfig {
       repo: typeof p.repo === 'string' ? p.repo : '',
       path: typeof p.path === 'string' && p.path.trim() ? p.path.trim() : SYNC_DEFAULT_PATH,
       autoUpload: p.autoUpload === true,
-      includeKeys: p.includeKeys === true,
+      includeKeys: p.includeKeys !== false,
       lastSyncAt: typeof p.lastSyncAt === 'number' ? p.lastSyncAt : 0,
       lastDirection: p.lastDirection === 'upload' || p.lastDirection === 'download' ? p.lastDirection : '',
+      lastSizeBytes: typeof p.lastSizeBytes === 'number' ? p.lastSizeBytes : 0,
       lastFingerprint: typeof p.lastFingerprint === 'string' ? p.lastFingerprint : '',
     };
   } catch {
@@ -277,7 +312,48 @@ function stripSchedule(r: ScheduleRecord): SyncSchedule {
   };
 }
 
-/** 組同步包。includeKeys=false（預設）時完全不讀金鑰，包裡不會有 keys 欄位。 */
+/** Preferences 全量快照（完整備份）：排除 token／Drive 連線／訂閱，剝除大型媒體本體 */
+async function snapshotPrefs(
+  includeKeys: boolean,
+): Promise<{ prefs: Record<string, string>; strippedMedia: number }> {
+  const prefs: Record<string, string> = {};
+  let strippedMedia = 0;
+  try {
+    const { keys } = await Preferences.keys();
+    const targets = (keys || []).filter((k) => isBackupPrefKey(k, includeKeys));
+    await Promise.all(
+      targets.map(async (key) => {
+        try {
+          const { value } = await Preferences.get({ key });
+          if (value === null || value === undefined) return;
+          const stripped = stripMediaFromPrefValue(value);
+          strippedMedia += stripped.stripped;
+          prefs[key] = stripped.value;
+        } catch {
+          /* 單一 key 讀不到就略過 */
+        }
+      }),
+    );
+  } catch {
+    /* Preferences 不可用（例如網頁預覽）就只帶結構化欄位 */
+  }
+  return { prefs, strippedMedia };
+}
+
+function snapshotLocal(): Record<string, string> {
+  const local: Record<string, string> = {};
+  try {
+    for (const key of BACKUP_LOCAL_KEYS) {
+      const value = localStorage.getItem(key);
+      if (value !== null) local[key] = stripMediaFromPrefValue(value).value;
+    }
+  } catch {
+    /* ignore */
+  }
+  return local;
+}
+
+/** 組備份包。includeKeys=false 時金鑰類完全不進包（keys 欄位與 prefs 裡的金鑰 key 都沒有）。 */
 export async function buildSyncPayload(includeKeys: boolean, now: number = Date.now()): Promise<SyncPayload> {
   const nightly = loadNightlyConfig();
   const payload: SyncPayload = {
@@ -295,6 +371,10 @@ export async function buildSyncPayload(includeKeys: boolean, now: number = Date.
     },
   };
   if (includeKeys) payload.keys = await loadKeys();
+  const snap = await snapshotPrefs(includeKeys);
+  payload.prefs = snap.prefs;
+  payload.local = snapshotLocal();
+  payload.strippedMedia = snap.strippedMedia;
   return payload;
 }
 
@@ -308,13 +388,46 @@ function countsOf(p: SyncPayload): SyncResult['counts'] {
   };
 }
 
+export type RestoreMode = 'merge' | 'overwrite';
+
 /**
- * 把 payload 套回本機：逐筆與本機現況合併（最新勝），設定整組覆蓋，
- * 金鑰（若包裡有）依 id 合併。呼叫端負責先存備份。
+ * 把 payload 套回本機。merge（預設）：逐筆與本機現況合併（最新勝），
+ * 設定以備份為準，金鑰依 id 合併。overwrite：結構化資料與 prefs 快照
+ * 整包取代本機（備份沒有的本機 key 會刪）。呼叫端負責先存備份。
  */
-export async function applySyncPayload(payload: SyncPayload): Promise<SyncResult['counts']> {
+export async function applySyncPayload(
+  payload: SyncPayload,
+  mode: RestoreMode = 'merge',
+): Promise<SyncResult['counts']> {
   const local = await buildSyncPayload(!!payload.keys);
-  const merged = mergeSyncPayloads(local, payload, 'remote');
+  const merged = mode === 'overwrite' ? payload : mergeSyncPayloads(local, payload, 'remote');
+  // 先套 prefs／local 快照（設定、對話、排序釘選…），再套結構化欄位，
+  // 讓結構化欄位（記憶／目標／技能／排程／金鑰）成為最終值。
+  if (merged.prefs) {
+    const plan = planPrefRestore(local.prefs ?? {}, merged.prefs, mode === 'overwrite' ? 'replace' : 'merge', !!payload.keys);
+    for (const key of plan.remove) {
+      try { await Preferences.remove({ key }); } catch { /* ignore */ }
+    }
+    for (const [key, value] of Object.entries(plan.set)) {
+      try { await Preferences.set({ key, value }); } catch { /* ignore */ }
+    }
+  }
+  if (merged.local) {
+    try {
+      for (const key of BACKUP_LOCAL_KEYS) {
+        const remoteVal = merged.local[key];
+        if (remoteVal === undefined) continue;
+        if (mode === 'overwrite') {
+          localStorage.setItem(key, remoteVal);
+        } else {
+          const mergedVal = mergePrefValue(key, local.local?.[key], remoteVal);
+          if (mergedVal !== undefined) localStorage.setItem(key, mergedVal);
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+  }
   replaceMemoryEntries(merged.memory);
   replaceGoals(merged.goals);
   replaceSkills(merged.skills);
@@ -427,6 +540,27 @@ export function mergeSyncPayloads(
     for (const k of winner ?? []) byId.set(k.id, k);
     keys = [...byId.values()];
   }
+  // prefs／local 快照：逐 key 合併（陣列聯集、物件逐欄位、純量以 settingsSource 邊為準）
+  let prefs: Record<string, string> | undefined;
+  if (local.prefs || remote.prefs) {
+    const winner = settingsSource === 'local' ? local.prefs : remote.prefs;
+    const loser = settingsSource === 'local' ? remote.prefs : local.prefs;
+    prefs = { ...(loser ?? {}) };
+    for (const [key, winnerVal] of Object.entries(winner ?? {})) {
+      const mergedVal = mergePrefValue(key, winnerVal, prefs[key]);
+      prefs[key] = mergedVal !== undefined ? mergedVal : winnerVal;
+    }
+  }
+  let localSnap: Record<string, string> | undefined;
+  if (local.local || remote.local) {
+    const winner = settingsSource === 'local' ? local.local : remote.local;
+    const loser = settingsSource === 'local' ? remote.local : local.local;
+    localSnap = { ...(loser ?? {}) };
+    for (const [key, winnerVal] of Object.entries(winner ?? {})) {
+      const mergedVal = mergePrefValue(key, winnerVal, localSnap[key]);
+      localSnap[key] = mergedVal !== undefined ? mergedVal : winnerVal;
+    }
+  }
   return {
     version: SYNC_PAYLOAD_VERSION,
     exportedAt: Math.max(local.exportedAt || 0, remote.exportedAt || 0),
@@ -436,6 +570,9 @@ export function mergeSyncPayloads(
     schedules,
     settings: settingsSource === 'local' ? local.settings : remote.settings,
     ...(keys ? { keys } : {}),
+    ...(prefs ? { prefs } : {}),
+    ...(localSnap ? { local: localSnap } : {}),
+    strippedMedia: Math.max(local.strippedMedia ?? 0, remote.strippedMedia ?? 0),
   };
 }
 
@@ -501,14 +638,15 @@ export async function encryptSyncPayload(
   const salt = crypto.getRandomValues(new Uint8Array(16));
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const key = await deriveKey(passphrase, salt, SYNC_PBKDF2_ITERATIONS);
-  const plain = new TextEncoder().encode(JSON.stringify(payload));
-  const cipher = await crypto.subtle.encrypt({ name: 'AES-GCM', iv: iv as BufferSource }, key, plain);
+  const plain = gzipText(JSON.stringify(payload));
+  const cipher = await crypto.subtle.encrypt({ name: 'AES-GCM', iv: iv as BufferSource }, key, plain as BufferSource);
   return {
     format: SYNC_FORMAT,
     version: SYNC_ENVELOPE_VERSION,
     createdAt: now,
     kdf: { name: 'PBKDF2', hash: 'SHA-256', iterations: SYNC_PBKDF2_ITERATIONS, salt: bytesToB64(salt) },
     cipher: { name: 'AES-GCM', iv: bytesToB64(iv) },
+    compression: 'gzip',
     ciphertext: bytesToB64(new Uint8Array(cipher)),
   };
 }
@@ -573,6 +711,9 @@ function normalizePayload(raw: unknown): SyncPayload {
       cloudScriptRepo: typeof settings.cloudScriptRepo === 'string' ? settings.cloudScriptRepo : '',
     },
     ...(Array.isArray(p.keys) ? { keys: p.keys } : {}),
+    ...(p.prefs && typeof p.prefs === 'object' ? { prefs: p.prefs as Record<string, string> } : {}),
+    ...(p.local && typeof p.local === 'object' ? { local: p.local as Record<string, string> } : {}),
+    ...(typeof p.strippedMedia === 'number' ? { strippedMedia: p.strippedMedia } : {}),
   };
 }
 
@@ -593,7 +734,7 @@ export async function decryptSyncEnvelope(raw: unknown, passphrase: string): Pro
   }
   let parsed: unknown;
   try {
-    parsed = JSON.parse(new TextDecoder().decode(plain));
+    parsed = JSON.parse(gunzipToText(new Uint8Array(plain)));
   } catch {
     throw new SyncError('bad-envelope', '解密後的同步內容不是有效 JSON。');
   }
@@ -733,9 +874,20 @@ function requirePassphrase(): string {
   return sessionPassphrase;
 }
 
-function finishSync(cfg: SyncConfig, direction: 'upload' | 'download', fingerprint: string): number {
+function finishSync(
+  cfg: SyncConfig,
+  direction: 'upload' | 'download',
+  fingerprint: string,
+  sizeBytes = 0,
+): number {
   const at = Date.now();
-  saveSyncConfig({ ...cfg, lastSyncAt: at, lastDirection: direction, lastFingerprint: fingerprint });
+  saveSyncConfig({
+    ...cfg,
+    lastSyncAt: at,
+    lastDirection: direction,
+    lastFingerprint: fingerprint,
+    ...(sizeBytes > 0 ? { lastSizeBytes: sizeBytes } : {}),
+  });
   return at;
 }
 
@@ -769,7 +921,14 @@ export async function uploadSync(): Promise<SyncResult> {
       }
       backupSaved = saveSyncBackup('upload', remotePayload);
       merged = mergeSyncPayloads(local, remotePayload, 'local');
-      if (!cfg.includeKeys) delete merged.keys;
+      if (!cfg.includeKeys) {
+        delete merged.keys;
+        if (merged.prefs) {
+          merged.prefs = Object.fromEntries(
+            Object.entries(merged.prefs).filter(([k]) => isBackupPrefKey(k, false)),
+          );
+        }
+      }
     }
     merged.exportedAt = Date.now();
     const envelope = await encryptSyncPayload(merged, passphrase);
@@ -788,7 +947,8 @@ export async function uploadSync(): Promise<SyncResult> {
     // 合併結果套回本機（設定以本機為準所以不會被遠端設定蓋掉）；
     // 備份槽保留剛才存的「被覆蓋的遠端舊包」，不在這裡覆寫掉
     await applySyncPayload({ ...merged, settings: local.settings });
-    const at = finishSync(cfg, 'upload', syncFingerprint(await buildSyncPayload(cfg.includeKeys)));
+    const sizeBytes = new TextEncoder().encode(text).length;
+    const at = finishSync(cfg, 'upload', syncFingerprint(await buildSyncPayload(cfg.includeKeys)), sizeBytes);
     recordDiag({
       category: 'unknown',
       source: 'encryptedSync.upload',
@@ -803,6 +963,10 @@ export async function uploadSync(): Promise<SyncResult> {
       repoPublic,
       at,
       counts: countsOf(merged),
+      prefsCount: Object.keys(merged.prefs ?? {}).length,
+      strippedMedia: merged.strippedMedia ?? 0,
+      sizeBytes,
+      sizeWarn: sizeBytes > BACKUP_SIZE_WARN_BYTES,
       backupSaved,
       remoteExisted: !!remoteFile,
     };
@@ -820,7 +984,7 @@ export async function uploadSync(): Promise<SyncResult> {
  * 下載還原：讀遠端加密檔解密，本機現況先備份，再逐筆合併（最新勝）、
  * 設定以遠端為準套用。金鑰若包裡有會一併合併進來。
  */
-export async function downloadSync(): Promise<SyncResult> {
+export async function downloadSync(mode: RestoreMode = 'merge'): Promise<SyncResult> {
   const cfg = loadSyncConfig();
   try {
     const passphrase = requirePassphrase();
@@ -844,8 +1008,9 @@ export async function downloadSync(): Promise<SyncResult> {
     }
     const local = await buildSyncPayload(!!remotePayload.keys);
     const backupSaved = saveSyncBackup('download', local);
-    const counts = await applySyncPayload(remotePayload);
-    const at = finishSync(cfg, 'download', syncFingerprint(await buildSyncPayload(cfg.includeKeys)));
+    const counts = await applySyncPayload(remotePayload, mode);
+    const sizeBytes = new TextEncoder().encode(remoteFile.text).length;
+    const at = finishSync(cfg, 'download', syncFingerprint(await buildSyncPayload(cfg.includeKeys)), sizeBytes);
     recordDiag({
       category: 'unknown',
       source: 'encryptedSync.download',
@@ -858,6 +1023,10 @@ export async function downloadSync(): Promise<SyncResult> {
       repoPublic,
       at,
       counts,
+      prefsCount: Object.keys(remotePayload.prefs ?? {}).length,
+      strippedMedia: remotePayload.strippedMedia ?? 0,
+      sizeBytes,
+      sizeWarn: sizeBytes > BACKUP_SIZE_WARN_BYTES,
       backupSaved,
       remoteExisted: true,
     };

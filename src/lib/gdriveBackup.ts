@@ -1,7 +1,9 @@
-// Google 雲端硬碟備份：把 App 所有本機資料（金鑰、設定、記憶、對話、任務、GitHub 連線）
-// 用內建金鑰 AES-GCM 加密後，存到使用者 Google 雲端硬碟裡可見的「AI智能公司備份」資料夾。
-// 還原時按一下就自動解密寫回，不需要使用者再輸入密碼或重填任何資料。
-// 第一次使用或換手機時，只需要登入一次 Google 帳號授權雲端硬碟權限。
+// Google 雲端硬碟備份（v0.50.69 已退場，只保留還原）：
+// 合併前它把 App 本機資料用內建金鑰 AES-GCM 加密存到 Drive「AI智能公司備份」
+// 資料夾——內建金鑰只是混淆等級。v0.50.69 起完整備份改走使用者密碼加密的
+// 備份與同步（encryptedSync），這裡不再產生新備份（backupToGdrive 直接拒絕、
+// scheduleAutoBackup 改為 no-op），只保留讀取／還原舊備份的路徑，
+// 設定頁「備份與同步」卡的進階區會用到。
 
 import { Preferences } from '@capacitor/preferences';
 import { recordError } from './diagnostics';
@@ -416,71 +418,8 @@ async function snapshotPrefs(): Promise<Record<string, string>> {
 }
 
 export async function backupToGdrive(): Promise<{ at: number; size: number; prefCount: number }> {
-  const conn = await loadGdriveConn();
-  if (!conn) throw new Error('尚未連接 Google 雲端硬碟。');
-  const meta = await loadBackupMeta();
-  try {
-    const token = await getAccessToken(conn);
-    const prefs = await snapshotPrefs();
-    const payload: BackupPayload = {
-      app: 'ai-company-app',
-      version: 1,
-      createdAt: Date.now(),
-      prefs,
-    };
-    const encText = await encryptPayload(payload);
-    const folderId = await ensureBackupFolder(token);
-    const existing = await findBackupFile(token, folderId);
-    let file: DriveFile;
-    if (existing) {
-      file = await driveJson<DriveFile>(
-        token,
-        `${DRIVE_UPLOAD}/files/${existing.id}?uploadType=media&fields=${encodeURIComponent('id,name,modifiedTime,size')}`,
-        {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/octet-stream' },
-          body: encText,
-        },
-        120000,
-      );
-    } else {
-      const created = await driveJson<DriveFile>(
-        token,
-        `${DRIVE_API}/files?fields=${encodeURIComponent('id,name')}`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ name: BACKUP_FILE_NAME, parents: [folderId] }),
-        },
-      );
-      if (!created?.id) throw new Error('無法在雲端硬碟建立備份檔。');
-      file = await driveJson<DriveFile>(
-        token,
-        `${DRIVE_UPLOAD}/files/${created.id}?uploadType=media&fields=${encodeURIComponent('id,name,modifiedTime,size')}`,
-        {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/octet-stream' },
-          body: encText,
-        },
-        120000,
-      );
-    }
-    const size = Number(file?.size || encText.length);
-    const nextMeta: BackupMeta = {
-      lastBackupAt: payload.createdAt,
-      lastError: undefined,
-      fileId: file?.id || existing?.id,
-      size,
-      prefCount: Object.keys(prefs).length,
-    };
-    await saveBackupMeta(nextMeta);
-    return { at: payload.createdAt, size, prefCount: Object.keys(prefs).length };
-  } catch (e) {
-    recordError('gdrive.backup', e);
-    const msg = e instanceof Error ? e.message : String(e);
-    await saveBackupMeta({ ...meta, lastError: msg });
-    throw e;
-  }
+  // v0.50.69：Drive 備份退場，不再產生新備份（完整備份走 encryptedSync）
+  throw new Error('Google 雲端硬碟備份已合併到「備份與同步」，請改用立即備份。');
 }
 
 let pendingRemote: { payload: BackupPayload; fileName: string; size?: number } | null = null;
@@ -777,32 +716,9 @@ export async function applyGdriveRestore(mode: RestoreMode): Promise<RestoreResu
 
 // ---- 每次任務結束後自動備份（去抖，失敗不影響任務） ----
 
-let autoTimer: number | null = null;
-let autoRunning = false;
-
-export function scheduleAutoBackup(delayMs = 1500): void {
-  if (typeof window === 'undefined') return;
-  if (autoTimer) window.clearTimeout(autoTimer);
-  autoTimer = window.setTimeout(() => {
-    autoTimer = null;
-    void (async () => {
-      if (autoRunning) {
-        // 上一輪還在備份：等它結束後再備份最新的資料
-        scheduleAutoBackup(3000);
-        return;
-      }
-      try {
-        const conn = await loadGdriveConn();
-        if (!conn) return;
-        autoRunning = true;
-        await backupToGdrive();
-      } catch {
-        /* 自動備份失敗只記在 meta，不打擾使用者 */
-      } finally {
-        autoRunning = false;
-      }
-    })();
-  }, delayMs);
+export function scheduleAutoBackup(_delayMs = 1500): void {
+  // v0.50.69：Drive 自動備份退場。完整備份的自動上傳由 encryptedSync
+  // 的 maybeAutoUploadSync 負責（使用者在備份與同步卡開啟＋填密碼後運作）。
 }
 
 /** 給除錯或測試用：清掉尚未套用的下載備份 */
