@@ -86,6 +86,18 @@
             android:exported="false"
             android:foregroundServiceType="dataSync" />
 
+        <!-- 通知監聽（v0.50.55）：使用者在系統設定授予「通知存取」後，
+             記錄其他 App 的通知到本機供 CEO 讀取；重要規則命中跳摘要通知 -->
+        <service
+            android:name=".AppNotificationListenerService"
+            android:label="AI智能公司通知記錄"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+
         <!-- 排程鬧鐘觸發（v0.50.52）：AlarmManager 到時間叫這支跳通知 -->
         <receiver
             android:name=".ScheduleReceiver"

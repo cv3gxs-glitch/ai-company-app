@@ -74,6 +74,23 @@ import {
 } from '../lib/memoryProfile';
 import { clearSkills, listSkills, removeSkill } from '../lib/skillStore';
 import {
+  clearPhoneNotifications,
+  listPhoneNotifications,
+  loadNotificationConfig,
+  notificationStatus,
+  openNotificationAccessSettings,
+  saveNotificationConfig,
+  syncNotificationConfig,
+  type NotificationConfig,
+  type NotificationStatus,
+  type PhoneNotification,
+} from '../lib/notifications';
+import {
+  loadGmailCredentials,
+  saveGmailCredentials,
+  testGmailConnection,
+} from '../lib/gmail';
+import {
   CLOUD_SCRIPT_WORKFLOW_PATH,
   CLOUD_SCRIPT_WORKFLOW_YAML,
   checkCloudScriptSetup,
@@ -349,6 +366,16 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
   const [cloudMsg, setCloudMsg] = useState('');
   const [cloudBusy, setCloudBusy] = useState(false);
   const [cloudCopied, setCloudCopied] = useState(false);
+  const [notifCfg, setNotifCfg] = useState<NotificationConfig>(() => loadNotificationConfig());
+  const [notifStatus, setNotifStatus] = useState<NotificationStatus | null>(null);
+  const [notifRecent, setNotifRecent] = useState<PhoneNotification[]>([]);
+  const [notifKeywordDraft, setNotifKeywordDraft] = useState('');
+  const [notifAppDraft, setNotifAppDraft] = useState('');
+  const [notifClearConfirm, setNotifClearConfirm] = useState(false);
+  const [gmailEmail, setGmailEmail] = useState('');
+  const [gmailPassword, setGmailPassword] = useState('');
+  const [gmailMsg, setGmailMsg] = useState('');
+  const [gmailBusy, setGmailBusy] = useState(false);
   const [latest, setLatest] = useState<AppRelease | null>(null);
   const [checking, setChecking] = useState(false);
   const [updateMsg, setUpdateMsg] = useState('');
@@ -384,6 +411,41 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
   useEffect(() => {
     void calendarPermissionStatus().then(setCalPerm);
   }, [schedVersion]);
+
+  useEffect(() => {
+    void syncNotificationConfig();
+    void notificationStatus().then(setNotifStatus);
+    void listPhoneNotifications().then((r) => setNotifRecent(r.items.slice(0, 10)));
+    void loadGmailCredentials().then((c) => {
+      setGmailEmail(c.email);
+      setGmailPassword(c.appPassword);
+    });
+  }, [tab]);
+
+  function patchNotifCfg(next: NotificationConfig) {
+    setNotifCfg(saveNotificationConfig(next));
+  }
+
+  async function saveGmail() {
+    const saved = await saveGmailCredentials({ email: gmailEmail, appPassword: gmailPassword });
+    setGmailEmail(saved.email);
+    setGmailPassword(saved.appPassword);
+    setGmailMsg(t('gmail_saved'));
+  }
+
+  async function testGmail() {
+    setGmailBusy(true);
+    setGmailMsg('');
+    try {
+      const saved = await saveGmailCredentials({ email: gmailEmail, appPassword: gmailPassword });
+      setGmailEmail(saved.email);
+      setGmailPassword(saved.appPassword);
+      const r = await testGmailConnection(saved);
+      setGmailMsg(r.message);
+    } finally {
+      setGmailBusy(false);
+    }
+  }
 
   async function testFinmind() {
     setFinmindBusy(true);
@@ -1611,6 +1673,189 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
             </button>
           )}
         </div>
+      </div>
+      <div className="card">
+        <h3>{t('notif_title')}</h3>
+        <p className="muted">{t('notif_note')}</p>
+        {notifStatus && !notifStatus.supported ? (
+          <p className="muted" style={{ marginTop: 6, fontSize: 12 }}>{t('notif_unsupported')}</p>
+        ) : (
+          <>
+            <p className="muted" style={{ marginTop: 6, fontSize: 12 }}>
+              {notifStatus?.accessGranted ? t('notif_granted') : t('notif_denied')}
+              {' · '}
+              {t('notif_count', { n: String(notifStatus?.count ?? notifRecent.length) })}
+            </p>
+            {!notifStatus?.accessGranted ? (
+              <button
+                className="ghost small"
+                style={{ marginTop: 6 }}
+                onClick={() => void openNotificationAccessSettings()}
+              >
+                {t('notif_open_settings')}
+              </button>
+            ) : null}
+            <div className="row" style={{ marginTop: 8 }}>
+              <div className="grow">{t('notif_enable')}</div>
+              <input
+                type="checkbox"
+                style={{ width: 22, height: 22 }}
+                checked={notifCfg.enabled}
+                onChange={(e) => patchNotifCfg({ ...notifCfg, enabled: e.target.checked })}
+              />
+            </div>
+            <div className="muted" style={{ marginTop: 10, fontSize: 13 }}>{t('notif_rules_title')}</div>
+            <p className="muted" style={{ fontSize: 12 }}>{t('notif_rules_note')}</p>
+            <div className="row" style={{ marginTop: 6, gap: 6 }}>
+              <input
+                className="grow"
+                value={notifKeywordDraft}
+                placeholder={t('notif_keyword_ph')}
+                onChange={(e) => setNotifKeywordDraft(e.target.value)}
+              />
+              <button
+                className="ghost small"
+                onClick={() => {
+                  const v = notifKeywordDraft.trim();
+                  if (!v) return;
+                  patchNotifCfg({ ...notifCfg, keywords: [...notifCfg.keywords, v] });
+                  setNotifKeywordDraft('');
+                }}
+              >
+                {t('notif_add')}
+              </button>
+            </div>
+            <div className="row" style={{ marginTop: 6, gap: 6 }}>
+              <input
+                className="grow"
+                value={notifAppDraft}
+                placeholder={t('notif_app_ph')}
+                onChange={(e) => setNotifAppDraft(e.target.value)}
+              />
+              <button
+                className="ghost small"
+                onClick={() => {
+                  const v = notifAppDraft.trim();
+                  if (!v) return;
+                  patchNotifCfg({ ...notifCfg, apps: [...notifCfg.apps, v] });
+                  setNotifAppDraft('');
+                }}
+              >
+                {t('notif_add')}
+              </button>
+            </div>
+            {notifCfg.keywords.map((kw) => (
+              <div key={'kw-' + kw} className="row" style={{ alignItems: 'center', marginTop: 6, gap: 6 }}>
+                <div className="grow" style={{ fontSize: 13 }}>{kw}</div>
+                <button
+                  className="danger small"
+                  onClick={() =>
+                    patchNotifCfg({ ...notifCfg, keywords: notifCfg.keywords.filter((x) => x !== kw) })
+                  }
+                >
+                  {t('sched_delete')}
+                </button>
+              </div>
+            ))}
+            {notifCfg.apps.map((app) => (
+              <div key={'app-' + app} className="row" style={{ alignItems: 'center', marginTop: 6, gap: 6 }}>
+                <div className="grow" style={{ fontSize: 13 }}>{app}</div>
+                <button
+                  className="danger small"
+                  onClick={() =>
+                    patchNotifCfg({ ...notifCfg, apps: notifCfg.apps.filter((x) => x !== app) })
+                  }
+                >
+                  {t('sched_delete')}
+                </button>
+              </div>
+            ))}
+            <div className="muted" style={{ marginTop: 10, fontSize: 13 }}>{t('notif_recent')}</div>
+            {notifRecent.length ? (
+              notifRecent.map((it, i) => (
+                <div key={it.postedAt + '-' + i} style={{ marginTop: 6, fontSize: 13 }}>
+                  <div>
+                    [{new Date(it.postedAt).toLocaleString()}] {it.appName}：{it.title}
+                  </div>
+                  {it.text ? (
+                    <div className="muted" style={{ fontSize: 12 }}>{it.text}</div>
+                  ) : null}
+                </div>
+              ))
+            ) : (
+              <div className="muted" style={{ marginTop: 6, fontSize: 12 }}>{t('notif_empty')}</div>
+            )}
+            <div className="row" style={{ marginTop: 8, gap: 6 }}>
+              {notifClearConfirm ? (
+                <>
+                  <span className="muted" style={{ fontSize: 12 }}>{t('notif_confirm_clear')}</span>
+                  <button
+                    className="danger small"
+                    onClick={() => {
+                      void clearPhoneNotifications().then(() => {
+                        setNotifRecent([]);
+                        setNotifClearConfirm(false);
+                        void notificationStatus().then(setNotifStatus);
+                      });
+                    }}
+                  >
+                    {t('notif_clear_yes')}
+                  </button>
+                  <button className="ghost small" onClick={() => setNotifClearConfirm(false)}>
+                    {t('cancel')}
+                  </button>
+                </>
+              ) : (
+                <button className="ghost small" onClick={() => setNotifClearConfirm(true)}>
+                  {t('notif_clear')}
+                </button>
+              )}
+            </div>
+            <p className="muted" style={{ marginTop: 8, fontSize: 12 }}>{t('notif_privacy')}</p>
+          </>
+        )}
+      </div>
+      <div className="card">
+        <h3>{t('gmail_title')}</h3>
+        <p className="muted">{t('gmail_note')}</p>
+        {!isNative() ? (
+          <p className="muted" style={{ marginTop: 6, fontSize: 12 }}>{t('gmail_unsupported')}</p>
+        ) : (
+          <>
+            <div className="muted" style={{ marginTop: 8, fontSize: 12 }}>{t('gmail_email_label')}</div>
+            <input
+              style={{ width: '100%', marginTop: 4 }}
+              type="email"
+              autoComplete="off"
+              value={gmailEmail}
+              placeholder="you@gmail.com"
+              onChange={(e) => setGmailEmail(e.target.value)}
+            />
+            <div className="muted" style={{ marginTop: 8, fontSize: 12 }}>{t('gmail_password_label')}</div>
+            <input
+              style={{ width: '100%', marginTop: 4 }}
+              type="password"
+              autoComplete="off"
+              value={gmailPassword}
+              placeholder={t('gmail_password_ph')}
+              onChange={(e) => setGmailPassword(e.target.value)}
+            />
+            <div className="row" style={{ marginTop: 8, gap: 6 }}>
+              <button className="ghost small" onClick={() => void saveGmail()}>
+                {t('gmail_save')}
+              </button>
+              <button className="primary small" disabled={gmailBusy} onClick={() => void testGmail()}>
+                {gmailBusy ? t('gmail_testing') : t('gmail_test')}
+              </button>
+            </div>
+            {gmailMsg ? (
+              <p className="muted" style={{ marginTop: 6, fontSize: 12 }}>{gmailMsg}</p>
+            ) : null}
+            <p className="muted" style={{ marginTop: 8, fontSize: 12, whiteSpace: 'pre-line' }}>
+              {t('gmail_setup_steps')}
+            </p>
+          </>
+        )}
       </div>
       <div className="card">
         <h3>{t('diag_title')}</h3>

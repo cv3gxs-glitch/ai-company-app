@@ -8,8 +8,8 @@ android {
         applicationId "com.cubelv.aicompany"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 160
-        versionName "0.50.54"
+        versionCode 161
+        versionName "0.50.55"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         // 手機只裝 arm64 版：本機生影片的引擎與模型本來就排除 32 位元裝置
         ndk {
@@ -106,6 +106,11 @@ dependencies {
     implementation(name: 'sherpa-onnx-2.0.4', ext: 'aar')
     // 0.20.1 是 Java 25 位元碼，這套編譯工具還吃不動；0.19.1 的 API 一樣
     implementation "com.google.ai.edge.litertlm:litertlm-android:0.19.1"
+    // Gmail（v0.50.55）：JavaMail Android 版，IMAP 993／SMTP 465＋應用程式密碼。
+    // 手寫 socket 要自己處理 MIME 多段與編碼字，JS 套件在 WebView 沒有原始 socket，
+    // 用成熟函式庫最可靠；兩顆合計約 734KB。
+    implementation "com.sun.mail:android-mail:1.6.7"
+    implementation "com.sun.mail:android-activation:1.6.7"
 }
 
 apply from: 'capacitor.build.gradle'
