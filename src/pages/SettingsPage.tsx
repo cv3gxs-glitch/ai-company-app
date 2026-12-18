@@ -2443,7 +2443,7 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
               onClick={() => toggleModelCard('prov:' + prov.id)}
             >
               <span className="settings-card-title">
-                {prov.label} · {group.length} {t('models_count')}
+                {prov.label} · {t('models_roster_counts', { a: group.filter((k) => !k.paidIsolated && k.roster !== 'reserve').length, r: group.filter((k) => k.roster === 'reserve').length, p: group.filter((k) => k.paidIsolated).length })}
               </span>
               <span className="muted" style={{ fontSize: 13 }}>
                 {groupHasKey ? t('key_filled') : t('key_empty')}
@@ -2453,9 +2453,11 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
             {groupOpen
               ? (() => {
                   const paid = group.filter((k) => k.paidIsolated);
-                  const { newest, older } = splitSeries(group.filter((k) => !k.paidIsolated));
+                  const reservePool = group.filter((k) => !k.paidIsolated && k.roster === 'reserve');
+                  const { newest, older } = splitSeries(group.filter((k) => !k.paidIsolated && k.roster !== 'reserve'));
                   const paidOpen = !!modelOpen['paid:' + prov.id];
                   const olderOpen = !!modelOpen['older:' + prov.id];
+                  const reserveOpen = !!modelOpen['reserve:' + prov.id];
                   const renderEntry = (entry: KeyEntry) => {
         const open = !!modelOpen['key:' + entry.id] || editing === entry.id;
         return (
@@ -2472,9 +2474,9 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
                 >
                   {keyPurposes(entry).join(' · ') || 'non-text'}
                 </div>
-                {entry.autoManaged || entry.quarantine || entry.demoted || entry.manualModel || entry.paidIsolated || entry.paidWarning ? (
+                {entry.roster || entry.autoManaged || entry.quarantine || entry.demoted || entry.manualModel || entry.paidIsolated || entry.paidWarning ? (
                   <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
-                    {[entry.paidIsolated ? t('model_paid_badge') + (entry.paidReason ? '（' + entry.paidReason + '）' : '') : '', entry.paidWarning ? t('model_paid_warning') : '', entry.autoManaged ? t('model_auto_badge') : '', entry.quarantine ? t('model_quarantine_badge') : '', entry.demoted ? t('model_demoted_badge') : '', entry.manualModel ? t('model_manual_badge') : ''].filter(Boolean).join(' · ')}
+                    {[entry.roster === 'reserve' ? t('model_reserve_badge') + (entry.rosterReason ? '（' + entry.rosterReason + '）' : '') : entry.roster === 'active' && !entry.paidIsolated ? t('model_active_badge') : '', entry.paidIsolated ? t('model_paid_badge') + (entry.paidReason ? '（' + entry.paidReason + '）' : '') : '', entry.paidWarning ? t('model_paid_warning') : '', entry.autoManaged ? t('model_auto_badge') : '', entry.quarantine ? t('model_quarantine_badge') : '', entry.demoted ? t('model_demoted_badge') : '', entry.manualModel ? t('model_manual_badge') : ''].filter(Boolean).join(' · ')}
                   </div>
                 ) : null}
                 {isCodingOnlyKey(entry) ? (
@@ -2592,7 +2594,7 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
                 </div>
                 <div>
                   <label>{t('model_name')}</label>
-                  <input value={entry.model} onChange={(e) => void updateKey(entry.id, { model: e.target.value, manualModel: true, autoManaged: false, quarantine: false })} />
+                  <input value={entry.model} onChange={(e) => void updateKey(entry.id, { model: e.target.value, manualModel: true, autoManaged: false, quarantine: false, roster: 'active' as const, rosterReason: undefined })} />
                   {entry.provider === 'cloudflare' ? (
                     <div className="row wrap" style={{ gap: 4, marginTop: 5 }}>
                       {CLOUDFLARE_MODELS.map((m) => (
@@ -2600,7 +2602,7 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
                           key={m}
                           type="button"
                           className="ghost small"
-                          onClick={() => void updateKey(entry.id, { model: m, manualModel: true, autoManaged: false, quarantine: false })}
+                          onClick={() => void updateKey(entry.id, { model: m, manualModel: true, autoManaged: false, quarantine: false, roster: 'active' as const, rosterReason: undefined })}
                         >
                           {m.replace('@cf/', '')}
                         </button>
@@ -2682,6 +2684,20 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
                             {t('models_older_backup', { n: older.length })} {olderOpen ? '▾' : '▸'}
                           </button>
                           {olderOpen ? older.map(renderEntry) : null}
+                        </>
+                      ) : null}
+                      {reservePool.length ? (
+                        <>
+                          <button
+                            type="button"
+                            className="ghost small"
+                            style={{ marginTop: 8 }}
+                            aria-expanded={reserveOpen}
+                            onClick={() => toggleModelCard('reserve:' + prov.id)}
+                          >
+                            {t('models_reserve_pool', { n: reservePool.length })} {reserveOpen ? '▾' : '▸'}
+                          </button>
+                          {reserveOpen ? reservePool.map(renderEntry) : null}
                         </>
                       ) : null}
                       {paid.length ? (

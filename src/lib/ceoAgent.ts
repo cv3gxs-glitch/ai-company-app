@@ -526,7 +526,8 @@ async function runCrossModelVerification(
           label: k.label,
           vision: keyVision(k),
           purposes: keyPurposes(k),
-          quarantine: !!k.quarantine || !!k.demoted || !!health?.demoted,
+          reserve: k.roster === 'reserve',
+        quarantine: !!k.quarantine || !!k.demoted || !!health?.demoted,
           healthScore: health?.score ?? null,
           priority: order.indexOf(k.id) < 0 ? 1000 + i : order.indexOf(k.id),
           capabilityScore:
@@ -880,7 +881,7 @@ async function maybePlanningRoundtable(ctx: RunCtx, intentMode: CeoIntentMode): 
     // 既有圓桌 infra：輕量排序＋供應商多樣性重排，挑前 2–3 顆不同模型
     const ordered = autoOrderedKeys(ctx.keys, ctx.settings, 'light', memories);
     const ranked = rankCandidates(
-      ordered.map((k, i) => ({ id: k.id, provider: k.provider, model: k.model, label: k.label, purposes: keyPurposes(k), priority: i, quarantine: !!k.quarantine || !!k.demoted })),
+      ordered.map((k, i) => ({ id: k.id, provider: k.provider, model: k.model, label: k.label, purposes: keyPurposes(k), priority: i, quarantine: !!k.quarantine || !!k.demoted, reserve: k.roster === 'reserve' })),
       { kind: 'roundtable', estimatedPromptTokens: estimatePromptTokens(ctx.task.requirement.slice(0, 3000)), reservedOutputTokens: 500 },
       { ordering: 'priority' },
     );
@@ -1103,6 +1104,7 @@ function autoOrderedKeys(
         label: k.label,
         vision: keyVision(k),
         purposes: keyPurposes(k),
+        reserve: k.roster === 'reserve',
         quarantine: !!k.quarantine || !!k.demoted,
         priority: idx(k),
         pinned: !!prefId && k.id === prefId,
@@ -1215,7 +1217,8 @@ function orderedCandidates(
       label: k.label,
       vision: keyVision(k),
       purposes: keyPurposes(k),
-      quarantine: !!k.quarantine || !!k.demoted,
+      reserve: k.roster === 'reserve',
+        quarantine: !!k.quarantine || !!k.demoted,
       priority: i,
       stats: { cooldownUntil: cooldowns[k.id] || null },
     })),
