@@ -1,5 +1,6 @@
 import type { KeyEntry } from './store';
 import { recordModelLatency, recordPerf } from './perf';
+import { recordError } from './diagnostics';
 
 export type ContentPart =
   | { type: 'text'; text: string }
@@ -662,13 +663,16 @@ export async function generateImageWithKey(
     });
   } catch (e) {
     guard.done();
-    if (guard.timedOut()) throw timeoutError(entry.label);
-    throw e;
+    const err = guard.timedOut() ? timeoutError(entry.label) : e;
+    recordError('llm.image', err);
+    throw err;
   }
   guard.done();
   if (!res.ok) {
     const body = await res.text().catch(() => '');
-    throw new Error(entry.label + ' 生圖失敗 ' + res.status + '：' + body.slice(0, 160));
+    const err = new Error(entry.label + ' 生圖失敗 ' + res.status + '：' + body.slice(0, 160));
+    recordError('llm.image', err);
+    throw err;
   }
   const data = await res.json();
   const item = data?.data?.[0];

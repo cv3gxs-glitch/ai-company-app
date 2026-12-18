@@ -30,6 +30,7 @@ import { brainList } from '../lib/brains';
 import { copyText } from '../lib/save';
 import { testKey } from '../lib/llm';
 import { clearPerf, perfSummary } from '../lib/perf';
+import { clearDiag, diagSummary, exportDiagJson, listDiag } from '../lib/diagnostics';
 import { LOCALES, setLocale, t, useLocale, type Locale } from '../lib/i18n';
 import { Icon, type IconName } from '../components/icons';
 import GitHubSettingsCard from '../components/GitHubSettingsCard';
@@ -297,6 +298,10 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
   const [copiedKey, setCopiedKey] = useState('');
   const [versionText, setVersionText] = useState('');
   const [perfVersion, setPerfVersion] = useState(0);
+  const [diagVersion, setDiagVersion] = useState(0);
+  const [diagMsg, setDiagMsg] = useState('');
+  const [diagManual, setDiagManual] = useState('');
+  const [diagConfirm, setDiagConfirm] = useState(false);
   const [latest, setLatest] = useState<AppRelease | null>(null);
   const [checking, setChecking] = useState(false);
   const [updateMsg, setUpdateMsg] = useState('');
@@ -1214,6 +1219,84 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
         >
           {t('perf_clear')}
         </button>
+      </div>
+      <div className="card">
+        <h3>{t('diag_title')}</h3>
+        <p className="muted">{t('diag_note')}</p>
+        {(() => {
+          void diagVersion;
+          const entries = listDiag();
+          if (!entries.length) return <div className="muted" style={{ marginTop: 6 }}>{t('diag_empty')}</div>;
+          const summary = diagSummary();
+          const cats = Object.entries(summary).filter(([, n]) => n > 0);
+          const recent = entries.slice(-5).reverse();
+          return (
+            <>
+              <div className="muted" style={{ marginTop: 6 }}>
+                {t('diag_total', { n: String(entries.length) })}
+                {cats.length ? ' · ' + cats.map(([c, n]) => c + ' ' + n).join(' · ') : ''}
+              </div>
+              <div className="muted" style={{ whiteSpace: 'pre-line', marginTop: 6, fontSize: 12 }}>
+                {recent
+                  .map((e) => new Date(e.t).toLocaleString() + ' [' + e.category + '] ' + e.source + '：' + e.message.slice(0, 80))
+                  .join('\n')}
+              </div>
+            </>
+          );
+        })()}
+        <div className="row" style={{ marginTop: 8, gap: 6 }}>
+          <button
+            className="ghost small"
+            onClick={() => {
+              void (async () => {
+                try {
+                  await copyText(exportDiagJson());
+                  setDiagManual('');
+                  setDiagMsg(t('diag_copied'));
+                } catch {
+                  setDiagMsg(t('diag_copy_manual'));
+                  setDiagManual(exportDiagJson());
+                }
+              })();
+            }}
+          >
+            {t('diag_copy')}
+          </button>
+          {diagConfirm ? (
+            <>
+              <span className="muted" style={{ fontSize: 12 }}>{t('diag_confirm_clear')}</span>
+              <button
+                className="danger small"
+                onClick={() => {
+                  clearDiag();
+                  setDiagConfirm(false);
+                  setDiagMsg('');
+                  setDiagManual('');
+                  setDiagVersion((v) => v + 1);
+                }}
+              >
+                {t('diag_clear_yes')}
+              </button>
+              <button className="ghost small" onClick={() => setDiagConfirm(false)}>
+                {t('cancel')}
+              </button>
+            </>
+          ) : (
+            <button className="ghost small" onClick={() => setDiagConfirm(true)}>
+              {t('diag_clear')}
+            </button>
+          )}
+        </div>
+        {diagMsg ? <div className="muted" style={{ marginTop: 6 }}>{diagMsg}</div> : null}
+        {diagManual ? (
+          <textarea
+            readOnly
+            value={diagManual}
+            rows={8}
+            style={{ width: '100%', marginTop: 6, fontSize: 11 }}
+            onFocus={(e) => e.currentTarget.select()}
+          />
+        ) : null}
       </div>
       <div className="card">
         <h3>{t('app_version')}</h3>
