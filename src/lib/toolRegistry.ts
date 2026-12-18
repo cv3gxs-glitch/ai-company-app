@@ -3,8 +3,9 @@
 // 可並行唯讀清單都由這份定義衍生，避免清單與實際 dispatch 漂移
 // （先前 KNOWN_TOOL_NAMES 就漏了 generate_image_local、generate_video、
 // live_translate、model_status、rag_add，模型寫成 modelstatus 之類就對不回來）。
-// owner：'tools' 的 handler 在 ceoTools.runCeoTool；'agent' 的在 ceoAgent 迴圈內
-// （需要任務狀態，之後階段再遷移成 handler map）。
+// owner：'tools' 的 handler 在 ceoTools.runCeoTool；'agent' 的 handler map 在
+// ceoAgent 內（需要任務狀態，handler 以閉包引用同一份 ctx／任務狀態）。
+// actionLabel 是執行時 UI 顯示的動作標籤（toolActionLabel 由此衍生）。
 // promptLine 是系統提示裡逐字的一行；同一行介紹兩個工具時第二個的 promptLine 為空字串。
 
 export interface ToolDef {
@@ -23,6 +24,10 @@ export interface ToolDef {
   planBlockedWrite?: boolean;
   /** 只在 VIDEO_GEN_ENABLED 時出現在提示清單（dispatch 永遠存在） */
   videoOnly?: boolean;
+  /** 執行時 UI 動作標籤；未定義時顯示「使用工具：<name>」 */
+  actionLabel?: string;
+  /** 標籤後面接上 args.path（有的話） */
+  actionLabelWithPath?: boolean;
 }
 
 export const TOOL_GROUP_HEADINGS: string[] = [
@@ -38,24 +43,24 @@ export const TOOL_DEFS: ToolDef[] = [
   { name: "github_list_repos", group: 0, owner: 'agent', promptLine: "- github_list_repos：列出你 GitHub 帳號看得到的 repo（名稱、公開或私有、更新時間），參數 {\"limit\":30}" },
   { name: "github_create_repo", group: 0, owner: 'agent', promptLine: "- github_create_repo：在你的 GitHub 帳號建立新的 repo 並設為目前要改的 repo，參數 {\"name\":\"小寫英文名稱，例如 ledger-app\",\"private\":true,\"description\":\"可選說明\"}；名稱重複時會回報已存在，不要硬改既有 repo" },
   { name: "github_set_repo", group: 0, owner: 'agent', promptLine: "- github_set_repo：把既有的 repo 設為目前要改的 repo，參數 {\"repo\":\"owner/repo\"}" },
-  { name: "propose_plan", group: 1, owner: 'agent', promptLine: "- propose_plan：提出完整計畫等使用者按「開始做」（規劃階段最後一定要呼叫），參數 {\"goal\":\"目標\",\"summary\":\"做法摘要\",\"assumptions\":[\"假設\"],\"options\":[{\"name\":\"方案名稱\",\"summary\":\"怎麼做\",\"pros\":\"優點\",\"cons\":\"缺點\",\"recommended\":true}],\"recommendation\":\"推薦哪個與原因\",\"steps\":[\"步驟一\",\"步驟二\"],\"files\":[\"預計改的檔案\"],\"openQuestions\":[\"還想問使用者的問題\"],\"verification\":\"怎麼確認做好\"}（steps 也可以寫 {\"title\":\"...\",\"detail\":\"...\"}；做全新的 App 時一定要多帶 \"newRepo\":\"新 repo 的英文小寫名稱（只用小寫英文字母、數字與連字號，例如 ledger-app）\"）" },
+  { name: "propose_plan", group: 1, owner: 'agent', promptLine: "- propose_plan：提出完整計畫等使用者按「開始做」（規劃階段最後一定要呼叫），參數 {\"goal\":\"目標\",\"summary\":\"做法摘要\",\"assumptions\":[\"假設\"],\"options\":[{\"name\":\"方案名稱\",\"summary\":\"怎麼做\",\"pros\":\"優點\",\"cons\":\"缺點\",\"recommended\":true}],\"recommendation\":\"推薦哪個與原因\",\"steps\":[\"步驟一\",\"步驟二\"],\"files\":[\"預計改的檔案\"],\"openQuestions\":[\"還想問使用者的問題\"],\"verification\":\"怎麼確認做好\"}（steps 也可以寫 {\"title\":\"...\",\"detail\":\"...\"}；做全新的 App 時一定要多帶 \"newRepo\":\"新 repo 的英文小寫名稱（只用小寫英文字母、數字與連字號，例如 ledger-app）\"）", actionLabel: "正在擬定計畫…" },
   { name: "plan_step", group: 1, owner: 'agent', promptLine: "- plan_step：更新計畫步驟狀態，參數 {\"id\":\"步驟編號或名稱\",\"status\":\"pending|doing|done\",\"note\":\"選填說明\"}" },
   { name: "remember", group: 1, owner: 'tools', promptLine: "- remember：記下這個專案的慣例或決定，參數 {\"note\":\"要記住的事\",\"kind\":\"note|convention\"}" },
-  { name: "ask_user", group: 1, owner: 'agent', promptLine: "- ask_user：把問題直接問使用者（會結束這一輪等回覆），參數 {\"question\":\"問題\"}" },
-  { name: "list_files", group: 2, owner: 'agent', promptLine: "- list_files：列出 repo 檔案，參數 {\"path\":\"資料夾前綴，可省略\"}", planAllowed: true },
-  { name: "read_file", group: 2, owner: 'agent', promptLine: "- read_file：讀一個檔案，參數 {\"path\":\"檔案路徑\"}", planAllowed: true },
-  { name: "search_code", group: 2, owner: 'agent', promptLine: "- search_code：全 repo 搜關鍵字（含暫存修改），參數 {\"query\":\"關鍵字\",\"path\":\"可選\"}", planAllowed: true },
-  { name: "write_file", group: 2, owner: 'agent', promptLine: "- write_file：新增或整份覆蓋檔案，參數 {\"path\":\"檔案路徑\",\"content\":\"完整內容\"}（大檔先寫前半段，再用 append_file 追加）", planBlockedWrite: true },
-  { name: "edit_file", group: 2, owner: 'agent', promptLine: "- edit_file：局部修改既有檔案（優先使用），參數 {\"path\":\"檔案路徑\",\"edits\":[{\"old_text\":\"原文（要唯一）\",\"new_text\":\"換成\",\"replace_all\":false}]}", planBlockedWrite: true },
-  { name: "append_file", group: 2, owner: 'agent', promptLine: "- append_file：把內容接在檔案最後面（或用來分段寫大檔），參數 {\"path\":\"檔案路徑\",\"content\":\"要追加的內容\"}", planBlockedWrite: true },
-  { name: "delete_file", group: 2, owner: 'agent', promptLine: "- delete_file：刪除檔案，參數 {\"path\":\"檔案路徑\"}", planBlockedWrite: true },
-  { name: "self_check", group: 2, owner: 'agent', promptLine: "- self_check：改完檔案、commit 之前必做的自我檢查（沒做會被系統擋下 commit），參數 {\"items\":[{\"check\":\"檢查項目\",\"result\":\"結果\"}],\"requirements\":[{\"requirement\":\"使用者要的其中一項\",\"changes\":\"做了哪些修改\",\"verification\":\"怎麼確認的\",\"passed\":true}],\"notes\":\"發現與修正摘要\"}。至少要有一條 requirements 對照使用者需求（每一項都要 passed:true 才能 commit），items 確認：改到的檔案語法與括號完整、import 與用到的符號都有定義、被參照的 ID／字串存在、沒有截斷或「...」省略。" },
-  { name: "commit", group: 2, owner: 'agent', promptLine: "- commit：把暫存的變更推上 GitHub（會觸發 Actions 編譯；commit 前一定要先呼叫 self_check），參數 {\"message\":\"中文 commit 訊息\"}", planBlockedWrite: true },
-  { name: "check_run", group: 3, owner: 'agent', promptLine: "- check_run：看最新一次或指定某一次的編譯狀態、每個工作與步驟進度，參數 {\"run_id\":\"可選，不填看最新一次\",\"include_log\":false}" },
-  { name: "read_run_log", group: 3, owner: 'agent', promptLine: "- read_run_log：讀某次編譯某個工作的紀錄（失敗時挑失敗的工作、看錯誤原因），參數 {\"run_id\":\"可選\",\"job\":\"工作名稱關鍵字\",\"focus\":\"可選，只留含這個字的行\",\"max_chars\":6000}" },
-  { name: "list_artifacts", group: 3, owner: 'agent', promptLine: "- list_artifacts：列出某次編譯上傳的產物（畫面、日誌、報表），參數 {\"run_id\":\"可選\"}" },
-  { name: "view_artifact", group: 3, owner: 'agent', promptLine: "- view_artifact：下載並檢視產物內容，參數 {\"artifact_id\":\"或 artifact_name\":\"名稱關鍵字\",\"run_id\":\"可選\",\"path\":\"檔名關鍵字，可選\",\"max_images\":3}。圖片會變成 [產物 art_N]，再用 ask_model 帶 from_artifact 讓看圖模型分析；文字檔直接回內容" },
-  { name: "start_workflow", group: 3, owner: 'agent', promptLine: "- start_workflow：手動觸發 repo 裡一支 workflow（例如只跑診斷的 workflow），參數 {\"file\":\"檔名，例如 probe.yml\",\"branch\":\"可選\",\"inputs\":{}}；之後用 check_run、read_run_log、list_artifacts 查結果" },
+  { name: "ask_user", group: 1, owner: 'agent', promptLine: "- ask_user：把問題直接問使用者（會結束這一輪等回覆），參數 {\"question\":\"問題\"}", actionLabel: "正在整理要問你的問題…" },
+  { name: "list_files", group: 2, owner: 'agent', promptLine: "- list_files：列出 repo 檔案，參數 {\"path\":\"資料夾前綴，可省略\"}", planAllowed: true, actionLabel: "正在查看專案檔案…" },
+  { name: "read_file", group: 2, owner: 'agent', promptLine: "- read_file：讀一個檔案，參數 {\"path\":\"檔案路徑\"}", planAllowed: true, actionLabel: "正在讀取程式碼", actionLabelWithPath: true },
+  { name: "search_code", group: 2, owner: 'agent', promptLine: "- search_code：全 repo 搜關鍵字（含暫存修改），參數 {\"query\":\"關鍵字\",\"path\":\"可選\"}", planAllowed: true, actionLabel: "正在搜尋程式碼…" },
+  { name: "write_file", group: 2, owner: 'agent', promptLine: "- write_file：新增或整份覆蓋檔案，參數 {\"path\":\"檔案路徑\",\"content\":\"完整內容\"}（大檔先寫前半段，再用 append_file 追加）", planBlockedWrite: true, actionLabel: "正在修改程式碼", actionLabelWithPath: true },
+  { name: "edit_file", group: 2, owner: 'agent', promptLine: "- edit_file：局部修改既有檔案（優先使用），參數 {\"path\":\"檔案路徑\",\"edits\":[{\"old_text\":\"原文（要唯一）\",\"new_text\":\"換成\",\"replace_all\":false}]}", planBlockedWrite: true, actionLabel: "正在修改程式碼", actionLabelWithPath: true },
+  { name: "append_file", group: 2, owner: 'agent', promptLine: "- append_file：把內容接在檔案最後面（或用來分段寫大檔），參數 {\"path\":\"檔案路徑\",\"content\":\"要追加的內容\"}", planBlockedWrite: true, actionLabel: "正在修改程式碼", actionLabelWithPath: true },
+  { name: "delete_file", group: 2, owner: 'agent', promptLine: "- delete_file：刪除檔案，參數 {\"path\":\"檔案路徑\"}", planBlockedWrite: true, actionLabel: "正在刪除檔案", actionLabelWithPath: true },
+  { name: "self_check", group: 2, owner: 'agent', promptLine: "- self_check：改完檔案、commit 之前必做的自我檢查（沒做會被系統擋下 commit），參數 {\"items\":[{\"check\":\"檢查項目\",\"result\":\"結果\"}],\"requirements\":[{\"requirement\":\"使用者要的其中一項\",\"changes\":\"做了哪些修改\",\"verification\":\"怎麼確認的\",\"passed\":true}],\"notes\":\"發現與修正摘要\"}。至少要有一條 requirements 對照使用者需求（每一項都要 passed:true 才能 commit），items 確認：改到的檔案語法與括號完整、import 與用到的符號都有定義、被參照的 ID／字串存在、沒有截斷或「...」省略。", actionLabel: "正在做交付前自我檢查…" },
+  { name: "commit", group: 2, owner: 'agent', promptLine: "- commit：把暫存的變更推上 GitHub（會觸發 Actions 編譯；commit 前一定要先呼叫 self_check），參數 {\"message\":\"中文 commit 訊息\"}", planBlockedWrite: true, actionLabel: "正在提交程式碼…" },
+  { name: "check_run", group: 3, owner: 'agent', promptLine: "- check_run：看最新一次或指定某一次的編譯狀態、每個工作與步驟進度，參數 {\"run_id\":\"可選，不填看最新一次\",\"include_log\":false}", actionLabel: "正在查看 GitHub 編譯狀態…" },
+  { name: "read_run_log", group: 3, owner: 'agent', promptLine: "- read_run_log：讀某次編譯某個工作的紀錄（失敗時挑失敗的工作、看錯誤原因），參數 {\"run_id\":\"可選\",\"job\":\"工作名稱關鍵字\",\"focus\":\"可選，只留含這個字的行\",\"max_chars\":6000}", actionLabel: "正在查看 GitHub 編譯狀態…" },
+  { name: "list_artifacts", group: 3, owner: 'agent', promptLine: "- list_artifacts：列出某次編譯上傳的產物（畫面、日誌、報表），參數 {\"run_id\":\"可選\"}", actionLabel: "正在檢查編譯產物…" },
+  { name: "view_artifact", group: 3, owner: 'agent', promptLine: "- view_artifact：下載並檢視產物內容，參數 {\"artifact_id\":\"或 artifact_name\":\"名稱關鍵字\",\"run_id\":\"可選\",\"path\":\"檔名關鍵字，可選\",\"max_images\":3}。圖片會變成 [產物 art_N]，再用 ask_model 帶 from_artifact 讓看圖模型分析；文字檔直接回內容", actionLabel: "正在檢查編譯產物…" },
+  { name: "start_workflow", group: 3, owner: 'agent', promptLine: "- start_workflow：手動觸發 repo 裡一支 workflow（例如只跑診斷的 workflow），參數 {\"file\":\"檔名，例如 probe.yml\",\"branch\":\"可選\",\"inputs\":{}}；之後用 check_run、read_run_log、list_artifacts 查結果", actionLabel: "正在觸發 GitHub Actions…" },
   { name: "capability_status", group: 4, owner: 'tools', promptLine: "- capability_status：列出目前有哪些模型與工具可用；model_status：列出地端模型下載狀態", parallelReadonly: true, planAllowed: true },
   { name: "model_status", group: 4, owner: 'tools', promptLine: "", parallelReadonly: true, planAllowed: true },
   { name: "model_memory", group: 4, owner: 'tools', promptLine: "- model_memory：查看或更新 AI 模型記憶（每顆雲端模型的特長、弱點、已知 token 上限與規定）。不帶參數或 {\"action\":\"list\"} 查看全部；記住一條規定 {\"key\":\"金鑰 label 或模型名稱\",\"action\":\"rule\",\"rule\":\"要記住的規定\"}；更新特性 {\"key\":\"...\",\"action\":\"update\",\"strengths\":[\"寫程式\"],\"weaknesses\":[\"長文\"],\"max_request_tokens\":8000,\"rules\":[\"規定一\"]}；移除規定 {\"key\":\"...\",\"action\":\"remove_rule\",\"rule\":\"...\"}；清除單一或全部記憶 {\"action\":\"reset\",\"key\":\"可選\"}。這份記憶會自動注入後續 CEO 系統提示，請在發現某個模型的實際限制、強項或使用者交代的規定時主動記下來" },
@@ -80,7 +85,7 @@ export const TOOL_DEFS: ToolDef[] = [
   { name: "live_translate", group: 4, owner: 'tools', promptLine: "- live_translate：開始／停止即時聽譯，參數 {\"action\":\"start|stop\",\"from\":\"auto\",\"to\":\"zh-Hant\"}" },
   { name: "meeting_summary", group: 4, owner: 'tools', promptLine: "- meeting_summary：選一個音檔轉文字並摘要（會跳系統選檔畫面），不用參數", heavyLocal: true },
   { name: "download_model", group: 4, owner: 'tools', promptLine: "- download_model：下載缺少的地端模型（很花時間、檔案很大，計畫經核准才用），參數 {\"id\":\"模型代號，例如 gemma4e2b\"}" },
-  { name: "finish", group: 4, owner: 'agent', promptLine: "- finish：結束這一輪並把總結交給使用者，參數 {\"summary\":\"給使用者看的總結\"}" },
+  { name: "finish", group: 4, owner: 'agent', promptLine: "- finish：結束這一輪並把總結交給使用者，參數 {\"summary\":\"給使用者看的總結\"}", actionLabel: "正在整理結果…" },
 ];
 
 const TOOL_PROMPT_HEADER = "你可以呼叫下列工具（在 <ceo> 動作區用 JSON 陣列，一個動作或多個動作都可以）。\n格式規定：一定要寫成 <ceo>[{\"tool\":\"工具名稱\",\"args\":{...}}]</ceo>，結尾一定要有 </ceo>；工具名稱要照下面清單原樣寫（含底線，例如 read_file、read_run_log、check_run，不能寫成 readfile 或 checkrun）。\n";
@@ -91,6 +96,18 @@ const TOOL_BY_NAME = new Map(TOOL_DEFS.map((d) => [d.name, d]));
 export function getToolDef(name: string): ToolDef | undefined {
   return TOOL_BY_NAME.get(name);
 }
+
+/** 執行時 UI 動作標籤（標籤文字定義在各工具的 actionLabel，與舊手寫版逐字相同） */
+export function toolActionLabel(name: string, args: Record<string, unknown>): string {
+  const def = TOOL_BY_NAME.get(name);
+  if (!def?.actionLabel) return '使用工具：' + name;
+  if (!def.actionLabelWithPath) return def.actionLabel;
+  const path = String(args.path ?? '').trim();
+  return def.actionLabel + (path ? '：' + path : '');
+}
+
+/** owner='agent' 的工具名（ceoAgent handler map 必須涵蓋這一組） */
+export const AGENT_TOOL_NAMES: string[] = TOOL_DEFS.filter((d) => d.owner === 'agent').map((d) => d.name);
 
 /** 全部正式工具名（提示清單順序） */
 export const TOOL_NAMES: string[] = TOOL_DEFS.map((d) => d.name);

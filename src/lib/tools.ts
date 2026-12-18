@@ -5,6 +5,7 @@ import { isCodingOnlyKey, keyImage, type AppSettings, type KeyEntry } from './st
 import { isNative, LocalModel } from './native';
 import { enrichHits, generateImage, webSearch, type SearchHit } from './web';
 import { t, translateTarget } from './i18n';
+import { withEngineLock } from './engineMutex';
 
 export interface ToolSpec {
   type: 'function';
@@ -146,7 +147,32 @@ export function toolPrompt(opts: { localImage: boolean; video: boolean }): strin
   return lines.join('\n');
 }
 
+/** 這次對談工具呼叫會不會用到重型地端引擎（與 CEO 工具共用同一把 engineMutex） */
+function isHeavyLocalToolCall(name: string, ctx: ToolCtx): boolean {
+  if (name === 'upscale_image' || name === 'translate_text' || name === 'generate_image_local') return true;
+  // generate_image 有生圖金鑰走雲端；沒金鑰才會落到地端 iris
+  if (name === 'generate_image') {
+    const key = imageKeyOf(ctx);
+    return isNative() && (!key || !key.apiKey);
+  }
+  return false;
+}
+
+/**
+ * 對談工具 dispatch 入口（強化階段 3 跨頁引擎鎖）：重型地端工具與 CEO 工具
+ * 走同一把 engineMutex 序列化，避免聊天頁與 CEO 同時載入地端引擎搶記憶體。
+ * 即時聽譯（長駐）與 web_search（雲端）不入鎖，與 CEO 路徑一致。
+ */
 export async function runTool(name: string, rawArgs: Record<string, unknown>, ctx: ToolCtx): Promise<ToolResult> {
+  if (isHeavyLocalToolCall(name, ctx)) {
+    return withEngineLock(() => runToolInner(name, rawArgs, ctx), {
+      onWait: () => ctx.stage?.('等候地端引擎空出來…'),
+    });
+  }
+  return runToolInner(name, rawArgs, ctx);
+}
+
+async function runToolInner(name: string, rawArgs: Record<string, unknown>, ctx: ToolCtx): Promise<ToolResult> {
   const args = rawArgs ?? {};
   if (name === 'upscale_image') {
     if (!ctx.image) return { text: t('need_image_up'), via: t('via_up') };

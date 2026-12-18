@@ -13,6 +13,7 @@ import {
   PLAN_ALLOWED_TOOL_NAMES,
   PLAN_BLOCKED_WRITE_TOOL_NAMES,
   TOOL_NAMES,
+  toolActionLabel,
 } from './toolRegistry';
 import { isNative, LocalModel } from './native';
 import {
@@ -283,24 +284,6 @@ function logTask(taskId: string, kind: string, text: string): void {
   }
 }
 
-function toolActionLabel(name: string, args: Record<string, unknown>): string {
-  const path = String(args.path ?? '').trim();
-  const pathBit = path ? '：' + path : '';
-  if (name === 'write_file' || name === 'edit_file' || name === 'append_file') return '正在修改程式碼' + pathBit;
-  if (name === 'delete_file') return '正在刪除檔案' + pathBit;
-  if (name === 'read_file') return '正在讀取程式碼' + pathBit;
-  if (name === 'list_files') return '正在查看專案檔案…';
-  if (name === 'search_code') return '正在搜尋程式碼…';
-  if (name === 'self_check') return '正在做交付前自我檢查…';
-  if (name === 'commit') return '正在提交程式碼…';
-  if (name === 'ask_user') return '正在整理要問你的問題…';
-  if (name === 'finish') return '正在整理結果…';
-  if (name === 'propose_plan') return '正在擬定計畫…';
-  if (name === 'check_run' || name === 'read_run_log') return '正在查看 GitHub 編譯狀態…';
-  if (name === 'list_artifacts' || name === 'view_artifact') return '正在檢查編譯產物…';
-  if (name === 'start_workflow') return '正在觸發 GitHub Actions…';
-  return '使用工具：' + name;
-}
 
 /** 判斷是不是要做／改 App（要動 GitHub repo） */
 function isAppIntent(text: string, savedRepo: string): boolean {
@@ -3245,6 +3228,744 @@ async function recordCompileOutcome(ctx: RunCtx, outcome: BuildOutcome, sha: str
   }
 }
 
+// ---------------------------------------------------------------------------
+// owner='agent' 工具 handler map（強化階段 3）：dispatch 以 toolRegistry 的
+// 工具名為 key，handler 仍定義在 ceoAgent 內、以閉包引用同一份 ctx 與任務
+// 狀態（resultLines／committedSha／finishSummary／askedQuestion 經 env 傳遞，
+// 每輪迴圈建立 env，迴圈後同步回區域變數）。handler 內容與舊 if-chain 逐段
+// 相同：原本的 continue 改成 return；propose_plan 在規劃迴圈原本是 break
+// （停止處理後續動作），改成回傳 'break' 由迴圈執行。未知工具與 owner='tools'
+// 的工具不在 map 裡，照舊落到並行唯讀批次／runCeoTool。
+// ---------------------------------------------------------------------------
+
+interface AgentToolEnv {
+  ctx: RunCtx;
+  taskId: string;
+  resultLines: string[];
+  committedSha: string | null;
+  finishSummary: string | null;
+  askedQuestion: string;
+}
+
+type AgentToolHandler = (name: string, args: Record<string, unknown>) => Promise<void>;
+
+/** 執行迴圈的 agent 工具 handler map，涵蓋 registry 裡全部 owner='agent' 工具 */
+function createAgentToolHandlers(env: AgentToolEnv): Record<string, AgentToolHandler> {
+  const ctx = env.ctx;
+  const taskId = env.taskId;
+  /** 檔案類工具只有做 App 的任務能用（與舊迴圈守衛訊息相同） */
+  const fileGuard = (name: string): boolean => {
+    if (ctx.kind === 'app') return false;
+    env.resultLines.push(name + '：助理模式沒有在改 GitHub repo，不能操作檔案。');
+    return true;
+  };
+  const handleGithubTool: AgentToolHandler = async (name, args) => {
+    const resultLines = env.resultLines;
+    try {
+      const conn = await loadGhConn();
+      const token = ctx.token || conn.token;
+      if (name === 'github_status') {
+        let login = conn.login || ctx.owner || '';
+        if (token && !login) {
+          try {
+            login = (await getLogin(token)).login;
+          } catch {
+            login = '';
+          }
+        }
+        const saved = await loadCeoRepo();
+        resultLines.push(
+          'github_status：\n' +
+            `GitHub token：${token ? '已設定' : '尚未設定（要請使用者到設定分頁的 GitHub 區塊貼一次 Personal Access Token）'}\n` +
+            `登入帳號：${login || '（未知）'}\n` +
+            `目前預設修改的 repo：${saved || '（尚未選定）'}` +
+            (ctx.kind === 'app' && ctx.repo ? `\n這個任務的 repo：${ctx.owner}/${ctx.repo}` : ''),
+        );
+        return;
+      }
+      if (!token) {
+        resultLines.push(name + '：還沒有 GitHub token，請使用者到設定分頁的 GitHub 區塊貼上 Personal Access Token。');
+        return;
+      }
+      if (name === 'github_list_repos') {
+        const rows = await listMyRepos(token);
+        const limit = Math.min(Math.max(Number(args.limit) || 30, 1), 100);
+        const list = rows.slice(0, limit).map((r) => `${r.full_name}（${r.private ? '私有' : '公開'}·${r.updated_at.slice(0, 10)}）`);
+        resultLines.push('github_list_repos：\n' + (list.join('\n') || '（沒有任何 repo）') + (rows.length > limit ? `\n…共 ${rows.length} 個` : ''));
+        logTask(taskId, 'tool', '列出 GitHub repo');
+        return;
+      }
+      if (name === 'github_create_repo') {
+        const slug = sanitizeRepoName(args.name);
+        if (!slug) {
+          resultLines.push('github_create_repo：缺少有效的 repo 名稱（只能用小寫英文字母、數字與連字號）。');
+          return;
+        }
+        const user = await getLogin(token);
+        const exists = await repoExists(token, user.login, slug);
+        if (exists) {
+          resultLines.push(`github_create_repo：已經有 ${user.login}/${slug}，不會覆蓋；請換新名稱或改用 github_set_repo 選它。`);
+          return;
+        }
+        const isPrivate = args.private !== false;
+        await ensureRepo(token, slug, isPrivate);
+        const full = `${user.login}/${slug}`;
+        await saveCeoRepo(full);
+        if (ctx.kind === 'assistant') {
+          ctx.task = { ...ctx.task, repo: full };
+          patchCeoTask(taskId, { repo: full });
+        }
+        resultLines.push(`github_create_repo：已建立 ${full}（${isPrivate ? '私有' : '公開'}），並設為目前預設修改的 repo。`);
+        logTask(taskId, 'tool', '建立 GitHub repo：' + full);
+        return;
+      }
+      if (name === 'github_set_repo') {
+        const repo = String(args.repo ?? '').trim().replace(/\.git$/i, '');
+        if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) {
+          resultLines.push('github_set_repo：格式要是 owner/repo。');
+          return;
+        }
+        const [own, rep] = repo.split('/');
+        const okRepo = await repoExists(token, own, rep);
+        if (!okRepo) {
+          resultLines.push(`github_set_repo：找不到 ${repo}，請用 github_list_repos 查正確名稱，或用 github_create_repo 建立。`);
+          return;
+        }
+        await saveCeoRepo(repo);
+        resultLines.push(`github_set_repo：已把 ${repo} 設為目前預設修改的 repo。`);
+        logTask(taskId, 'tool', '設定 GitHub repo：' + repo);
+        return;
+      }
+    } catch (e) {
+      resultLines.push(name + ' 失敗：' + (e instanceof Error ? e.message : String(e)));
+      return;
+    }
+  };
+  const handleBuildTool: AgentToolHandler = async (name, args) => {
+    const resultLines = env.resultLines;
+    if (ctx.kind !== 'app' || !ctx.token) {
+      resultLines.push(name + '：只有做 App 的工作可以用（需要 GitHub repo）。');
+      return;
+    }
+    try {
+      if (name === 'check_run') {
+        const run = await findRunForTools(ctx, args.run_id);
+        if (!run) {
+          resultLines.push('check_run：找不到編譯紀錄。');
+        } else {
+          const jobs = await getRunJobs(ctx.token, ctx.owner, ctx.repo, run.id);
+          const lines = [
+            `第 ${run.run_number} 次編譯：${run.status}${run.conclusion ? '（' + run.conclusion + '）' : ''}｜分支 ${run.head_branch || ''}｜commit ${(run.head_sha || '').slice(0, 7)}`,
+            run.html_url,
+          ];
+          for (const j of jobs) lines.push(...jobStepsText(j));
+          if (args.include_log === true && run.status === 'completed') {
+            const target = jobs.find((j) => j.conclusion && j.conclusion !== 'success' && j.conclusion !== 'skipped') || jobs[0];
+            if (target) {
+              try {
+                const raw = (await getJobLogs(ctx.token, ctx.owner, ctx.repo, target.id)).replace(/\x1b\[[0-9;]*m/g, '');
+                lines.push('', '--- 工作「' + target.name + '」紀錄摘錄 ---', extractErrorLog(raw).slice(-4000));
+              } catch (e) {
+                lines.push('（讀紀錄失敗：' + (e instanceof Error ? e.message : String(e)) + '）');
+              }
+            }
+          }
+          resultLines.push('check_run：\n' + lines.join('\n'));
+          logTask(taskId, 'tool', `查看第 ${run.run_number} 次編譯狀態`);
+        }
+        return;
+      }
+      if (name === 'read_run_log') {
+        const run = await findRunForTools(ctx, args.run_id);
+        if (!run) {
+          resultLines.push('read_run_log：找不到編譯紀錄。');
+        } else {
+          const jobs = await getRunJobs(ctx.token, ctx.owner, ctx.repo, run.id);
+          const want = String(args.job ?? '').trim();
+          const target =
+            (want ? jobs.find((j) => j.name.toLowerCase().includes(want.toLowerCase())) : undefined) ||
+            jobs.find((j) => j.conclusion && j.conclusion !== 'success' && j.conclusion !== 'skipped') ||
+            jobs[0];
+          if (!target) {
+            resultLines.push('read_run_log：這次編譯沒有可讀的工作。');
+          } else {
+            let raw = await getJobLogs(ctx.token, ctx.owner, ctx.repo, target.id);
+            raw = raw.replace(/\x1b\[[0-9;]*m/g, '');
+            const maxChars = Math.max(1000, Math.min(20000, Number(args.max_chars) || 6000));
+            const focus = String(args.focus ?? '').trim();
+            let body = '';
+            if (focus) {
+              body = raw
+                .split('\n')
+                .filter((l) => l.includes(focus))
+                .slice(-150)
+                .join('\n');
+            }
+            if (!body.trim()) body = extractErrorLog(raw);
+            resultLines.push(
+              `read_run_log：第 ${run.run_number} 次編譯的工作「${target.name}」（${target.conclusion || target.status}）\n` +
+                body.slice(-maxChars),
+            );
+            logTask(taskId, 'tool', `讀第 ${run.run_number} 次編譯的紀錄：${target.name}`);
+          }
+        }
+        return;
+      }
+      if (name === 'list_artifacts') {
+        const run = await findRunForTools(ctx, args.run_id);
+        if (!run) {
+          resultLines.push('list_artifacts：找不到編譯紀錄。');
+        } else {
+          const arts = await listRunArtifacts(ctx.token, ctx.owner, ctx.repo, run.id);
+          if (arts.length === 0) {
+            resultLines.push(`list_artifacts：第 ${run.run_number} 次編譯沒有上傳產物。`);
+          } else {
+            const lines = arts.map(
+              (a) =>
+                `- ${a.name}（id ${a.id}，${(a.size_in_bytes / 1048576).toFixed(1)} MB，${a.expired ? '已過期' : '可用'}）`,
+            );
+            resultLines.push(`list_artifacts：第 ${run.run_number} 次編譯的產物（${arts.length}）\n` + lines.join('\n'));
+          }
+        }
+        return;
+      }
+      if (name === 'view_artifact') {
+        const run = await findRunForTools(ctx, args.run_id);
+        if (!run) {
+          resultLines.push('view_artifact：找不到編譯紀錄。');
+          return;
+        }
+        const arts = await listRunArtifacts(ctx.token, ctx.owner, ctx.repo, run.id);
+        if (arts.length === 0) {
+          resultLines.push('view_artifact：這次編譯沒有上傳產物。');
+          return;
+        }
+        const wantId = Number(args.artifact_id);
+        const wantName = String(args.artifact_name ?? args.name ?? '').trim().toLowerCase();
+        const art = (Number.isFinite(wantId) && wantId > 0 ? arts.find((a) => a.id === wantId) : undefined) ||
+          (wantName ? arts.find((a) => a.name.toLowerCase().includes(wantName)) : undefined) ||
+          arts[0];
+        if (!art) {
+          resultLines.push('view_artifact：找不到符合的產物，這次有：' + arts.map((a) => a.name + '（id ' + a.id + '）').join('、'));
+          return;
+        }
+        if (art.expired) {
+          resultLines.push('view_artifact：產物「' + art.name + '」已過期，無法下載。');
+          return;
+        }
+        const zip = await getArtifactZip(ctx.token, ctx.owner, ctx.repo, art.id);
+        const files = unzipSync(zip);
+        const allNames = Object.keys(files).filter((n) => !n.endsWith('/'));
+        const pat = String(args.path ?? '').trim().toLowerCase();
+        const wanted = pat ? allNames.filter((n) => n.toLowerCase().includes(pat)) : allNames;
+        const out: string[] = [
+          `view_artifact：${art.name}（共 ${allNames.length} 個檔` + (pat ? `，符合「${pat}」的 ${wanted.length} 個` : '') + '）',
+        ];
+        if (wanted.length === 0) {
+          out.push('檔案清單：' + allNames.slice(0, 40).join('、'));
+        }
+        const dec = new TextDecoder();
+        let textBudget = 5000;
+        let textShown = 0;
+        for (const n of wanted.filter((x) => ARTIFACT_TEXT_RE.test(x)).slice(0, 4)) {
+          if (textBudget <= 0) break;
+          const txt = dec.decode(files[n]).slice(0, Math.min(textBudget, 3000));
+          textBudget -= txt.length;
+          textShown += 1;
+          out.push(`\n--- ${n} ---\n${txt}`);
+        }
+        const imgs = wanted.filter((x) => ARTIFACT_IMAGE_RE.test(x));
+        if (imgs.length > 0) {
+          const maxImages = Math.max(1, Math.min(6, Number(args.max_images) || 3));
+          // 很多張（例如逐幀畫面）時平均挑，看得到前中後
+          const picks: string[] = [];
+          if (imgs.length <= maxImages) picks.push(...imgs);
+          else {
+            for (let i = 0; i < maxImages; i++) {
+              picks.push(imgs[Math.round((i * (imgs.length - 1)) / Math.max(1, maxImages - 1))]);
+            }
+          }
+          for (const n of picks) {
+            const bytes = files[n];
+            if (bytes.length > 3 * 1024 * 1024) {
+              out.push(`（跳過 ${n}：${(bytes.length / 1048576).toFixed(1)} MB 太大）`);
+              continue;
+            }
+            const dataUrl = `data:${artifactImageMime(n)};base64,` + bytesToBase64(bytes);
+            const artId = 'art_' + (ctx.toolCtx.artifacts.length + 1);
+            ctx.toolCtx.artifacts.push({
+              id: artId,
+              kind: 'image',
+              value: dataUrl,
+              label: `${art.name}：${n}`.slice(0, 80),
+            });
+            out.push(
+              `[產物 ${artId} · 圖片：${art.name}/${n}（${Math.round(bytes.length / 1024)} KB）｜用 ask_model 帶 from_artifact:"${artId}" 讓看圖模型分析這張圖]`,
+            );
+          }
+        }
+        if (textShown === 0 && imgs.length === 0) {
+          out.push('檔案清單：' + allNames.slice(0, 40).join('、'));
+        }
+        resultLines.push(out.join('\n'));
+        logTask(taskId, 'tool', `檢視產物 ${art.name} 裡 ${wanted.length} 個檔`);
+        return;
+      }
+      if (name === 'start_workflow') {
+        const file = String(args.file ?? args.workflow ?? '').trim();
+        if (!file) {
+          resultLines.push('start_workflow：缺少 file（例如 .github/workflows/probe.yml 或 probe.yml）。');
+        } else {
+          const branch = String(args.branch ?? ctx.branch ?? 'main').trim() || 'main';
+          const inputs =
+            args.inputs && typeof args.inputs === 'object'
+              ? Object.fromEntries(Object.entries(args.inputs as Record<string, unknown>).map(([k, v]) => [k, String(v)]))
+              : undefined;
+          const r = await dispatchWorkflowInputs(ctx.token, ctx.owner, ctx.repo, file, branch, inputs);
+          if (r.ok) {
+            resultLines.push(
+              `start_workflow：已觸發 ${file}（分支 ${branch}）。等幾秒後用 check_run 看最新一次編譯的狀態與結果。`,
+            );
+            logTask(taskId, 'tool', `觸發 workflow ${file}`);
+          } else {
+            resultLines.push(
+              `start_workflow 失敗：${r.error || '未知錯誤'}（workflow 檔要宣告 workflow_dispatch，token 要有 Actions 與 Workflows 的寫入權限）`,
+            );
+          }
+        }
+        return;
+      }
+    } catch (e) {
+      if (isAbort(e) || ctx.signal.aborted) throw abortError();
+      resultLines.push(name + ' 失敗：' + (e instanceof Error ? e.message : String(e)));
+      logTask(taskId, 'error', name + ' 失敗：' + (e instanceof Error ? e.message : String(e)).slice(0, 150));
+      return;
+    }
+  };
+  return {
+    github_status: handleGithubTool,
+    github_list_repos: handleGithubTool,
+    github_create_repo: handleGithubTool,
+    github_set_repo: handleGithubTool,
+    check_run: handleBuildTool,
+    read_run_log: handleBuildTool,
+    list_artifacts: handleBuildTool,
+    view_artifact: handleBuildTool,
+    start_workflow: handleBuildTool,
+    list_files: async (name, args) => {
+      const resultLines = env.resultLines;
+      if (fileGuard(name)) return;
+      const prefix = String(args.path ?? '');
+      resultLines.push('list_files' + (prefix ? ' ' + prefix : '') + ':\n' + listFilesText(ctx, prefix));
+      return;
+    },
+    read_file: async (name, args) => {
+      const resultLines = env.resultLines;
+      if (fileGuard(name)) return;
+      const path = String(args.path ?? '');
+      const text = await readFileText(ctx, path);
+      resultLines.push('read_file ' + path + ':\n' + text);
+      return;
+    },
+    search_code: async (_name, args) => {
+      const resultLines = env.resultLines;
+      const text = await searchCodeTool(ctx, args);
+      resultLines.push('search_code：\n' + text);
+      logTask(taskId, 'tool', 'search_code：' + String(args.query ?? '').slice(0, 60));
+      return;
+    },
+    write_file: async (name, args) => {
+      const resultLines = env.resultLines;
+      if (fileGuard(name)) return;
+      try {
+        const path = normalizePath(String(args.path ?? ''));
+        const content = typeof args.content === 'string' ? args.content : String(args.content ?? '');
+        ctx.stagedWrites[path] = { content };
+        ctx.stagedDeletes.delete(path);
+        ctx.treePaths.add(path);
+        ctx.filesTouched.add(path);
+        ctx.modelDirty = true;
+        ctx.selfCheckDone = false;
+        persistCheckpoint(ctx);
+        resultLines.push(`write_file ${path}：已寫入暫存（${content.length} 字元）`);
+        logTask(taskId, 'file', `寫入 ${path}（${content.length} 字元）`);
+      } catch (e) {
+        resultLines.push('write_file 失敗：' + (e instanceof Error ? e.message : String(e)));
+      }
+      return;
+    },
+    append_file: async (name, args) => {
+      const resultLines = env.resultLines;
+      if (fileGuard(name)) return;
+      try {
+        const path = normalizePath(String(args.path ?? ''));
+        const extra = typeof args.content === 'string' ? args.content : String(args.content ?? '');
+        if (!extra) {
+          resultLines.push('append_file ' + path + ' 失敗：沒有 content');
+          return;
+        }
+        let current = '';
+        if (ctx.stagedWrites[path]) current = ctx.stagedWrites[path].content;
+        else if (ctx.treePaths.has(path)) {
+          try {
+            current = await getRepoFile(ctx.token, ctx.owner, ctx.repo, path, ctx.branch);
+          } catch {
+            current = '';
+          }
+        }
+        const next = current + extra;
+        ctx.stagedWrites[path] = { content: next };
+        ctx.stagedDeletes.delete(path);
+        ctx.treePaths.add(path);
+        ctx.filesTouched.add(path);
+        ctx.modelDirty = true;
+        ctx.selfCheckDone = false;
+        persistCheckpoint(ctx);
+        resultLines.push(`append_file ${path}：已追加 ${extra.length} 字元（目前共 ${next.length} 字元）`);
+        logTask(taskId, 'file', `追加 ${path}（+${extra.length} 字元）`);
+      } catch (e) {
+        resultLines.push('append_file 失敗：' + (e instanceof Error ? e.message : String(e)));
+      }
+      return;
+    },
+    edit_file: async (name, args) => {
+      const resultLines = env.resultLines;
+      if (fileGuard(name)) return;
+      try {
+        const path = normalizePath(String(args.path ?? ''));
+        const edits = Array.isArray(args.edits) ? (args.edits as Array<Record<string, unknown>>) : [];
+        if (edits.length === 0) {
+          resultLines.push('edit_file 失敗：缺少 edits 陣列');
+          return;
+        }
+        let content = await fileFullContent(ctx, path);
+        let applied = 0;
+        for (let i = 0; i < edits.length; i++) {
+          const ed = edits[i] || {};
+          const oldText = typeof ed.old_text === 'string' ? ed.old_text : '';
+          const newText = typeof ed.new_text === 'string' ? ed.new_text : '';
+          if (!oldText) throw new Error(`第 ${i + 1} 個修改缺少 old_text`);
+          const count = content.split(oldText).length - 1;
+          if (count === 0) throw new Error(`第 ${i + 1} 個修改找不到 old_text：「${oldText.slice(0, 60)}」`);
+          if (count > 1 && !ed.replace_all) {
+            throw new Error(
+              `第 ${i + 1} 個修改的 old_text 出現 ${count} 次不唯一，請多帶前後文或設 replace_all:true`,
+            );
+          }
+          content = ed.replace_all ? content.split(oldText).join(newText) : content.replace(oldText, () => newText);
+          applied += 1;
+        }
+        ctx.stagedWrites[path] = { content };
+        ctx.stagedDeletes.delete(path);
+        ctx.treePaths.add(path);
+        ctx.filesTouched.add(path);
+        ctx.modelDirty = true;
+        ctx.selfCheckDone = false;
+        persistCheckpoint(ctx);
+        resultLines.push(`edit_file ${path}：套用 ${applied} 處修改（目前 ${content.length} 字元）`);
+        logTask(taskId, 'file', `局部修改 ${path}（${applied} 處）`);
+      } catch (e) {
+        resultLines.push('edit_file 失敗：' + (e instanceof Error ? e.message : String(e)));
+      }
+      return;
+    },
+    delete_file: async (name, args) => {
+      const resultLines = env.resultLines;
+      if (fileGuard(name)) return;
+      try {
+        const path = normalizePath(String(args.path ?? ''));
+        if (ctx.stagedWrites[path]) {
+          delete ctx.stagedWrites[path];
+          ctx.treePaths.delete(path);
+          ctx.modelDirty = true;
+          ctx.selfCheckDone = false;
+          persistCheckpoint(ctx);
+          resultLines.push('delete_file ' + path + '：已移除暫存的新檔案（還沒推上 GitHub）');
+        } else if (ctx.treePaths.has(path)) {
+          ctx.treePaths.delete(path);
+          ctx.stagedDeletes.add(path);
+          ctx.filesTouched.add(path);
+          ctx.modelDirty = true;
+          ctx.selfCheckDone = false;
+          persistCheckpoint(ctx);
+          resultLines.push('delete_file ' + path + '：已排入刪除');
+        } else {
+          resultLines.push('delete_file ' + path + '：檔案不存在');
+        }
+        logTask(taskId, 'file', `刪除 ${path}`);
+      } catch (e) {
+        resultLines.push('delete_file 失敗：' + (e instanceof Error ? e.message : String(e)));
+      }
+      return;
+    },
+    self_check: async (_name, args) => {
+      const resultLines = env.resultLines;
+      const rawItems = Array.isArray(args.items) ? args.items : Array.isArray(args.checks) ? args.checks : [];
+      const notes = String(args.notes ?? '').trim();
+      const checks: string[] = [];
+      let failed = 0;
+      rawItems.forEach((it, i) => {
+        if (typeof it === 'string') {
+          checks.push(i + 1 + '. ' + it);
+          return;
+        }
+        if (it && typeof it === 'object') {
+          const r = it as Record<string, unknown>;
+          const check = String(r.check ?? r.item ?? r.title ?? r.name ?? '').trim();
+          const result = String(r.result ?? r.detail ?? r.ok ?? '').trim();
+          const bad =
+            r.ok === false ||
+            r.pass === false ||
+            /失敗|未通過|不通過|沒有通過|錯誤|FAIL/i.test(result);
+          if (bad) failed += 1;
+          checks.push(i + 1 + '. ' + check + (result ? ' → ' + result : '') + (bad ? '（未通過）' : ''));
+        }
+      });
+      const rawReqs = Array.isArray(args.requirements) ? args.requirements : [];
+      const reqChecks: CeoRequirementCheck[] = [];
+      let reqFailed = 0;
+      rawReqs.forEach((it) => {
+        if (typeof it === 'string') {
+          const reqText = it.trim();
+          if (reqText) {
+            reqChecks.push({ requirement: reqText, changes: '', verification: '', passed: false });
+            reqFailed += 1;
+          }
+          return;
+        }
+        if (it && typeof it === 'object') {
+          const r = it as Record<string, unknown>;
+          const reqText = String(r.requirement ?? r.need ?? r.item ?? r.feature ?? r.title ?? '').trim();
+          if (!reqText) return;
+          const changes = String(r.changes ?? r.change ?? r.changed ?? r.implementation ?? '').trim();
+          const verification = String(r.verification ?? r.verify ?? r.evidence ?? r.check ?? '').trim();
+          const pv = r.passed ?? r.pass ?? r.ok;
+          const passed = pv === true || /^(true|通過|已完成|完成|pass|passed|ok|是)$/i.test(String(pv ?? '').trim());
+          if (!passed) reqFailed += 1;
+          reqChecks.push({ requirement: reqText, changes, verification, passed });
+        }
+      });
+      if (ctx.kind === 'app' && reqChecks.length === 0) {
+        failed += 1;
+        checks.push(
+          '需求對照：self_check 缺少 requirements。請逐條列出使用者的每一個需求，每項包含 requirement、changes、verification、passed（全部 true 才能 commit）。',
+        );
+      }
+      failed += reqFailed;
+      if (failed > 0) {
+        ctx.selfCheckDone = false;
+        ctx.verification = undefined;
+        ctx.task = { ...ctx.task, verification: undefined };
+        patchCeoTask(taskId, { verification: undefined });
+        logTask(taskId, 'check', `自我檢查有 ${failed} 項未通過：` + checks.join('；').slice(0, 200));
+        const reqLines = reqChecks.map(
+          (r, i) =>
+            `${i + 1}. ${r.passed ? '通過' : '未通過'}：${r.requirement}` +
+            (r.changes ? `｜修改：${r.changes}` : '') +
+            (r.verification ? `｜驗證：${r.verification}` : ''),
+        );
+        resultLines.push(
+          'self_check：有 ' +
+            failed +
+            ' 項未通過，還不能 commit。請先把這些問題修好（edit_file／write_file），修正後再重新呼叫 self_check。\n' +
+            checks.join('\n').slice(0, 1800) +
+            (reqLines.length ? '\n需求對照：\n' + reqLines.join('\n').slice(0, 1800) : ''),
+        );
+      } else {
+        ctx.selfCheckDone = true;
+        const verification: CeoVerification = {
+          at: Date.now(),
+          requirements: reqChecks,
+          notes: notes || undefined,
+          files: Array.from(ctx.filesTouched),
+          buildAttempts: ctx.task.attempts || 0,
+        };
+        ctx.verification = verification;
+        ctx.task = { ...ctx.task, verification };
+        patchCeoTask(taskId, { verification });
+        persistCheckpoint(ctx);
+        logTask(
+          taskId,
+          'check',
+          `自我檢查完成（${checks.length} 項${reqChecks.length ? `、需求對照 ${reqChecks.length} 項全數通過` : ''}）` +
+            (notes ? '：' + notes.slice(0, 100) : ''),
+        );
+        resultLines.push(
+          'self_check：已記下這次檢查（' +
+            checks.length +
+            ' 項）' +
+            (reqChecks.length ? '，需求對照 ' + reqChecks.length + ' 項全部通過' : '') +
+            (checks.length ? '\n' + checks.join('\n').slice(0, 1600) : '') +
+            (notes ? '\n發現與修正：' + notes.slice(0, 800) : '') +
+            '\n現在可以呼叫 commit 了。',
+        );
+      }
+      return;
+    },
+    commit: async (name, args) => {
+      const resultLines = env.resultLines;
+      if (fileGuard(name)) return;
+      const message = String(args.message ?? '').trim() || '依需求更新程式';
+      const r = await commitStaged(ctx, message);
+      resultLines.push('commit：' + r.text);
+      if (r.ok && r.sha) env.committedSha = r.sha;
+      return;
+    },
+    plan_step: async (_name, args) => {
+      const resultLines = env.resultLines;
+      const id = String(args.id ?? args.step ?? args.title ?? '').trim();
+      const rawStatus = String(args.status ?? '').trim();
+      const status = rawStatus === 'done' || rawStatus === 'pending' || rawStatus === 'doing' ? rawStatus : 'doing';
+      if (!id) {
+        resultLines.push('plan_step：缺少 id（步驟編號或標題）');
+      } else {
+        const ok = setCeoPlanStep(taskId, id, status, args.note ? String(args.note) : undefined);
+        const latest = getCeoTask(taskId);
+        if (latest?.plan) ctx.task = { ...ctx.task, plan: latest.plan };
+        resultLines.push(ok ? `plan_step：步驟「${id}」→ ${status}` : `plan_step：找不到步驟「${id}」`);
+        if (ok) logTask(taskId, 'plan', `步驟「${id}」→ ${status}${args.note ? '：' + String(args.note).slice(0, 100) : ''}`);
+      }
+      return;
+    },
+    propose_plan: async (_name, _args) => {
+      const resultLines = env.resultLines;
+      resultLines.push('propose_plan：計畫已經核准了，不用再提計畫，請直接執行。');
+      return;
+    },
+    finish: async (_name, args) => {
+      const resultLines = env.resultLines;
+      if (appBuildUnresolved(ctx)) {
+        resultLines.push(
+          'finish 被擋下：目前編譯還沒成功（或改過的檔案還沒推上去編譯），不能現在結束。' +
+            '請直接用 edit_file／write_file 修好編譯錯誤，commit 推上去等 GitHub Actions 編譯成功，再呼叫 finish。',
+        );
+        logTask(taskId, 'retry', 'finish 被擋下：編譯尚未成功');
+        return;
+      }
+      if (
+        ctx.kind === 'app' &&
+        (ctx.modelDirty || Object.keys(ctx.stagedWrites).length > 0 || ctx.stagedDeletes.size > 0)
+      ) {
+        resultLines.push(
+          'finish 被擋下：還有改過但沒 commit 的檔案（或暫存修改還沒推上 GitHub）。' +
+            '請先呼叫 self_check 確認全部通過，再呼叫 commit 推上去，等編譯成功後才能 finish。',
+        );
+        logTask(taskId, 'retry', 'finish 被擋下：還有未提交的修改');
+        return;
+      }
+      env.finishSummary = String(args.summary ?? '').trim() || '完成了。';
+      return;
+    },
+    ask_user: async (_name, args) => {
+      const resultLines = env.resultLines;
+      const q = String(args.question ?? '').trim();
+      if (q) {
+        addCeoMessage({ role: 'assistant', text: q, kind: 'text', taskId });
+        env.askedQuestion = q;
+      }
+      return;
+    },
+  };
+}
+
+interface PlanningToolEnv {
+  ctx: RunCtx;
+  taskId: string;
+  resultLines: string[];
+  isRevision: boolean;
+  proposed: CeoPlan | null;
+  askedQuestion: string;
+}
+
+type PlanningToolHandler = (
+  name: string,
+  args: Record<string, unknown>,
+) => Promise<'break' | void>;
+
+/** 規劃迴圈的 agent 工具 handler map（其餘工具照舊走 remember／唯讀批次／擋下訊息） */
+function createPlanningToolHandlers(env: PlanningToolEnv): Record<string, PlanningToolHandler> {
+  const ctx = env.ctx;
+  const taskId = env.taskId;
+  const isRevision = env.isRevision;
+  return {
+    list_files: async (_name, args) => {
+      const resultLines = env.resultLines;
+      const prefix = String(args.path ?? '');
+      resultLines.push('list_files' + (prefix ? ' ' + prefix : '') + ':\n' + listFilesText(ctx, prefix));
+      return;
+    },
+    read_file: async (_name, args) => {
+      const resultLines = env.resultLines;
+      const path = String(args.path ?? '');
+      const text = await readFileText(ctx, path);
+      resultLines.push('read_file ' + path + ':\n' + text);
+      return;
+    },
+    search_code: async (_name, args) => {
+      const resultLines = env.resultLines;
+      resultLines.push('search_code：\n' + (await searchCodeTool(ctx, args)));
+      return;
+    },
+    propose_plan: async (_name, args) => {
+      const resultLines = env.resultLines;
+      const plan = normalizePlan(args, ctx.task.requirement);
+      if (ctx.task.newApp) {
+        let slug = plan.newRepo || '';
+        if (!slug) slug = 'new-app-' + taskId.slice(-4).toLowerCase().replace(/[^a-z0-9]/g, '0');
+        let exists = false;
+        try {
+          exists = await repoExists(ctx.token, ctx.owner, slug);
+        } catch {
+          exists = false;
+        }
+        if (exists) {
+          resultLines.push(
+            `propose_plan 被擋下：GitHub 上已經有 repo「${ctx.owner}/${slug}」。這是新 App，請換一個還沒用過的新名稱` +
+              '（propose_plan 的 newRepo 換成別的小寫英文名稱，例如加 -app），再呼叫 propose_plan；若使用者有指定名稱就用他的。',
+          );
+          return;
+        }
+        plan.newRepo = slug;
+        ctx.repo = slug;
+      }
+      const taskNow = getCeoTask(taskId) || ctx.task;
+      const fullPlan: CeoPlan = { ...plan, createdAt: taskNow.plan?.createdAt || plan.createdAt, updatedAt: Date.now() };
+      const assistantNewRepo = ctx.kind === 'assistant' && !!plan.newRepo;
+      const repoFull = ctx.task.newApp && plan.newRepo ? `${ctx.owner}/${plan.newRepo}` : ctx.task.repo;
+      ctx.task = {
+        ...ctx.task,
+        plan: fullPlan,
+        planStatus: 'waiting',
+        repo: repoFull,
+        ...(ctx.task.newApp || assistantNewRepo ? { newRepoName: plan.newRepo, newApp: true } : {}),
+      };
+      patchCeoTask(taskId, {
+        plan: fullPlan,
+        planStatus: 'waiting',
+        status: 'waiting',
+        phase: '計畫等你確認',
+        summary: fullPlan.goal,
+        error: undefined,
+        repo: repoFull,
+        ...(ctx.task.newApp || assistantNewRepo ? { newRepoName: plan.newRepo, newApp: true } : {}),
+      });
+      logTask(taskId, 'plan', (isRevision ? '已更新計畫：' : '已提出計畫：') + fullPlan.goal);
+      addCeoMessage({ role: 'assistant', text: planMessageText(fullPlan), kind: 'text', taskId });
+      env.proposed = fullPlan;
+      return 'break';
+    },
+    ask_user: async (_name, args) => {
+      const resultLines = env.resultLines;
+      const q = String(args.question ?? '').trim();
+      if (q) {
+        addCeoMessage({ role: 'assistant', text: q, kind: 'text', taskId });
+        env.askedQuestion = q;
+      }
+      return;
+    },
+  };
+}
+
 async function executePlanning(
   ctx: RunCtx,
   startPrompt: string,
@@ -3308,6 +4029,15 @@ async function executePlanning(
     const resultLines: string[] = [];
     let proposed: CeoPlan | null = null;
     let askedQuestion = '';
+    const planningEnv: PlanningToolEnv = {
+      ctx,
+      taskId,
+      resultLines,
+      isRevision,
+      proposed,
+      askedQuestion,
+    };
+    const planningHandlers = createPlanningToolHandlers(planningEnv);
 
     for (let ai = 0; ai < parsed.actions.length; ai++) {
       const action = parsed.actions[ai];
@@ -3319,74 +4049,10 @@ async function executePlanning(
         resultLines.push(`${name}：規劃階段還不能寫檔或 commit，請先用 propose_plan 提出計畫等使用者核准。`);
         continue;
       }
-      if (name === 'list_files') {
-        const prefix = String(args.path ?? '');
-        resultLines.push('list_files' + (prefix ? ' ' + prefix : '') + ':\n' + listFilesText(ctx, prefix));
-        continue;
-      }
-      if (name === 'read_file') {
-        const path = String(args.path ?? '');
-        const text = await readFileText(ctx, path);
-        resultLines.push('read_file ' + path + ':\n' + text);
-        continue;
-      }
-      if (name === 'search_code') {
-        resultLines.push('search_code：\n' + (await searchCodeTool(ctx, args)));
-        continue;
-      }
-      if (name === 'propose_plan') {
-        const plan = normalizePlan(args, ctx.task.requirement);
-        if (ctx.task.newApp) {
-          let slug = plan.newRepo || '';
-          if (!slug) slug = 'new-app-' + taskId.slice(-4).toLowerCase().replace(/[^a-z0-9]/g, '0');
-          let exists = false;
-          try {
-            exists = await repoExists(ctx.token, ctx.owner, slug);
-          } catch {
-            exists = false;
-          }
-          if (exists) {
-            resultLines.push(
-              `propose_plan 被擋下：GitHub 上已經有 repo「${ctx.owner}/${slug}」。這是新 App，請換一個還沒用過的新名稱` +
-                '（propose_plan 的 newRepo 換成別的小寫英文名稱，例如加 -app），再呼叫 propose_plan；若使用者有指定名稱就用他的。',
-            );
-            continue;
-          }
-          plan.newRepo = slug;
-          ctx.repo = slug;
-        }
-        const taskNow = getCeoTask(taskId) || ctx.task;
-        const fullPlan: CeoPlan = { ...plan, createdAt: taskNow.plan?.createdAt || plan.createdAt, updatedAt: Date.now() };
-        const assistantNewRepo = ctx.kind === 'assistant' && !!plan.newRepo;
-        const repoFull = ctx.task.newApp && plan.newRepo ? `${ctx.owner}/${plan.newRepo}` : ctx.task.repo;
-        ctx.task = {
-          ...ctx.task,
-          plan: fullPlan,
-          planStatus: 'waiting',
-          repo: repoFull,
-          ...(ctx.task.newApp || assistantNewRepo ? { newRepoName: plan.newRepo, newApp: true } : {}),
-        };
-        patchCeoTask(taskId, {
-          plan: fullPlan,
-          planStatus: 'waiting',
-          status: 'waiting',
-          phase: '計畫等你確認',
-          summary: fullPlan.goal,
-          error: undefined,
-          repo: repoFull,
-          ...(ctx.task.newApp || assistantNewRepo ? { newRepoName: plan.newRepo, newApp: true } : {}),
-        });
-        logTask(taskId, 'plan', (isRevision ? '已更新計畫：' : '已提出計畫：') + fullPlan.goal);
-        addCeoMessage({ role: 'assistant', text: planMessageText(fullPlan), kind: 'text', taskId });
-        proposed = fullPlan;
-        break;
-      }
-      if (name === 'ask_user') {
-        const q = String(args.question ?? '').trim();
-        if (q) {
-          addCeoMessage({ role: 'assistant', text: q, kind: 'text', taskId });
-          askedQuestion = q;
-        }
+      const planningHandler = planningHandlers[name];
+      if (planningHandler) {
+        const flow = await planningHandler(name, args);
+        if (flow === 'break') break;
         continue;
       }
       if (name === 'remember') {
@@ -3435,6 +4101,8 @@ async function executePlanning(
       resultLines.push(`${name}：規劃階段不能用這個工具，請先提出計畫，核准後再執行。`);
     }
 
+    proposed = planningEnv.proposed;
+    askedQuestion = planningEnv.askedQuestion;
     ctx.messages.push({ role: 'assistant', content: res.text.slice(0, 20000) });
     if (proposed) return;
     if (askedQuestion) {
@@ -3630,6 +4298,8 @@ async function executeTask(
     let committedSha: string | null = null;
     let finishSummary: string | null = null;
     let askedQuestion = '';
+    const agentEnv: AgentToolEnv = { ctx, taskId, resultLines, committedSha, finishSummary, askedQuestion };
+    const agentHandlers = createAgentToolHandlers(agentEnv);
 
     for (let ai = 0; ai < parsed.actions.length; ai++) {
       const action = parsed.actions[ai];
@@ -3637,590 +4307,9 @@ async function executeTask(
       const name = action.tool;
       const args = action.args || {};
       stageOf(ctx, toolActionLabel(name, args));
-      if (name === 'github_status' || name === 'github_list_repos' || name === 'github_create_repo' || name === 'github_set_repo') {
-        try {
-          const conn = await loadGhConn();
-          const token = ctx.token || conn.token;
-          if (name === 'github_status') {
-            let login = conn.login || ctx.owner || '';
-            if (token && !login) {
-              try {
-                login = (await getLogin(token)).login;
-              } catch {
-                login = '';
-              }
-            }
-            const saved = await loadCeoRepo();
-            resultLines.push(
-              'github_status：\n' +
-                `GitHub token：${token ? '已設定' : '尚未設定（要請使用者到設定分頁的 GitHub 區塊貼一次 Personal Access Token）'}\n` +
-                `登入帳號：${login || '（未知）'}\n` +
-                `目前預設修改的 repo：${saved || '（尚未選定）'}` +
-                (ctx.kind === 'app' && ctx.repo ? `\n這個任務的 repo：${ctx.owner}/${ctx.repo}` : ''),
-            );
-            continue;
-          }
-          if (!token) {
-            resultLines.push(name + '：還沒有 GitHub token，請使用者到設定分頁的 GitHub 區塊貼上 Personal Access Token。');
-            continue;
-          }
-          if (name === 'github_list_repos') {
-            const rows = await listMyRepos(token);
-            const limit = Math.min(Math.max(Number(args.limit) || 30, 1), 100);
-            const list = rows.slice(0, limit).map((r) => `${r.full_name}（${r.private ? '私有' : '公開'}·${r.updated_at.slice(0, 10)}）`);
-            resultLines.push('github_list_repos：\n' + (list.join('\n') || '（沒有任何 repo）') + (rows.length > limit ? `\n…共 ${rows.length} 個` : ''));
-            logTask(taskId, 'tool', '列出 GitHub repo');
-            continue;
-          }
-          if (name === 'github_create_repo') {
-            const slug = sanitizeRepoName(args.name);
-            if (!slug) {
-              resultLines.push('github_create_repo：缺少有效的 repo 名稱（只能用小寫英文字母、數字與連字號）。');
-              continue;
-            }
-            const user = await getLogin(token);
-            const exists = await repoExists(token, user.login, slug);
-            if (exists) {
-              resultLines.push(`github_create_repo：已經有 ${user.login}/${slug}，不會覆蓋；請換新名稱或改用 github_set_repo 選它。`);
-              continue;
-            }
-            const isPrivate = args.private !== false;
-            await ensureRepo(token, slug, isPrivate);
-            const full = `${user.login}/${slug}`;
-            await saveCeoRepo(full);
-            if (ctx.kind === 'assistant') {
-              ctx.task = { ...ctx.task, repo: full };
-              patchCeoTask(taskId, { repo: full });
-            }
-            resultLines.push(`github_create_repo：已建立 ${full}（${isPrivate ? '私有' : '公開'}），並設為目前預設修改的 repo。`);
-            logTask(taskId, 'tool', '建立 GitHub repo：' + full);
-            continue;
-          }
-          if (name === 'github_set_repo') {
-            const repo = String(args.repo ?? '').trim().replace(/\.git$/i, '');
-            if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) {
-              resultLines.push('github_set_repo：格式要是 owner/repo。');
-              continue;
-            }
-            const [own, rep] = repo.split('/');
-            const okRepo = await repoExists(token, own, rep);
-            if (!okRepo) {
-              resultLines.push(`github_set_repo：找不到 ${repo}，請用 github_list_repos 查正確名稱，或用 github_create_repo 建立。`);
-              continue;
-            }
-            await saveCeoRepo(repo);
-            resultLines.push(`github_set_repo：已把 ${repo} 設為目前預設修改的 repo。`);
-            logTask(taskId, 'tool', '設定 GitHub repo：' + repo);
-            continue;
-          }
-        } catch (e) {
-          resultLines.push(name + ' 失敗：' + (e instanceof Error ? e.message : String(e)));
-          continue;
-        }
-      }
-      if (name === 'list_files' || name === 'read_file' || name === 'write_file' || name === 'delete_file' || name === 'edit_file' || name === 'append_file' || name === 'commit') {
-        if (ctx.kind !== 'app') {
-          resultLines.push(name + '：助理模式沒有在改 GitHub repo，不能操作檔案。');
-          continue;
-        }
-      }
-      if (
-        name === 'check_run' ||
-        name === 'read_run_log' ||
-        name === 'list_artifacts' ||
-        name === 'view_artifact' ||
-        name === 'start_workflow'
-      ) {
-        if (ctx.kind !== 'app' || !ctx.token) {
-          resultLines.push(name + '：只有做 App 的工作可以用（需要 GitHub repo）。');
-          continue;
-        }
-        try {
-          if (name === 'check_run') {
-            const run = await findRunForTools(ctx, args.run_id);
-            if (!run) {
-              resultLines.push('check_run：找不到編譯紀錄。');
-            } else {
-              const jobs = await getRunJobs(ctx.token, ctx.owner, ctx.repo, run.id);
-              const lines = [
-                `第 ${run.run_number} 次編譯：${run.status}${run.conclusion ? '（' + run.conclusion + '）' : ''}｜分支 ${run.head_branch || ''}｜commit ${(run.head_sha || '').slice(0, 7)}`,
-                run.html_url,
-              ];
-              for (const j of jobs) lines.push(...jobStepsText(j));
-              if (args.include_log === true && run.status === 'completed') {
-                const target = jobs.find((j) => j.conclusion && j.conclusion !== 'success' && j.conclusion !== 'skipped') || jobs[0];
-                if (target) {
-                  try {
-                    const raw = (await getJobLogs(ctx.token, ctx.owner, ctx.repo, target.id)).replace(/\x1b\[[0-9;]*m/g, '');
-                    lines.push('', '--- 工作「' + target.name + '」紀錄摘錄 ---', extractErrorLog(raw).slice(-4000));
-                  } catch (e) {
-                    lines.push('（讀紀錄失敗：' + (e instanceof Error ? e.message : String(e)) + '）');
-                  }
-                }
-              }
-              resultLines.push('check_run：\n' + lines.join('\n'));
-              logTask(taskId, 'tool', `查看第 ${run.run_number} 次編譯狀態`);
-            }
-            continue;
-          }
-          if (name === 'read_run_log') {
-            const run = await findRunForTools(ctx, args.run_id);
-            if (!run) {
-              resultLines.push('read_run_log：找不到編譯紀錄。');
-            } else {
-              const jobs = await getRunJobs(ctx.token, ctx.owner, ctx.repo, run.id);
-              const want = String(args.job ?? '').trim();
-              const target =
-                (want ? jobs.find((j) => j.name.toLowerCase().includes(want.toLowerCase())) : undefined) ||
-                jobs.find((j) => j.conclusion && j.conclusion !== 'success' && j.conclusion !== 'skipped') ||
-                jobs[0];
-              if (!target) {
-                resultLines.push('read_run_log：這次編譯沒有可讀的工作。');
-              } else {
-                let raw = await getJobLogs(ctx.token, ctx.owner, ctx.repo, target.id);
-                raw = raw.replace(/\x1b\[[0-9;]*m/g, '');
-                const maxChars = Math.max(1000, Math.min(20000, Number(args.max_chars) || 6000));
-                const focus = String(args.focus ?? '').trim();
-                let body = '';
-                if (focus) {
-                  body = raw
-                    .split('\n')
-                    .filter((l) => l.includes(focus))
-                    .slice(-150)
-                    .join('\n');
-                }
-                if (!body.trim()) body = extractErrorLog(raw);
-                resultLines.push(
-                  `read_run_log：第 ${run.run_number} 次編譯的工作「${target.name}」（${target.conclusion || target.status}）\n` +
-                    body.slice(-maxChars),
-                );
-                logTask(taskId, 'tool', `讀第 ${run.run_number} 次編譯的紀錄：${target.name}`);
-              }
-            }
-            continue;
-          }
-          if (name === 'list_artifacts') {
-            const run = await findRunForTools(ctx, args.run_id);
-            if (!run) {
-              resultLines.push('list_artifacts：找不到編譯紀錄。');
-            } else {
-              const arts = await listRunArtifacts(ctx.token, ctx.owner, ctx.repo, run.id);
-              if (arts.length === 0) {
-                resultLines.push(`list_artifacts：第 ${run.run_number} 次編譯沒有上傳產物。`);
-              } else {
-                const lines = arts.map(
-                  (a) =>
-                    `- ${a.name}（id ${a.id}，${(a.size_in_bytes / 1048576).toFixed(1)} MB，${a.expired ? '已過期' : '可用'}）`,
-                );
-                resultLines.push(`list_artifacts：第 ${run.run_number} 次編譯的產物（${arts.length}）\n` + lines.join('\n'));
-              }
-            }
-            continue;
-          }
-          if (name === 'view_artifact') {
-            const run = await findRunForTools(ctx, args.run_id);
-            if (!run) {
-              resultLines.push('view_artifact：找不到編譯紀錄。');
-              continue;
-            }
-            const arts = await listRunArtifacts(ctx.token, ctx.owner, ctx.repo, run.id);
-            if (arts.length === 0) {
-              resultLines.push('view_artifact：這次編譯沒有上傳產物。');
-              continue;
-            }
-            const wantId = Number(args.artifact_id);
-            const wantName = String(args.artifact_name ?? args.name ?? '').trim().toLowerCase();
-            const art = (Number.isFinite(wantId) && wantId > 0 ? arts.find((a) => a.id === wantId) : undefined) ||
-              (wantName ? arts.find((a) => a.name.toLowerCase().includes(wantName)) : undefined) ||
-              arts[0];
-            if (!art) {
-              resultLines.push('view_artifact：找不到符合的產物，這次有：' + arts.map((a) => a.name + '（id ' + a.id + '）').join('、'));
-              continue;
-            }
-            if (art.expired) {
-              resultLines.push('view_artifact：產物「' + art.name + '」已過期，無法下載。');
-              continue;
-            }
-            const zip = await getArtifactZip(ctx.token, ctx.owner, ctx.repo, art.id);
-            const files = unzipSync(zip);
-            const allNames = Object.keys(files).filter((n) => !n.endsWith('/'));
-            const pat = String(args.path ?? '').trim().toLowerCase();
-            const wanted = pat ? allNames.filter((n) => n.toLowerCase().includes(pat)) : allNames;
-            const out: string[] = [
-              `view_artifact：${art.name}（共 ${allNames.length} 個檔` + (pat ? `，符合「${pat}」的 ${wanted.length} 個` : '') + '）',
-            ];
-            if (wanted.length === 0) {
-              out.push('檔案清單：' + allNames.slice(0, 40).join('、'));
-            }
-            const dec = new TextDecoder();
-            let textBudget = 5000;
-            let textShown = 0;
-            for (const n of wanted.filter((x) => ARTIFACT_TEXT_RE.test(x)).slice(0, 4)) {
-              if (textBudget <= 0) break;
-              const txt = dec.decode(files[n]).slice(0, Math.min(textBudget, 3000));
-              textBudget -= txt.length;
-              textShown += 1;
-              out.push(`\n--- ${n} ---\n${txt}`);
-            }
-            const imgs = wanted.filter((x) => ARTIFACT_IMAGE_RE.test(x));
-            if (imgs.length > 0) {
-              const maxImages = Math.max(1, Math.min(6, Number(args.max_images) || 3));
-              // 很多張（例如逐幀畫面）時平均挑，看得到前中後
-              const picks: string[] = [];
-              if (imgs.length <= maxImages) picks.push(...imgs);
-              else {
-                for (let i = 0; i < maxImages; i++) {
-                  picks.push(imgs[Math.round((i * (imgs.length - 1)) / Math.max(1, maxImages - 1))]);
-                }
-              }
-              for (const n of picks) {
-                const bytes = files[n];
-                if (bytes.length > 3 * 1024 * 1024) {
-                  out.push(`（跳過 ${n}：${(bytes.length / 1048576).toFixed(1)} MB 太大）`);
-                  continue;
-                }
-                const dataUrl = `data:${artifactImageMime(n)};base64,` + bytesToBase64(bytes);
-                const artId = 'art_' + (ctx.toolCtx.artifacts.length + 1);
-                ctx.toolCtx.artifacts.push({
-                  id: artId,
-                  kind: 'image',
-                  value: dataUrl,
-                  label: `${art.name}：${n}`.slice(0, 80),
-                });
-                out.push(
-                  `[產物 ${artId} · 圖片：${art.name}/${n}（${Math.round(bytes.length / 1024)} KB）｜用 ask_model 帶 from_artifact:"${artId}" 讓看圖模型分析這張圖]`,
-                );
-              }
-            }
-            if (textShown === 0 && imgs.length === 0) {
-              out.push('檔案清單：' + allNames.slice(0, 40).join('、'));
-            }
-            resultLines.push(out.join('\n'));
-            logTask(taskId, 'tool', `檢視產物 ${art.name} 裡 ${wanted.length} 個檔`);
-            continue;
-          }
-          if (name === 'start_workflow') {
-            const file = String(args.file ?? args.workflow ?? '').trim();
-            if (!file) {
-              resultLines.push('start_workflow：缺少 file（例如 .github/workflows/probe.yml 或 probe.yml）。');
-            } else {
-              const branch = String(args.branch ?? ctx.branch ?? 'main').trim() || 'main';
-              const inputs =
-                args.inputs && typeof args.inputs === 'object'
-                  ? Object.fromEntries(Object.entries(args.inputs as Record<string, unknown>).map(([k, v]) => [k, String(v)]))
-                  : undefined;
-              const r = await dispatchWorkflowInputs(ctx.token, ctx.owner, ctx.repo, file, branch, inputs);
-              if (r.ok) {
-                resultLines.push(
-                  `start_workflow：已觸發 ${file}（分支 ${branch}）。等幾秒後用 check_run 看最新一次編譯的狀態與結果。`,
-                );
-                logTask(taskId, 'tool', `觸發 workflow ${file}`);
-              } else {
-                resultLines.push(
-                  `start_workflow 失敗：${r.error || '未知錯誤'}（workflow 檔要宣告 workflow_dispatch，token 要有 Actions 與 Workflows 的寫入權限）`,
-                );
-              }
-            }
-            continue;
-          }
-        } catch (e) {
-          if (isAbort(e) || ctx.signal.aborted) throw abortError();
-          resultLines.push(name + ' 失敗：' + (e instanceof Error ? e.message : String(e)));
-          logTask(taskId, 'error', name + ' 失敗：' + (e instanceof Error ? e.message : String(e)).slice(0, 150));
-          continue;
-        }
-      }
-      if (name === 'list_files') {
-        const prefix = String(args.path ?? '');
-        resultLines.push('list_files' + (prefix ? ' ' + prefix : '') + ':\n' + listFilesText(ctx, prefix));
-        continue;
-      }
-      if (name === 'read_file') {
-        const path = String(args.path ?? '');
-        const text = await readFileText(ctx, path);
-        resultLines.push('read_file ' + path + ':\n' + text);
-        continue;
-      }
-      if (name === 'search_code') {
-        const text = await searchCodeTool(ctx, args);
-        resultLines.push('search_code：\n' + text);
-        logTask(taskId, 'tool', 'search_code：' + String(args.query ?? '').slice(0, 60));
-        continue;
-      }
-      if (name === 'write_file') {
-        try {
-          const path = normalizePath(String(args.path ?? ''));
-          const content = typeof args.content === 'string' ? args.content : String(args.content ?? '');
-          ctx.stagedWrites[path] = { content };
-          ctx.stagedDeletes.delete(path);
-          ctx.treePaths.add(path);
-          ctx.filesTouched.add(path);
-          ctx.modelDirty = true;
-          ctx.selfCheckDone = false;
-          persistCheckpoint(ctx);
-          resultLines.push(`write_file ${path}：已寫入暫存（${content.length} 字元）`);
-          logTask(taskId, 'file', `寫入 ${path}（${content.length} 字元）`);
-        } catch (e) {
-          resultLines.push('write_file 失敗：' + (e instanceof Error ? e.message : String(e)));
-        }
-        continue;
-      }
-      if (name === 'append_file') {
-        try {
-          const path = normalizePath(String(args.path ?? ''));
-          const extra = typeof args.content === 'string' ? args.content : String(args.content ?? '');
-          if (!extra) {
-            resultLines.push('append_file ' + path + ' 失敗：沒有 content');
-            continue;
-          }
-          let current = '';
-          if (ctx.stagedWrites[path]) current = ctx.stagedWrites[path].content;
-          else if (ctx.treePaths.has(path)) {
-            try {
-              current = await getRepoFile(ctx.token, ctx.owner, ctx.repo, path, ctx.branch);
-            } catch {
-              current = '';
-            }
-          }
-          const next = current + extra;
-          ctx.stagedWrites[path] = { content: next };
-          ctx.stagedDeletes.delete(path);
-          ctx.treePaths.add(path);
-          ctx.filesTouched.add(path);
-          ctx.modelDirty = true;
-          ctx.selfCheckDone = false;
-          persistCheckpoint(ctx);
-          resultLines.push(`append_file ${path}：已追加 ${extra.length} 字元（目前共 ${next.length} 字元）`);
-          logTask(taskId, 'file', `追加 ${path}（+${extra.length} 字元）`);
-        } catch (e) {
-          resultLines.push('append_file 失敗：' + (e instanceof Error ? e.message : String(e)));
-        }
-        continue;
-      }
-      if (name === 'edit_file') {
-        try {
-          const path = normalizePath(String(args.path ?? ''));
-          const edits = Array.isArray(args.edits) ? (args.edits as Array<Record<string, unknown>>) : [];
-          if (edits.length === 0) {
-            resultLines.push('edit_file 失敗：缺少 edits 陣列');
-            continue;
-          }
-          let content = await fileFullContent(ctx, path);
-          let applied = 0;
-          for (let i = 0; i < edits.length; i++) {
-            const ed = edits[i] || {};
-            const oldText = typeof ed.old_text === 'string' ? ed.old_text : '';
-            const newText = typeof ed.new_text === 'string' ? ed.new_text : '';
-            if (!oldText) throw new Error(`第 ${i + 1} 個修改缺少 old_text`);
-            const count = content.split(oldText).length - 1;
-            if (count === 0) throw new Error(`第 ${i + 1} 個修改找不到 old_text：「${oldText.slice(0, 60)}」`);
-            if (count > 1 && !ed.replace_all) {
-              throw new Error(
-                `第 ${i + 1} 個修改的 old_text 出現 ${count} 次不唯一，請多帶前後文或設 replace_all:true`,
-              );
-            }
-            content = ed.replace_all ? content.split(oldText).join(newText) : content.replace(oldText, () => newText);
-            applied += 1;
-          }
-          ctx.stagedWrites[path] = { content };
-          ctx.stagedDeletes.delete(path);
-          ctx.treePaths.add(path);
-          ctx.filesTouched.add(path);
-          ctx.modelDirty = true;
-          ctx.selfCheckDone = false;
-          persistCheckpoint(ctx);
-          resultLines.push(`edit_file ${path}：套用 ${applied} 處修改（目前 ${content.length} 字元）`);
-          logTask(taskId, 'file', `局部修改 ${path}（${applied} 處）`);
-        } catch (e) {
-          resultLines.push('edit_file 失敗：' + (e instanceof Error ? e.message : String(e)));
-        }
-        continue;
-      }
-      if (name === 'delete_file') {
-        try {
-          const path = normalizePath(String(args.path ?? ''));
-          if (ctx.stagedWrites[path]) {
-            delete ctx.stagedWrites[path];
-            ctx.treePaths.delete(path);
-            ctx.modelDirty = true;
-            ctx.selfCheckDone = false;
-            persistCheckpoint(ctx);
-            resultLines.push('delete_file ' + path + '：已移除暫存的新檔案（還沒推上 GitHub）');
-          } else if (ctx.treePaths.has(path)) {
-            ctx.treePaths.delete(path);
-            ctx.stagedDeletes.add(path);
-            ctx.filesTouched.add(path);
-            ctx.modelDirty = true;
-            ctx.selfCheckDone = false;
-            persistCheckpoint(ctx);
-            resultLines.push('delete_file ' + path + '：已排入刪除');
-          } else {
-            resultLines.push('delete_file ' + path + '：檔案不存在');
-          }
-          logTask(taskId, 'file', `刪除 ${path}`);
-        } catch (e) {
-          resultLines.push('delete_file 失敗：' + (e instanceof Error ? e.message : String(e)));
-        }
-        continue;
-      }
-      if (name === 'self_check') {
-        const rawItems = Array.isArray(args.items) ? args.items : Array.isArray(args.checks) ? args.checks : [];
-        const notes = String(args.notes ?? '').trim();
-        const checks: string[] = [];
-        let failed = 0;
-        rawItems.forEach((it, i) => {
-          if (typeof it === 'string') {
-            checks.push(i + 1 + '. ' + it);
-            return;
-          }
-          if (it && typeof it === 'object') {
-            const r = it as Record<string, unknown>;
-            const check = String(r.check ?? r.item ?? r.title ?? r.name ?? '').trim();
-            const result = String(r.result ?? r.detail ?? r.ok ?? '').trim();
-            const bad =
-              r.ok === false ||
-              r.pass === false ||
-              /失敗|未通過|不通過|沒有通過|錯誤|FAIL/i.test(result);
-            if (bad) failed += 1;
-            checks.push(i + 1 + '. ' + check + (result ? ' → ' + result : '') + (bad ? '（未通過）' : ''));
-          }
-        });
-        const rawReqs = Array.isArray(args.requirements) ? args.requirements : [];
-        const reqChecks: CeoRequirementCheck[] = [];
-        let reqFailed = 0;
-        rawReqs.forEach((it) => {
-          if (typeof it === 'string') {
-            const reqText = it.trim();
-            if (reqText) {
-              reqChecks.push({ requirement: reqText, changes: '', verification: '', passed: false });
-              reqFailed += 1;
-            }
-            return;
-          }
-          if (it && typeof it === 'object') {
-            const r = it as Record<string, unknown>;
-            const reqText = String(r.requirement ?? r.need ?? r.item ?? r.feature ?? r.title ?? '').trim();
-            if (!reqText) return;
-            const changes = String(r.changes ?? r.change ?? r.changed ?? r.implementation ?? '').trim();
-            const verification = String(r.verification ?? r.verify ?? r.evidence ?? r.check ?? '').trim();
-            const pv = r.passed ?? r.pass ?? r.ok;
-            const passed = pv === true || /^(true|通過|已完成|完成|pass|passed|ok|是)$/i.test(String(pv ?? '').trim());
-            if (!passed) reqFailed += 1;
-            reqChecks.push({ requirement: reqText, changes, verification, passed });
-          }
-        });
-        if (ctx.kind === 'app' && reqChecks.length === 0) {
-          failed += 1;
-          checks.push(
-            '需求對照：self_check 缺少 requirements。請逐條列出使用者的每一個需求，每項包含 requirement、changes、verification、passed（全部 true 才能 commit）。',
-          );
-        }
-        failed += reqFailed;
-        if (failed > 0) {
-          ctx.selfCheckDone = false;
-          ctx.verification = undefined;
-          ctx.task = { ...ctx.task, verification: undefined };
-          patchCeoTask(taskId, { verification: undefined });
-          logTask(taskId, 'check', `自我檢查有 ${failed} 項未通過：` + checks.join('；').slice(0, 200));
-          const reqLines = reqChecks.map(
-            (r, i) =>
-              `${i + 1}. ${r.passed ? '通過' : '未通過'}：${r.requirement}` +
-              (r.changes ? `｜修改：${r.changes}` : '') +
-              (r.verification ? `｜驗證：${r.verification}` : ''),
-          );
-          resultLines.push(
-            'self_check：有 ' +
-              failed +
-              ' 項未通過，還不能 commit。請先把這些問題修好（edit_file／write_file），修正後再重新呼叫 self_check。\n' +
-              checks.join('\n').slice(0, 1800) +
-              (reqLines.length ? '\n需求對照：\n' + reqLines.join('\n').slice(0, 1800) : ''),
-          );
-        } else {
-          ctx.selfCheckDone = true;
-          const verification: CeoVerification = {
-            at: Date.now(),
-            requirements: reqChecks,
-            notes: notes || undefined,
-            files: Array.from(ctx.filesTouched),
-            buildAttempts: ctx.task.attempts || 0,
-          };
-          ctx.verification = verification;
-          ctx.task = { ...ctx.task, verification };
-          patchCeoTask(taskId, { verification });
-          persistCheckpoint(ctx);
-          logTask(
-            taskId,
-            'check',
-            `自我檢查完成（${checks.length} 項${reqChecks.length ? `、需求對照 ${reqChecks.length} 項全數通過` : ''}）` +
-              (notes ? '：' + notes.slice(0, 100) : ''),
-          );
-          resultLines.push(
-            'self_check：已記下這次檢查（' +
-              checks.length +
-              ' 項）' +
-              (reqChecks.length ? '，需求對照 ' + reqChecks.length + ' 項全部通過' : '') +
-              (checks.length ? '\n' + checks.join('\n').slice(0, 1600) : '') +
-              (notes ? '\n發現與修正：' + notes.slice(0, 800) : '') +
-              '\n現在可以呼叫 commit 了。',
-          );
-        }
-        continue;
-      }
-      if (name === 'commit') {
-        const message = String(args.message ?? '').trim() || '依需求更新程式';
-        const r = await commitStaged(ctx, message);
-        resultLines.push('commit：' + r.text);
-        if (r.ok && r.sha) committedSha = r.sha;
-        continue;
-      }
-      if (name === 'plan_step') {
-        const id = String(args.id ?? args.step ?? args.title ?? '').trim();
-        const rawStatus = String(args.status ?? '').trim();
-        const status = rawStatus === 'done' || rawStatus === 'pending' || rawStatus === 'doing' ? rawStatus : 'doing';
-        if (!id) {
-          resultLines.push('plan_step：缺少 id（步驟編號或標題）');
-        } else {
-          const ok = setCeoPlanStep(taskId, id, status, args.note ? String(args.note) : undefined);
-          const latest = getCeoTask(taskId);
-          if (latest?.plan) ctx.task = { ...ctx.task, plan: latest.plan };
-          resultLines.push(ok ? `plan_step：步驟「${id}」→ ${status}` : `plan_step：找不到步驟「${id}」`);
-          if (ok) logTask(taskId, 'plan', `步驟「${id}」→ ${status}${args.note ? '：' + String(args.note).slice(0, 100) : ''}`);
-        }
-        continue;
-      }
-      if (name === 'propose_plan') {
-        resultLines.push('propose_plan：計畫已經核准了，不用再提計畫，請直接執行。');
-        continue;
-      }
-      if (name === 'finish') {
-        if (appBuildUnresolved(ctx)) {
-          resultLines.push(
-            'finish 被擋下：目前編譯還沒成功（或改過的檔案還沒推上去編譯），不能現在結束。' +
-              '請直接用 edit_file／write_file 修好編譯錯誤，commit 推上去等 GitHub Actions 編譯成功，再呼叫 finish。',
-          );
-          logTask(taskId, 'retry', 'finish 被擋下：編譯尚未成功');
-          continue;
-        }
-        if (
-          ctx.kind === 'app' &&
-          (ctx.modelDirty || Object.keys(ctx.stagedWrites).length > 0 || ctx.stagedDeletes.size > 0)
-        ) {
-          resultLines.push(
-            'finish 被擋下：還有改過但沒 commit 的檔案（或暫存修改還沒推上 GitHub）。' +
-              '請先呼叫 self_check 確認全部通過，再呼叫 commit 推上去，等編譯成功後才能 finish。',
-          );
-          logTask(taskId, 'retry', 'finish 被擋下：還有未提交的修改');
-          continue;
-        }
-        finishSummary = String(args.summary ?? '').trim() || '完成了。';
-        continue;
-      }
-      if (name === 'ask_user') {
-        const q = String(args.question ?? '').trim();
-        if (q) {
-          addCeoMessage({ role: 'assistant', text: q, kind: 'text', taskId });
-          askedQuestion = q;
-        }
+      const agentHandler = agentHandlers[name];
+      if (agentHandler) {
+        await agentHandler(name, args);
         continue;
       }
       // 其他 App 內建能力（連續的唯讀工具並行跑，結果照原順序放回）
@@ -4272,6 +4361,9 @@ async function executeTask(
       }
     }
 
+    committedSha = agentEnv.committedSha;
+    finishSummary = agentEnv.finishSummary;
+    askedQuestion = agentEnv.askedQuestion;
     ctx.messages.push({ role: 'assistant', content: res.text.slice(0, 20000) });
 
     if (askedQuestion) {
