@@ -135,6 +135,15 @@ import { loadKeys } from '../lib/store';
 import { splitSeries } from '../lib/modelSeriesCore';
 import { loadModelSyncState, syncModels, type ModelSyncState } from '../lib/modelSync';
 import {
+  clearCautionNotes,
+  deleteCautionNote,
+  listHealthRecords,
+  loadCautionNotes,
+  loadHealthStore,
+  refreshCautionNotes,
+  runCapabilityProbes,
+} from '../lib/failureLearning';
+import {
   loadProviderPassword,
   loadRegistry,
   loadScoutConfig,
@@ -501,6 +510,32 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
   }
   const [syncState, setSyncState] = useState<ModelSyncState>(() => loadModelSyncState());
   const [modelSyncBusy, setModelSyncBusy] = useState(false);
+  /** 模型能力健康探測（v0.50.79）＋失敗學習注意事項 */
+  const [healthBusy, setHealthBusy] = useState(false);
+  const [healthMsg, setHealthMsg] = useState('');
+  const [healthVersion, setHealthVersion] = useState(0);
+  const [learnVersion, setLearnVersion] = useState(0);
+  async function runHealthProbe() {
+    if (healthBusy) return;
+    setHealthBusy(true);
+    setHealthMsg('');
+    try {
+      const r = await runCapabilityProbes(keys, {
+        force: true,
+        protectedIds: new Set([
+          ...(settings.brainOrder ?? []),
+          ...((settings.ceoCodingModel || '').startsWith('key:') ? [settings.ceoCodingModel.slice(4)] : []),
+        ]),
+      });
+      if (r.changed) await persist(r.keys);
+      setHealthMsg(t('health_done', { n: String(r.probed), m: String(r.inconclusive) }));
+    } catch (e) {
+      setHealthMsg(e instanceof Error ? e.message : String(e));
+    } finally {
+      setHealthBusy(false);
+      setHealthVersion((v) => v + 1);
+    }
+  }
   async function runModelSync() {
     if (modelSyncBusy) return;
     setModelSyncBusy(true);
@@ -2001,6 +2036,40 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
             {t('models_local_btn')}
           </button>
         </div>
+        <p className="muted" style={{ marginTop: 10 }}>{t('health_note')}</p>
+        {(() => {
+          void healthVersion;
+          const store = loadHealthStore();
+          const records = listHealthRecords();
+          return (
+            <>
+              <div className="muted" style={{ marginTop: 6, fontSize: 13 }}>
+                {store.lastRunAt
+                  ? t('health_last', { d: new Date(store.lastRunAt).toLocaleString() })
+                  : t('health_never')}
+              </div>
+              {records.length ? (
+                <div className="muted" style={{ marginTop: 6, fontSize: 13, lineHeight: 1.7, overflowWrap: 'anywhere' }}>
+                  {records.slice(0, 12).map((r) => (
+                    <div key={r.key}>
+                      {r.provider}/{r.model}
+                      {typeof r.score === 'number' ? ' · ' + t('health_score', { n: String(r.score) }) : ''}
+                      {r.demoted ? ' · ' + t('health_demoted') : ''}
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+            </>
+          );
+        })()}
+        <div className="row wrap" style={{ marginTop: 8, gap: 6 }}>
+          <button className="ghost small" disabled={healthBusy} onClick={() => void runHealthProbe()}>
+            {healthBusy ? t('health_busy') : t('health_btn')}
+          </button>
+        </div>
+        {healthMsg ? (
+          <p className="muted" style={{ marginTop: 6, fontSize: 13 }}>{healthMsg}</p>
+        ) : null}
       </div>
 
       <SettingsCard title={t('scout_title')} open={!!ceoOpen['provider-scout']} onToggle={() => toggleCeoCard('provider-scout')}>
@@ -3007,6 +3076,65 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
             onFocus={(e) => e.currentTarget.select()}
           />
         ) : null}
+        <div style={{ fontWeight: 600, marginTop: 16 }}>{t('learn_title')}</div>
+        <p className="muted">{t('learn_note')}</p>
+        {(() => {
+          void learnVersion;
+          const notes = loadCautionNotes().filter((n) => n.expiresAt > Date.now());
+          if (!notes.length) {
+            return <div className="muted" style={{ marginTop: 6 }}>{t('learn_empty')}</div>;
+          }
+          return (
+            <div style={{ marginTop: 6 }}>
+              {notes.map((n) => (
+                <div
+                  key={n.key}
+                  className="row"
+                  style={{ gap: 8, alignItems: 'flex-start', marginTop: 6 }}
+                >
+                  <div className="grow" style={{ fontSize: 13, lineHeight: 1.6, overflowWrap: 'anywhere' }}>
+                    {n.text}
+                    <div className="muted" style={{ fontSize: 12 }}>
+                      {t('learn_meta', {
+                        n: String(n.count),
+                        d: new Date(n.expiresAt).toLocaleDateString(),
+                      })}
+                    </div>
+                  </div>
+                  <button
+                    className="ghost small"
+                    onClick={() => {
+                      deleteCautionNote(n.key);
+                      setLearnVersion((v) => v + 1);
+                    }}
+                  >
+                    {t('learn_delete')}
+                  </button>
+                </div>
+              ))}
+            </div>
+          );
+        })()}
+        <div className="row wrap" style={{ marginTop: 8, gap: 6 }}>
+          <button
+            className="ghost small"
+            onClick={() => {
+              refreshCautionNotes();
+              setLearnVersion((v) => v + 1);
+            }}
+          >
+            {t('learn_refresh')}
+          </button>
+          <button
+            className="ghost small"
+            onClick={() => {
+              clearCautionNotes();
+              setLearnVersion((v) => v + 1);
+            }}
+          >
+            {t('learn_clear')}
+          </button>
+        </div>
       </SettingsCard>
       <div className="card">
         <h3>{t('app_version')}</h3>
