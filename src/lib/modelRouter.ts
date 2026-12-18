@@ -190,3 +190,35 @@ export function pickCandidate(
 ): RankedCandidate | null {
   return rankCandidates(candidates, task, opts).find((r) => r.eligible) ?? null;
 }
+
+/**
+ * 多樣性重排（圓桌用）：在 router 排名基礎上貪婪挑選，
+ * 已挑過的供應商每多一顆就加重罰分，讓前段盡量來自不同供應商，
+ * 避免同一家模型包辦整場討論、觀點同質化。冷卻中者仍排最後當備援，
+ * 不剔除（原生端失敗會自動跳過換人）。純函式，方便測試。
+ */
+export function diversifyRanked(ranked: RankedCandidate[]): RankedCandidate[] {
+  const pool = [...ranked];
+  const out: RankedCandidate[] = [];
+  const providerCount = new Map<string, number>();
+  while (pool.length) {
+    let bestIdx = 0;
+    let bestScore = Infinity;
+    for (let i = 0; i < pool.length; i++) {
+      const r = pool[i];
+      const provider = r.candidate.provider || r.candidate.id;
+      const dup = providerCount.get(provider) ?? 0;
+      // 同供應商第 2 顆起等效延遲加倍遞增；冷卻中者整體後移但保留相對順序
+      const adjusted = r.score * (1 + dup) + (r.inCooldown ? 1e12 : 0);
+      if (adjusted < bestScore) {
+        bestScore = adjusted;
+        bestIdx = i;
+      }
+    }
+    const [picked] = pool.splice(bestIdx, 1);
+    out.push(picked);
+    const provider = picked.candidate.provider || picked.candidate.id;
+    providerCount.set(provider, (providerCount.get(provider) ?? 0) + 1);
+  }
+  return out;
+}

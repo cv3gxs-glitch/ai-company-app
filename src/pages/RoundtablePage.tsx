@@ -10,6 +10,9 @@ import {
 import { isCodingOnlyKey, loadFinmind, type KeyEntry } from '../lib/store';
 import { t, useLocale } from '../lib/i18n';
 import { copyText } from '../lib/save';
+import { diversifyRanked, rankCandidates } from '../lib/modelRouter';
+import { modelStats, modelStatsKey } from '../lib/perf';
+import { codingScore } from '../lib/brains';
 
 interface Props {
   keys: KeyEntry[];
@@ -56,6 +59,8 @@ export default function RoundtablePage({ keys, pro, onNeedPro }: Props) {
   const [useLocal, setUseLocal] = useState(false);
   const [finmind, setFinmind] = useState('');
   const [order, setOrder] = useState<KeyEntry[]>([]);
+  /** 使用者手動調過順序就完全照手動排，不再用 ModelRouter 重排 */
+  const [manualOrder, setManualOrder] = useState(false);
   const [task, setTask] = useState<RoundtableTask | null>(null);
   const [history, setHistory] = useState<RoundtableRow[]>([]);
   const [running, setRunning] = useState(false);
@@ -181,7 +186,40 @@ export default function RoundtablePage({ keys, pro, onNeedPro }: Props) {
     };
   }, [task?.id, task?.state, locale]);
 
+
+  /**
+   * 圓桌選模接上統一 ModelRouter（強化階段 2）：未手動排序時，
+   * 依實測延遲／成功率／冷卻／未量測探索評分，再做供應商多樣性重排，
+   * 讓輪替前段盡量來自不同供應商。手動排序完全保留；
+   * 冷卻中者排最後當備援不剔除，原生端失敗自動跳過換人的行為不變。
+   */
+  function routedOrder(list: KeyEntry[]): KeyEntry[] {
+    if (manualOrder || list.length < 2) return list;
+    const ranked = diversifyRanked(
+      rankCandidates(
+        list.map((k, i) => ({
+          id: k.id,
+          provider: k.provider,
+          model: k.model,
+          label: k.label,
+          priority: i,
+          codingScore: codingScore(k),
+          stats: modelStats(modelStatsKey(k.provider, k.model), k.label || k.model),
+        })),
+        { kind: 'roundtable' },
+        { speedFirst: true },
+      ),
+    );
+    const byId = new Map(list.map((k) => [k.id, k]));
+    const sorted = ranked
+      .map((r) => byId.get(r.candidate.id))
+      .filter((k): k is KeyEntry => !!k);
+    for (const k of list) if (!sorted.includes(k)) sorted.push(k);
+    return sorted;
+  }
+
   function move(i: number, dir: -1 | 1) {
+    setManualOrder(true);
     setOrder((prev) => {
       const next = [...prev];
       const j = i + dir;
@@ -219,7 +257,7 @@ export default function RoundtablePage({ keys, pro, onNeedPro }: Props) {
         baseUrl?: string;
         apiKey?: string;
         model?: string;
-      }> = order.map((k) => ({
+      }> = routedOrder(order).map((k) => ({
         id: k.id,
         label: k.label,
         provider: k.provider,
