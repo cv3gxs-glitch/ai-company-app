@@ -3,17 +3,22 @@
 // 大型媒體剝除、gzip 壓縮、還原合併、舊備份格式偵測」，方便 runtime test。
 //
 // 安全界線（寫死，不可由設定放寬）：
-// - GitHub token（ai_company_gh_token_v1）永遠不進備份包：備份檔就放在
-//   GitHub repo 裡，把 token 放進去等於鑰匙跟鎖放一起；新裝置自己貼一次。
+// - GitHub token（ai_company_gh_token_v1）與備份密碼（ai_company_sync_passphrase_v1）
+//   永遠不進備份包：備份檔就放在 GitHub repo 裡，把鑰匙放進去等於跟鎖放一起；
+//   新裝置自己貼 token、填密碼。
 // - 舊 Google Drive 連線殘留、訂閱／試用狀態不進包（本機授權與權益不跨裝置搬）。
 // - API 金鑰類（模型金鑰、FinMind、Gmail 應用程式密碼、偵察員註冊密碼）
 //   只在使用者打開「包含金鑰」時才進包；包本身用使用者密碼 AES-GCM 加密。
 
 import { gzipSync, gunzipSync } from 'fflate';
 
+/** 備份密碼存在本機 Preferences 的 key（v0.50.71）：只在本機，永遠不進備份包／不同步 */
+export const SYNC_PASSPHRASE_PREF_KEY = 'ai_company_sync_passphrase_v1';
+
 /** 永遠不進備份包的 Preferences key（精確比對） */
 export const BACKUP_NEVER_KEYS = new Set([
   'ai_company_gh_token_v1', // GitHub token：永遠不進包
+  SYNC_PASSPHRASE_PREF_KEY, // 備份密碼：永遠不進包（進包等於鑰匙跟鎖放一起）
   'ai_company_trial_v1',
   'ai_company_paid_until_v1',
   'ai_company_dev_unlock_v1',

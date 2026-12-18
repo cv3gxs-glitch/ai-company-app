@@ -6,7 +6,7 @@ import { codingScore } from './brains';
 import { unzipSync } from 'fflate';
 import { isCodingOnlyKey, isNonTextKey, keyPurposes, keyVision, type AppSettings, type KeyEntry } from './store';
 import { modelStats, modelStatsKey, recordPerf } from './perf';
-import { diversifyRanked, estimatePromptTokens, rankCandidates, softCapTokens, tpmBudgetFor } from './modelRouter';
+import { capabilityPriorForModel, diversifyRanked, estimatePromptTokens, rankCandidates, softCapTokens, tpmBudgetFor } from './modelRouter';
 import { recordDiag, recordError } from './diagnostics';
 import { formatMemoryPrompt } from './memoryProfile';
 import { formatSkillsPrompt } from './skillStore';
@@ -878,7 +878,7 @@ function autoOrderedKeys(
         pinned: !!prefId && k.id === prefId,
         capabilityScore:
           purpose === 'general'
-            ? memoryRankAdjust(mem, false)
+            ? capabilityPriorForModel(k.provider, k.model) + memoryRankAdjust(mem, false)
             : codingScore(k) + memoryRankAdjust(mem, true),
         compileRank: purpose === 'coding' ? modelCompileStats(mem).rank : undefined,
         fallbackLatencyMs: 5000 + idx(k) * 120 + staticLightScore(k) * 50,
@@ -896,7 +896,9 @@ function autoOrderedKeys(
     purpose === 'light'
       ? { ordering: 'latency', exactLatency: true }
       : purpose === 'general'
-        ? { ordering: 'priority' }
+        ? order.length > 0
+          ? { ordering: 'priority' }
+          : { preference: settings.routingPreference ?? 'balanced' }
         : { ordering: 'capability' },
   );
   const byId = new Map(usable.map((k) => [k.id, k]));
@@ -2896,7 +2898,16 @@ async function waitForRunCompletion(ctx: RunCtx, run: GhRun, attemptNo: number):
     }
     stageOf(ctx, `GitHub 編譯中（第 ${attemptNo} 次，已等 ${Math.floor(elapsed / 60)} 分 ${elapsed % 60} 秒）…`);
     // 前面先密一點看，超過半分鐘後放慢，減少不必要的 GitHub 查詢
-    const waitMs = ctx.settings.fastMode === false ? 15000 : elapsed < 30 ? 5000 : 12000;
+    const waitMs =
+      ctx.settings.routingPreference === 'quality'
+        ? 15000
+        : ctx.settings.routingPreference === 'balanced'
+          ? elapsed < 30
+            ? 8000
+            : 12000
+          : elapsed < 30
+            ? 5000
+            : 12000;
     await sleep(waitMs, ctx.signal);
     checkAbort(ctx.signal);
     try {
@@ -5073,8 +5084,9 @@ async function sendCeoMessageLocked(firstText: string, input: CeoRunInput): Prom
   // 執行模式下，只要是在問怎麼改目前 repo 的 App（含承接前文的簽名等），就當成改 App 任務
   const execRepoAction =
     input.mode === 'exec' && !!savedRepo && !explicitRepo && looksLikeRepoAction(requirement, recentCtx);
-  // 速度優先：明顯是要做／改 App 的指令直接照規則走，不多等一輪 AI 意圖判斷
-  const fastAppRoute = input.settings.fastMode !== false && ruleApp && !explicitRepo;
+  // 速度／均衡偏好：明顯是要做／改 App 的指令直接照規則走，不多等一輪 AI 意圖判斷；
+  // 品質偏好則多花一輪 AI 意圖判斷換取分流準確度
+  const fastAppRoute = input.settings.routingPreference !== 'quality' && ruleApp && !explicitRepo;
   // AI 意圖分流：信心夠就用模型的判斷，失敗或信心不足照原本關鍵字規則
   const intent = explicitRepo || fastAppRoute
     ? null

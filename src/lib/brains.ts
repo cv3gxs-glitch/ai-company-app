@@ -1,6 +1,6 @@
 import { isCodingOnlyKey, keyPurposes, keyVision, type AppSettings, type KeyEntry } from './store';
 import { modelStats, modelStatsKey } from './perf';
-import { rankCandidates } from './modelRouter';
+import { capabilityPriorForModel, rankCandidates } from './modelRouter';
 import type { LocalModelId } from './native';
 
 /** 這次要交給誰回答 */
@@ -40,9 +40,9 @@ function usable(k: KeyEntry): boolean {
 function orderedBrainItems(keys: KeyEntry[], settings: AppSettings, estimatedPromptTokens?: number): OrderedBrainItem[] {
   const order = settings.brainOrder ?? [];
   const available = keys.filter((k) => usable(k) && !isCodingOnlyKey(k));
-  // 速度優先且使用者沒手動排優先順序：交給統一 ModelRouter 評分
-  // （實測延遲＋成功率＋冷卻；未量測者給先驗探索，不再永遠排最後）
-  if (settings.fastMode !== false && order.length === 0) {
+  // 使用者沒手動排優先順序：交給統一 ModelRouter 依路由偏好評分
+  // （速度／均衡／品質；手動排序存在時完全照手動順序，偏好不覆蓋）
+  if (order.length === 0) {
     const ranked = rankCandidates(
       available.map((k, i) => ({
         id: `${k.provider || ''}:${k.model || ''}`,
@@ -52,11 +52,12 @@ function orderedBrainItems(keys: KeyEntry[], settings: AppSettings, estimatedPro
         vision: keyVision(k),
         purposes: keyPurposes(k),
         quarantine: !!k.quarantine || !!k.demoted,
+        capabilityScore: capabilityPriorForModel(k.provider, k.model),
         priority: i,
         stats: modelStats(modelStatsKey(k.provider, k.model), k.label || k.model),
       })),
       { kind: 'chat', estimatedPromptTokens },
-      { speedFirst: true },
+      { preference: settings.routingPreference ?? 'balanced' },
     );
     const byId = new Map(available.map((k) => [`${k.provider || ''}:${k.model || ''}`, k]));
     const sorted = ranked

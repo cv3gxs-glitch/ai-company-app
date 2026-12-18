@@ -117,7 +117,9 @@ import {
 } from '../lib/cloudScript';
 import {
   SYNC_MIN_PASSPHRASE,
+  clearStoredPassphrase,
   clearSyncSetup,
+  hasStoredPassphrase,
   downloadSync,
   loadSyncBackup,
   loadSyncConfig,
@@ -600,6 +602,11 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
   const [syncMsg, setSyncMsg] = useState('');
   const [syncBusy, setSyncBusy] = useState(false);
   const [syncClearConfirm, setSyncClearConfirm] = useState(false);
+  const [syncPassStored, setSyncPassStored] = useState(false);
+  const [syncPassClearConfirm, setSyncPassClearConfirm] = useState(false);
+  useEffect(() => {
+    void hasStoredPassphrase().then(setSyncPassStored);
+  }, []);
   const [syncVersion, setSyncVersion] = useState(0);
   const [restoreMode, setRestoreMode] = useState<RestoreMode>('merge');
   const [overwriteConfirm, setOverwriteConfirm] = useState(false);
@@ -701,7 +708,7 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
       setSyncMsg(e instanceof Error ? e.message : String(e));
       return;
     }
-    if (syncPass) setSessionPassphrase(syncPass);
+    if (syncPass) { setSessionPassphrase(syncPass); setSyncPassStored(true); }
     persistSyncCfg({ repo, path: syncPathDraft.trim() });
     setSyncBusy(true);
     setSyncMsg(t('sync_busy'));
@@ -1701,16 +1708,6 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
               autoCorrect="off"
               onChange={(e) => setSyncRepoDraft(e.target.value)}
             />
-            <div className="muted" style={{ margin: '8px 0 6px', fontSize: 13 }}>{t('sync_path_label')}</div>
-            <input
-              className="grow"
-              style={{ width: '100%' }}
-              value={syncPathDraft}
-              placeholder="ai-company-sync.enc.json"
-              autoCapitalize="off"
-              autoCorrect="off"
-              onChange={(e) => setSyncPathDraft(e.target.value)}
-            />
             <div className="muted" style={{ margin: '8px 0 6px', fontSize: 13 }}>{t('sync_pass_label')}</div>
             <input
               className="grow"
@@ -1732,7 +1729,42 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
               autoCorrect="off"
               onChange={(e) => setSyncPassConfirm(e.target.value)}
             />
-            <p className="muted" style={{ marginTop: 6, fontSize: 13 }}>{t('sync_pass_session')}</p>
+            <p className="muted" style={{ marginTop: 6, fontSize: 13 }}>
+              {syncPassStored ? t('sync_pass_stored') : t('sync_pass_not_stored')}
+            </p>
+            {syncPassStored && !syncPassClearConfirm ? (
+              <button
+                className="ghost small"
+                style={{ marginTop: 6 }}
+                onClick={() => setSyncPassClearConfirm(true)}
+              >
+                {t('sync_pass_clear')}
+              </button>
+            ) : null}
+            {syncPassClearConfirm ? (
+              <div style={{ marginTop: 6 }}>
+                <div className="muted" style={{ fontSize: 13 }}>{t('sync_pass_clear_note')}</div>
+                <div className="row wrap" style={{ marginTop: 6, gap: 6 }}>
+                  <button
+                    className="danger small"
+                    onClick={() => {
+                      void clearStoredPassphrase().then(() => {
+                        setSyncPassStored(false);
+                        setSyncPassClearConfirm(false);
+                        setSyncPass('');
+                        setSyncPassConfirm('');
+                        setSyncMsg(t('sync_pass_cleared'));
+                      });
+                    }}
+                  >
+                    {t('sync_pass_clear')}
+                  </button>
+                  <button className="ghost small" onClick={() => setSyncPassClearConfirm(false)}>
+                    {t('cancel')}
+                  </button>
+                </div>
+              </div>
+            ) : null}
             <div className="row" style={{ marginTop: 8 }}>
               <div className="grow">{t('sync_auto')}</div>
               <input
@@ -1742,15 +1774,6 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
               />
             </div>
             <p className="muted" style={{ marginTop: 4, fontSize: 13 }}>{t('sync_auto_note')}</p>
-            <div className="row" style={{ marginTop: 8 }}>
-              <div className="grow">{t('sync_include_keys')}</div>
-              <input
-                type="checkbox"
-                checked={syncCfg.includeKeys}
-                onChange={(e) => persistSyncCfg({ includeKeys: e.target.checked })}
-              />
-            </div>
-            <p className="muted" style={{ marginTop: 4, fontSize: 13 }}>{t('sync_include_keys_warn')}</p>
             <div className="row wrap" style={{ marginTop: 10, gap: 6 }}>
               <button
                 className={restoreMode === 'merge' ? 'primary small' : 'ghost small'}
@@ -1814,6 +1837,7 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
                       return;
                     }
                     setSessionPassphrase(syncPass);
+                    setSyncPassStored(true);
                   }
                   persistSyncCfg({ repo, path: syncPathDraft.trim() });
                   setSyncMsg(t('sync_config_saved'));
@@ -1839,6 +1863,29 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
                   })
                 : ''}
             </div>
+            {syncMsg ? (
+              <div className="muted" style={{ marginTop: 8, fontSize: 13, whiteSpace: 'pre-line' }}>{syncMsg}</div>
+            ) : null}
+            <AdvancedSection open={!!ceoOpen['sync-adv']} onToggle={() => toggleCeoCard('sync-adv')}>
+            <div className="muted" style={{ margin: '8px 0 6px', fontSize: 13 }}>{t('sync_path_label')}</div>
+            <input
+              className="grow"
+              style={{ width: '100%' }}
+              value={syncPathDraft}
+              placeholder="ai-company-sync.enc.json"
+              autoCapitalize="off"
+              autoCorrect="off"
+              onChange={(e) => setSyncPathDraft(e.target.value)}
+            />
+            <div className="row" style={{ marginTop: 8 }}>
+              <div className="grow">{t('sync_include_keys')}</div>
+              <input
+                type="checkbox"
+                checked={syncCfg.includeKeys}
+                onChange={(e) => persistSyncCfg({ includeKeys: e.target.checked })}
+              />
+            </div>
+            <p className="muted" style={{ marginTop: 4, fontSize: 13 }}>{t('sync_include_keys_warn')}</p>
             {(() => {
               void syncVersion;
               const backup = loadSyncBackup();
@@ -1867,9 +1914,6 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
                 </div>
               );
             })()}
-            {syncMsg ? (
-              <div className="muted" style={{ marginTop: 8, fontSize: 13, whiteSpace: 'pre-line' }}>{syncMsg}</div>
-            ) : null}
             <div className="muted" style={{ marginTop: 8, fontSize: 13, whiteSpace: 'pre-line' }}>
               {t('sync_setup_steps')}
             </div>
@@ -1888,6 +1932,7 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
                       setSyncPass('');
                       setSyncPassConfirm('');
                       setSyncClearConfirm(false);
+                      setSyncPassStored(false);
                       setSyncVersion((v) => v + 1);
                       setSyncMsg(t('sync_cleared'));
                     }}
@@ -1904,128 +1949,9 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
                 </button>
               )}
             </div>
+            </AdvancedSection>
           </SettingsCard>
-      <SettingsCard title={t('diag_title')} open={!!ceoOpen['diag']} onToggle={() => toggleCeoCard('diag')}>
-        <p className="muted">{t('diag_note')}</p>
-        {(() => {
-          void diagVersion;
-          const entries = listDiag();
-          if (!entries.length) return <div className="muted" style={{ marginTop: 6 }}>{t('diag_empty')}</div>;
-          const summary = diagSummary();
-          const cats = Object.entries(summary).filter(([, n]) => n > 0);
-          const recent = entries.slice(-5).reverse();
-          return (
-            <>
-              <div className="muted" style={{ marginTop: 6 }}>
-                {t('diag_total', { n: String(entries.length) })}
-                {cats.length ? ' · ' + cats.map(([c, n]) => c + ' ' + n).join(' · ') : ''}
-              </div>
-              <div className="muted" style={{ whiteSpace: 'pre-line', marginTop: 6, fontSize: 13 }}>
-                {recent
-                  .map((e) => new Date(e.t).toLocaleString() + ' [' + e.category + '] ' + e.source + '：' + e.message.slice(0, 80))
-                  .join('\n')}
-              </div>
-            </>
-          );
-        })()}
-        {(() => {
-          void diagVersion;
-          const interrupted = listTaskRecords().filter((r) => r.state === 'interrupted');
-          if (!interrupted.length) return null;
-          const kindText: Record<string, string> = { ceo: 'CEO', chat: '對話', roundtable: '圓桌', build: '編譯' };
-          return (
-            <div className="muted" style={{ whiteSpace: 'pre-line', marginTop: 8, fontSize: 13 }}>
-              {'中斷的任務（' + interrupted.length + '）：\n' +
-                interrupted
-                  .slice(-5)
-                  .reverse()
-                  .map(
-                    (r) =>
-                      new Date(r.updatedAt).toLocaleString() +
-                      ' [' + (kindText[r.kind] || r.kind) + '] ' +
-                      (r.label || r.id).slice(0, 60),
-                  )
-                  .join('\n')}
-            </div>
-          );
-        })()}
-        {(() => {
-          void diagVersion;
-          const sum = artifactSummary();
-          if (!sum.total) return null;
-          const kindText: Record<string, string> = { image: '圖片', video: '影片', audio: '音訊', apk: 'APK', file: '檔案', text: '文字' };
-          const cats = Object.entries(sum.byKind).filter(([, n]) => (n || 0) > 0);
-          const recent = listArtifacts({ limit: 5 });
-          return (
-            <div className="muted" style={{ whiteSpace: 'pre-line', marginTop: 8, fontSize: 13 }}>
-              {'產物索引（' + sum.total + '）' +
-                (cats.length ? ' · ' + cats.map(([k, n]) => (kindText[k] || k) + ' ' + n).join(' · ') : '') +
-                '：\n' +
-                recent
-                  .map(
-                    (r) =>
-                      new Date(r.createdAt).toLocaleString() +
-                      ' [' + (kindText[r.kind] || r.kind) + '/' + r.source + '] ' +
-                      (r.label || r.id).slice(0, 60),
-                  )
-                  .join('\n')}
-            </div>
-          );
-        })()}
-        <div className="row" style={{ marginTop: 8, gap: 6 }}>
-          <button
-            className="ghost small"
-            onClick={() => {
-              void (async () => {
-                try {
-                  await copyText(exportDiagJson());
-                  setDiagManual('');
-                  setDiagMsg(t('diag_copied'));
-                } catch {
-                  setDiagMsg(t('diag_copy_manual'));
-                  setDiagManual(exportDiagJson());
-                }
-              })();
-            }}
-          >
-            {t('diag_copy')}
-          </button>
-          {diagConfirm ? (
-            <>
-              <span className="muted" style={{ fontSize: 13 }}>{t('diag_confirm_clear')}</span>
-              <button
-                className="danger small"
-                onClick={() => {
-                  clearDiag();
-                  setDiagConfirm(false);
-                  setDiagMsg('');
-                  setDiagManual('');
-                  setDiagVersion((v) => v + 1);
-                }}
-              >
-                {t('diag_clear_yes')}
-              </button>
-              <button className="ghost small" onClick={() => setDiagConfirm(false)}>
-                {t('cancel')}
-              </button>
-            </>
-          ) : (
-            <button className="ghost small" onClick={() => setDiagConfirm(true)}>
-              {t('diag_clear')}
-            </button>
-          )}
-        </div>
-        {diagMsg ? <div className="muted" style={{ marginTop: 6 }}>{diagMsg}</div> : null}
-        {diagManual ? (
-          <textarea
-            readOnly
-            value={diagManual}
-            rows={8}
-            style={{ width: '100%', marginTop: 6, fontSize: 12 }}
-            onFocus={(e) => e.currentTarget.select()}
-          />
-        ) : null}
-      </SettingsCard>
+
       </>
       ) : null}
 
@@ -2900,20 +2826,25 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
         </div>
       </div>
       <div className="card">
-        <div className="row" style={{ alignItems: 'center' }}>
-          <div className="grow">
-            <h3 style={{ margin: 0 }}>{t('fast_mode_title')}</h3>
-            <p className="muted" style={{ marginTop: 6 }}>{t('fast_mode_note')}</p>
-          </div>
-          <input
-            type="checkbox"
-            checked={settings.fastMode !== false}
-            onChange={(e) => void patchSettings({ fastMode: e.target.checked })}
-          />
+        <h3>{t('routing_title')}</h3>
+        <div className="row wrap" style={{ gap: 6 }}>
+          {(['speed', 'balanced', 'quality'] as const).map((v) => {
+            const on = (settings.routingPreference ?? 'balanced') === v;
+            return (
+              <button
+                key={v}
+                className={(on ? 'primary' : 'ghost') + ' small'}
+                onClick={() => void patchSettings({ routingPreference: v })}
+              >
+                {t('routing_' + v)}
+              </button>
+            );
+          })}
         </div>
+        <p className="muted" style={{ marginTop: 8 }}>{t('routing_note')}</p>
       </div>
-      <div className="card">
-        <h3>{t('perf_title')}</h3>
+      <SettingsCard title={t('perf_diag_title')} open={!!ceoOpen['perf-diag']} onToggle={() => toggleCeoCard('perf-diag')}>
+        <div style={{ fontWeight: 600 }}>{t('perf_title')}</div>
         <p className="muted">{t('perf_note')}</p>
         <div key={perfVersion} className="muted" style={{ whiteSpace: 'pre-line', marginTop: 6 }}>
           {perfSummary().length ? perfSummary().join('\n') : t('perf_empty')}
@@ -2928,7 +2859,127 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
         >
           {t('perf_clear')}
         </button>
-      </div>
+        <div style={{ fontWeight: 600, marginTop: 16 }}>{t('diag_title')}</div>
+        <p className="muted">{t('diag_note')}</p>
+        {(() => {
+          void diagVersion;
+          const entries = listDiag();
+          if (!entries.length) return <div className="muted" style={{ marginTop: 6 }}>{t('diag_empty')}</div>;
+          const summary = diagSummary();
+          const cats = Object.entries(summary).filter(([, n]) => n > 0);
+          const recent = entries.slice(-5).reverse();
+          return (
+            <>
+              <div className="muted" style={{ marginTop: 6 }}>
+                {t('diag_total', { n: String(entries.length) })}
+                {cats.length ? ' · ' + cats.map(([c, n]) => c + ' ' + n).join(' · ') : ''}
+              </div>
+              <div className="muted" style={{ whiteSpace: 'pre-line', marginTop: 6, fontSize: 13 }}>
+                {recent
+                  .map((e) => new Date(e.t).toLocaleString() + ' [' + e.category + '] ' + e.source + '：' + e.message.slice(0, 80))
+                  .join('\n')}
+              </div>
+            </>
+          );
+        })()}
+        {(() => {
+          void diagVersion;
+          const interrupted = listTaskRecords().filter((r) => r.state === 'interrupted');
+          if (!interrupted.length) return null;
+          const kindText: Record<string, string> = { ceo: 'CEO', chat: '對話', roundtable: '圓桌', build: '編譯' };
+          return (
+            <div className="muted" style={{ whiteSpace: 'pre-line', marginTop: 8, fontSize: 13 }}>
+              {'中斷的任務（' + interrupted.length + '）：\n' +
+                interrupted
+                  .slice(-5)
+                  .reverse()
+                  .map(
+                    (r) =>
+                      new Date(r.updatedAt).toLocaleString() +
+                      ' [' + (kindText[r.kind] || r.kind) + '] ' +
+                      (r.label || r.id).slice(0, 60),
+                  )
+                  .join('\n')}
+            </div>
+          );
+        })()}
+        {(() => {
+          void diagVersion;
+          const sum = artifactSummary();
+          if (!sum.total) return null;
+          const kindText: Record<string, string> = { image: '圖片', video: '影片', audio: '音訊', apk: 'APK', file: '檔案', text: '文字' };
+          const cats = Object.entries(sum.byKind).filter(([, n]) => (n || 0) > 0);
+          const recent = listArtifacts({ limit: 5 });
+          return (
+            <div className="muted" style={{ whiteSpace: 'pre-line', marginTop: 8, fontSize: 13 }}>
+              {'產物索引（' + sum.total + '）' +
+                (cats.length ? ' · ' + cats.map(([k, n]) => (kindText[k] || k) + ' ' + n).join(' · ') : '') +
+                '：\n' +
+                recent
+                  .map(
+                    (r) =>
+                      new Date(r.createdAt).toLocaleString() +
+                      ' [' + (kindText[r.kind] || r.kind) + '/' + r.source + '] ' +
+                      (r.label || r.id).slice(0, 60),
+                  )
+                  .join('\n')}
+            </div>
+          );
+        })()}
+        <div className="row" style={{ marginTop: 8, gap: 6 }}>
+          <button
+            className="ghost small"
+            onClick={() => {
+              void (async () => {
+                try {
+                  await copyText(exportDiagJson());
+                  setDiagManual('');
+                  setDiagMsg(t('diag_copied'));
+                } catch {
+                  setDiagMsg(t('diag_copy_manual'));
+                  setDiagManual(exportDiagJson());
+                }
+              })();
+            }}
+          >
+            {t('diag_copy')}
+          </button>
+          {diagConfirm ? (
+            <>
+              <span className="muted" style={{ fontSize: 13 }}>{t('diag_confirm_clear')}</span>
+              <button
+                className="danger small"
+                onClick={() => {
+                  clearDiag();
+                  setDiagConfirm(false);
+                  setDiagMsg('');
+                  setDiagManual('');
+                  setDiagVersion((v) => v + 1);
+                }}
+              >
+                {t('diag_clear_yes')}
+              </button>
+              <button className="ghost small" onClick={() => setDiagConfirm(false)}>
+                {t('cancel')}
+              </button>
+            </>
+          ) : (
+            <button className="ghost small" onClick={() => setDiagConfirm(true)}>
+              {t('diag_clear')}
+            </button>
+          )}
+        </div>
+        {diagMsg ? <div className="muted" style={{ marginTop: 6 }}>{diagMsg}</div> : null}
+        {diagManual ? (
+          <textarea
+            readOnly
+            value={diagManual}
+            rows={8}
+            style={{ width: '100%', marginTop: 6, fontSize: 12 }}
+            onFocus={(e) => e.currentTarget.select()}
+          />
+        ) : null}
+      </SettingsCard>
       <div className="card">
         <h3>{t('app_version')}</h3>
         <p className="muted" onClick={tapVersion} style={{ cursor: 'default' }}>
@@ -2993,8 +3044,6 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
         </label>
         <h4 style={{ marginTop: 12 }}>{t('app_features_title')}</h4>
         <div className="muted" style={{ whiteSpace: 'pre-line' }}>{t('app_features')}</div>
-        <h4 style={{ marginTop: 12 }}>{t('app_highlights_title')}</h4>
-        <div className="muted" style={{ whiteSpace: 'pre-line' }}>{t('app_highlights')}</div>
       </div>
       <SettingsCard title={t('guide_title')} open={!!ceoOpen['guide']} onToggle={() => toggleCeoCard('guide')}>
         <div className="muted" style={{ marginBottom: 4 }}>

@@ -654,7 +654,7 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
 
     const history: ChatMessage[] = state.messages
       .filter((m) => !m.failed)
-      .slice(settings.fastMode === false ? -12 : -8)
+      .slice(settings.routingPreference === 'quality' ? -12 : settings.routingPreference === 'balanced' ? -10 : -8)
       .map((m) => ({ role: m.role, content: m.text }));
 
     // 先讓模型挑工具（只在這句話像要動手時才花這一次呼叫）
@@ -716,7 +716,7 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
       systemPrompt: buildSystem(settings, sources, text),
       images,
       signal,
-      reasoningEffort: settings.fastMode === false ? undefined : 'low',
+      reasoningEffort: settings.routingPreference === 'speed' ? 'low' : undefined,
       onDelta: (acc, tps) => {
         const now = Date.now();
         if (!firstDeltaAt) {

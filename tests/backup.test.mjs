@@ -5,6 +5,7 @@
 import assert from 'node:assert/strict';
 import {
   isLegacyDrivePrefKey,
+  SYNC_PASSPHRASE_PREF_KEY,
   gunzipToText,
   gzipText,
   isBackupPrefKey,
@@ -127,6 +128,19 @@ check('舊 Drive 殘留 key 判定（啟動清理＋永不進包）', () => {
   assert.equal(isLegacyDrivePrefKey('ai_company_gh_token_v1'), false);
   assert.equal(isBackupPrefKey('ai_company_gdrive_v1', true), false);
   assert.equal(isBackupPrefKey('ai_company_backup_meta_v1', true), false);
+});
+
+check('備份密碼永遠不進包、還原不寫回也不刪本機密碼（v0.50.71）', () => {
+  assert.equal(SYNC_PASSPHRASE_PREF_KEY, 'ai_company_sync_passphrase_v1');
+  assert.equal(isBackupPrefKey(SYNC_PASSPHRASE_PREF_KEY, true), false);
+  assert.equal(isBackupPrefKey(SYNC_PASSPHRASE_PREF_KEY, false), false);
+  const local = { [SYNC_PASSPHRASE_PREF_KEY]: 'my-pass', ai_company_settings_v1: '{"a":1}' };
+  const remote = { [SYNC_PASSPHRASE_PREF_KEY]: 'evil-pass', ai_company_settings_v1: '{"a":2}' };
+  for (const mode of ['merge', 'replace']) {
+    const plan = planPrefRestore(local, remote, mode, true);
+    assert.ok(!(SYNC_PASSPHRASE_PREF_KEY in plan.set), mode);
+    assert.ok(!plan.remove.includes(SYNC_PASSPHRASE_PREF_KEY), mode);
+  }
 });
 
 check('備份包往返：過濾＋剝媒體＋gzip＋還原計畫', () => {

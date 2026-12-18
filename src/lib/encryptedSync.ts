@@ -12,8 +12,9 @@
 // 可見性，公開時在設定頁提醒使用者（建議用私有 repo）。
 //
 // 安全設計：
-// - 密碼只存在記憶體（session），App 重開就要重填；不寫 localStorage／
-//   Preferences，也不存衍生金鑰。自動上傳只在本次開啟有填過密碼時運作。
+// - 密碼存在本機 Preferences（v0.50.71，使用者要求自動上傳跨重啟存活），
+//   但永遠不進備份包、不同步到其他裝置（backupCore 排除清單）；
+//   設定頁可清除。衍生金鑰不落地。
 // - 每次上傳都用新的隨機 salt（16B）與 IV（12B），PBKDF2-HMAC-SHA256
 //   310,000 次迭代衍生 AES-GCM-256 金鑰（WebCrypto）。
 // - 信封 JSON 帶 format／version／kdf 參數，未來升級可辨識舊格式；
@@ -65,6 +66,7 @@ import {
   isBackupPrefKey,
   mergePrefValue,
   planPrefRestore,
+  SYNC_PASSPHRASE_PREF_KEY,
   stripMediaFromPrefValue,
 } from './backupCore';
 
@@ -236,9 +238,13 @@ export function saveSyncConfig(cfg: SyncConfig): SyncConfig {
 
 let sessionPassphrase = '';
 
-/** 密碼只放記憶體：App 重開就沒了，要重新輸入（刻意設計，見檔頭） */
+/** 設定本次使用的密碼（同時存進本機 Preferences，讓自動上傳跨 App 重啟存活；
+ * 密碼本身永遠不進備份包，見 backupCore 排除清單） */
 export function setSessionPassphrase(pass: string): void {
   sessionPassphrase = pass;
+  if (pass) {
+    void Preferences.set({ key: SYNC_PASSPHRASE_PREF_KEY, value: pass }).catch(() => undefined);
+  }
 }
 
 export function hasSessionPassphrase(): boolean {
@@ -249,9 +255,42 @@ export function clearSessionPassphrase(): void {
   sessionPassphrase = '';
 }
 
-/** 清除同步設定（本機設定＋備份＋session 密碼；遠端加密檔不刪） */
-export function clearSyncSetup(): void {
+/** 讀本機儲存的備份密碼（沒有回空字串）；順便放進 session 供後續使用 */
+export async function loadStoredPassphrase(): Promise<string> {
+  if (sessionPassphrase) return sessionPassphrase;
+  try {
+    const { value } = await Preferences.get({ key: SYNC_PASSPHRASE_PREF_KEY });
+    if (value) sessionPassphrase = value;
+    return value || '';
+  } catch {
+    return '';
+  }
+}
+
+/** 本機有沒有存備份密碼（設定頁狀態顯示用，不回傳密碼本身） */
+export async function hasStoredPassphrase(): Promise<boolean> {
+  if (sessionPassphrase) return true;
+  try {
+    const { value } = await Preferences.get({ key: SYNC_PASSPHRASE_PREF_KEY });
+    return !!value;
+  } catch {
+    return false;
+  }
+}
+
+/** 清除本機儲存的備份密碼（session 一併清；遠端加密檔不刪，之後自動上傳停用直到重新填密碼） */
+export async function clearStoredPassphrase(): Promise<void> {
   sessionPassphrase = '';
+  try {
+    await Preferences.remove({ key: SYNC_PASSPHRASE_PREF_KEY });
+  } catch {
+    /* ignore */
+  }
+}
+
+/** 清除同步設定（本機設定＋備份＋儲存的密碼；遠端加密檔不刪） */
+export function clearSyncSetup(): void {
+  void clearStoredPassphrase();
   try {
     localStorage.removeItem(CONFIG_KEY);
     localStorage.removeItem(BACKUP_KEY);
@@ -865,11 +904,12 @@ async function putRemoteFile(target: SyncTarget, text: string, sha: string | nul
   if (!res.ok) throw await ghError(res, '上傳同步檔');
 }
 
-function requirePassphrase(): string {
-  if (!sessionPassphrase) {
-    throw new SyncError('no-passphrase', '請先輸入同步密碼（密碼只存在本次開啟的記憶體，App 重開要重填）。');
+async function requirePassphrase(): Promise<string> {
+  const pass = sessionPassphrase || (await loadStoredPassphrase());
+  if (!pass) {
+    throw new SyncError('no-passphrase', '請先輸入備份密碼（會存在這台手機，之後自動上傳不用重填）。');
   }
-  return sessionPassphrase;
+  return pass;
 }
 
 function finishSync(
@@ -897,7 +937,7 @@ function finishSync(
 export async function uploadSync(): Promise<SyncResult> {
   const cfg = loadSyncConfig();
   try {
-    const passphrase = requirePassphrase();
+    const passphrase = await requirePassphrase();
     const target = await resolveTarget(cfg);
     const repoPublic = await fetchRepoPublic(target);
     const local = await buildSyncPayload(cfg.includeKeys);
@@ -985,7 +1025,7 @@ export async function uploadSync(): Promise<SyncResult> {
 export async function downloadSync(mode: RestoreMode = 'merge'): Promise<SyncResult> {
   const cfg = loadSyncConfig();
   try {
-    const passphrase = requirePassphrase();
+    const passphrase = await requirePassphrase();
     const target = await resolveTarget(cfg);
     const repoPublic = await fetchRepoPublic(target);
     const remoteFile = await fetchRemoteFile(target);
@@ -1039,7 +1079,7 @@ export async function downloadSync(mode: RestoreMode = 'merge'): Promise<SyncRes
 }
 
 // ---------------------------------------------------------------------------
-// 自動上傳（App 定時呼叫）：開了開關＋本次有填密碼＋內容有變＋節流
+// 自動上傳（App 定時呼叫）：開了開關＋本機有存密碼＋內容有變＋節流
 // ---------------------------------------------------------------------------
 
 let autoBusy = false;
@@ -1049,7 +1089,9 @@ let lastAutoAttemptAt = 0;
 export async function maybeAutoUploadSync(now: number = Date.now()): Promise<boolean> {
   if (autoBusy) return false;
   const cfg = loadSyncConfig();
-  if (!cfg.autoUpload || !sessionPassphrase) return false;
+  if (!cfg.autoUpload) return false;
+  // v0.50.71：密碼存本機，App 重啟後自動上傳照常運作
+  if (!sessionPassphrase && !(await loadStoredPassphrase())) return false;
   if (now - lastAutoAttemptAt < AUTO_THROTTLE_MS) return false;
   let fingerprint: string;
   try {

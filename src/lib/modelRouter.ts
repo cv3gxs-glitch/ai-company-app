@@ -3,6 +3,25 @@
 
 export type RouteTaskKind = 'chat' | 'coding' | 'vision' | 'roundtable' | 'planning' | 'light' | 'general';
 
+/** 自動挑模型的單一路由偏好（v0.50.71，取代舊「速度優先」開關）：
+ * speed＝實測延遲優先；balanced＝延遲與能力混合；quality＝能力優先、延遲只作 tie-break */
+export type RoutingPreference = 'speed' | 'balanced' | 'quality';
+
+/** 一般能力先驗（0-100）：依模型名稱粗估，quality/balanced 排序用；呼叫端有更好分數時以 capabilityScore 覆蓋 */
+export function capabilityPriorForModel(provider?: string, model?: string): number {
+  const m = (model || '').toLowerCase();
+  const p = (provider || '').toLowerCase();
+  let score = 55;
+  if (/opus|gpt-5|o3|o4|ultra|max|235b|405b/.test(m)) score = 95;
+  else if (/sonnet|gpt-4\.1|gemini.*(pro|2\.5|3)|deepseek|grok-[34]|qwen.*(max|235)|command-a-plus|north-mini-code/.test(m)) score = 86;
+  else if (/haiku|flash|mini|lite|nano|small|instant|turbo|8b|7b|3b|1\.5b/.test(m)) score = 48;
+  else if (/llama|qwen|mistral|nemotron|gpt-oss|command/.test(m)) score = 66;
+  else if (/agnes/.test(m)) score = 58;
+  if (p === 'anthropic' || p === 'openai') score = Math.max(score, 86);
+  if (p === 'groq') score = Math.min(score, 62);
+  return score;
+}
+
 export interface RouteCandidate {
   /** 穩定識別，建議 provider+model，避免同 label 不同供應商互相污染 */
   id: string;
@@ -51,6 +70,9 @@ export interface RouteTask {
 }
 
 export interface RankOptions {
+  /** 路由偏好（v0.50.71）：給了就以它決定延遲／能力權重，優先於 speedFirst；
+   * ordering 明確給 priority/capability 時仍以 ordering 為準（手動順序與寫程式任務不被偏好覆蓋） */
+  preference?: RoutingPreference;
   /** 速度優先：照實測延遲排；關閉時照 priority 排（舊行為） */
   speedFirst?: boolean;
   now?: number;
@@ -391,10 +413,17 @@ export function rankCandidates(
     }
 
     let score: number;
-    const ordering = opts.ordering ?? (opts.speedFirst === false ? 'priority' : 'latency');
+    const pref = opts.ordering ? undefined : opts.preference;
+    const ordering =
+      opts.ordering ??
+      (pref === 'quality' ? 'capability' : opts.speedFirst === false && !pref ? 'priority' : 'latency');
+    const capability =
+      candidate.capabilityScore ?? capabilityPriorForModel(candidate.provider, candidate.model);
     if (ordering === 'capability') {
-      score = -(candidate.capabilityScore ?? 0);
-      reasons.push(`能力分數 ${candidate.capabilityScore ?? 0}`);
+      // quality：能力主導，實測延遲只作小幅 tie-break（每 10 秒約 1 分）
+      const latencyTie = pref === 'quality' && !unmeasured ? Math.min(3, (avg as number) / 10000) : 0;
+      score = -capability + latencyTie;
+      reasons.push(`能力分數 ${capability}`);
     } else if (opts.exactLatency) {
       score = samples >= 2 && !unmeasured ? (avg as number) : (candidate.fallbackLatencyMs ?? prior);
       reasons.push(samples >= 2 && !unmeasured ? `實測平均 ${Math.round(avg as number)}ms` : '靜態速度估計');
@@ -423,6 +452,12 @@ export function rankCandidates(
       }
     }
 
+    if (pref === 'balanced' && ordering === 'latency') {
+      // 均衡：等效延遲依能力打折（能力 100 最多折 40%），快而強者優先
+      const factor = 1 - Math.min(100, Math.max(0, capability)) / 250;
+      score *= factor;
+      reasons.push(`均衡權重（能力 ${capability}，等效 ${Math.round(score)}）`);
+    }
     if (ordering === 'latency' && task.kind === 'coding' && typeof candidate.codingScore === 'number') {
       // 寫程式任務：能力越強等效延遲越低（最多折扣 50%）
       const factor = 1 - Math.min(100, Math.max(0, candidate.codingScore)) / 200;

@@ -1,6 +1,8 @@
 import { Preferences } from '@capacitor/preferences';
 import { DEFAULT_WEB_SETTINGS, type WebToolSettings } from './web';
-import { purposesForModel, PROVIDER_PURPOSE_TAGS, type ModelPurposeTag } from './modelRouter';
+import { purposesForModel, PROVIDER_PURPOSE_TAGS, type ModelPurposeTag, type RoutingPreference } from './modelRouter';
+
+export type { RoutingPreference };
 
 export type { ModelPurposeTag };
 
@@ -239,8 +241,10 @@ export function isNonTextKey(k: KeyEntry): boolean {
 export interface AppSettings extends WebToolSettings {
   /** 每次送出前自動查網路（也可以只針對單次按一下 🔍） */
   autoWeb: boolean;
-  /** 速度優先（預設開啟）：開啟時優先挑最快模型、關閉多餘思考、縮短上下文、雲端優先；關掉就回到原本行為 */
-  fastMode: boolean;
+  /** 自動挑模型的路由偏好（v0.50.71，取代舊「速度優先」開關）：
+   * speed 延遲優先＋低思考＋短上下文；balanced 延遲與能力混合；quality 能力優先＋完整思考與較長上下文。
+   * 手動排序（brainOrder）、指定模型（pinned/locked）不受偏好覆蓋。 */
+  routingPreference: RoutingPreference;
   /** 系統提示：App 每次都會帶在對話最前面 */
   systemPrompt: string;
   /** 需要看圖、去背這類工作時，先試地端模型 */
@@ -275,7 +279,7 @@ export interface AppSettings extends WebToolSettings {
 export const DEFAULT_SETTINGS: AppSettings = {
   ...DEFAULT_WEB_SETTINGS,
   autoWeb: false,
-  fastMode: true,
+  routingPreference: 'balanced',
   systemPrompt: '',
   preferLocal: true,
   autoRoute: true,
@@ -295,7 +299,17 @@ export async function loadSettings(): Promise<AppSettings> {
   const { value } = await Preferences.get({ key: SETTINGS_STORAGE });
   if (!value) return { ...DEFAULT_SETTINGS };
   try {
-    return { ...DEFAULT_SETTINGS, ...(JSON.parse(value) as Partial<AppSettings>) };
+    const raw = JSON.parse(value) as Partial<AppSettings> & { fastMode?: boolean };
+    const merged: AppSettings = { ...DEFAULT_SETTINGS, ...raw };
+    // v0.50.71 遷移：舊「速度優先」開→speed、關→quality；已存新偏好者以新偏好為準
+    if (
+      raw.routingPreference !== 'speed' &&
+      raw.routingPreference !== 'balanced' &&
+      raw.routingPreference !== 'quality'
+    ) {
+      merged.routingPreference = raw.fastMode === false ? 'quality' : 'speed';
+    }
+    return merged;
   } catch {
     return { ...DEFAULT_SETTINGS };
   }
