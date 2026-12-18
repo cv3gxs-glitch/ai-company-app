@@ -1,5 +1,8 @@
 import { Preferences } from '@capacitor/preferences';
 import { DEFAULT_WEB_SETTINGS, type WebToolSettings } from './web';
+import { purposesForModel, PROVIDER_PURPOSE_TAGS, type ModelPurposeTag } from './modelRouter';
+
+export type { ModelPurposeTag };
 
 export type ProviderId =
   | 'agnes'
@@ -66,35 +69,38 @@ export const DEFAULT_VISION: Record<ProviderId, boolean> = {
   custom: false,
 };
 
-export const PROVIDER_PRESETS: Record<Exclude<ProviderId, 'custom'>, { name: string; baseUrl: string; model: string }> = {
+export const PROVIDER_PRESETS: Record<Exclude<ProviderId, 'custom'>, { name: string; baseUrl: string; model: string; purposes: ModelPurposeTag[] }> = {
   // Agnes 的 API 在 apihub.agnes-ai.com；舊版寫的 api.agnes.ai 打不通（2026-12-12 修）
-  agnes: { name: 'Agnes', baseUrl: 'https://apihub.agnes-ai.com/v1', model: 'agnes-3.0-flash' },
+  agnes: { name: 'Agnes', baseUrl: 'https://apihub.agnes-ai.com/v1', model: 'agnes-3.0-flash', purposes: PROVIDER_PURPOSE_TAGS.agnes },
   gemini: {
     name: 'Gemini',
     // latest 別名跟著 Google 目前的 flash-lite 走，不會因為版次改名失效
     baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
     model: 'gemini-flash-lite-latest',
+    purposes: PROVIDER_PURPOSE_TAGS.gemini,
   },
-  groq: { name: 'Groq', baseUrl: 'https://api.groq.com/openai/v1', model: 'openai/gpt-oss-120b' },
+  groq: { name: 'Groq', baseUrl: 'https://api.groq.com/openai/v1', model: 'openai/gpt-oss-120b', purposes: PROVIDER_PURPOSE_TAGS.groq },
   nvidia: {
     name: 'NVIDIA',
     baseUrl: 'https://integrate.api.nvidia.com/v1',
     model: 'nvidia/nemotron-3.5-lightning-30b-a3b',
+    purposes: PROVIDER_PURPOSE_TAGS.nvidia,
   },
-  cohere: { name: 'Cohere', baseUrl: 'https://api.cohere.ai/compatibility/v1', model: 'command-a-plus-05-2026' },
+  cohere: { name: 'Cohere', baseUrl: 'https://api.cohere.ai/compatibility/v1', model: 'command-a-plus-05-2026', purposes: PROVIDER_PURPOSE_TAGS.cohere },
   // 同一個 Cohere 端點與金鑰，模型換成專門寫程式的 North Mini Code（設定頁新增時會自動沿用 Cohere 金鑰）
-  cohereCode: { name: 'Cohere 寫程式', baseUrl: 'https://api.cohere.ai/compatibility/v1', model: 'north-mini-code-1.0' },
+  cohereCode: { name: 'Cohere 寫程式', baseUrl: 'https://api.cohere.ai/compatibility/v1', model: 'north-mini-code-1.0', purposes: PROVIDER_PURPOSE_TAGS.cohereCode },
   cloudflare: {
     name: 'Cloudflare',
     // Account ID 會由 cloudflareBaseUrl() 組出完整端點位址
     baseUrl: '',
     model: '@cf/openai/gpt-oss-20b',
+    purposes: PROVIDER_PURPOSE_TAGS.cloudflare,
   },
-  openai: { name: 'OpenAI', baseUrl: 'https://api.openai.com/v1', model: 'gpt-5.1-mini' },
-  anthropic: { name: 'Claude', baseUrl: 'https://api.anthropic.com/v1', model: 'claude-sonnet-5-5' },
-  deepseek: { name: 'DeepSeek', baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
-  xai: { name: 'Grok', baseUrl: 'https://api.x.ai/v1', model: 'grok-4' },
-  openrouter: { name: 'OpenRouter', baseUrl: 'https://openrouter.ai/api/v1', model: 'anthropic/claude-sonnet-5-5' },
+  openai: { name: 'OpenAI', baseUrl: 'https://api.openai.com/v1', model: 'gpt-5.1-mini', purposes: PROVIDER_PURPOSE_TAGS.openai },
+  anthropic: { name: 'Claude', baseUrl: 'https://api.anthropic.com/v1', model: 'claude-sonnet-5-5', purposes: PROVIDER_PURPOSE_TAGS.anthropic },
+  deepseek: { name: 'DeepSeek', baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat', purposes: PROVIDER_PURPOSE_TAGS.deepseek },
+  xai: { name: 'Grok', baseUrl: 'https://api.x.ai/v1', model: 'grok-4', purposes: PROVIDER_PURPOSE_TAGS.xai },
+  openrouter: { name: 'OpenRouter', baseUrl: 'https://openrouter.ai/api/v1', model: 'anthropic/claude-sonnet-5-5', purposes: PROVIDER_PURPOSE_TAGS.openrouter },
 };
 
 export function cloudflareBaseUrl(accountId: string): string {
@@ -199,9 +205,21 @@ export function keyImage(k: KeyEntry): boolean {
   return typeof k.image === 'boolean' ? k.image : DEFAULT_IMAGE[k.provider];
 }
 
-/** 寫程式專用模型（Cohere North Mini Code）：只給 CEO 寫程式任務用，不進一般聊天與自動輪替 */
+/** 這把金鑰的用途標籤（v0.50.64）：provider 預設＋模型名稱專家型號推導 */
+export function keyPurposes(k: KeyEntry): ModelPurposeTag[] {
+  return purposesForModel(k.provider, k.model, keyVision(k));
+}
+
+/** 寫程式專用模型（Cohere North Mini Code 等）：只給 CEO 寫程式／修編譯用，
+ *  不進一般聊天、規劃、輕量、圓桌與自動輪替；使用者手動指定時才覆蓋 */
 export function isCodingOnlyKey(k: KeyEntry): boolean {
-  return k.provider === 'cohereCode' || /north-mini-code/i.test(k.model || '');
+  const tags = keyPurposes(k);
+  return tags.length === 1 && tags[0] === 'coding';
+}
+
+/** 非文字模型（生圖／語音／embedding 等）：不進任何文字路由 */
+export function isNonTextKey(k: KeyEntry): boolean {
+  return keyPurposes(k).length === 0;
 }
 
 // ---- 設定（工具來源、系統提示、背景行為） ----

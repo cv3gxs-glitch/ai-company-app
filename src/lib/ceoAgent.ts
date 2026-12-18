@@ -4,9 +4,9 @@
 import { chat, pumpLlmTimers, type ChatMessage } from './llm';
 import { codingScore } from './brains';
 import { unzipSync } from 'fflate';
-import { isCodingOnlyKey, keyVision, type AppSettings, type KeyEntry } from './store';
+import { isCodingOnlyKey, isNonTextKey, keyPurposes, keyVision, type AppSettings, type KeyEntry } from './store';
 import { modelStats, modelStatsKey, recordPerf } from './perf';
-import { diversifyRanked, rankCandidates } from './modelRouter';
+import { diversifyRanked, estimatePromptTokens, rankCandidates, softCapTokens, tpmBudgetFor } from './modelRouter';
 import { recordDiag, recordError } from './diagnostics';
 import { formatMemoryPrompt } from './memoryProfile';
 import { formatSkillsPrompt } from './skillStore';
@@ -656,8 +656,8 @@ async function maybePlanningRoundtable(ctx: RunCtx, intentMode: CeoIntentMode): 
     // 既有圓桌 infra：輕量排序＋供應商多樣性重排，挑前 2–3 顆不同模型
     const ordered = autoOrderedKeys(ctx.keys, ctx.settings, 'light', memories);
     const ranked = rankCandidates(
-      ordered.map((k, i) => ({ id: k.id, provider: k.provider, model: k.model, label: k.label, priority: i })),
-      { kind: 'roundtable' },
+      ordered.map((k, i) => ({ id: k.id, provider: k.provider, model: k.model, label: k.label, purposes: keyPurposes(k), priority: i })),
+      { kind: 'roundtable', estimatedPromptTokens: estimatePromptTokens(ctx.task.requirement.slice(0, 3000)), reservedOutputTokens: 500 },
       { ordering: 'priority' },
     );
     const byId = new Map(ordered.map((k) => [k.id, k]));
@@ -845,8 +845,12 @@ function autoOrderedKeys(
   settings: AppSettings,
   purpose: ModelPurpose,
   memories: Record<string, ModelMemory> = {},
+  budgetOpts: { estimatedPromptTokens?: number; reservedOutputTokens?: number } = {},
 ): KeyEntry[] {
-  const usable = usableKeys(keys).filter((k) => purpose === 'coding' || !isCodingOnlyKey(k));
+  // 用途標籤：非文字模型永遠不進；寫程式專用只進 coding（其餘標籤不符者由 router 排備援）
+  const usable = usableKeys(keys).filter(
+    (k) => !isNonTextKey(k) && (purpose === 'coding' || !isCodingOnlyKey(k)),
+  );
   const order = settings.brainOrder ?? [];
   const idx = (k: KeyEntry) => {
     const i = order.indexOf(k.id);
@@ -869,6 +873,7 @@ function autoOrderedKeys(
         model: k.model,
         label: k.label,
         vision: keyVision(k),
+        purposes: keyPurposes(k),
         priority: idx(k),
         pinned: !!prefId && k.id === prefId,
         capabilityScore:
@@ -887,7 +892,7 @@ function autoOrderedKeys(
         },
       };
     }),
-    { kind: purpose },
+    { kind: purpose, estimatedPromptTokens: budgetOpts.estimatedPromptTokens, reservedOutputTokens: budgetOpts.reservedOutputTokens },
     purpose === 'light'
       ? { ordering: 'latency', exactLatency: true }
       : purpose === 'general'
@@ -940,16 +945,16 @@ function orderedCandidates(
   purpose: ModelPurpose = 'general',
   cooldowns: Record<string, number> = {},
   memories: Record<string, ModelMemory> = {},
+  budgetOpts: { estimatedPromptTokens?: number; reservedOutputTokens?: number } = {},
 ): KeyEntry[] {
   const usable = usableKeys(keys);
   const lockedId = lockedChoiceKeyId(choice);
   if (lockedId) {
-    // 指定模型就只用那一顆：不排序、不輪替、不混入其他模型
+    // 使用者手動指定就只用那一顆：覆蓋用途標籤與 TPM 預算，不排序、不輪替
     const only = usable.find((k) => k.id === lockedId);
-    // 寫程式專用模型只在寫程式任務生效；一般任務忽略舊的指定，回到自動挑選
-    if (only && (purpose === 'coding' || !isCodingOnlyKey(only))) return [only];
+    if (only) return [only];
   }
-  let list = autoOrderedKeys(keys, settings, purpose, memories);
+  let list = autoOrderedKeys(keys, settings, purpose, memories, budgetOpts);
   if (offset > 0 && list.length > 1) {
     const n = ((offset % list.length) + list.length) % list.length;
     list = [...list.slice(n), ...list.slice(0, n)];
@@ -963,16 +968,22 @@ function orderedCandidates(
       model: k.model,
       label: k.label,
       vision: keyVision(k),
+      purposes: keyPurposes(k),
       priority: i,
       stats: { cooldownUntil: cooldowns[k.id] || null },
     })),
-    { kind: purpose, needsVision: needVision },
+    { kind: purpose, needsVision: needVision, estimatedPromptTokens: budgetOpts.estimatedPromptTokens, reservedOutputTokens: budgetOpts.reservedOutputTokens },
     { ordering: 'priority' },
   );
   const byId = new Map(list.map((k) => [k.id, k]));
   const ordered = ranked
     .slice()
-    .sort((a, b) => Number(a.visionMismatch) - Number(b.visionMismatch) || a.candidate.priority! - b.candidate.priority!)
+    .sort(
+      (a, b) =>
+        Number(b.eligible) - Number(a.eligible) ||
+        Number(a.visionMismatch) - Number(b.visionMismatch) ||
+        a.candidate.priority! - b.candidate.priority!,
+    )
     .map((r) => ({ key: byId.get(r.candidate.id)!, inCooldown: r.inCooldown }));
   const available = ordered.filter((o) => !o.inCooldown);
   return (available.length > 0 ? available : ordered).map((o) => o.key);
@@ -1011,17 +1022,15 @@ async function initTaskModelOffset(
   const lockedId = lockedChoiceKeyId(choice);
   if (lockedId) {
     const k = usableKeys(keys).find((x) => x.id === lockedId);
-    if (k && (coding || !isCodingOnlyKey(k))) {
+    if (k) {
       logTask(
         taskId,
         'model',
-        `指定模型：${keyLabelOf(k)}（只用這一顆，失敗時不會自動換成其他模型）`,
+        `指定模型：${keyLabelOf(k)}（只用這一顆，失敗時不會自動換成其他模型${isCodingOnlyKey(k) && !coding ? '；它是寫程式專用模型，你手動指定所以照用' : ''}）`,
       );
       return 0;
     }
-    if (k && isCodingOnlyKey(k)) {
-      logTask(taskId, 'model', `${keyLabelOf(k)} 是寫程式專用模型，這件不是寫程式任務，改用自動挑選`);
-    } else {
+    {
       logTask(taskId, 'model', '指定的模型金鑰尚未填好（API Key、端點或模型名稱缺漏）');
     }
   }
@@ -1182,6 +1191,7 @@ async function callModel(
   const memoryRecord = memoryMapOf(Array.from(memoryByKey.values()));
   const lockedId = lockedChoiceKeyId(opts.choice);
   const purpose: ModelPurpose = opts.purpose || (opts.coding ? 'coding' : 'general');
+  const estimatedPromptTokens = estimatePromptTokens(messages, systemPrompt, opts.images?.length ?? 0);
   const candidates = orderedCandidates(
     opts.keys,
     opts.settings,
@@ -1191,6 +1201,7 @@ async function callModel(
     purpose,
     cooldowns,
     memoryRecord,
+    { estimatedPromptTokens, reservedOutputTokens: Math.min(opts.maxTokens ?? 1024, 2048) },
   );
   if (candidates.length === 0) {
     if (lockedId) {
@@ -1236,6 +1247,18 @@ async function callModel(
     let rateRetries = 0;
     let emptyRetries = 0;
     let netRetries = 0;
+    // TPM 預算（Groq 8000/分鐘）：指定/唯一模型不換人，但先精簡上下文塞進軟上限
+    const tpmBudget = tpmBudgetFor(key.provider, key.baseUrl);
+    if (tpmBudget && estimatedPromptTokens > softCapTokens(tpmBudget) - 1024) {
+      const shrunk = shrinkMessagesForLimit(msgs, systemPrompt, softCapTokens(tpmBudget) - 1024);
+      if (shrunk) {
+        msgs = shrunk;
+        compacted = true;
+        opts.onInfo?.(
+          `「${label}」每分鐘上限 ${tpmBudget.tpm} tokens（輸入＋輸出），這次估計 ${estimatedPromptTokens.toLocaleString()}，已先精簡上下文再送`,
+        );
+      }
+    }
     // 先用記憶裡的上限檢查：放不下就先精簡上下文，不硬送出去撞 413
     if (knownLimit) {
       const estIn = estimateTokens(msgs, systemPrompt, '');
@@ -1491,10 +1514,11 @@ async function callModel(
           }
           if (isRateLimitText(msg) || status === 429) {
             await recordModelFailure(key, 'rate_limit', { message: msg });
-            const coolMs = Math.max(errRetryAfterOf(e), 15 * 60 * 1000);
+            const retryAfter = errRetryAfterOf(e);
+            const coolMs = retryAfter > 0 ? Math.min(Math.max(retryAfter, 3000), 60 * 60 * 1000) : 15 * 60 * 1000;
             await markKeyCooldown(keyId, coolMs);
             deadKeys.add(keyId);
-            opts.onAttemptFailure?.(`「${label}」被限流或額度用完，暫停使用一陣子：${msg.slice(0, 160)}`);
+            opts.onAttemptFailure?.(`「${label}」被限流或額度用完，暫停使用 ${Math.round(coolMs / 1000)} 秒${retryAfter > 0 ? '（照 retry-after）' : ''}：${msg.slice(0, 160)}`);
             break;
           }
           if (/context length|context_length|too large|exceeds.{0,20}context|prompt is too long|請求.{0,4}過長/i.test(msg)) {

@@ -65,7 +65,7 @@ const outcomes = new Map<string, { ok: number; fail: number; cooldownUntil: numb
 /** 失敗後冷卻 60 秒，避免剛被限流／出錯的模型立刻又被選中 */
 const FAILURE_COOLDOWN_MS = 60_000;
 
-export function recordModelOutcome(label: string, ok: boolean): void {
+export function recordModelOutcome(label: string, ok: boolean, cooldownMs?: number): void {
   if (!label) return;
   const cur = outcomes.get(label) || { ok: 0, fail: 0, cooldownUntil: 0 };
   if (ok) {
@@ -73,7 +73,11 @@ export function recordModelOutcome(label: string, ok: boolean): void {
     cur.cooldownUntil = 0;
   } else {
     cur.fail += 1;
-    cur.cooldownUntil = Date.now() + FAILURE_COOLDOWN_MS;
+    // 429 有 retry-after 就照它冷卻（Groq 常只有幾秒，不必一律 60 秒）
+    const cool = typeof cooldownMs === 'number' && cooldownMs > 0
+      ? Math.min(Math.max(cooldownMs, 1000), 60 * 60 * 1000)
+      : FAILURE_COOLDOWN_MS;
+    cur.cooldownUntil = Date.now() + cool;
   }
   outcomes.set(label, cur);
 }

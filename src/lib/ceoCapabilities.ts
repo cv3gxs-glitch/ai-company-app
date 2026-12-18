@@ -2,7 +2,7 @@
 // 每個任務開始前檢查一次哪些現在可用，附進系統提示給 CEO 決定怎麼調度。
 
 import { isNative, LocalModel } from './native';
-import { keyImage, keyVision, loadFinmind, type AppSettings, type KeyEntry } from './store';
+import { keyImage, keyPurposes, keyVision, loadFinmind, type AppSettings, type KeyEntry } from './store';
 
 export interface CapabilityEntry {
   id: string;
@@ -38,7 +38,7 @@ export interface CapSnapshot {
   native: boolean;
   online: boolean;
   hasFinmind: boolean;
-  cloudKeys: Array<{ id: string; label: string; model: string; vision: boolean; image: boolean }>;
+  cloudKeys: Array<{ id: string; label: string; model: string; vision: boolean; image: boolean; purposes: string[] }>;
   localModels: Array<{ id: string; name: string; downloaded: boolean }>;
 }
 
@@ -72,6 +72,7 @@ export async function snapshotCapabilities(keys: KeyEntry[], settings: AppSettin
       model: k.model,
       vision: keyVision(k),
       image: keyImage(k),
+      purposes: keyPurposes(k),
     }));
   void settings;
   return { native, online, hasFinmind, cloudKeys, localModels };
@@ -88,7 +89,7 @@ export function formatCapabilitySnapshot(s: CapSnapshot): string {
       '雲端模型（可用，用 ask_model 的 model 參數填 label 指定，例如 "' + s.cloudKeys[0].label + '"）：',
     );
     for (const k of s.cloudKeys) {
-      const tags: string[] = [];
+      const tags: string[] = ['用途:' + (k.purposes.join('/') || '非文字')];
       if (k.vision) tags.push('可看圖');
       if (k.image) tags.push('可生圖');
       lines.push('- ' + k.label + '（' + k.model + (tags.length ? '，' + tags.join('、') : '') + '）');

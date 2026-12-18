@@ -15,6 +15,7 @@ import {
   PROVIDER_PRESETS,
   cloudflareBaseUrl,
   isCodingOnlyKey,
+  keyPurposes,
   keyVision,
   keyImage,
   loadFinmind,
@@ -2026,6 +2027,12 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
                 <div style={{ fontWeight: 600 }}>{entry.label || t('unnamed')}</div>
                 <div className="muted">
                   {entry.model || t('no_model')} · {entry.apiKey ? t('key_filled') : t('key_empty')}
+                </div>
+                <div
+                  className="muted"
+                  style={{ fontSize: 12, marginTop: 2, overflowWrap: 'anywhere', lineHeight: 1.5 }}
+                >
+                  {keyPurposes(entry).join(' · ') || 'non-text'}
                 </div>
                 {isCodingOnlyKey(entry) ? (
                   <div className="muted" style={{ fontSize: 13, marginTop: 2 }}>

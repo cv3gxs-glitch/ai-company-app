@@ -1,6 +1,13 @@
 import type { KeyEntry } from './store';
 import { modelStatsKey, recordModelLatency, recordModelOutcome, recordPerf } from './perf';
 import { recordError } from './diagnostics';
+import {
+  estimatePromptTokens,
+  parseRetryAfterMs as parseRetryAfterValue,
+  recordProviderTokenUsage,
+  softCapTokens,
+  tpmBudgetFor,
+} from './modelRouter';
 
 export type ContentPart =
   | { type: 'text'; text: string }
@@ -330,14 +337,9 @@ function isGroqReasoningModel(entry: KeyEntry): boolean {
   return isGroqEntry(entry) && /(gpt-oss|qwen|muse|deepseek-r1|reasoning)/i.test(entry.model || '');
 }
 
-function parseRetryAfterMs(res: Response): number | undefined {
-  const raw = res.headers.get('retry-after');
-  if (!raw) return undefined;
-  const sec = Number(raw);
-  if (Number.isFinite(sec) && sec > 0) return Math.round(sec * 1000);
-  const at = Date.parse(raw);
-  if (Number.isFinite(at) && at > Date.now()) return at - Date.now();
-  return undefined;
+/** 429 冷卻時間：先看 retry-after 標頭，沒有再解析錯誤訊息（Groq 的 try again in Xs） */
+function parseRetryAfterMs(res: Response, bodyText = ''): number | undefined {
+  return parseRetryAfterValue(res.headers.get('retry-after')) ?? parseRetryAfterValue(bodyText);
 }
 
 function reasoningEmptyError(label: string, maxTokens: number, finishReason: string): LlmError {
@@ -381,8 +383,15 @@ async function chatCompat(
       temperature: opts.temperature ?? 0.7,
     };
     if (groq) {
-      const minReasoning = groqReasoning ? 16384 : 0;
-      body.max_completion_tokens = Math.max(opts.maxTokens ?? 2048, minReasoning);
+      // Groq 免費 8000 TPM（輸入＋輸出）：max_completion_tokens 也算進去，
+      // 以前推理模型最低 16384 會直接爆預算。改夾在軟上限 6000 內：
+      // 輸出額度 = 軟上限 − 估計 prompt，短 prompt 給足、長 prompt 自動縮。
+      const budget = tpmBudgetFor(entry.provider, entry.baseUrl);
+      const estPrompt = estimatePromptTokens(full, '', opts.images?.length ?? 0);
+      const wanted = Math.max(opts.maxTokens ?? 2048, groqReasoning ? 4096 : 0);
+      const room = budget ? softCapTokens(budget) - estPrompt : wanted;
+      body.max_completion_tokens = Math.max(512, Math.min(wanted, room));
+      if (budget) recordProviderTokenUsage('groq', estPrompt + Number(body.max_completion_tokens));
       if (/gpt-oss/i.test(entry.model || '')) {
         body.reasoning_effort = opts.reasoningEffort ?? 'medium';
       }
@@ -458,7 +467,7 @@ async function chatCompat(
     if (!res.ok) {
       const err = new Error(entry.label + ' 回應 ' + res.status + '：' + lastBodyText.slice(0, 400)) as LlmError;
       err.status = res.status;
-      err.retryAfterMs = res.status === 429 ? parseRetryAfterMs(res) : undefined;
+      err.retryAfterMs = res.status === 429 ? parseRetryAfterMs(res, lastBodyText) : undefined;
       throw err;
     }
 
@@ -601,6 +610,7 @@ export async function chat(
   const perfStart = typeof performance !== 'undefined' ? performance.now() : Date.now();
   const startedAt = Date.now();
   let succeeded = false;
+  let retryAfterMs: number | undefined;
   try {
     const hasTools = Array.isArray(opts.tools) && opts.tools.length > 0;
     const useGeminiNative =
@@ -627,6 +637,9 @@ export async function chat(
     const result = await chatCompat(entry, messages, opts);
     succeeded = true;
     return result;
+  } catch (e) {
+    retryAfterMs = (e as { retryAfterMs?: number })?.retryAfterMs;
+    throw e;
   } finally {
     const wall = Date.now() - startedAt;
     const ms = typeof performance !== 'undefined' ? performance.now() - perfStart : wall;
@@ -635,7 +648,7 @@ export async function chat(
     // 失敗不計延遲（快速出錯不代表快），改記成功率與冷卻給路由評分
     const statsKey = modelStatsKey(entry.provider, entry.model);
     if (succeeded) recordModelLatency(statsKey, ms);
-    if (!opts.signal?.aborted) recordModelOutcome(statsKey, succeeded);
+    if (!opts.signal?.aborted) recordModelOutcome(statsKey, succeeded, retryAfterMs);
   }
 }
 

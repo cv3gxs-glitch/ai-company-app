@@ -14,8 +14,14 @@ export interface RouteCandidate {
   codingScore?: number;
   /** 使用者手動優先順序（越小越優先）；速度優先時只作同分 tie-break */
   priority?: number;
-  /** 使用者指定偏好（CEO 寫程式模型）：能力排序時排最前（coding 先看 compileRank） */
+  /** 使用者指定偏好（CEO 寫程式模型）：能力排序時排最前（coding 先看 compileRank）；同時覆蓋用途標籤限制 */
   pinned?: boolean;
+  /** 使用者手動指定這一顆：覆蓋用途標籤與 TPM 預算限制（仍受看圖能力限制） */
+  manual?: boolean;
+  /** 用途標籤（v0.50.64）：沒給時由 provider+model 推導；任務用途不在標籤內就排到備援 */
+  purposes?: ModelPurposeTag[];
+  /** 這顆模型的 TPM 預算覆寫；沒給時照 PROVIDER_TPM_BUDGETS */
+  tpmBudget?: ProviderTpmBudget | null;
   /** 能力分數（越高越好）：coding/planning 用 codingScore+記憶微調，general 用記憶微調 */
   capabilityScore?: number;
   /** 實際編譯成功率排名（越高越好）；只有 CEO coding 任務提供 */
@@ -36,6 +42,10 @@ export interface RouteCandidate {
 export interface RouteTask {
   kind: RouteTaskKind;
   needsVision?: boolean;
+  /** 估計的 prompt token 數（estimatePromptTokens）；有給才做 TPM 預算判斷 */
+  estimatedPromptTokens?: number;
+  /** 預留的輸出 token 數；缺省用預算設定的 reservedOutputTokens */
+  reservedOutputTokens?: number;
 }
 
 export interface RankOptions {
@@ -48,6 +58,8 @@ export interface RankOptions {
   ordering?: 'latency' | 'capability' | 'priority';
   /** 精確延遲模式（CEO light）：實測需 >=2 樣本，否則用 fallbackLatencyMs，不加探索折扣/成功率懲罰 */
   exactLatency?: boolean;
+  /** 各 provider 近一分鐘已用 token（測試注入）；缺省讀全域用量窗 */
+  tokenUsageLastMinute?: Record<string, number>;
 }
 
 export interface RankedCandidate {
@@ -58,6 +70,245 @@ export interface RankedCandidate {
   reasons: string[];
   inCooldown: boolean;
   visionMismatch: boolean;
+  /** 用途標籤不含這次任務（專家模型被排到備援） */
+  purposeMismatch: boolean;
+  /** 超過 provider TPM 軟上限（排到備援，不硬擋） */
+  overBudget: boolean;
+}
+
+
+// ---------------------------------------------------------------------------
+// 用途標籤（v0.50.64）：每顆模型能做哪一類工作。專家模型（寫程式專用、
+// 生圖／語音／embedding 等非文字模型）不進不相符的自動路由；使用者手動
+// 指定（manual）或指定偏好（pinned）時覆蓋標籤。
+// ---------------------------------------------------------------------------
+
+export type ModelPurposeTag = RouteTaskKind;
+
+const ALL_PURPOSES: ModelPurposeTag[] = ['chat', 'general', 'planning', 'light', 'vision', 'coding', 'roundtable'];
+
+/** 各 provider 預設模型的用途（使用者換了模型名稱時，purposesForModel 會再依名稱修正） */
+export const PROVIDER_PURPOSE_TAGS: Record<string, ModelPurposeTag[]> = {
+  // Agnes：一般對話/輕量為主，寫程式能力弱（codingScore 42）不進 coding 自動路由
+  agnes: ['chat', 'general', 'light', 'vision', 'roundtable'],
+  gemini: ALL_PURPOSES,
+  // Groq：快，適合短任務；規劃不排它（TPM 8000 也裝不下規劃長 prompt）
+  groq: ['chat', 'general', 'light', 'coding', 'roundtable'],
+  // NVIDIA Nemotron Lightning：小而快，輕量/一般為主
+  nvidia: ['chat', 'general', 'light', 'roundtable'],
+  // Cohere Command：一般/規劃強，寫程式弱（codingScore 34）
+  cohere: ['chat', 'general', 'planning', 'light', 'roundtable'],
+  // Cohere North Mini Code：寫程式專用，鎖死 coding
+  cohereCode: ['coding'],
+  cloudflare: ['chat', 'general', 'light', 'roundtable'],
+  openai: ALL_PURPOSES,
+  anthropic: ALL_PURPOSES,
+  deepseek: ['chat', 'general', 'planning', 'coding', 'roundtable'],
+  xai: ALL_PURPOSES,
+  openrouter: ALL_PURPOSES,
+  custom: ALL_PURPOSES,
+};
+
+/** 非文字模型：生圖／語音／embedding／rerank 等，完全不進文字路由 */
+const NON_TEXT_MODEL = /(embedding|embed-|rerank|whisper|tts|text-to-speech|dall-e|imagen|flux|sdxl|stable-diffusion|midjourney|moderation|guard|safety|transcri)/i;
+/** 寫程式專用模型（不分 provider，自訂/OpenRouter 填了也一樣鎖） */
+const CODING_ONLY_MODEL = /(north-mini-code|codellama|starcoder|deepseek-coder|qwen[\w.-]*coder|coder[\w.-]*instruct|codex)/i;
+/** 看圖專用模型 */
+const VISION_ONLY_MODEL = /(llava|moondream|vision-only)/i;
+
+/**
+ * 推導一顆模型的用途標籤：先看模型名稱的專家型號（最優先），
+ * 再看 provider 預設；vision 標籤以實際看圖能力為準（vision 參數）。
+ */
+export function purposesForModel(
+  provider?: string,
+  model?: string,
+  vision?: boolean,
+): ModelPurposeTag[] {
+  const m = (model || '').toLowerCase();
+  const p = (provider || '').toLowerCase();
+  if (p === 'coherecode' || /north-mini-code/.test(m)) return ['coding'];
+  if (NON_TEXT_MODEL.test(m)) return [];
+  if (CODING_ONLY_MODEL.test(m)) return ['coding'];
+  if (VISION_ONLY_MODEL.test(m)) return ['vision', 'chat'];
+  let tags = [...(PROVIDER_PURPOSE_TAGS[p] ?? ALL_PURPOSES)];
+  // 模型名稱明顯是輕量型號：補 light；明顯是大推理型號：補 planning/coding
+  if (/flash-lite|mini|lite|nano|haiku|small|instant|turbo|lightning/.test(m) && !tags.includes('light')) tags.push('light');
+  if (/claude|gpt-5|gpt-4\.1|gemini.*pro|deepseek|grok/.test(m)) {
+    for (const t of ['planning', 'coding'] as ModelPurposeTag[]) if (!tags.includes(t)) tags.push(t);
+  }
+  if (vision === false) tags = tags.filter((t) => t !== 'vision');
+  if (vision === true && !tags.includes('vision')) tags.push('vision');
+  return tags;
+}
+
+export function purposeAllowed(tags: ModelPurposeTag[], kind: RouteTaskKind): boolean {
+  // vision 任務：能看圖的模型都行（chat/general 標籤＋vision 能力由 needsVision 另外把關）
+  if (kind === 'vision') return tags.includes('vision') || tags.includes('chat');
+  return tags.includes(kind);
+}
+
+// ---------------------------------------------------------------------------
+// Provider TPM 預算（v0.50.64）：Groq 免費方案 8000 TPM（輸入＋輸出/分鐘）。
+// 軟上限取 75%（6000）：估計 prompt＋預留輸出超過就跳過/排備援，
+// 短任務反而優先用它（快又省其他家的額度）。其他 provider 要設預算加一列即可。
+// ---------------------------------------------------------------------------
+
+export interface ProviderTpmBudget {
+  /** 每分鐘 token 上限（輸入＋輸出） */
+  tpm: number;
+  /** 軟上限比例（0-1）；缺省 0.75 */
+  softRatio?: number;
+  /** 預留輸出 token；缺省 1024 */
+  reservedOutputTokens?: number;
+}
+
+export const PROVIDER_TPM_BUDGETS: Record<string, ProviderTpmBudget> = {
+  groq: { tpm: 8000, softRatio: 0.75, reservedOutputTokens: 1024 },
+};
+
+export function tpmBudgetFor(provider?: string, baseUrl?: string): ProviderTpmBudget | null {
+  const p = (provider || '').toLowerCase();
+  if (PROVIDER_TPM_BUDGETS[p]) return PROVIDER_TPM_BUDGETS[p];
+  if (/api\.groq\.com/i.test(baseUrl || '')) return PROVIDER_TPM_BUDGETS.groq;
+  return null;
+}
+
+export function softCapTokens(budget: ProviderTpmBudget): number {
+  return Math.floor(budget.tpm * (budget.softRatio ?? 0.75));
+}
+
+/**
+ * 估計 prompt token 數（字元啟發式，CJK-aware）：中日韓字元約 1 token/字
+ * （保守估，寧可高估避開 429），其他字元約 4 字元 1 token；
+ * 每則訊息另加 4 token 的角色/格式 overhead。圖片每張約 800 token。
+ */
+export function estimatePromptTokens(
+  input: string | Array<{ content?: unknown }> | null | undefined,
+  extraText = '',
+  imageCount = 0,
+): number {
+  let tokens = imageCount * 800;
+  const addText = (text: string) => {
+    let cjk = 0;
+    let other = 0;
+    for (const ch of text) {
+      const code = ch.codePointAt(0) ?? 0;
+      if (
+        (code >= 0x4e00 && code <= 0x9fff) || // CJK 統一表意
+        (code >= 0x3400 && code <= 0x4dbf) ||
+        (code >= 0x3040 && code <= 0x30ff) || // 日文假名
+        (code >= 0xac00 && code <= 0xd7af) || // 韓文
+        (code >= 0xf900 && code <= 0xfaff)
+      ) cjk += 1;
+      else other += 1;
+    }
+    tokens += cjk + Math.ceil(other / 4);
+  };
+  if (typeof input === 'string') addText(input);
+  else if (Array.isArray(input)) {
+    for (const m of input) {
+      tokens += 4;
+      if (typeof m?.content === 'string') addText(m.content);
+      else if (Array.isArray(m?.content)) {
+        for (const part of m.content as Array<{ type?: string; text?: string }>) {
+          if (part?.type === 'text' && typeof part.text === 'string') addText(part.text);
+          else if (part?.type === 'image_url') tokens += 800;
+        }
+      }
+    }
+  }
+  if (extraText) addText(extraText);
+  return tokens;
+}
+
+/** 近一分鐘 token 用量滑動窗（per provider；純邏輯可注入時間測試） */
+export class TokenUsageWindow {
+  private events = new Map<string, Array<{ at: number; tokens: number }>>();
+  constructor(private windowMs = 60_000) {}
+  record(provider: string, tokens: number, now = Date.now()): void {
+    if (!provider || !(tokens > 0)) return;
+    const list = this.events.get(provider) ?? [];
+    list.push({ at: now, tokens: Math.round(tokens) });
+    this.events.set(provider, list.filter((e) => now - e.at < this.windowMs));
+  }
+  usedInWindow(provider: string, now = Date.now()): number {
+    const list = (this.events.get(provider) ?? []).filter((e) => now - e.at < this.windowMs);
+    this.events.set(provider, list);
+    return list.reduce((n, e) => n + e.tokens, 0);
+  }
+  clear(): void {
+    this.events.clear();
+  }
+}
+
+/** 全域用量窗：llm.ts 送出時登記，router 排序時讀取 */
+export const providerTokenUsage = new TokenUsageWindow();
+
+export function recordProviderTokenUsage(provider: string, tokens: number, now = Date.now()): void {
+  providerTokenUsage.record((provider || '').toLowerCase(), tokens, now);
+}
+
+export interface BudgetDecision {
+  hasBudget: boolean;
+  /** 估計 prompt＋預留輸出＋近一分鐘用量是否超過軟上限 */
+  overSoftCap: boolean;
+  /** 短任務（投影用量在軟上限一半內）：優先用這家 */
+  preferredForShortTask: boolean;
+  projectedTokens: number;
+  softCap: number;
+  usedLastMinute: number;
+  reason: string;
+}
+
+export function budgetDecision(
+  budget: ProviderTpmBudget | null,
+  estimatedPromptTokens: number,
+  reservedOutputTokens?: number,
+  usedLastMinute = 0,
+): BudgetDecision {
+  if (!budget) {
+    return { hasBudget: false, overSoftCap: false, preferredForShortTask: false, projectedTokens: 0, softCap: 0, usedLastMinute, reason: '' };
+  }
+  const softCap = softCapTokens(budget);
+  const reserved = reservedOutputTokens ?? budget.reservedOutputTokens ?? 1024;
+  const projected = Math.max(0, estimatedPromptTokens) + Math.max(0, reserved);
+  const over = projected > softCap || usedLastMinute + projected > softCap;
+  return {
+    hasBudget: true,
+    overSoftCap: over,
+    preferredForShortTask: !over && projected <= softCap / 2,
+    projectedTokens: projected,
+    softCap,
+    usedLastMinute,
+    reason: over
+      ? `TPM 預算：估計 ${projected}＋近一分鐘已用 ${usedLastMinute} 超過軟上限 ${softCap}（上限 ${budget.tpm}/分鐘）`
+      : projected <= softCap / 2
+        ? `TPM 預算內短任務（估計 ${projected}／軟上限 ${softCap}），優先使用`
+        : `TPM 預算內（估計 ${projected}／軟上限 ${softCap}）`,
+  };
+}
+
+/**
+ * 解析 429 的 retry-after：支援秒數、HTTP 日期、Groq 錯誤訊息
+ * 「Please try again in 7.66s」與「in 1m2.5s」。
+ */
+export function parseRetryAfterMs(raw: string | null | undefined, now = Date.now()): number | undefined {
+  if (!raw) return undefined;
+  const text = String(raw).trim();
+  const sec = Number(text);
+  if (Number.isFinite(sec) && sec > 0) return Math.round(sec * 1000);
+  const at = Date.parse(text);
+  if (Number.isFinite(at) && at > now) return at - now;
+  const m = /try again in\s+(?:(\d+(?:\.\d+)?)m)?\s*(\d+(?:\.\d+)?)s/i.exec(text)
+    || /retry[- ]?after[:\s]+(\d+(?:\.\d+)?)s/i.exec(text);
+  if (m) {
+    const minutes = m.length > 2 && m[1] ? Number(m[1]) : 0;
+    const seconds = Number(m[m.length - 1]);
+    const total = (minutes * 60 + seconds) * 1000;
+    if (Number.isFinite(total) && total > 0) return Math.round(total);
+  }
+  return undefined;
 }
 
 const DEFAULT_PRIOR_MS = 4000;
@@ -96,6 +347,28 @@ export function rankCandidates(
       eligible = false;
       reasons.push('不支援看圖');
     }
+    // 用途標籤（v0.50.64）：專家模型不進不相符的自動路由，排到備援；
+    // 使用者手動指定（manual）或指定偏好（pinned）覆蓋標籤。
+    const tags = candidate.purposes ?? purposesForModel(candidate.provider, candidate.model, candidate.vision);
+    const purposeMismatch = !purposeAllowed(tags, task.kind);
+    if (purposeMismatch && !candidate.manual && !candidate.pinned) {
+      eligible = false;
+      reasons.push(tags.length ? `用途不符（標籤：${tags.join('/')}，任務：${task.kind}）` : '非文字模型，不進文字路由');
+    } else if (purposeMismatch) {
+      reasons.push('用途標籤不符，但使用者指定，照用');
+    }
+    // TPM 預算（v0.50.64）：超過軟上限排備援；短任務優先（下方折扣）。
+    const budget = candidate.tpmBudget !== undefined ? candidate.tpmBudget : tpmBudgetFor(candidate.provider);
+    const usedLastMinute = budget
+      ? (opts.tokenUsageLastMinute?.[(candidate.provider || '').toLowerCase()] ??
+        providerTokenUsage.usedInWindow((candidate.provider || '').toLowerCase(), now))
+      : 0;
+    const decision = budget && typeof task.estimatedPromptTokens === 'number'
+      ? budgetDecision(budget, task.estimatedPromptTokens, task.reservedOutputTokens, usedLastMinute)
+      : null;
+    const overBudget = !!decision?.overSoftCap;
+    if (decision) reasons.push(decision.reason);
+    if (overBudget && !candidate.manual && !candidate.pinned) eligible = false;
     const cooldownUntil = stats.cooldownUntil ?? 0;
     const inCooldown = cooldownUntil > now;
     if (inCooldown) {
@@ -143,7 +416,13 @@ export function rankCandidates(
       reasons.push(`寫程式適合度 ${candidate.codingScore}`);
     }
 
-    return { candidate, score, eligible, reasons, index, inCooldown, cooldownUntil, visionMismatch: !!(task.needsVision && !candidate.vision), ordering };
+    if (decision?.preferredForShortTask && ordering !== 'priority' && !purposeMismatch) {
+      // 短任務優先用有 TPM 預算的快模型（Groq）：等效延遲打折／能力分加分
+      score = ordering === 'capability' ? score - 15 : score * 0.7;
+      reasons.push('短任務優先（TPM 預算內）');
+    }
+
+    return { candidate, score, eligible, reasons, index, inCooldown, cooldownUntil, visionMismatch: !!(task.needsVision && !candidate.vision), purposeMismatch, overBudget, ordering };
   });
 
   ranked.sort((a, b) => {
@@ -172,13 +451,15 @@ export function rankCandidates(
     return a.index - b.index;
   });
 
-  return ranked.map(({ candidate, score, eligible, reasons, inCooldown, visionMismatch }) => ({
+  return ranked.map(({ candidate, score, eligible, reasons, inCooldown, visionMismatch, purposeMismatch, overBudget }) => ({
     candidate,
     score,
     eligible,
     reasons,
     inCooldown,
     visionMismatch,
+    purposeMismatch,
+    overBudget,
   }));
 }
 
@@ -209,7 +490,7 @@ export function diversifyRanked(ranked: RankedCandidate[]): RankedCandidate[] {
       const provider = r.candidate.provider || r.candidate.id;
       const dup = providerCount.get(provider) ?? 0;
       // 同供應商第 2 顆起等效延遲加倍遞增；冷卻中者整體後移但保留相對順序
-      const adjusted = r.score * (1 + dup) + (r.inCooldown ? 1e12 : 0);
+      const adjusted = r.score * (1 + dup) + (!r.eligible ? 1e12 : 0) + (r.inCooldown ? 1e11 : 0);
       if (adjusted < bestScore) {
         bestScore = adjusted;
         bestIdx = i;

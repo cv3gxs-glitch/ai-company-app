@@ -5,7 +5,7 @@
 // 間隔內的新對話只保留最新一筆待處理。
 
 import { chat } from './llm';
-import { isCodingOnlyKey, loadKeys, loadSettings, type KeyEntry } from './store';
+import { isCodingOnlyKey, isNonTextKey, keyPurposes, loadKeys, loadSettings, type KeyEntry } from './store';
 import { rankCandidates } from './modelRouter';
 import { modelStats, modelStatsKey } from './perf';
 import { recordDiag } from './diagnostics';
@@ -33,7 +33,7 @@ const EXTRACT_SYSTEM =
 async function pickLightKeys(): Promise<KeyEntry[]> {
   const [keys, settings] = await Promise.all([loadKeys(), loadSettings()]);
   void settings;
-  const usable = keys.filter((k) => k.apiKey && k.baseUrl && k.model && !isCodingOnlyKey(k));
+  const usable = keys.filter((k) => k.apiKey && k.baseUrl && k.model && !isCodingOnlyKey(k) && !isNonTextKey(k));
   if (!usable.length) return [];
   const ranked = rankCandidates(
     usable.map((k, i) => ({
@@ -41,10 +41,11 @@ async function pickLightKeys(): Promise<KeyEntry[]> {
       provider: k.provider,
       model: k.model,
       label: k.label,
+      purposes: keyPurposes(k),
       priority: i,
       stats: modelStats(modelStatsKey(k.provider, k.model), k.label || k.model),
     })),
-    { kind: 'light' },
+    { kind: 'light', estimatedPromptTokens: 2500, reservedOutputTokens: 600 },
     { speedFirst: true },
   );
   const byId = new Map(usable.map((k) => [k.id, k]));

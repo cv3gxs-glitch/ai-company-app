@@ -1,4 +1,4 @@
-import { isCodingOnlyKey, keyVision, type AppSettings, type KeyEntry } from './store';
+import { isCodingOnlyKey, keyPurposes, keyVision, type AppSettings, type KeyEntry } from './store';
 import { modelStats, modelStatsKey } from './perf';
 import { rankCandidates } from './modelRouter';
 import type { LocalModelId } from './native';
@@ -16,6 +16,8 @@ export interface PickOptions {
   needsImage: boolean;
   /** 'auto'、'local' 或 'key:<金鑰 id>' */
   manual: string;
+  /** 估計 prompt token 數：Groq 等 TPM 預算判斷用（大 prompt 跳過、短任務優先） */
+  estimatedPromptTokens?: number;
 }
 
 export interface PickResult {
@@ -35,7 +37,7 @@ function usable(k: KeyEntry): boolean {
 }
 
 /** 照設定的大腦優先順序排：地端 'local' 也參與排序，不再固定塞在最後。 */
-function orderedBrainItems(keys: KeyEntry[], settings: AppSettings): OrderedBrainItem[] {
+function orderedBrainItems(keys: KeyEntry[], settings: AppSettings, estimatedPromptTokens?: number): OrderedBrainItem[] {
   const order = settings.brainOrder ?? [];
   const available = keys.filter((k) => usable(k) && !isCodingOnlyKey(k));
   // 速度優先且使用者沒手動排優先順序：交給統一 ModelRouter 評分
@@ -48,10 +50,11 @@ function orderedBrainItems(keys: KeyEntry[], settings: AppSettings): OrderedBrai
         model: k.model,
         label: k.label,
         vision: keyVision(k),
+        purposes: keyPurposes(k),
         priority: i,
         stats: modelStats(modelStatsKey(k.provider, k.model), k.label || k.model),
       })),
-      { kind: 'chat' },
+      { kind: 'chat', estimatedPromptTokens },
       { speedFirst: true },
     );
     const byId = new Map(available.map((k) => [`${k.provider || ''}:${k.model || ''}`, k]));
@@ -103,7 +106,8 @@ export function pickBrain(opts: PickOptions): PickResult {
   }
   if (manual.startsWith('key:')) {
     const key = keys.find((k) => k.id === manual.slice(4));
-    if (key && usable(key) && !isCodingOnlyKey(key)) {
+    // 使用者手動指定覆蓋用途標籤：就算指定寫程式專用模型也照用
+    if (key && usable(key)) {
       if (needsImage && !keyVision(key) && settings.imageLocalFallback) {
         return { brain: { kind: 'local' }, reason: key.label + ' 不看圖，改用地端大腦看' };
       }
@@ -115,7 +119,7 @@ export function pickBrain(opts: PickOptions): PickResult {
     return { brain: { kind: 'local' }, reason: '目前沒有網路，改用地端大腦' };
   }
 
-  const items = orderedBrainItems(keys, settings);
+  const items = orderedBrainItems(keys, settings, opts.estimatedPromptTokens);
 
   if (needsImage) {
     const seeingItem = items.find((it) => it.kind === 'cloud' && it.key && keyVision(it.key));

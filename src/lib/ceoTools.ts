@@ -3,7 +3,8 @@
 
 import { isNative, LocalModel } from './native';
 import { chat } from './llm';
-import { isCodingOnlyKey, keyImage, keyVision, loadFinmind, type AppSettings, type KeyEntry } from './store';
+import { isCodingOnlyKey, isNonTextKey, keyImage, keyPurposes, keyVision, loadFinmind, type AppSettings, type KeyEntry } from './store';
+import { tpmBudgetFor } from './modelRouter';
 import { enrichHits, fetchPageText, generateImage, imageSearch, webSearch } from './web';
 import { VIDEO_GEN_ENABLED } from './features';
 import { buildToolPrompt, getToolDef } from './toolRegistry';
@@ -218,7 +219,7 @@ async function requireLocalModel(id: string, label: string): Promise<void> {
 }
 
 function pickCloudKey(keys: KeyEntry[], modelHint: string): KeyEntry | null {
-  const usable = keys.filter((k) => k.apiKey && k.baseUrl && k.model && !isCodingOnlyKey(k));
+  const usable = keys.filter((k) => k.apiKey && k.baseUrl && k.model && !isCodingOnlyKey(k) && !isNonTextKey(k));
   if (!usable.length) return null;
   const hint = modelHint.trim().toLowerCase();
   if (hint && hint !== 'auto') {
@@ -565,7 +566,7 @@ async function runCeoToolInner(
     const lines: string[] = [];
     lines.push('手機環境：' + (isNative() ? '是' : '否（網頁）') + '，連網：' + (onLine() ? '是' : '否'));
     const usable = ctx.keys.filter((k) => k.apiKey && k.baseUrl && k.model);
-    lines.push('雲端金鑰（' + usable.length + '）：' + (usable.map((k) => k.label + '（' + k.model + (keyVision(k) ? '·看圖' : '') + (keyImage(k) ? '·生圖' : '') + '）').join('、') || '沒有'));
+    lines.push('雲端金鑰（' + usable.length + '）：' + (usable.map((k) => k.label + '（' + k.model + '·用途:' + (keyPurposes(k).join('/') || '非文字') + (keyVision(k) ? '·看圖' : '') + (keyImage(k) ? '·生圖' : '') + '）').join('、') || '沒有'));
     if (isNative()) {
       lines.push('地端模型：' + (list.map((m) => m.name + (m.downloaded ? '（已下載）' : '（未下載）')).join('、') || '查不到'));
     } else {
@@ -1001,9 +1002,15 @@ async function runCeoToolInner(
     if (!isNative()) return { text: '圓桌只有手機 App 裡能用。' };
     const topic = String(a.topic ?? '').trim();
     if (!topic) return { text: '缺少討論題目。' };
-    const models = ctx.keys
-      .filter((k) => k.apiKey && k.baseUrl && k.model)
-      .map((k) => ({ id: k.id, label: k.label, provider: k.provider, baseUrl: k.baseUrl, apiKey: k.apiKey, model: k.model }));
+    // 圓桌是一般討論：寫程式專用／非文字模型不進；Groq 有 8000 TPM 預算，
+    // 多輪圓桌很容易爆，有其他模型時先不用它（只剩它時照用）
+    const roundtableKeys = ctx.keys.filter(
+      (k) => k.apiKey && k.baseUrl && k.model && !isCodingOnlyKey(k) && !isNonTextKey(k),
+    );
+    const withoutBudget = roundtableKeys.filter((k) => !tpmBudgetFor(k.provider, k.baseUrl));
+    const models = (withoutBudget.length >= 2 ? withoutBudget : roundtableKeys).map((k) => ({
+      id: k.id, label: k.label, provider: k.provider, baseUrl: k.baseUrl, apiKey: k.apiKey, model: k.model,
+    }));
     if (models.length === 0) return { text: '沒有可用的雲端金鑰，圓桌開不起來。' };
     const mode = a.mode === 'full' ? 'full' : 'quick';
     let finmind = '';
