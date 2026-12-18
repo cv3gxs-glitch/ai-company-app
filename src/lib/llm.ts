@@ -1,5 +1,5 @@
 import type { KeyEntry } from './store';
-import { recordModelLatency, recordPerf } from './perf';
+import { recordModelLatency, recordModelOutcome, recordPerf } from './perf';
 import { recordError } from './diagnostics';
 
 export type ContentPart =
@@ -600,6 +600,7 @@ export async function chat(
 ): Promise<ChatResult> {
   const perfStart = typeof performance !== 'undefined' ? performance.now() : Date.now();
   const startedAt = Date.now();
+  let succeeded = false;
   try {
     const hasTools = Array.isArray(opts.tools) && opts.tools.length > 0;
     const useGeminiNative =
@@ -608,24 +609,32 @@ export async function chat(
       !hasTools;
     if (useGeminiNative) {
       try {
-        return await geminiNative(entry, messages, opts);
+        const result = await geminiNative(entry, messages, opts);
+        succeeded = true;
+        return result;
       } catch (nativeErr) {
         if (opts.signal?.aborted) throw nativeErr;
         if (nativeErr instanceof Error && /逾時/.test(nativeErr.message)) throw nativeErr;
         try {
-          return await chatCompat(entry, messages, opts);
+          const result = await chatCompat(entry, messages, opts);
+          succeeded = true;
+          return result;
         } catch {
           throw nativeErr;
         }
       }
     }
-    return await chatCompat(entry, messages, opts);
+    const result = await chatCompat(entry, messages, opts);
+    succeeded = true;
+    return result;
   } finally {
     const wall = Date.now() - startedAt;
     const ms = typeof performance !== 'undefined' ? performance.now() - perfStart : wall;
     const label = entry.label || entry.model || entry.provider || '';
     recordPerf('模型呼叫', ms, label);
-    recordModelLatency(label, ms);
+    // 失敗不計延遲（快速出錯不代表快），改記成功率與冷卻給路由評分
+    if (succeeded) recordModelLatency(label, ms);
+    if (!opts.signal?.aborted) recordModelOutcome(label, succeeded);
   }
 }
 

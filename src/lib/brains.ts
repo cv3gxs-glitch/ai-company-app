@@ -1,5 +1,6 @@
 import { isCodingOnlyKey, keyVision, type AppSettings, type KeyEntry } from './store';
-import { avgModelLatency } from './perf';
+import { modelStats } from './perf';
+import { rankCandidates } from './modelRouter';
 import type { LocalModelId } from './native';
 
 /** 這次要交給誰回答 */
@@ -37,13 +38,30 @@ function usable(k: KeyEntry): boolean {
 function orderedBrainItems(keys: KeyEntry[], settings: AppSettings): OrderedBrainItem[] {
   const order = settings.brainOrder ?? [];
   const available = keys.filter((k) => usable(k) && !isCodingOnlyKey(k));
-  // 速度優先且使用者沒手動排優先順序：照最近實測回應速度排（沒量到的排後面）
+  // 速度優先且使用者沒手動排優先順序：交給統一 ModelRouter 評分
+  // （實測延遲＋成功率＋冷卻；未量測者給先驗探索，不再永遠排最後）
   if (settings.fastMode !== false && order.length === 0) {
-    available.sort((a, b) => {
-      const la = avgModelLatency(a.label || a.model) ?? Number.MAX_SAFE_INTEGER;
-      const lb = avgModelLatency(b.label || b.model) ?? Number.MAX_SAFE_INTEGER;
-      return la - lb;
-    });
+    const ranked = rankCandidates(
+      available.map((k, i) => ({
+        id: `${k.provider || ''}:${k.model || ''}`,
+        provider: k.provider,
+        model: k.model,
+        label: k.label,
+        vision: keyVision(k),
+        priority: i,
+        stats: modelStats(k.label || k.model),
+      })),
+      { kind: 'chat' },
+      { speedFirst: true },
+    );
+    const byId = new Map(available.map((k) => [`${k.provider || ''}:${k.model || ''}`, k]));
+    const sorted = ranked
+      .map((r) => byId.get(r.candidate.id))
+      .filter((k): k is KeyEntry => !!k);
+    // 同 provider+model 多把金鑰時 id 會重複，補回漏掉的，維持原相對順序
+    for (const k of available) if (!sorted.includes(k)) sorted.push(k);
+    available.length = 0;
+    available.push(...sorted);
   }
   const byId = new Map(available.map((k) => [k.id, k]));
   const out: OrderedBrainItem[] = [];

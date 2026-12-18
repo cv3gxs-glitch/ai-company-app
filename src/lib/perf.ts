@@ -60,6 +60,43 @@ export function avgModelLatency(label: string): number | null {
   return arr.reduce((a, b) => a + b, 0) / arr.length;
 }
 
+// 模型成功／失敗與冷卻（給 modelRouter 評分用；只存記憶體，重開 App 重新量測）
+const outcomes = new Map<string, { ok: number; fail: number; cooldownUntil: number }>();
+/** 失敗後冷卻 60 秒，避免剛被限流／出錯的模型立刻又被選中 */
+const FAILURE_COOLDOWN_MS = 60_000;
+
+export function recordModelOutcome(label: string, ok: boolean): void {
+  if (!label) return;
+  const cur = outcomes.get(label) || { ok: 0, fail: 0, cooldownUntil: 0 };
+  if (ok) {
+    cur.ok += 1;
+    cur.cooldownUntil = 0;
+  } else {
+    cur.fail += 1;
+    cur.cooldownUntil = Date.now() + FAILURE_COOLDOWN_MS;
+  }
+  outcomes.set(label, cur);
+}
+
+export interface ModelStats {
+  samples: number;
+  avgLatencyMs: number | null;
+  successRate: number | null;
+  cooldownUntil: number | null;
+}
+
+export function modelStats(label: string): ModelStats {
+  const arr = latency.get(label);
+  const out = outcomes.get(label);
+  const total = out ? out.ok + out.fail : 0;
+  return {
+    samples: arr ? arr.length : 0,
+    avgLatencyMs: avgModelLatency(label),
+    successRate: total > 0 && out ? out.ok / total : null,
+    cooldownUntil: out && out.cooldownUntil > Date.now() ? out.cooldownUntil : null,
+  };
+}
+
 export function perfSummary(): string[] {
   const group = new Map<string, PerfMark[]>();
   for (const m of marks) {
@@ -80,6 +117,7 @@ export function perfSummary(): string[] {
 export function clearPerf(): void {
   marks = [];
   latency.clear();
+  outcomes.clear();
   try {
     localStorage.removeItem(PERF_KEY);
   } catch {
