@@ -9,6 +9,8 @@ on:
     branches: [main, hexagon-build]
     paths:
       - '.github/workflows/hexagon-apk.yml'
+      - '.github/workflows/android.yml'
+      - '.gitignore'
       - 'android/app/build.gradle'
       - 'android/app/src/main/cpp/**'
       - 'android/app/src/main/java/**'
@@ -57,6 +59,30 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: 還原簽章金鑰（GitHub Secrets）
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          missing=""
+          [ -n "$ANDROID_KEYSTORE_BASE64" ] || missing="$missing ANDROID_KEYSTORE_BASE64"
+          [ -n "$ANDROID_KEYSTORE_PASSWORD" ] || missing="$missing ANDROID_KEYSTORE_PASSWORD"
+          [ -n "$ANDROID_KEY_ALIAS" ] || missing="$missing ANDROID_KEY_ALIAS"
+          [ -n "$ANDROID_KEY_PASSWORD" ] || missing="$missing ANDROID_KEY_PASSWORD"
+          if [ -n "$missing" ]; then
+            echo "::error::缺少 GitHub Secrets:$missing（請到 Settings > Secrets and variables > Actions 新增）"
+            exit 1
+          fi
+          mkdir -p keystore
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > keystore/ai-company.p12
+          if [ ! -s keystore/ai-company.p12 ]; then
+            echo "::error::ANDROID_KEYSTORE_BASE64 解碼後是空檔，請確認 secret 內容是 keystore 檔案的 base64"
+            exit 1
+          fi
+          echo "ANDROID_KEYSTORE_PATH=$GITHUB_WORKSPACE/keystore/ai-company.p12" >> "$GITHUB_ENV"
 
       # 引擎原始碼沒變就直接用上次編好的 .so（約省 20 分鐘）
       - name: 還原引擎快取
@@ -135,6 +161,10 @@ jobs:
           ls -l android/app/src/main/jniLibs/arm64-v8a
 
       - name: 編譯（不重編引擎）
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           cd android
           chmod +x gradlew
