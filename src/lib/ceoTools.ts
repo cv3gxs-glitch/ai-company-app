@@ -20,6 +20,7 @@ import {
   removeSchedule,
 } from './scheduleStore';
 import { hasNativeAlarms, requestSchedulePermissions } from './scheduleNative';
+import { toolCreateEvent, toolListEvents } from './calendar';
 import {
   addModelRule,
   findKeyForMemory,
@@ -378,6 +379,14 @@ async function runCeoToolInner(
     if (!rec) return { text: '找不到符合「' + q + '」的排程。先用 list_reminders 看清單。' };
     removeSchedule(rec.id);
     return { text: '已取消' + (rec.kind === 'task' ? '排程任務' : '提醒') + '：「' + rec.title + '」（' + describeRecurrence(rec.recurrence) + '）。' };
+  }
+
+  // ---- 手機行事曆（v0.50.53）----
+  if (name === 'list_events') {
+    return { text: await toolListEvents(a) };
+  }
+  if (name === 'create_event') {
+    return { text: await toolCreateEvent(a) };
   }
 
   // ---- 查詢能力與模型 ----

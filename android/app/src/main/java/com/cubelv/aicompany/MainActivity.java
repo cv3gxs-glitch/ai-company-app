@@ -15,6 +15,7 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(WebAIPlugin.class);
         registerPlugin(SystemSpeechPlugin.class);
         registerPlugin(SchedulePlugin.class);
+        registerPlugin(CalendarPlugin.class);
         super.onCreate(savedInstanceState);
         captureScheduleLaunch(getIntent());
         installCrashLogger();

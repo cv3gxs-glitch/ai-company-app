@@ -49,7 +49,23 @@ import {
 } from '../lib/modelMemory';
 import { resetCeoAutoCursor } from '../lib/ceoStore';
 import { listSchedules, removeSchedule } from '../lib/scheduleStore';
-import { hasNativeAlarms, openExactAlarmSettings, scheduleNativeStatus } from '../lib/scheduleNative';
+import {
+  hasNativeAlarms,
+  openExactAlarmSettings,
+  requestSchedulePermissions,
+  scheduleNativeStatus,
+} from '../lib/scheduleNative';
+import {
+  loadBriefingConfig,
+  saveBriefingConfig,
+  type BriefingConfig,
+} from '../lib/briefing';
+import {
+  calendarPermissionStatus,
+  openCalendarAppSettings,
+  requestCalendarPermission,
+  type CalendarPermission,
+} from '../lib/calendar';
 import {
   clearMemoryEntries,
   completeCommitment,
@@ -314,6 +330,8 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
   const [diagConfirm, setDiagConfirm] = useState(false);
   const [schedVersion, setSchedVersion] = useState(0);
   const [schedPerm, setSchedPerm] = useState<{ exactAlarm: boolean; notifications: boolean } | null>(null);
+  const [briefCfg, setBriefCfg] = useState<BriefingConfig>(() => loadBriefingConfig());
+  const [calPerm, setCalPerm] = useState<CalendarPermission | null>(null);
   const [memVersion, setMemVersion] = useState(0);
   const [memConfirm, setMemConfirm] = useState(false);
   const [latest, setLatest] = useState<AppRelease | null>(null);
@@ -342,6 +360,10 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
 
   useEffect(() => {
     void scheduleNativeStatus().then(setSchedPerm);
+  }, [schedVersion]);
+
+  useEffect(() => {
+    void calendarPermissionStatus().then(setCalPerm);
   }, [schedVersion]);
 
   async function testFinmind() {
@@ -1255,7 +1277,7 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
         ) : null}
         {(() => {
           void schedVersion;
-          const list = listSchedules();
+          const list = listSchedules().filter((r) => r.builtin !== 'briefing');
           if (!list.length) return <div className="muted" style={{ marginTop: 6 }}>{t('sched_empty')}</div>;
           const hhmm = (h: number, m: number) =>
             String(h).padStart(2, '0') + ':' + String(m).padStart(2, '0');
@@ -1298,6 +1320,69 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
             </div>
           );
         })()}
+      </div>
+      <div className="card">
+        <h3>{t('brief_title')}</h3>
+        <p className="muted">{t('brief_note')}</p>
+        <div className="row" style={{ marginTop: 8 }}>
+          <div className="grow">{t('brief_enable')}</div>
+          <input
+            type="checkbox"
+            style={{ width: 22, height: 22 }}
+            checked={briefCfg.enabled}
+            onChange={(e) => {
+              const next = saveBriefingConfig({ ...briefCfg, enabled: e.target.checked });
+              setBriefCfg(next);
+              setSchedVersion((v) => v + 1);
+              if (next.enabled) {
+                // 開晨報順便要通知與行事曆權限（不給也能跑，只是少了通知／行事曆段落）
+                void requestSchedulePermissions();
+                void requestCalendarPermission().then(setCalPerm);
+              }
+            }}
+          />
+        </div>
+        <div className="row" style={{ marginTop: 8, gap: 8, alignItems: 'center' }}>
+          <div className="grow">{t('brief_time')}</div>
+          <input
+            type="time"
+            value={
+              String(briefCfg.hour).padStart(2, '0') + ':' + String(briefCfg.minute).padStart(2, '0')
+            }
+            onChange={(e) => {
+              const m = e.target.value.match(/^(\d{1,2}):(\d{2})$/);
+              if (!m) return;
+              const next = saveBriefingConfig({
+                ...briefCfg,
+                hour: Number(m[1]),
+                minute: Number(m[2]),
+              });
+              setBriefCfg(next);
+              setSchedVersion((v) => v + 1);
+            }}
+          />
+        </div>
+        <p className="muted" style={{ marginTop: 8, fontSize: 12 }}>{t('cal_note')}</p>
+        {calPerm && !calPerm.supported ? (
+          <p className="muted" style={{ marginTop: 6, fontSize: 12 }}>{t('cal_unsupported')}</p>
+        ) : calPerm && calPerm.read && calPerm.write ? (
+          <p className="muted" style={{ marginTop: 6, fontSize: 12 }}>{t('cal_granted')}</p>
+        ) : calPerm ? (
+          <div style={{ marginTop: 6 }}>
+            <p className="muted" style={{ fontSize: 12 }}>{t('cal_denied')}</p>
+            <div className="row" style={{ marginTop: 6, gap: 6 }}>
+              <button
+                className="ghost small"
+                onClick={() => void requestCalendarPermission().then(setCalPerm)}
+              >
+                {t('cal_request')}
+              </button>
+              <button className="ghost small" onClick={() => void openCalendarAppSettings()}>
+                {t('cal_open_settings')}
+              </button>
+            </div>
+          </div>
+        ) : null}
       </div>
       <div className="card">
         <h3>{t('mem_title')}</h3>

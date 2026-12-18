@@ -31,6 +31,8 @@ export interface ScheduleRecord {
   /** 錯過（App 關著／手機關機）最近一次的時間，浮現給使用者後清除 */
   lastMissedAt?: number;
   fireCount: number;
+  /** 內建排程標記（v0.50.53 晨報）：觸發時走專用流程，不當一般排程任務 */
+  builtin?: 'briefing';
 }
 
 const STORE_KEY = 'ai-company-schedules-v1';
@@ -189,6 +191,7 @@ export interface ScheduleInput {
   title: string;
   prompt?: string;
   recurrence: Recurrence;
+  builtin?: 'briefing';
 }
 
 /** 新增排程；一次性時間已過去回傳 null（呼叫端要告訴使用者）。 */
@@ -205,10 +208,45 @@ export function addSchedule(input: ScheduleInput, now: number = Date.now()): Sch
     createdAt: now,
     nextFireAt,
     fireCount: 0,
+    builtin: input.builtin,
   };
   const records = load();
   records.push(rec);
   save(records);
+  return rec;
+}
+
+/**
+ * 固定 id 的內建排程 upsert（晨報用）：已存在就更新時間／標題並保留觸發紀錄，
+ * 不存在就建立。input=null 表示移除（關閉晨報）。回傳紀錄或 null。
+ */
+export function upsertScheduleWithId(
+  id: string,
+  input: ScheduleInput | null,
+  now: number = Date.now(),
+): ScheduleRecord | null {
+  const records = load();
+  const existing = records.find((r) => r.id === id);
+  if (!input) {
+    if (existing) save(records.filter((r) => r.id !== id));
+    return null;
+  }
+  const nextFireAt = computeNextFire(input.recurrence, now);
+  if (nextFireAt === null) return null;
+  const rec: ScheduleRecord = {
+    id,
+    kind: input.kind,
+    title: redactSecrets(input.title.trim()).slice(0, MAX_TITLE) || '提醒',
+    prompt: input.prompt ? redactSecrets(input.prompt.trim()).slice(0, MAX_PROMPT) : undefined,
+    recurrence: input.recurrence,
+    enabled: true,
+    createdAt: existing?.createdAt ?? now,
+    nextFireAt,
+    lastFiredAt: existing?.lastFiredAt,
+    fireCount: existing?.fireCount ?? 0,
+    builtin: input.builtin,
+  };
+  save([...records.filter((r) => r.id !== id), rec]);
   return rec;
 }
 

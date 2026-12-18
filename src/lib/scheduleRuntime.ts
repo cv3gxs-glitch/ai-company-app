@@ -112,6 +112,16 @@ async function handleFire(fire: PendingFire): Promise<void> {
     }
     await surfaceReminder('排程任務開始執行：「' + title + '」', fire.missed, fire.firedAt);
     if (rec) clearScheduleMissed(rec.id);
+    if (rec.builtin === 'briefing') {
+      // 每日晨報（v0.50.53）：組裝行事曆／承諾／提醒後排進 CEO 佇列
+      try {
+        const briefing = await import('./briefing');
+        await briefing.runMorningBriefing(fire.firedAt, fire.missed);
+      } catch {
+        await surfaceReminder('每日晨報沒能自動產生，請手動交代 CEO。', fire.missed, fire.firedAt);
+      }
+      return;
+    }
     await runScheduledTask(rec, fire.firedAt, fire.missed);
     return;
   }
@@ -162,6 +172,13 @@ export async function initScheduleRuntime(): Promise<void> {
         firedAt: rec.lastMissedAt ?? Date.now(),
         missed: true,
       });
+    }
+    // 晨報開關是事實來源：依它重建／移除晨報排程（被手動刪掉也會補回）
+    try {
+      const briefing = await import('./briefing');
+      briefing.syncBriefingSchedule();
+    } catch {
+      /* 晨報同步失敗不影響其他排程 */
     }
     await syncNativeSchedules();
     // 點通知進來：切到 CEO 分頁看提醒／任務
