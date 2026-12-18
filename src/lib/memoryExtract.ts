@@ -70,6 +70,7 @@ async function runExtraction(job: {
         systemPrompt: EXTRACT_SYSTEM,
         temperature: 0,
         maxTokens: 600,
+        taskKind: 'light',
       });
       const inputs = parseExtraction(res.text).map((i) => ({ ...i, source: job.source }));
       const n = upsertMemories(inputs);

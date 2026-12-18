@@ -1,5 +1,6 @@
 // 夜間整理（v0.50.56）：內建每日排程，預設開啟、預設 03:00，設定頁可關／改時間。
-// 做四件本機輕量工作（不呼叫模型、不走地端引擎 mutex）：
+// 做四件本機輕量工作（不走地端引擎 mutex；v0.50.79 起另加失敗學習分析，
+// 以及每週節流的模型能力探測小請求，見 runNightlyConsolidation）：
 // 1. 長期記憶整理：去重／同主題衝突取最新／承諾到期掃描／清掉很舊的已完成與已過期。
 // 2. 自檢彙整：最近 24 小時診斷分類、效能與模型實測統計（只彙整進報告；
 // modelRouter 先驗由呼叫端即時推導、沒有持久化先驗可調，不回寫路由參數）。
@@ -30,6 +31,7 @@ import { modelStatsSummary, perfSummary} from './perf';
 import { syncModels} from './modelSync';
 import { loadKeys, loadSettings, saveKeys} from './store';
 import { isNative, LocalModel} from './native';
+import { refreshCautionNotes, runCapabilityProbes} from './failureLearning';
 
 export const NIGHTLY_SCHEDULE_ID = 'nightly-consolidation';
 const CONFIG_KEY = 'ai-company-nightly-v1';
@@ -451,17 +453,42 @@ for (const e of entries) byCat.set(e.category, (byCat.get(e.category)?? 0) + 1);
 const daySummary = await buildDaySummary(now);
 // 模型自動迭代（v0.50.66）：夜間強制同步各 provider 模型清單
 let modelSyncLine = '';
+// 失敗學習＋能力健康（v0.50.79）：注意事項每晚重算；探測每顆模型一週一次節流，
+// 每輪上限 6 顆、每顆 2 個小請求（JSON／工具呼叫，不看速度）
+let learningLines: string[] = [];
+try {
+const notes = refreshCautionNotes(now);
+learningLines.push('失敗學習注意事項：' + notes.length + ' 條（注入 CEO prompt 預算 600 字、30 天到期，可在設定刪除）');
+} catch {
+/* 分析失敗不擋夜間整理 */
+}
 try {
 const [syncKeys, syncSettings] = await Promise.all([loadKeys(), loadSettings()]);
-const syncResult = await syncModels(syncKeys, {
-force: true,
-protectedIds: new Set([
+const protectedIds = new Set([
 ...(syncSettings.brainOrder ?? []),
 ...((syncSettings.ceoCodingModel || '').startsWith('key:') ? [syncSettings.ceoCodingModel.slice(4)] : []),
-]),
+]);
+const syncResult = await syncModels(syncKeys, {
+force: true,
+protectedIds,
 });
-if (syncResult.changed) await saveKeys(syncResult.keys);
+let currentKeys = syncResult.keys;
+if (syncResult.changed) await saveKeys(currentKeys);
 modelSyncLine = '模型自動迭代：新增 ' + syncResult.added.length + '、移除 ' + syncResult.removed.length + '、晉升 ' + syncResult.promoted.length + (syncResult.errors.length ? '、失敗 ' + syncResult.errors.length + ' 家' : '');
+try {
+const probe = await runCapabilityProbes(currentKeys, { protectedIds, now });
+if (probe.changed) await saveKeys(probe.keys);
+if (!probe.skipped) {
+learningLines.push(
+'模型能力探測：探 ' + probe.probed + ' 顆' +
+(probe.inconclusive ? '、暫時性錯誤不計分 ' + probe.inconclusive + ' 顆' : '') +
+(probe.demotedNow.length ? '、新降權隔離 ' + probe.demotedNow.join('、') : '') +
+(probe.recoveredNow.length ? '、恢復 ' + probe.recoveredNow.join('、') : ''),
+);
+}
+} catch {
+/* 探測失敗不擋夜間整理 */
+}
 } catch {
 /* 同步失敗不擋夜間整理 */
 }
@@ -492,7 +519,7 @@ consolidation: stats,
 memoryByCategory: [...byCat.entries()].map(([category, count]) => ({ category, count})),
 diag: digestDiagnostics(listDiag(), now),
 perfLines: perfSummary(),
-modelLines: [...(modelSyncLine ? [modelSyncLine] : []), ...modelStatsSummary()],
+modelLines: [...(modelSyncLine ? [modelSyncLine] : []), ...learningLines, ...modelStatsSummary()],
 daySummary,
 recordSaved,
 recordNote,

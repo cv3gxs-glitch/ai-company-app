@@ -335,7 +335,13 @@ export async function runCeoTool(
   } catch (e) {
     // 工具內部自己接住並回文字的失敗不在此列；這裡只記沒被接住、往上拋的。
     // 使用者取消不算工具失敗。呼叫端（ceoAgent）只把訊息放進工具結果，不重複記。
-    if (!ctx.signal?.aborted) recordError('ceo.tool.' + name, e, 'tool');
+    if (!ctx.signal?.aborted) {
+      const msg = e instanceof Error ? e.message : String(e);
+      recordError('ceo.tool.' + name, e, 'tool', {
+        tool: name,
+        param: /參數|parameter|argument|required|missing|invalid|型別|必填/i.test(msg),
+      });
+    }
     throw e;
   }
 }

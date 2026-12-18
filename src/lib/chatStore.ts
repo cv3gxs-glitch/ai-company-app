@@ -675,6 +675,7 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
           images,
           signal,
           maxTokens: 400,
+          taskKind: 'chat',
           tools: toolSpecs({ localImage: !!opts.localImageReady, video: !!opts.videoReady }),
         });
         if (t.toolCalls && t.toolCalls.length > 0) {
@@ -725,6 +726,7 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
       systemPrompt: buildSystem(settings, sources, text, stockCard),
       images,
       signal,
+      taskKind: 'chat',
       reasoningEffort: settings.routingPreference === 'speed' ? 'low' : undefined,
       onDelta: (acc, tps) => {
         const now = Date.now();
