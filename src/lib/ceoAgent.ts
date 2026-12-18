@@ -1848,6 +1848,7 @@ function makeToolCtx(
       if (ctxRef) stageOf(ctxRef, s);
     },
     artifacts,
+    taskId: task.id,
     remember: async (note: string, kind: 'note' | 'convention') => {
       await addRepoNote(rememberLabel, note, kind);
     },

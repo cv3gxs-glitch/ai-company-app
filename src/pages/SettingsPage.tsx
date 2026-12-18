@@ -32,6 +32,7 @@ import { testKey } from '../lib/llm';
 import { clearPerf, perfSummary } from '../lib/perf';
 import { clearDiag, diagSummary, exportDiagJson, listDiag } from '../lib/diagnostics';
 import { listTaskRecords } from '../lib/taskMachine';
+import { artifactSummary, listArtifacts } from '../lib/artifactBus';
 import { LOCALES, setLocale, t, useLocale, type Locale } from '../lib/i18n';
 import { Icon, type IconName } from '../components/icons';
 import GitHubSettingsCard from '../components/GitHubSettingsCard';
@@ -1260,6 +1261,29 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
                     (r) =>
                       new Date(r.updatedAt).toLocaleString() +
                       ' [' + (kindText[r.kind] || r.kind) + '] ' +
+                      (r.label || r.id).slice(0, 60),
+                  )
+                  .join('\n')}
+            </div>
+          );
+        })()}
+        {(() => {
+          void diagVersion;
+          const sum = artifactSummary();
+          if (!sum.total) return null;
+          const kindText: Record<string, string> = { image: '圖片', video: '影片', audio: '音訊', apk: 'APK', file: '檔案', text: '文字' };
+          const cats = Object.entries(sum.byKind).filter(([, n]) => (n || 0) > 0);
+          const recent = listArtifacts({ limit: 5 });
+          return (
+            <div className="muted" style={{ whiteSpace: 'pre-line', marginTop: 8, fontSize: 12 }}>
+              {'產物索引（' + sum.total + '）' +
+                (cats.length ? ' · ' + cats.map(([k, n]) => (kindText[k] || k) + ' ' + n).join(' · ') : '') +
+                '：\n' +
+                recent
+                  .map(
+                    (r) =>
+                      new Date(r.createdAt).toLocaleString() +
+                      ' [' + (kindText[r.kind] || r.kind) + '/' + r.source + '] ' +
                       (r.label || r.id).slice(0, 60),
                   )
                   .join('\n')}

@@ -10,6 +10,7 @@ import { buildToolPrompt, getToolDef } from './toolRegistry';
 import { withEngineLock } from './engineMutex';
 import { makeAbortError } from './appError';
 import { recordDiag } from './diagnostics';
+import { locatorForValue, registerArtifact } from './artifactBus';
 import {
   addModelRule,
   findKeyForMemory,
@@ -41,6 +42,8 @@ export interface CeoToolCtx {
   stage: (text: string) => void;
   /** 目前任務的產物清单（同一任務內跨回合累積） */
   artifacts: CeoArtifact[];
+  /** TaskMachine 任務 id（產物索引登記用），未知可省略 */
+  taskId?: string;
   /** 把重要筆記寫進專案記憶（由 ceoAgent 提供） */
   remember?: (note: string, kind: 'note' | 'convention') => Promise<void>;
   /** 即時聽譯逐句結果回流（由 ceoAgent 提供） */
@@ -85,6 +88,29 @@ function addArtifact(ctx: CeoToolCtx, kind: CeoArtifact['kind'], value: string, 
   const id = 'art_' + (ctx.artifacts.length + 1);
   const a: CeoArtifact = { id, kind, value, label: label.slice(0, 80) };
   ctx.artifacts.push(a);
+  // ArtifactBus：只登記索引（位置／來源／標籤），不存 base64 本體。
+  // dataURL 產物以 CEO 任務產物參照登記；純文字產物本體不入索引，只登記參照。
+  try {
+    const ref = 'ceo:' + (ctx.taskId || 'unknown') + ':' + id;
+    const loc =
+      kind === 'text'
+        ? { locatorType: 'storage-ref' as const, locator: ref, sizeBytes: value.length }
+        : locatorForValue(value, ref);
+    if (loc) {
+      registerArtifact({
+        kind,
+        source: 'ceo',
+        taskId: ctx.taskId,
+        label: a.label,
+        locatorType: loc.locatorType,
+        locator: loc.locator,
+        mime: 'mime' in loc ? loc.mime : undefined,
+        sizeBytes: loc.sizeBytes,
+      });
+    }
+  } catch {
+    /* 索引登記失敗不能影響工具執行 */
+  }
   return a;
 }
 

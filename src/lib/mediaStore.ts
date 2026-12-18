@@ -1,5 +1,6 @@
 import { Capacitor } from '@capacitor/core';
 import { Directory, Filesystem } from '@capacitor/filesystem';
+import { registerArtifact, type ArtifactKind } from './artifactBus';
 
 /**
  * 對話裡的圖片、語音、影片不要用 base64 dataURL 整包塞進 Preferences
@@ -36,6 +37,28 @@ export async function persistDataUrl(dataUrl: string, baseName = 'media'): Promi
       directory: Directory.Data,
       recursive: true,
     });
+    // ArtifactBus：媒體落檔後登記索引（檔案網址），不存 base64 本體；去重靠 locator
+    try {
+      const mime = m[1];
+      const kind: ArtifactKind = mime.startsWith('image/')
+        ? 'image'
+        : mime.startsWith('video/')
+          ? 'video'
+          : mime.startsWith('audio/')
+            ? 'audio'
+            : 'file';
+      registerArtifact({
+        kind,
+        source: 'chat',
+        label: fileName,
+        locatorType: 'file',
+        locator: written.uri,
+        mime,
+        sizeBytes: Math.floor((m[2].length * 3) / 4),
+      });
+    } catch {
+      /* 索引登記失敗不能影響媒體儲存 */
+    }
     return written.uri;
   } catch {
     return dataUrl;

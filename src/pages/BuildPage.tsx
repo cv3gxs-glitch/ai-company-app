@@ -28,6 +28,7 @@ import {
   startTaskRecord,
   succeedTaskRecord,
 } from '../lib/taskMachine';
+import { registerArtifact } from '../lib/artifactBus';
 
 /** 編譯任務登記進 TaskMachine（強化階段 4）。已是目標終態就不重複轉移。 */
 function syncBuildTask(rec: BuildRecord, status: BuildStatus, error?: string) {
@@ -608,6 +609,19 @@ export default function BuildPage({ onOpenSettings }: { onOpenSettings?: () => v
           syncBuildTask(rec, 'success');
           const rel = await latestRelease(tk, rec.owner, rec.repo);
           const asset = rel?.assets?.find((a) => /\.apk$/i.test(a.name)) || rel?.assets?.[0];
+          // ArtifactBus：編譯成功只登記 APK 索引（GitHub 下載網址），編譯在雲端、地端不編譯
+          if (asset?.browser_download_url) {
+            registerArtifact({
+              kind: 'apk',
+              source: 'build',
+              taskId: 'build:' + rec.id,
+              label: rec.name + ' ' + (asset.name || 'APK'),
+              locatorType: 'url',
+              locator: asset.browser_download_url,
+              sizeBytes: typeof asset.size === 'number' ? asset.size : undefined,
+              mime: 'application/vnd.android.package-archive',
+            });
+          }
           setBuilds((prev) => {
             let changed = false;
             const next = prev.map((b) => {
