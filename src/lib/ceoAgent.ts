@@ -5,7 +5,8 @@ import { chat, pumpLlmTimers, type ChatMessage } from './llm';
 import { codingScore } from './brains';
 import { unzipSync } from 'fflate';
 import { isCodingOnlyKey, keyVision, type AppSettings, type KeyEntry } from './store';
-import { recordPerf } from './perf';
+import { modelStats, modelStatsKey, recordPerf } from './perf';
+import { rankCandidates } from './modelRouter';
 import { recordError } from './diagnostics';
 import { isNative, LocalModel } from './native';
 import {
@@ -617,31 +618,9 @@ function staticLightScore(k: KeyEntry): number {
   return score;
 }
 
-/** 輕量工作（意圖判斷、更新專案地圖）優先選快又穩的模型 */
-function lightOrderedKeys(
-  usable: KeyEntry[],
-  settings: AppSettings,
-  memories: Record<string, ModelMemory>,
-): KeyEntry[] {
-  const order = settings.brainOrder ?? [];
-  const idx = (k: KeyEntry) => {
-    const i = order.indexOf(k.id);
-    return i < 0 ? 1000 : i;
-  };
-  const speedOf = (k: KeyEntry): number => {
-    const mem = memories[modelMemoryKey(k)];
-    if (mem && (mem.latencySamples || 0) >= 2 && mem.avgLatencyMs) return mem.avgLatencyMs;
-    return 5000 + idx(k) * 120 + staticLightScore(k) * 50;
-  };
-  return usable.slice().sort((a, b) => {
-    const sa = speedOf(a);
-    const sb = speedOf(b);
-    if (Math.abs(sa - sb) > 1) return sa - sb;
-    return idx(a) - idx(b);
-  });
-}
-
-/** 自動挑模型的順序：寫程式看實際編譯成功率，規劃與一般任務照專長／優先順序，輕量工作挑快的 */
+/** 自動挑模型的順序（統一 ModelRouter 評分，強化階段 2）：
+ * 寫程式看實際編譯成功率→指定偏好→寫程式能力；規劃看指定偏好→能力；
+ * 一般任務照手動優先順序＋記憶微調；輕量工作挑實測/靜態估計最快的。 */
 function autoOrderedKeys(
   keys: KeyEntry[],
   settings: AppSettings,
@@ -655,37 +634,49 @@ function autoOrderedKeys(
     return i < 0 ? 1000 : i;
   };
   const memOf = (k: KeyEntry) => memories[modelMemoryKey(k)];
-  if (purpose === 'light') return lightOrderedKeys(usable, settings, memories);
-  if (purpose === 'coding' || purpose === 'planning') {
-    const prefId = (settings.ceoCodingModel || '').startsWith('key:')
-      ? settings.ceoCodingModel.slice(4)
+  const prefId =
+    purpose === 'coding' || purpose === 'planning'
+      ? (settings.ceoCodingModel || '').startsWith('key:')
+        ? settings.ceoCodingModel.slice(4)
+        : ''
       : '';
-    return usable.slice().sort((a, b) => {
-      const ma = memOf(a);
-      const mb = memOf(b);
-      if (purpose === 'coding') {
-        const ca = modelCompileStats(ma).rank;
-        const cb = modelCompileStats(mb).rank;
-        if (Math.abs(cb - ca) > 0.0001) return cb - ca;
-      }
-      if (prefId) {
-        if (a.id === prefId && b.id !== prefId) return -1;
-        if (b.id === prefId && a.id !== prefId) return 1;
-      }
-      const sa = codingScore(a) + memoryRankAdjust(ma, true);
-      const sb = codingScore(b) + memoryRankAdjust(mb, true);
-      if (sb !== sa) return sb - sa;
-      return idx(a) - idx(b);
-    });
-  }
-  return usable.slice().sort((a, b) => {
-    const ia = idx(a);
-    const ib = idx(b);
-    if (ia !== ib) return ia - ib;
-    const sa = memoryRankAdjust(memOf(a), false);
-    const sb = memoryRankAdjust(memOf(b), false);
-    return sb - sa;
-  });
+  const ranked = rankCandidates(
+    usable.map((k) => {
+      const mem = memOf(k);
+      const stats = modelStats(modelStatsKey(k.provider, k.model), k.label || k.model);
+      return {
+        id: k.id,
+        provider: k.provider,
+        model: k.model,
+        label: k.label,
+        vision: keyVision(k),
+        priority: idx(k),
+        pinned: !!prefId && k.id === prefId,
+        capabilityScore:
+          purpose === 'general'
+            ? memoryRankAdjust(mem, false)
+            : codingScore(k) + memoryRankAdjust(mem, true),
+        compileRank: purpose === 'coding' ? modelCompileStats(mem).rank : undefined,
+        fallbackLatencyMs: 5000 + idx(k) * 120 + staticLightScore(k) * 50,
+        stats: {
+          // light 實測延遲以模型記憶為準（跨 session），其餘用 perf 即時統計
+          samples: purpose === 'light' ? mem?.latencySamples || 0 : stats.samples,
+          avgLatencyMs: purpose === 'light' ? mem?.avgLatencyMs ?? null : stats.avgLatencyMs,
+          successRate: stats.successRate,
+          // 冷卻不在這層排序（游標/輪替需完整清單），由 orderedCandidates 統一避開
+          cooldownUntil: null,
+        },
+      };
+    }),
+    { kind: purpose },
+    purpose === 'light'
+      ? { ordering: 'latency', exactLatency: true }
+      : purpose === 'general'
+        ? { ordering: 'priority' }
+        : { ordering: 'capability' },
+  );
+  const byId = new Map(usable.map((k) => [k.id, k]));
+  return ranked.map((r) => byId.get(r.candidate.id)).filter((k): k is KeyEntry => !!k);
 }
 
 function memoryMapOf(list: ModelMemory[]): Record<string, ModelMemory> {
@@ -744,13 +735,28 @@ function orderedCandidates(
     const n = ((offset % list.length) + list.length) % list.length;
     list = [...list.slice(n), ...list.slice(0, n)];
   }
-  if (needVision) {
-    list = [...list.filter((k) => keyVision(k)), ...list.filter((k) => !keyVision(k))];
-  }
-  const now = Date.now();
-  const available = list.filter((k) => !((cooldowns[k.id] || 0) > now));
-  if (available.length > 0) list = available;
-  return list;
+  // 看圖優先＋冷卻避開交給統一 ModelRouter 判定；fallback 語意不變：
+  // 不看圖的仍保留在後面備援；有未冷卻者就剔除冷卻中，全部冷卻則全保留。
+  const ranked = rankCandidates(
+    list.map((k, i) => ({
+      id: k.id,
+      provider: k.provider,
+      model: k.model,
+      label: k.label,
+      vision: keyVision(k),
+      priority: i,
+      stats: { cooldownUntil: cooldowns[k.id] || null },
+    })),
+    { kind: purpose, needsVision: needVision },
+    { ordering: 'priority' },
+  );
+  const byId = new Map(list.map((k) => [k.id, k]));
+  const ordered = ranked
+    .slice()
+    .sort((a, b) => Number(a.visionMismatch) - Number(b.visionMismatch) || a.candidate.priority! - b.candidate.priority!)
+    .map((r) => ({ key: byId.get(r.candidate.id)!, inCooldown: r.inCooldown }));
+  const available = ordered.filter((o) => !o.inCooldown);
+  return (available.length > 0 ? available : ordered).map((o) => o.key);
 }
 
 function errCodeOf(e: unknown): string {

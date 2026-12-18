@@ -1,5 +1,5 @@
 import type { KeyEntry } from './store';
-import { recordModelLatency, recordModelOutcome, recordPerf } from './perf';
+import { modelStatsKey, recordModelLatency, recordModelOutcome, recordPerf } from './perf';
 import { recordError } from './diagnostics';
 
 export type ContentPart =
@@ -633,8 +633,9 @@ export async function chat(
     const label = entry.label || entry.model || entry.provider || '';
     recordPerf('模型呼叫', ms, label);
     // 失敗不計延遲（快速出錯不代表快），改記成功率與冷卻給路由評分
-    if (succeeded) recordModelLatency(label, ms);
-    if (!opts.signal?.aborted) recordModelOutcome(label, succeeded);
+    const statsKey = modelStatsKey(entry.provider, entry.model);
+    if (succeeded) recordModelLatency(statsKey, ms);
+    if (!opts.signal?.aborted) recordModelOutcome(statsKey, succeeded);
   }
 }
 

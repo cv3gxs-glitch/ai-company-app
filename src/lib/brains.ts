@@ -1,5 +1,5 @@
 import { isCodingOnlyKey, keyVision, type AppSettings, type KeyEntry } from './store';
-import { modelStats } from './perf';
+import { modelStats, modelStatsKey } from './perf';
 import { rankCandidates } from './modelRouter';
 import type { LocalModelId } from './native';
 
@@ -49,7 +49,7 @@ function orderedBrainItems(keys: KeyEntry[], settings: AppSettings): OrderedBrai
         label: k.label,
         vision: keyVision(k),
         priority: i,
-        stats: modelStats(k.label || k.model),
+        stats: modelStats(modelStatsKey(k.provider, k.model), k.label || k.model),
       })),
       { kind: 'chat' },
       { speedFirst: true },

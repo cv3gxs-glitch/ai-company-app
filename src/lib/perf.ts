@@ -85,15 +85,32 @@ export interface ModelStats {
   cooldownUntil: number | null;
 }
 
-export function modelStats(label: string): ModelStats {
-  const arr = latency.get(label);
-  const out = outcomes.get(label);
-  const total = out ? out.ok + out.fail : 0;
+/** 統一統計鍵：provider+model，避免同 label 不同供應商互相污染 */
+export function modelStatsKey(provider?: string, model?: string): string {
+  return `${provider || ''}:${model || ''}`;
+}
+
+export function modelStats(label: string, legacyLabel?: string): ModelStats {
+  // 合併舊 label 鍵的資料（同 session 內升級前記錄的），不遺失已量測統計
+  const keys = legacyLabel && legacyLabel !== label ? [label, legacyLabel] : [label];
+  const arr = keys.flatMap((k) => latency.get(k) || []);
+  let ok = 0;
+  let fail = 0;
+  let cooldownUntil = 0;
+  for (const k of keys) {
+    const out = outcomes.get(k);
+    if (out) {
+      ok += out.ok;
+      fail += out.fail;
+      cooldownUntil = Math.max(cooldownUntil, out.cooldownUntil);
+    }
+  }
+  const total = ok + fail;
   return {
-    samples: arr ? arr.length : 0,
-    avgLatencyMs: avgModelLatency(label),
-    successRate: total > 0 && out ? out.ok / total : null,
-    cooldownUntil: out && out.cooldownUntil > Date.now() ? out.cooldownUntil : null,
+    samples: arr.length,
+    avgLatencyMs: arr.length ? arr.reduce((a, b) => a + b, 0) / arr.length : null,
+    successRate: total > 0 ? ok / total : null,
+    cooldownUntil: cooldownUntil > Date.now() ? cooldownUntil : null,
   };
 }
 
