@@ -37,7 +37,6 @@ import { artifactSummary, listArtifacts } from '../lib/artifactBus';
 import { LOCALES, setLocale, t, useLocale, type Locale } from '../lib/i18n';
 import { Icon, type IconName } from '../components/icons';
 import GitHubSettingsCard from '../components/GitHubSettingsCard';
-import LegacyDriveRestore from '../components/LegacyDriveRestore';
 import {
   addModelRule,
   formatOneModelMemory,
@@ -179,10 +178,10 @@ const CLOUDFLARE_MODELS = [
   '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
 ];
 
-export type SetTab = 'sub' | 'ai' | 'chat' | 'app' | 'ceo' | 'github' | 'guide';
+export type SetTab = 'sub' | 'ai' | 'chat' | 'app' | 'ceo' | 'github';
 const SETTINGS_TAB_KEY = 'settings_tab_v1';
 
-/** 對談頁工具列每一顆按鈕的用途（跟 ChatPage 的順序一致；開發者專用的四顆不列） */
+/** 對話頁工具列每一顆按鈕的用途（跟 ChatPage 的順序一致；開發者專用的四顆不列） */
 const TOOL_GUIDE: Array<{ icon: IconName; title: string; desc: string }> = [
   { icon: 'attach', title: 'guide_t1', desc: 'guide_d1' },
   { icon: 'mic', title: 'guide_t2', desc: 'guide_d2' },
@@ -230,6 +229,34 @@ function SettingsCard({
   );
 }
 
+/** 卡片內的進階摺疊區（v0.50.70）：不常用的欄位收起來，主卡只留狀態與主要動作 */
+function AdvancedSection({
+  open,
+  onToggle,
+  children,
+}: {
+  open: boolean;
+  onToggle: () => void;
+  children: ReactNode;
+}) {
+  return (
+    <div style={{ marginTop: 12, borderTop: '1px solid var(--border)', paddingTop: 4 }}>
+      <button
+        type="button"
+        className="settings-card-head"
+        aria-expanded={open}
+        onClick={onToggle}
+      >
+        <span className="settings-card-title" style={{ fontSize: 14 }}>{t('advanced_title')}</span>
+        <span className={'settings-card-chevron' + (open ? ' open' : '')} aria-hidden="true">
+          ▾
+        </span>
+      </button>
+      {open ? <div>{children}</div> : null}
+    </div>
+  );
+}
+
 export default function SettingsPage({ keys, onChange, settings, onSettings, ent, onEnt, initialTab, onTabApplied }: Props) {
   const locale = useLocale();
   /** 設定頁分六頁，記住上次看的那一頁 */
@@ -273,10 +300,12 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
         value === 'chat' ||
         value === 'app' ||
         value === 'ceo' ||
-        value === 'github' ||
-        value === 'guide'
+        value === 'github'
       ) {
         setTab(value);
+      } else if (value === 'guide') {
+        // v0.50.70：說明併入 App 分頁，舊的儲存值導到 App
+        setTab('app');
       }
     });
     // 只在設定頁打開時讀一次；從別頁指定分頁在掛載時就處理好
@@ -918,9 +947,6 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
           <button className={tab === 'github' ? 'primary small' : 'ghost small'} onClick={() => pickTab('github')}>
             {t('set_tab_github')}
           </button>
-          <button className={tab === 'guide' ? 'primary small' : 'ghost small'} onClick={() => pickTab('guide')}>
-            {t('set_tab_guide')}
-          </button>
         </div>
         <div className="muted" style={{ marginTop: 8 }}>
           {ent?.dev
@@ -941,14 +967,9 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
 
       {tab === 'ceo' ? (
       <>
-      <SettingsCard title={t('models_canonical_title')} open={!!ceoOpen['models-link']} onToggle={() => toggleCeoCard('models-link')}>
-        <p className="muted">{t('models_canonical_hint')}</p>
-        <button className="primary small" style={{ marginTop: 8 }} onClick={() => pickTab('ai')}>
-          {t('models_open_btn')}
-        </button>
-      </SettingsCard>
-      <SettingsCard title={t('ceo_brain_title')} open={!!ceoOpen['brain']} onToggle={() => toggleCeoCard('brain')}>
-        <p className="muted">{t('ceo_brain_hint')}</p>
+      <SettingsCard title={t('ceo_behavior_title')} open={!!ceoOpen['behavior']} onToggle={() => toggleCeoCard('behavior')}>
+        <div style={{ fontWeight: 600 }}>{t('ceo_brain_title')}</div>
+        <p className="muted" style={{ marginTop: 4 }}>{t('ceo_brain_hint')}</p>
         <div className="row" style={{ alignItems: 'center', marginTop: 10 }}>
           <div className="grow">
             <div style={{ fontWeight: 600 }}>{t('ceo_roundtable_title')}</div>
@@ -960,9 +981,8 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
             onChange={(e) => void patchSettings({ ceoPlanningRoundtable: e.target.checked })}
           />
         </div>
-      </SettingsCard>
-      <SettingsCard title={t('ceo_browser_title')} open={!!ceoOpen['browser']} onToggle={() => toggleCeoCard('browser')}>
-        <div className="row" style={{ alignItems: 'center' }}>
+        <div style={{ fontWeight: 600, marginTop: 16 }}>{t('ceo_browser_title')}</div>
+        <div className="row" style={{ alignItems: 'center', marginTop: 4 }}>
           <div className="grow" style={{ minWidth: 0 }}>
             <div style={{ fontWeight: 600 }}>{t('ceo_browser_toggle')}</div>
             <p className="muted" style={{ marginTop: 4 }}>{t('ceo_browser_hint')}</p>
@@ -1584,38 +1604,14 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
       </SettingsCard>
       <SettingsCard title={t('cloud_title')} open={!!ceoOpen['cloud']} onToggle={() => toggleCeoCard('cloud')}>
             <p className="muted">{t('cloud_note')}</p>
-            <div className="muted" style={{ margin: '8px 0 6px', fontSize: 13 }}>{t('cloud_repo_label')}</div>
-            <div className="row" style={{ gap: 6 }}>
-              <input
-                className="grow"
-                value={cloudRepoDraft}
-                placeholder="owner/repo"
-                autoCapitalize="off"
-                autoCorrect="off"
-                onChange={(e) => setCloudRepoDraft(e.target.value)}
-              />
-              <button
-                className="ghost small"
-                disabled={cloudBusy}
-                onClick={() => {
-                  const draft = cloudRepoDraft.trim();
-                  if (draft && !parseRepoSlug(draft)) {
-                    setCloudMsg(t('cloud_repo_invalid'));
-                    return;
-                  }
-                  setCloudBusy(true);
-                  void saveCloudScriptRepo(draft)
-                    .then(() => setCloudMsg(t('cloud_repo_saved')))
-                    .catch((e: unknown) => setCloudMsg(e instanceof Error ? e.message : String(e)))
-                    .finally(() => setCloudBusy(false));
-                }}
-              >
-                {t('cloud_repo_save')}
-              </button>
+            <div className="muted" style={{ marginTop: 8, fontSize: 13, overflowWrap: 'anywhere' }}>
+              {parseRepoSlug(cloudRepoDraft)
+                ? t('cloud_status_repo', { repo: parseRepoSlug(cloudRepoDraft)!.slug })
+                : t('cloud_status_unset')}
             </div>
-            <div className="row" style={{ marginTop: 8, gap: 6 }}>
+            <div className="row wrap" style={{ marginTop: 8, gap: 6 }}>
               <button
-                className="ghost small"
+                className="primary small"
                 disabled={cloudBusy}
                 onClick={() => {
                   setCloudBusy(true);
@@ -1633,8 +1629,55 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
               >
                 {cloudBusy ? t('cloud_autoing') : t('cloud_auto')}
               </button>
+            </div>
+            {cloudMsg ? (
+              <div className="muted" style={{ marginTop: 8, fontSize: 13, whiteSpace: 'pre-line', overflowWrap: 'anywhere' }}>{cloudMsg}</div>
+            ) : null}
+            <AdvancedSection open={!!ceoOpen['cloud-adv']} onToggle={() => toggleCeoCard('cloud-adv')}>
+              <div className="muted" style={{ margin: '8px 0 6px', fontSize: 13 }}>{t('cloud_repo_label')}</div>
+              <div className="row" style={{ gap: 6 }}>
+                <input
+                  className="grow"
+                  style={{ minWidth: 0 }}
+                  value={cloudRepoDraft}
+                  placeholder="owner/repo"
+                  autoCapitalize="off"
+                  autoCorrect="off"
+                  onChange={(e) => setCloudRepoDraft(e.target.value)}
+                />
+                <button
+                  className="ghost small"
+                  disabled={cloudBusy}
+                  onClick={() => {
+                    const draft = cloudRepoDraft.trim();
+                    if (draft && !parseRepoSlug(draft)) {
+                      setCloudMsg(t('cloud_repo_invalid'));
+                      return;
+                    }
+                    setCloudBusy(true);
+                    void saveCloudScriptRepo(draft)
+                      .then(() => setCloudMsg(t('cloud_repo_saved')))
+                      .catch((e: unknown) => setCloudMsg(e instanceof Error ? e.message : String(e)))
+                      .finally(() => setCloudBusy(false));
+                  }}
+                >
+                  {t('cloud_repo_save')}
+                </button>
+              </div>
+              {parseRepoSlug(cloudRepoDraft) ? (
+                <div className="row" style={{ marginTop: 8 }}>
+                  <a href={'https://github.com/' + parseRepoSlug(cloudRepoDraft)!.slug} target="_blank" rel="noreferrer">
+                    {t('cloud_open_repo')}: {parseRepoSlug(cloudRepoDraft)!.slug}
+                  </a>
+                </div>
+              ) : null}
+              <div className="muted" style={{ marginTop: 12, fontSize: 13 }}>{t('cloud_manual_fallback')}</div>
+              <div className="muted" style={{ marginTop: 4, fontSize: 13, whiteSpace: 'pre-line' }}>
+                {t('cloud_setup_steps', { path: CLOUD_SCRIPT_WORKFLOW_PATH })}
+              </div>
               <button
                 className="ghost small"
+                style={{ marginTop: 8 }}
                 onClick={() => {
                   void copyText(CLOUD_SCRIPT_WORKFLOW_YAML).then(() => {
                     setCloudCopied(true);
@@ -1644,25 +1687,10 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
               >
                 {cloudCopied ? t('cloud_copied') : t('cloud_copy_yaml')}
               </button>
-            </div>
-            {cloudMsg ? (
-              <div className="muted" style={{ marginTop: 8, fontSize: 13, whiteSpace: 'pre-line' }}>{cloudMsg}</div>
-            ) : null}
-            {parseRepoSlug(cloudRepoDraft) ? (
-              <div className="row" style={{ marginTop: 8 }}>
-                <a href={'https://github.com/' + parseRepoSlug(cloudRepoDraft)!.slug} target="_blank" rel="noreferrer">
-                  {t('cloud_open_repo')}: {parseRepoSlug(cloudRepoDraft)!.slug}
-                </a>
-              </div>
-            ) : null}
-            <div className="muted" style={{ marginTop: 12, fontSize: 13 }}>{t('cloud_manual_fallback')}</div>
-            <div className="muted" style={{ marginTop: 4, fontSize: 13, whiteSpace: 'pre-line' }}>
-              {t('cloud_setup_steps', { path: CLOUD_SCRIPT_WORKFLOW_PATH })}
-            </div>
+            </AdvancedSection>
           </SettingsCard>
       <SettingsCard title={t('sync_title')} open={!!ceoOpen['sync']} onToggle={() => toggleCeoCard('sync')}>
             <p className="muted">{t('sync_note')}</p>
-            <p className="muted" style={{ marginTop: 6, fontSize: 13 }}>{t('backup_migration_note')}</p>
             <div className="muted" style={{ margin: '8px 0 6px', fontSize: 13 }}>{t('sync_repo_label')}</div>
             <input
               className="grow"
@@ -1876,7 +1904,6 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
                 </button>
               )}
             </div>
-                      <LegacyDriveRestore />
           </SettingsCard>
       <SettingsCard title={t('diag_title')} open={!!ceoOpen['diag']} onToggle={() => toggleCeoCard('diag')}>
         <p className="muted">{t('diag_note')}</p>
@@ -1905,7 +1932,7 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
           void diagVersion;
           const interrupted = listTaskRecords().filter((r) => r.state === 'interrupted');
           if (!interrupted.length) return null;
-          const kindText: Record<string, string> = { ceo: 'CEO', chat: '對談', roundtable: '圓桌', build: '編譯' };
+          const kindText: Record<string, string> = { ceo: 'CEO', chat: '對話', roundtable: '圓桌', build: '編譯' };
           return (
             <div className="muted" style={{ whiteSpace: 'pre-line', marginTop: 8, fontSize: 13 }}>
               {'中斷的任務（' + interrupted.length + '）：\n' +
@@ -2002,29 +2029,6 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
       </>
       ) : null}
 
-      {tab === 'guide' ? (
-      <div className="card">
-        <div className="muted" style={{ marginBottom: 4 }}>
-          {t('guide_intro')}
-        </div>
-        {TOOL_GUIDE.map((it, i) => (
-          <div
-            className="row"
-            key={it.icon}
-            style={{ padding: '10px 0', borderTop: i === 0 ? 'none' : '1px solid var(--border)' }}
-          >
-            <Icon name={it.icon} size={24} />
-            <div className="grow" style={{ marginLeft: 12 }}>
-              <div style={{ fontWeight: 600 }}>{t(it.title)}</div>
-              <div className="muted" style={{ fontSize: 13 }}>
-                {t(it.desc)}
-              </div>
-            </div>
-          </div>
-        ))}
-      </div>
-      ) : null}
-
       {tab === 'chat' ? (
       <div className="card">
         <h3>{t('language')}</h3>
@@ -2045,7 +2049,7 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
       <>
       <div className="card">
         <h3>{t('keys_title')}</h3>
-        <p className="muted">{t('keys_body')}</p>
+        <p className="muted">{t('keys_body')} {t('key_security_body')}</p>
       </div>
 
       <div className="card">
@@ -2075,41 +2079,6 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
 
       <SettingsCard title={t('scout_title')} open={!!ceoOpen['provider-scout']} onToggle={() => toggleCeoCard('provider-scout')}>
         <p className="muted">{t('scout_hint')}</p>
-        <div className="row time-row" style={{ marginTop: 8, gap: 8, alignItems: 'center' }}>
-          <div className="grow">{t('scout_enable')}</div>
-          <select
-            value={scoutCfg.weekday}
-            onChange={(e) => patchScoutCfg({ weekday: Number(e.target.value) })}
-            aria-label={t('scout_weekday')}
-            style={{ width: 'auto', flex: '0 0 auto' }}
-          >
-            {['日', '一', '二', '三', '四', '五', '六'].map((d, i) => (
-              <option key={i} value={i}>{'週' + d}</option>
-            ))}
-          </select>
-          <input
-            type="time"
-            value={String(scoutCfg.hour).padStart(2, '0') + ':' + String(scoutCfg.minute).padStart(2, '0')}
-            onChange={(e) => {
-              const m = e.target.value.match(/^(\d{1,2}):(\d{2})$/);
-              if (m) patchScoutCfg({ hour: Number(m[1]), minute: Number(m[2]) });
-            }}
-            aria-label={t('scout_time')}
-          />
-          <input
-            type="checkbox"
-            checked={scoutCfg.enabled}
-            onChange={(e) => patchScoutCfg({ enabled: e.target.checked })}
-          />
-        </div>
-        <input
-          type="email"
-          placeholder={t('scout_email')}
-          value={scoutCfg.email}
-          onChange={(e) => setScoutCfg({ ...scoutCfg, email: e.target.value })}
-          onBlur={(e) => patchScoutCfg({ email: e.target.value.trim() })}
-          style={{ marginTop: 8 }}
-        />
         <div className="row wrap" style={{ marginTop: 8, gap: 6, alignItems: 'center' }}>
           <button className="primary small" disabled={!!scoutBusy} onClick={() => void runScoutNow()}>
             {scoutBusy === 'scout' ? t('scout_busy') : t('scout_run')}
@@ -2227,11 +2196,49 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
             </div>
           ))
         )}
+        <AdvancedSection open={!!ceoOpen['scout-adv']} onToggle={() => toggleCeoCard('scout-adv')}>
+        <div className="row time-row" style={{ marginTop: 8, gap: 8, alignItems: 'center' }}>
+          <div className="grow">{t('scout_enable')}</div>
+          <select
+            value={scoutCfg.weekday}
+            onChange={(e) => patchScoutCfg({ weekday: Number(e.target.value) })}
+            aria-label={t('scout_weekday')}
+            style={{ width: 'auto', flex: '0 0 auto' }}
+          >
+            {['日', '一', '二', '三', '四', '五', '六'].map((d, i) => (
+              <option key={i} value={i}>{'週' + d}</option>
+            ))}
+          </select>
+          <input
+            type="time"
+            value={String(scoutCfg.hour).padStart(2, '0') + ':' + String(scoutCfg.minute).padStart(2, '0')}
+            onChange={(e) => {
+              const m = e.target.value.match(/^(\d{1,2}):(\d{2})$/);
+              if (m) patchScoutCfg({ hour: Number(m[1]), minute: Number(m[2]) });
+            }}
+            aria-label={t('scout_time')}
+          />
+          <input
+            type="checkbox"
+            checked={scoutCfg.enabled}
+            onChange={(e) => patchScoutCfg({ enabled: e.target.checked })}
+          />
+        </div>
+        <input
+          type="email"
+          placeholder={t('scout_email')}
+          value={scoutCfg.email}
+          onChange={(e) => setScoutCfg({ ...scoutCfg, email: e.target.value })}
+          onBlur={(e) => patchScoutCfg({ email: e.target.value.trim() })}
+          style={{ marginTop: 8 }}
+        />
+        </AdvancedSection>
       </SettingsCard>
 
-      <SettingsCard title={t('ceo_coding_model')} open={!!ceoOpen['coding-model']} onToggle={() => toggleCeoCard('coding-model')}>
+      <SettingsCard title={t('advanced_title')} open={!!ceoOpen['ai-adv']} onToggle={() => toggleCeoCard('ai-adv')}>
+        <div style={{ fontWeight: 600 }}>{t('ceo_coding_model')}</div>
         <div>
-          <p className="muted">{t('ceo_coding_model_hint')}</p>
+          <p className="muted" style={{ marginTop: 4 }}>{t('ceo_coding_model_hint')}</p>
           <select
             value={settings.ceoCodingModel || ''}
             onChange={(e) => {
@@ -2252,10 +2259,9 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
           </select>
           {keys.length === 0 ? <p className="muted" style={{ marginTop: 4 }}>{t('ceo_coding_model_no_keys')}</p> : null}
         </div>
-      </SettingsCard>
-      <SettingsCard title={t('model_memory_title')} open={!!ceoOpen['model-memory']} onToggle={() => toggleCeoCard('model-memory')}>
+        <div style={{ fontWeight: 600, marginTop: 16 }}>{t('model_memory_title')}</div>
         <div>
-          <p className="muted">{t('model_memory_hint')}</p>
+          <p className="muted" style={{ marginTop: 4 }}>{t('model_memory_hint')}</p>
           {keys.filter((k) => !!k.apiKey && !!k.baseUrl && !!k.model).length === 0 ? (
             <p className="muted" style={{ marginTop: 4 }}>{t('model_memory_empty')}</p>
           ) : (
@@ -2990,15 +2996,29 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
         <h4 style={{ marginTop: 12 }}>{t('app_highlights_title')}</h4>
         <div className="muted" style={{ whiteSpace: 'pre-line' }}>{t('app_highlights')}</div>
       </div>
+      <SettingsCard title={t('guide_title')} open={!!ceoOpen['guide']} onToggle={() => toggleCeoCard('guide')}>
+        <div className="muted" style={{ marginBottom: 4 }}>
+          {t('guide_intro')}
+        </div>
+        {TOOL_GUIDE.map((it, i) => (
+          <div
+            className="row"
+            key={it.icon}
+            style={{ padding: '10px 0', borderTop: i === 0 ? 'none' : '1px solid var(--border)' }}
+          >
+            <Icon name={it.icon} size={24} />
+            <div className="grow" style={{ marginLeft: 12 }}>
+              <div style={{ fontWeight: 600 }}>{t(it.title)}</div>
+              <div className="muted" style={{ fontSize: 13 }}>
+                {t(it.desc)}
+              </div>
+            </div>
+          </div>
+        ))}
+      </SettingsCard>
       </>
       ) : null}
 
-      {tab === 'ai' ? (
-      <div className="card">
-        <h3>{t('key_security')}</h3>
-        <p className="muted">{t('key_security_body')}</p>
-      </div>
-      ) : null}
     </div>
   );
 }

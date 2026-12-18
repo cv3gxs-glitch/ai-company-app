@@ -1212,7 +1212,7 @@ async function callModel(
           '請到「設定」補齊或到 CEO 模型選單改選其他模型。',
       );
     }
-    throw new Error('目前沒有可用的雲端模型金鑰，請先到「設定」新增一組金鑰（CEO 只使用雲端模型；一般對話可到對談頁使用地端模型）。');
+    throw new Error('目前沒有可用的雲端模型金鑰，請先到「設定」新增一把金鑰（CEO 只使用雲端模型；一般對話可到對話頁使用地端模型）。');
   }
 
   const streamOpts = (maxTokens: number, reasoningEffort?: 'low' | 'medium' | 'high', label = '') => ({
@@ -2543,7 +2543,7 @@ async function ensureRepoPublicForBuild(ctx: RunCtx): Promise<void> {
           ctx.repo +
           ' 改成公開：' +
           raw +
-          '（token 需要 Administration 讀寫權限；不想自動切換請到設定分頁把它關掉）',
+          '（token 需要 Administration 讀寫權限；不想自動切換請到「設定 → GitHub」分頁把它關掉）',
       );
     }
   }
@@ -2576,7 +2576,7 @@ async function restoreRepoVisibility(ctx: RunCtx): Promise<void> {
     logTask(
       ctx.task.id,
       'error',
-      `改回私有失敗（已留在待還原清單，下次開 App 或按設定頁按鈕會再試）：${r.error || ''}`,
+      `改回私有失敗（已留在待還原清單，下次開 App 會自動再試）：${r.error || ''}`,
     );
   }
 }
@@ -2603,7 +2603,7 @@ export async function recoverPendingRepoRestores(): Promise<void> {
     } else {
       addCeoMessage({
         role: 'assistant',
-        text: `上次編譯時暫時公開的 ${item.owner}/${item.repo} 還沒改回私有：${r.error || '網路或權限問題'}。請到設定分頁按「立即改回私有」。`,
+        text: `上次編譯時暫時公開的 ${item.owner}/${item.repo} 還沒改回私有：${r.error || '網路或權限問題'}。下次開 App 會自動再試；若一直失敗，請確認「設定 → GitHub」分頁的 token 有 Administration 讀寫權限。`,
         kind: 'error',
       });
     }
@@ -3350,7 +3350,7 @@ function createAgentToolHandlers(env: AgentToolEnv): Record<string, AgentToolHan
         const saved = await loadCeoRepo();
         resultLines.push(
           'github_status：\n' +
-            `GitHub token：${token ? '已設定' : '尚未設定（要請使用者到設定分頁的 GitHub 區塊貼一次 Personal Access Token）'}\n` +
+            `GitHub token：${token ? '已設定' : '尚未設定（要請使用者到「設定 → GitHub」分頁貼一次 Personal Access Token）'}\n` +
             `登入帳號：${login || '（未知）'}\n` +
             `目前預設修改的 repo：${saved || '（尚未選定）'}` +
             (ctx.kind === 'app' && ctx.repo ? `\n這個任務的 repo：${ctx.owner}/${ctx.repo}` : ''),
@@ -3358,7 +3358,7 @@ function createAgentToolHandlers(env: AgentToolEnv): Record<string, AgentToolHan
         return;
       }
       if (!token) {
-        resultLines.push(name + '：還沒有 GitHub token，請使用者到設定分頁的 GitHub 區塊貼上 Personal Access Token。');
+        resultLines.push(name + '：還沒有 GitHub token，請使用者到「設定 → GitHub」分頁貼上 Personal Access Token。');
         return;
       }
       if (name === 'github_list_repos') {
@@ -5002,7 +5002,7 @@ async function answerCeoQuestionLocked(taskId: string, answer: string, input: Ce
     if (fresh.kind === 'app') {
       const conn = await loadGhConn();
       if (!conn.token) {
-        addCeoMessage({ role: 'assistant', text: '還沒有 GitHub token，請先到「設定」分頁的 GitHub 區塊貼上。', kind: 'error' });
+        addCeoMessage({ role: 'assistant', text: '還沒有 GitHub token，請先到「設定 → GitHub」分頁貼上。', kind: 'error' });
         return;
       }
       const login = await resolveGhLogin(conn.token, conn.login, fresh.repo.split('/')[0] || '');
@@ -5110,7 +5110,7 @@ async function sendCeoMessageLocked(firstText: string, input: CeoRunInput): Prom
     if (!conn.token) {
       addCeoMessage({
         role: 'assistant',
-        text: '還沒有 GitHub token。請到「設定」分頁的 GitHub 區塊，貼上 GitHub Personal Access Token（需要 Contents、Actions、Workflows 的讀寫權限），再填或選目標 repo（owner/repo）。',
+        text: '還沒有 GitHub token。請到「設定 → GitHub」分頁，貼上 GitHub Personal Access Token（需要 Contents、Actions、Workflows 的讀寫權限），再填或選目標 repo（owner/repo）。',
         kind: 'error',
       });
       return;
@@ -5309,7 +5309,7 @@ async function approveCeoPlanLocked(taskId: string, input: CeoRunInput): Promise
   if (planIsApp) {
     const conn = await loadGhConn();
     if (!conn.token) {
-      addCeoMessage({ role: 'assistant', text: '還沒有 GitHub token，請到「設定」分頁的 GitHub 區塊貼上。', kind: 'error' });
+      addCeoMessage({ role: 'assistant', text: '還沒有 GitHub token，請到「設定 → GitHub」分頁貼上。', kind: 'error' });
       return;
     }
     patchCeoTask(taskId, { planStatus: 'approved', status: 'running', phase: '開始執行…', error: undefined });
@@ -5331,12 +5331,12 @@ async function approveCeoPlanLocked(taskId: string, input: CeoRunInput): Promise
         const own = fresh.repo && fresh.repo.includes('/') ? fresh.repo.split('/')[0] : login;
         let repoFull = fresh.repo;
         if (slug) {
-          if (!own) throw new Error('讀不到你的 GitHub 登入帳號，請到設定分頁的 GitHub 區塊按一次驗證。');
+          if (!own) throw new Error('讀不到你的 GitHub 登入帳號，請到「設定 → GitHub」分頁按一次「測試連線」。');
           await ensureRepo(conn.token, slug, true);
           repoFull = own + '/' + slug;
           logTask(taskId, 'repo', `任務轉為 App 並建立新 repo：${repoFull}（私有）`);
         } else if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repoFull)) {
-          throw new Error('還沒選定要用的 GitHub repo，請在設定分頁選一個或跟 CEO 說要建在哪個 repo。');
+          throw new Error('還沒選定要用的 GitHub repo，請跟 CEO 說要建在哪個 repo。');
         }
         const mergedCommits = absorbOtherAppTasksInto(taskId, fresh.groupId, fresh.commits || []);
         const converted = {
@@ -5419,7 +5419,7 @@ async function reviseCeoPlanLocked(taskId: string, feedback: string, input: CeoR
   if (task.kind === 'app') {
     const preConn = await loadGhConn();
     if (!preConn.token) {
-      addCeoMessage({ role: 'assistant', text: '還沒有 GitHub token，請到「設定」分頁的 GitHub 區塊貼上。', kind: 'error' });
+      addCeoMessage({ role: 'assistant', text: '還沒有 GitHub token，請到「設定 → GitHub」分頁貼上。', kind: 'error' });
       return;
     }
   }
@@ -5433,7 +5433,7 @@ async function reviseCeoPlanLocked(taskId: string, feedback: string, input: CeoR
     if (task.kind === 'app') {
       const conn = await loadGhConn();
       if (!conn.token) {
-        addCeoMessage({ role: 'assistant', text: '還沒有 GitHub token，請到「設定」貼上。', kind: 'error' });
+        addCeoMessage({ role: 'assistant', text: '還沒有 GitHub token，請到「設定 → GitHub」分頁貼上。', kind: 'error' });
         patchCeoTask(taskId, { status: 'stopped', phase: '等你回覆' });
         return;
       }
@@ -5570,7 +5570,7 @@ async function resumeCeoTaskLocked(taskId: string, input: CeoRunInput): Promise<
     // 規劃中斷：重新規劃；先確認有 token 再改狀態，避免任務卡在規劃中
     const conn = await loadGhConn();
     if (!conn.token) {
-      addCeoMessage({ role: 'assistant', text: '還沒有 GitHub token，請先到「設定」分頁的 GitHub 區塊貼上。', kind: 'error', taskId });
+      addCeoMessage({ role: 'assistant', text: '還沒有 GitHub token，請先到「設定 → GitHub」分頁貼上。', kind: 'error', taskId });
       return;
     }
     patchCeoTask(taskId, { status: 'planning', planStatus: 'draft', phase: '重新規劃中', error: undefined });
@@ -5596,7 +5596,7 @@ async function resumeCeoTaskLocked(taskId: string, input: CeoRunInput): Promise<
   // 已核准計畫（或舊版已推 commit）的任務：接續執行
   const conn = await loadGhConn();
   if (!conn.token) {
-    addCeoMessage({ role: 'assistant', text: '還沒有 GitHub token，請先到「設定」分頁的 GitHub 區塊貼上。', kind: 'error' });
+    addCeoMessage({ role: 'assistant', text: '還沒有 GitHub token，請先到「設定 → GitHub」分頁貼上。', kind: 'error' });
     return;
   }
   patchCeoTask(taskId, { status: 'running', phase: '接續上次進度…', error: undefined });
@@ -5714,7 +5714,7 @@ async function retryCeoTaskLocked(taskId: string, input: CeoRunInput): Promise<v
   if (task.kind === 'app') {
     const conn = await loadGhConn();
     if (!conn.token) {
-      addCeoMessage({ role: 'assistant', text: '還沒有 GitHub token，請先到「設定」分頁的 GitHub 區塊貼上。', kind: 'error', taskId });
+      addCeoMessage({ role: 'assistant', text: '還沒有 GitHub token，請先到「設定 → GitHub」分頁貼上。', kind: 'error', taskId });
       return;
     }
   }
@@ -5756,7 +5756,7 @@ async function takeoverCeoTaskLocked(taskId: string, input: CeoRunInput, forcedK
   if (old.kind === 'app') {
     const conn = await loadGhConn();
     if (!conn.token) {
-      addCeoMessage({ role: 'assistant', text: '還沒有 GitHub token，請先到「設定」分頁的 GitHub 區塊貼上。', kind: 'error', taskId });
+      addCeoMessage({ role: 'assistant', text: '還沒有 GitHub token，請先到「設定 → GitHub」分頁貼上。', kind: 'error', taskId });
       return;
     }
     let login = await resolveGhLogin(conn.token, conn.login, old.repo.split('/')[0] || '');
@@ -5909,7 +5909,7 @@ async function revertCeoToStableLocked(taskId: string, input: CeoRunInput): Prom
   if (!task) return;
   const conn = await loadGhConn();
   if (!conn.token) {
-    addCeoMessage({ role: 'assistant', text: '還沒有 GitHub token，請先到「設定」貼上。', kind: 'error' });
+    addCeoMessage({ role: 'assistant', text: '還沒有 GitHub token，請先到「設定 → GitHub」分頁貼上。', kind: 'error' });
     return;
   }
   const mem = await getRepoMemory(task.repo);

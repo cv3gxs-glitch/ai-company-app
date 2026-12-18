@@ -24,6 +24,7 @@ import { VIDEO_GEN_ENABLED } from './lib/features';
 import { initScheduleRuntime } from './lib/scheduleRuntime';
 import { maybeAutoUploadSync } from './lib/encryptedSync';
 import { syncModels } from './lib/modelSync';
+import { cleanupLegacyDriveCredentials } from './lib/legacyCleanup';
 
 type Tab = 'chat' | 'ceo' | 'roundtable' | 'local' | 'browser' | 'records' | 'settings' | 'build';
 
@@ -90,6 +91,11 @@ export default function App() {
       if (barTimer.current) window.clearTimeout(barTimer.current);
     };
   }, [canCollapse, armCollapse]);
+
+  /** v0.50.70 一次性清理：刪掉舊 Google Drive 備份留在裝置上的連線憑證 */
+  useEffect(() => {
+    void cleanupLegacyDriveCredentials();
+  }, []);
 
   /** 回到前景或每分鐘重新讀一次資格：試用到期、付款剛好過期時不用重開 App 才生效 */
   useEffect(() => {

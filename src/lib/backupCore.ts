@@ -1,11 +1,11 @@
-// 備份包核心（v0.50.69）：Drive 備份與加密同步合併後的純邏輯。
+// 備份包核心（v0.50.69 建立，v0.50.70 Drive 備份完全移除後保留）：加密備份與同步的純邏輯。
 // 這裡不碰 Preferences／localStorage／網路，只做「哪些 key 能進備份包、
 // 大型媒體剝除、gzip 壓縮、還原合併、舊備份格式偵測」，方便 runtime test。
 //
 // 安全界線（寫死，不可由設定放寬）：
 // - GitHub token（ai_company_gh_token_v1）永遠不進備份包：備份檔就放在
 //   GitHub repo 裡，把 token 放進去等於鑰匙跟鎖放一起；新裝置自己貼一次。
-// - Google Drive 連線、訂閱／試用狀態不進包（本機授權與權益不跨裝置搬）。
+// - 舊 Google Drive 連線殘留、訂閱／試用狀態不進包（本機授權與權益不跨裝置搬）。
 // - API 金鑰類（模型金鑰、FinMind、Gmail 應用程式密碼、偵察員註冊密碼）
 //   只在使用者打開「包含金鑰」時才進包；包本身用使用者密碼 AES-GCM 加密。
 
@@ -21,7 +21,7 @@ export const BACKUP_NEVER_KEYS = new Set([
   'ai_company_last_seen_v1',
 ]);
 
-/** 永遠不進備份包的 key 前綴（Drive 連線與舊備份 meta） */
+/** 永遠不進備份包的 key 前綴（舊 Drive 連線殘留與舊備份 meta；v0.50.70 起只剩排除與清理用途） */
 export const BACKUP_NEVER_PREFIXES = ['ai_company_gdrive_', 'ai_company_backup_'];
 
 /** 金鑰類 key：只有 includeKeys=true 才進包 */
@@ -282,7 +282,7 @@ export interface PrefRestorePlan {
 
 /**
  * 算還原計畫。只處理 isBackupPrefKey 允許的 key（includeKeys 決定金鑰類）：
- * 備份裡就算混進 GitHub token 或 Drive 連線也不會被寫回。
+ * 備份裡就算混進 GitHub token 或舊 Drive 連線也不會被寫回。
  */
 export function planPrefRestore(
   local: Record<string, string>,
@@ -310,33 +310,7 @@ export function planPrefRestore(
   return { set, remove };
 }
 
-// ---------------------------------------------------------------------------
-// 舊備份格式偵測（進階還原用）
-// ---------------------------------------------------------------------------
-
-export type LegacyBackupKind = 'sync-envelope' | 'gdrive-legacy' | 'unknown';
-
-/**
- * 判斷一段文字是哪種備份：新版加密信封 JSON、舊 Drive 備份（base64 blob，
- * 前 12 bytes 是 IV）、或其他。只看格式不解密。
- */
-export function detectLegacyBackup(text: string): LegacyBackupKind {
-  const trimmed = String(text ?? '').trim();
-  if (!trimmed) return 'unknown';
-  if (trimmed.startsWith('{')) {
-    try {
-      const parsed = JSON.parse(trimmed) as { format?: string; ciphertext?: string };
-      if (parsed && parsed.format === 'ai-company-sync' && typeof parsed.ciphertext === 'string') {
-        return 'sync-envelope';
-      }
-    } catch {
-      /* 不是 JSON，往下判斷 */
-    }
-    return 'unknown';
-  }
-  // 舊 Drive 備份是純 base64（IV + AES-GCM 密文），長度至少要有 IV+tag
-  if (/^[A-Za-z0-9+/=\s]+$/.test(trimmed) && trimmed.replace(/\s+/g, '').length >= 40) {
-    return 'gdrive-legacy';
-  }
-  return 'unknown';
+/** 舊 Google Drive 備份留在裝置上的 Preferences key（連線憑證與 meta） */
+export function isLegacyDrivePrefKey(key: string): boolean {
+  return key.startsWith('ai_company_gdrive_') || key.startsWith('ai_company_backup_');
 }

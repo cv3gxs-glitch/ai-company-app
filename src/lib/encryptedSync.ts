@@ -3,12 +3,10 @@
 // 產物索引／供應商註冊表（以及可選的 API 金鑰）打包，gzip 壓縮後用使用者
 // 自訂的密碼（passphrase）以 PBKDF2 + AES-GCM 加密，存成一個檔案放在
 // GitHub repo。換手機／重裝後填同一個 repo 與密碼就能下載還原。
-// 舊 Google Drive 備份已退場（不再產生新備份），舊備份仍可從設定進階區還原。
+// 舊 Google Drive 備份已完全移除（v0.50.70），舊備份不再支援還原。
 //
-// 為什麼選 GitHub 而不是 Google Drive：App 已經有 GitHub token 流程
-// （CEO／雲端腳本／編譯都在用 loadGhConn），同步直接沿用、零新設定；
-// Drive 備份（gdriveBackup）要使用者自己去 Google Cloud 建 OAuth client id
-// 再走 device auth，新裝置上還要再授權一次，設定成本高得多。
+// 為什麼選 GitHub：App 已經有 GitHub token 流程
+// （CEO／雲端腳本／編譯都在用 loadGhConn），同步直接沿用、零新設定。
 // 代價是同步檔會出現在 repo 裡——但內容是加密信封（見下），
 // 就算 repo 是公開的，別人也只看得到密文；上傳／下載時仍會檢查 repo
 // 可見性，公開時在設定頁提醒使用者（建議用私有 repo）。
@@ -22,7 +20,7 @@
 //   version 比本機支援的新就明確報錯，不亂猜。
 // - API 金鑰由「包含金鑰」開關控制（預設開，使用者走免費服務策略；
 //   加密後才上傳，設定頁有清楚標示）。GitHub token 本身永遠不進備份包
-//   （新裝置自己貼一次），Drive 連線與訂閱狀態也不進包（見 backupCore）。
+//   （新裝置自己貼一次），舊 Drive 連線殘留與訂閱狀態也不進包（見 backupCore）。
 // - 大型媒體本體（dataURL／base64）不進包，只留中繼資料與產物索引；
 //   紀錄頁的地端模型紀錄存在原生儲存，不在備份範圍。
 // - 衝突處理：記憶／目標／技能／排程逐筆以 updatedAt 最新勝合併
@@ -312,7 +310,7 @@ function stripSchedule(r: ScheduleRecord): SyncSchedule {
   };
 }
 
-/** Preferences 全量快照（完整備份）：排除 token／Drive 連線／訂閱，剝除大型媒體本體 */
+/** Preferences 全量快照（完整備份）：排除 token／舊 Drive 殘留／訂閱，剝除大型媒體本體 */
 async function snapshotPrefs(
   includeKeys: boolean,
 ): Promise<{ prefs: Record<string, string>; strippedMedia: number }> {

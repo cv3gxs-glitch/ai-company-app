@@ -1,10 +1,10 @@
-// 備份與同步合併（v0.50.69）runtime tests：key 過濾（token 永不進包、
+// 備份與同步（v0.50.69 建立、v0.50.70 Drive 移除）runtime tests：key 過濾（token 永不進包、
 // 金鑰開關）、媒體剝除、gzip 往返與舊格式相容、還原合併／覆蓋計畫、
-// 舊 Drive 備份偵測、備份包往返。
+// 舊 Drive 殘留清理判定、備份包往返。
 // 跑法：node --experimental-transform-types tests/backup.test.mjs
 import assert from 'node:assert/strict';
 import {
-  detectLegacyBackup,
+  isLegacyDrivePrefKey,
   gunzipToText,
   gzipText,
   isBackupPrefKey,
@@ -120,14 +120,13 @@ check('還原計畫 replace：備份沒有的本機 key 刪掉', () => {
   assert.ok(!plan.remove.includes('ai_company_gh_token_v1'));
 });
 
-check('舊備份格式偵測', () => {
-  assert.equal(
-    detectLegacyBackup(JSON.stringify({ format: 'ai-company-sync', ciphertext: 'abc' })),
-    'sync-envelope',
-  );
-  assert.equal(detectLegacyBackup(Buffer.alloc(200, 7).toString('base64')), 'gdrive-legacy');
-  assert.equal(detectLegacyBackup('hello world'), 'unknown');
-  assert.equal(detectLegacyBackup(''), 'unknown');
+check('舊 Drive 殘留 key 判定（啟動清理＋永不進包）', () => {
+  assert.equal(isLegacyDrivePrefKey('ai_company_gdrive_v1'), true);
+  assert.equal(isLegacyDrivePrefKey('ai_company_backup_meta_v1'), true);
+  assert.equal(isLegacyDrivePrefKey('ai_company_settings_v1'), false);
+  assert.equal(isLegacyDrivePrefKey('ai_company_gh_token_v1'), false);
+  assert.equal(isBackupPrefKey('ai_company_gdrive_v1', true), false);
+  assert.equal(isBackupPrefKey('ai_company_backup_meta_v1', true), false);
 });
 
 check('備份包往返：過濾＋剝媒體＋gzip＋還原計畫', () => {
