@@ -189,3 +189,50 @@ jobs:
             --notes "AI智能公司 自動編譯（commit ${GITHUB_SHA:0:7}）"
 
 # trigger 0.50.24 build (2026-12-17)
+
+      # 發布到公開下載區並更新 App 的版本清單（gist app.json）。
+      # 需要 secret PUBLISH_TOKEN（classic PAT，勾 gist + public_repo）；
+      # 沒設定時跳過不擋編譯。APK 放公開 repo ai-company-releases，
+      # 因為私有 repo 的 Release 資產無法公開下載，App 更新下載需要公開網址。
+      - name: 發布更新清單（公開下載區＋gist）
+        env:
+          PUBLISH_TOKEN: ${{ secrets.PUBLISH_TOKEN }}
+        run: |
+          if [ -z "$PUBLISH_TOKEN" ]; then
+            echo "::warning::未設定 PUBLISH_TOKEN，跳過更新清單發布（App 內不會跳出新版提示）"
+            exit 0
+          fi
+          export GH_TOKEN="$PUBLISH_TOKEN"
+          VCODE=$(grep -oE 'versionCode [0-9]+' android/app/build.gradle | grep -oE '[0-9]+' | head -1)
+          VNAME=$(grep -oE 'versionName "[^"]+"' android/app/build.gradle | cut -d'"' -f2 | head -1)
+          TAG="v${VNAME}"
+          echo "發布 $TAG (versionCode $VCODE)"
+          gh release delete "$TAG" --repo cv3gxs-glitch/ai-company-releases --yes --cleanup-tag || true
+          gh release create "$TAG" /tmp/ai-company-app.apk \
+            --repo cv3gxs-glitch/ai-company-releases \
+            --title "AI智能公司 $TAG" \
+            --notes "自動編譯（commit ${GITHUB_SHA:0:7}，build ${GITHUB_RUN_NUMBER}）"
+          APK_URL="https://github.com/cv3gxs-glitch/ai-company-releases/releases/download/${TAG}/ai-company-app.apk"
+          NOTES=$(git log -1 --pretty=%s)
+          TODAY=$(date -u +%F)
+          python3 - "$VCODE" "$VNAME" "$APK_URL" "$NOTES" "$TODAY" <<'PY' > /tmp/app.json
+          import json, sys
+          print(json.dumps({
+              "versionCode": int(sys.argv[1]),
+              "versionName": sys.argv[2],
+              "apkUrl": sys.argv[3],
+              "notes": sys.argv[4],
+              "publishedAt": sys.argv[5],
+          }, ensure_ascii=False))
+          PY
+          python3 - <<'PY' > /tmp/gist-payload.json
+          import json
+          content = open('/tmp/app.json', encoding='utf-8').read()
+          print(json.dumps({"files": {"app.json": {"content": content}}}, ensure_ascii=False))
+          PY
+          curl -sS -f -X PATCH \
+            -H "Authorization: Bearer $PUBLISH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            https://api.github.com/gists/84f29c8e3da960aee503ecee97790806 \
+            --data @/tmp/gist-payload.json > /dev/null
+          echo "更新清單已發布：$TAG -> $APK_URL"
