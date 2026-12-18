@@ -1023,6 +1023,17 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
             onChange={(e) => void patchSettings({ ceoPlanningRoundtable: e.target.checked })}
           />
         </div>
+        <div className="row" style={{ alignItems: 'center', marginTop: 10 }}>
+          <div className="grow" style={{ minWidth: 0 }}>
+            <div style={{ fontWeight: 600 }}>{t('ceo_verifier_title')}</div>
+            <p className="muted" style={{ marginTop: 4 }}>{t('ceo_verifier_hint')}</p>
+          </div>
+          <input
+            type="checkbox"
+            checked={settings.ceoVerifierEnabled !== false}
+            onChange={(e) => void patchSettings({ ceoVerifierEnabled: e.target.checked })}
+          />
+        </div>
         <div style={{ fontWeight: 600, marginTop: 16 }}>{t('ceo_browser_title')}</div>
         <div className="row" style={{ alignItems: 'center', marginTop: 4 }}>
           <div className="grow" style={{ minWidth: 0 }}>

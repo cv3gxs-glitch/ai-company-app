@@ -25,6 +25,13 @@ export interface CeoMsg {
   /** note：系統進度提示、error：錯誤訊息 */
   kind?: 'text' | 'note' | 'error';
   taskId?: string;
+  /** 跨模型驗證徽章（v0.50.81）：finish／計畫訊息的驗證狀態，文字尾端也附同一份徽章 */
+  verification?: {
+    status: 'pass' | 'issues-accepted' | 'unavailable';
+    verifierLabel?: string;
+    differentProvider?: boolean;
+    notes: string[];
+  };
 }
 
 export type CeoTaskStatus = 'planning' | 'waiting' | 'awaiting' | 'running' | 'success' | 'failed' | 'stopped';

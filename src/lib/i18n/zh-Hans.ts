@@ -685,6 +685,8 @@ export const zhHans: Record<string, string> = {
   ceo_brain_hint: "长任务的旧轮次会自动压成结构化摘要（决策／已尝试／产物／卡点／计划状态）取代截断；任务会依难度分级，困难任务完成前会多一轮反思检查。",
   ceo_roundtable_title: "规划圆桌",
   ceo_roundtable_hint: "默认开启：做全新 App 或大型修改时，提出计划前先让 2–3 颗不同模型批评盲点与风险，批评会喂进规划。一般小修改不跑，失败会照常规划。",
+  ceo_verifier_title: "跨模型验证",
+  ceo_verifier_hint: "默认开启：重要产出（报告、计划、长答复、困难任务）完成前，先交给与作者不同供应商的模型按清单检查（完整性、无依据宣称、数字日期、一致性、格式），有实质问题就退回修正（最多 2 次，与完成自检共用计数，不重复检查）。一般任务维持轻量自检，简单任务跳过；验证模型不可用时照常交付并注明。",
   ceo_browser_title: "CEO 浏览器",
   ceo_browser_toggle: "允许 CEO 操作浏览器",
   ceo_browser_hint: "默认开启：CEO 可以用 browse_web 开网页、点按钮、填表单（登录状态保留在 App 里）。密码与付款栏位 CEO 不能填，遇到验证或登录墙会把画面打开交给你处理。关闭后 CEO 只能查公开网页。",
