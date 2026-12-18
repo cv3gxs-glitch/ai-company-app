@@ -130,6 +130,7 @@ import {
   type SyncConfig,
 } from '../lib/encryptedSync';
 import { loadKeys } from '../lib/store';
+import { loadModelSyncState, syncModels, type ModelSyncState } from '../lib/modelSync';
 
 interface Props {
   keys: KeyEntry[];
@@ -432,6 +433,48 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
     }
   }
   const [editing, setEditing] = useState<string | null>(null);
+  /** 模型卡開合（v0.50.66）：provider 群組與每顆模型都可摺疊、預設收起、記住狀態 */
+  const [modelOpen, setModelOpen] = useState<Record<string, boolean>>(() => {
+    try {
+      const raw = localStorage.getItem('settings_model_open_v1');
+      if (raw) return JSON.parse(raw) as Record<string, boolean>;
+    } catch { /* 用預設 */ }
+    return {};
+  });
+  function toggleModelCard(id: string) {
+    setModelOpen((prev) => {
+      const next = { ...prev, [id]: !prev[id] };
+      try { localStorage.setItem('settings_model_open_v1', JSON.stringify(next)); } catch { /* ignore */ }
+      return next;
+    });
+  }
+  function openModelCard(id: string) {
+    setModelOpen((prev) => {
+      if (prev[id]) return prev;
+      const next = { ...prev, [id]: true };
+      try { localStorage.setItem('settings_model_open_v1', JSON.stringify(next)); } catch { /* ignore */ }
+      return next;
+    });
+  }
+  const [syncState, setSyncState] = useState<ModelSyncState>(() => loadModelSyncState());
+  const [modelSyncBusy, setModelSyncBusy] = useState(false);
+  async function runModelSync() {
+    if (modelSyncBusy) return;
+    setModelSyncBusy(true);
+    try {
+      const r = await syncModels(keys, {
+        force: true,
+        protectedIds: new Set([
+          ...(settings.brainOrder ?? []),
+          ...((settings.ceoCodingModel || '').startsWith('key:') ? [settings.ceoCodingModel.slice(4)] : []),
+        ]),
+      });
+      if (r.changed) await persist(r.keys);
+      setSyncState(loadModelSyncState());
+    } catch { /* 同步失敗保留現況 */ } finally {
+      setModelSyncBusy(false);
+    }
+  }
   const [testing, setTesting] = useState('');
   const [testResult, setTestResult] = useState<Record<string, string>>({});
   /** 哪些金鑰欄位目前顯示明文（眼睛按鈕切換） */
@@ -726,6 +769,8 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
     }
     await persist([...keys, entry]);
     setEditing(entry.id);
+    openModelCard('prov:' + provider);
+    openModelCard('key:' + entry.id);
   }
 
   async function copyKey(entry: KeyEntry) {
@@ -745,7 +790,17 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
   }
 
   async function updateKey(id: string, patch: Partial<KeyEntry>) {
-    await persist(keys.map((k) => (k.id === id ? { ...k, ...patch } : k)));
+    const target = keys.find((k) => k.id === id);
+    await persist(
+      keys.map((k) => {
+        if (k.id === id) return { ...k, ...patch };
+        // 同 provider 的自動條目共用金鑰：改金鑰時一起更新，不用逐顆貼
+        if (target && patch.apiKey !== undefined && k.provider === target.provider && k.autoManaged) {
+          return { ...k, apiKey: patch.apiKey };
+        }
+        return k;
+      }),
+    );
   }
 
   function moveBrain(id: string, dir: -1 | 1) {
@@ -820,163 +875,11 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
 
       {tab === 'ceo' ? (
       <>
-      <SettingsCard title={t('ceo_settings')} open={!!ceoOpen['ceo']} onToggle={() => toggleCeoCard('ceo')}>
-        <p className="muted">{t('ceo_settings_block_hint')}</p>
-        <div>
-          <div style={{ fontWeight: 600 }}>{t('ceo_coding_model')}</div>
-          <p className="muted" style={{ marginTop: 4 }}>{t('ceo_coding_model_hint')}</p>
-          <select
-            value={settings.ceoCodingModel || ''}
-            onChange={(e) => {
-              void patchSettings({ ceoCodingModel: e.target.value });
-              void resetCeoAutoCursor();
-            }}
-            style={{ marginTop: 6 }}
-          >
-            <option value="">{t('ceo_coding_model_auto')}</option>
-            {keys.map((k) => {
-              const ready = !!k.apiKey && !!k.baseUrl && !!k.model;
-              return (
-                <option key={k.id} value={'key:' + k.id} disabled={!ready}>
-                  {(k.label || k.model || k.provider) + ' · ' + (k.model || '未填模型') + (ready ? '' : '（' + t('ceo_coding_model_not_ready') + '）')}
-                </option>
-              );
-            })}
-          </select>
-          {keys.length === 0 ? <p className="muted" style={{ marginTop: 4 }}>{t('ceo_coding_model_no_keys')}</p> : null}
-        </div>
-        <div style={{ marginTop: 14 }}>
-          <div style={{ fontWeight: 600 }}>{t('model_memory_title')}</div>
-          <p className="muted" style={{ marginTop: 4 }}>{t('model_memory_hint')}</p>
-          {keys.filter((k) => !!k.apiKey && !!k.baseUrl && !!k.model).length === 0 ? (
-            <p className="muted" style={{ marginTop: 4 }}>{t('model_memory_empty')}</p>
-          ) : (
-            keys
-              .filter((k) => !!k.apiKey && !!k.baseUrl && !!k.model)
-              .map((k) => {
-                const mem = modelMems.find((m) => m.key === modelMemoryKey(k)) || null;
-                const memKey = modelMemoryKey(k);
-                const limitVal =
-                  memLimitDraft[k.id] ?? (mem?.maxRequestTokens ? String(mem.maxRequestTokens) : '');
-                return (
-                  <div
-                    key={k.id}
-                    style={{
-                      border: '1px solid var(--border)',
-                      borderRadius: 8,
-                      padding: 10,
-                      marginTop: 8,
-                    }}
-                  >
-                    <div style={{ fontWeight: 600 }}>{k.label || k.model}</div>
-                    <div className="muted" style={{ fontSize: 13, marginTop: 4, whiteSpace: 'pre-wrap' }}>
-                      {formatOneModelMemory(k, mem)}
-                    </div>
-                    <div className="row" style={{ marginTop: 8, gap: 6 }}>
-                      <input
-                        className="grow"
-                        inputMode="numeric"
-                        placeholder={t('model_memory_limit_ph')}
-                        value={limitVal}
-                        onChange={(e) => setMemLimitDraft((prev) => ({ ...prev, [k.id]: e.target.value }))}
-                        style={{ marginBottom: 0 }}
-                      />
-                      <button className="ghost small" onClick={() => void saveMemLimitFor(k)}>
-                        {t('model_memory_save_limit')}
-                      </button>
-                    </div>
-                    <div className="muted" style={{ fontSize: 13, marginTop: 2 }}>
-                      {t('model_memory_limit_note')}
-                    </div>
-                    {mem?.rules?.length ? (
-                      <div style={{ marginTop: 6 }}>
-                        {mem.rules.map((r, i) => (
-                          <div className="row" key={i} style={{ gap: 6, alignItems: 'flex-start' }}>
-                            {memRuleEdit && memRuleEdit.keyId === k.id && memRuleEdit.old === r ? (
-                              <>
-                                <input
-                                  className="grow"
-                                  value={memRuleEdit.text}
-                                  onChange={(e) => setMemRuleEdit((prev) => (prev ? { ...prev, text: e.target.value } : prev))}
-                                  style={{ marginBottom: 0 }}
-                                />
-                                <button className="primary small" onClick={() => void saveMemRuleEdit()}>
-                                  {t('ceo_save')}
-                                </button>
-                                <button className="ghost small" onClick={() => setMemRuleEdit(null)}>
-                                  {t('cancel')}
-                                </button>
-                              </>
-                            ) : (
-                              <>
-                                <div className="grow" style={{ fontSize: 15 }}>・{r}</div>
-                                <button
-                                  className="ghost small"
-                                  onClick={() => setMemRuleEdit({ keyId: k.id, old: r, text: r })}
-                                >
-                                  ✎
-                                </button>
-                                <button className="ghost small" onClick={() => void removeMemRuleFor(k, r)}>
-                                  ×
-                                </button>
-                              </>
-                            )}
-                          </div>
-                        ))}
-                      </div>
-                    ) : null}
-                    <div className="row" style={{ marginTop: 6 }}>
-                      <input
-                        className="grow"
-                        placeholder={t('model_memory_rule_ph')}
-                        value={memRuleDraft[k.id] || ''}
-                        onChange={(e) => setMemRuleDraft((prev) => ({ ...prev, [k.id]: e.target.value }))}
-                      />
-                      <button className="ghost small" onClick={() => void addMemRuleFor(k)}>
-                        {t('model_memory_add')}
-                      </button>
-                    </div>
-                    {memConfirm === memKey ? (
-                      <div className="row" style={{ marginTop: 8, gap: 6, alignItems: 'center' }}>
-                        <span className="muted grow" style={{ fontSize: 13 }}>{t('model_memory_confirm_reset')}</span>
-                        <button className="danger small" onClick={() => void resetOneModelMem(k)}>
-                          {t('model_memory_reset_yes')}
-                        </button>
-                        <button className="ghost small" onClick={() => setMemConfirm('')}>
-                          {t('cancel')}
-                        </button>
-                      </div>
-                    ) : mem ? (
-                      <button
-                        className="ghost small"
-                        style={{ marginTop: 6 }}
-                        onClick={() => setMemConfirm(memKey)}
-                      >
-                        {t('model_memory_reset_one')}
-                      </button>
-                    ) : null}
-                  </div>
-                );
-              })
-          )}
-          {modelMems.length > 0 ? (
-            memConfirm === 'all' ? (
-              <div className="row" style={{ marginTop: 8, gap: 6, alignItems: 'center' }}>
-                <span className="muted grow" style={{ fontSize: 13 }}>{t('model_memory_confirm_reset_all')}</span>
-                <button className="danger small" onClick={() => void clearAllModelMems()}>
-                  {t('model_memory_reset_yes')}
-                </button>
-                <button className="ghost small" onClick={() => setMemConfirm('')}>
-                  {t('cancel')}
-                </button>
-              </div>
-            ) : (
-              <button className="ghost small" style={{ marginTop: 8 }} onClick={() => setMemConfirm('all')}>
-                {t('model_memory_reset')}
-              </button>
-            )
-          ) : null}
-        </div>
+      <SettingsCard title={t('models_canonical_title')} open={!!ceoOpen['models-link']} onToggle={() => toggleCeoCard('models-link')}>
+        <p className="muted">{t('models_canonical_hint')}</p>
+        <button className="primary small" style={{ marginTop: 8 }} onClick={() => pickTab('ai')}>
+          {t('models_open_btn')}
+        </button>
       </SettingsCard>
       <SettingsCard title={t('ceo_brain_title')} open={!!ceoOpen['brain']} onToggle={() => toggleCeoCard('brain')}>
         <p className="muted">{t('ceo_brain_hint')}</p>
@@ -2039,10 +1942,215 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
         <p className="muted">{t('keys_body')}</p>
       </div>
 
-      {keys.map((entry) => {
-        const open = editing === entry.id;
+      <div className="card">
+        <h3>{t('model_sync_title')}</h3>
+        <p className="muted">{t('model_sync_hint')}</p>
+        <div className="muted" style={{ marginTop: 6, fontSize: 13, lineHeight: 1.6 }}>
+          {syncState.lastSyncAt
+            ? t('model_sync_last', { d: new Date(syncState.lastSyncAt).toLocaleString() })
+            : t('model_sync_never')}
+          {syncState.added.length ? ' · ' + t('model_sync_added', { n: syncState.added.length }) + '：' + syncState.added.slice(0, 4).join('、') : ''}
+          {syncState.removed.length ? ' · ' + t('model_sync_removed', { n: syncState.removed.length }) : ''}
+          {syncState.promoted.length ? ' · ' + t('model_sync_promoted', { n: syncState.promoted.length }) : ''}
+          {syncState.errors.length ? ' · ' + t('model_sync_errors', { n: syncState.errors.length }) : ''}
+        </div>
+        <div className="row wrap" style={{ marginTop: 8, gap: 6 }}>
+          <button className="primary small" disabled={modelSyncBusy} onClick={() => void runModelSync()}>
+            {modelSyncBusy ? t('model_sync_busy') : t('model_sync_btn')}
+          </button>
+          <button
+            className="ghost small"
+            onClick={() => window.dispatchEvent(new CustomEvent('ai-company:open-tab', { detail: 'local' }))}
+          >
+            {t('models_local_btn')}
+          </button>
+        </div>
+      </div>
+
+      <SettingsCard title={t('ceo_coding_model')} open={!!ceoOpen['coding-model']} onToggle={() => toggleCeoCard('coding-model')}>
+        <div>
+          <p className="muted">{t('ceo_coding_model_hint')}</p>
+          <select
+            value={settings.ceoCodingModel || ''}
+            onChange={(e) => {
+              void patchSettings({ ceoCodingModel: e.target.value });
+              void resetCeoAutoCursor();
+            }}
+            style={{ marginTop: 6 }}
+          >
+            <option value="">{t('ceo_coding_model_auto')}</option>
+            {keys.map((k) => {
+              const ready = !!k.apiKey && !!k.baseUrl && !!k.model;
+              return (
+                <option key={k.id} value={'key:' + k.id} disabled={!ready}>
+                  {(k.label || k.model || k.provider) + ' · ' + (k.model || '未填模型') + (ready ? '' : '（' + t('ceo_coding_model_not_ready') + '）')}
+                </option>
+              );
+            })}
+          </select>
+          {keys.length === 0 ? <p className="muted" style={{ marginTop: 4 }}>{t('ceo_coding_model_no_keys')}</p> : null}
+        </div>
+      </SettingsCard>
+      <SettingsCard title={t('model_memory_title')} open={!!ceoOpen['model-memory']} onToggle={() => toggleCeoCard('model-memory')}>
+        <div>
+          <p className="muted">{t('model_memory_hint')}</p>
+          {keys.filter((k) => !!k.apiKey && !!k.baseUrl && !!k.model).length === 0 ? (
+            <p className="muted" style={{ marginTop: 4 }}>{t('model_memory_empty')}</p>
+          ) : (
+            keys
+              .filter((k) => !!k.apiKey && !!k.baseUrl && !!k.model)
+              .map((k) => {
+                const mem = modelMems.find((m) => m.key === modelMemoryKey(k)) || null;
+                const memKey = modelMemoryKey(k);
+                const limitVal =
+                  memLimitDraft[k.id] ?? (mem?.maxRequestTokens ? String(mem.maxRequestTokens) : '');
+                return (
+                  <div
+                    key={k.id}
+                    style={{
+                      border: '1px solid var(--border)',
+                      borderRadius: 8,
+                      padding: 10,
+                      marginTop: 8,
+                    }}
+                  >
+                    <div style={{ fontWeight: 600 }}>{k.label || k.model}</div>
+                    <div className="muted" style={{ fontSize: 13, marginTop: 4, whiteSpace: 'pre-wrap' }}>
+                      {formatOneModelMemory(k, mem)}
+                    </div>
+                    <div className="row" style={{ marginTop: 8, gap: 6 }}>
+                      <input
+                        className="grow"
+                        inputMode="numeric"
+                        placeholder={t('model_memory_limit_ph')}
+                        value={limitVal}
+                        onChange={(e) => setMemLimitDraft((prev) => ({ ...prev, [k.id]: e.target.value }))}
+                        style={{ marginBottom: 0 }}
+                      />
+                      <button className="ghost small" onClick={() => void saveMemLimitFor(k)}>
+                        {t('model_memory_save_limit')}
+                      </button>
+                    </div>
+                    <div className="muted" style={{ fontSize: 13, marginTop: 2 }}>
+                      {t('model_memory_limit_note')}
+                    </div>
+                    {mem?.rules?.length ? (
+                      <div style={{ marginTop: 6 }}>
+                        {mem.rules.map((r, i) => (
+                          <div className="row" key={i} style={{ gap: 6, alignItems: 'flex-start' }}>
+                            {memRuleEdit && memRuleEdit.keyId === k.id && memRuleEdit.old === r ? (
+                              <>
+                                <input
+                                  className="grow"
+                                  value={memRuleEdit.text}
+                                  onChange={(e) => setMemRuleEdit((prev) => (prev ? { ...prev, text: e.target.value } : prev))}
+                                  style={{ marginBottom: 0 }}
+                                />
+                                <button className="primary small" onClick={() => void saveMemRuleEdit()}>
+                                  {t('ceo_save')}
+                                </button>
+                                <button className="ghost small" onClick={() => setMemRuleEdit(null)}>
+                                  {t('cancel')}
+                                </button>
+                              </>
+                            ) : (
+                              <>
+                                <div className="grow" style={{ fontSize: 15 }}>・{r}</div>
+                                <button
+                                  className="ghost small"
+                                  onClick={() => setMemRuleEdit({ keyId: k.id, old: r, text: r })}
+                                >
+                                  ✎
+                                </button>
+                                <button className="ghost small" onClick={() => void removeMemRuleFor(k, r)}>
+                                  ×
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    ) : null}
+                    <div className="row" style={{ marginTop: 6 }}>
+                      <input
+                        className="grow"
+                        placeholder={t('model_memory_rule_ph')}
+                        value={memRuleDraft[k.id] || ''}
+                        onChange={(e) => setMemRuleDraft((prev) => ({ ...prev, [k.id]: e.target.value }))}
+                      />
+                      <button className="ghost small" onClick={() => void addMemRuleFor(k)}>
+                        {t('model_memory_add')}
+                      </button>
+                    </div>
+                    {memConfirm === memKey ? (
+                      <div className="row" style={{ marginTop: 8, gap: 6, alignItems: 'center' }}>
+                        <span className="muted grow" style={{ fontSize: 13 }}>{t('model_memory_confirm_reset')}</span>
+                        <button className="danger small" onClick={() => void resetOneModelMem(k)}>
+                          {t('model_memory_reset_yes')}
+                        </button>
+                        <button className="ghost small" onClick={() => setMemConfirm('')}>
+                          {t('cancel')}
+                        </button>
+                      </div>
+                    ) : mem ? (
+                      <button
+                        className="ghost small"
+                        style={{ marginTop: 6 }}
+                        onClick={() => setMemConfirm(memKey)}
+                      >
+                        {t('model_memory_reset_one')}
+                      </button>
+                    ) : null}
+                  </div>
+                );
+              })
+          )}
+          {modelMems.length > 0 ? (
+            memConfirm === 'all' ? (
+              <div className="row" style={{ marginTop: 8, gap: 6, alignItems: 'center' }}>
+                <span className="muted grow" style={{ fontSize: 13 }}>{t('model_memory_confirm_reset_all')}</span>
+                <button className="danger small" onClick={() => void clearAllModelMems()}>
+                  {t('model_memory_reset_yes')}
+                </button>
+                <button className="ghost small" onClick={() => setMemConfirm('')}>
+                  {t('cancel')}
+                </button>
+              </div>
+            ) : (
+              <button className="ghost small" style={{ marginTop: 8 }} onClick={() => setMemConfirm('all')}>
+                {t('model_memory_reset')}
+              </button>
+            )
+          ) : null}
+        </div>
+      </SettingsCard>
+
+
+      {PROVIDERS.filter((prov) => keys.some((k) => k.provider === prov.id)).map((prov) => {
+        const group = keys.filter((k) => k.provider === prov.id);
+        const groupOpen = !!modelOpen['prov:' + prov.id];
+        const groupHasKey = group.some((k) => !!k.apiKey);
         return (
-          <div className="card" key={entry.id}>
+          <div className="card" key={prov.id}>
+            <button
+              type="button"
+              className="settings-card-head"
+              aria-expanded={groupOpen}
+              onClick={() => toggleModelCard('prov:' + prov.id)}
+            >
+              <span className="settings-card-title">
+                {prov.label} · {group.length} {t('models_count')}
+              </span>
+              <span className="muted" style={{ fontSize: 13 }}>
+                {groupHasKey ? t('key_filled') : t('key_empty')}
+              </span>
+              <span className={'settings-card-chevron' + (groupOpen ? ' open' : '')} aria-hidden="true">▾</span>
+            </button>
+            {groupOpen
+              ? group.map((entry) => {
+        const open = !!modelOpen['key:' + entry.id] || editing === entry.id;
+        return (
+          <div key={entry.id} style={{ border: '1px solid var(--border)', borderRadius: 8, padding: 10, marginTop: 8 }}>
             <div className="row">
               <div className="grow">
                 <div style={{ fontWeight: 600 }}>{entry.label || t('unnamed')}</div>
@@ -2055,13 +2163,24 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
                 >
                   {keyPurposes(entry).join(' · ') || 'non-text'}
                 </div>
+                {entry.autoManaged || entry.quarantine || entry.demoted || entry.manualModel ? (
+                  <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
+                    {[entry.autoManaged ? t('model_auto_badge') : '', entry.quarantine ? t('model_quarantine_badge') : '', entry.demoted ? t('model_demoted_badge') : '', entry.manualModel ? t('model_manual_badge') : ''].filter(Boolean).join(' · ')}
+                  </div>
+                ) : null}
                 {isCodingOnlyKey(entry) ? (
                   <div className="muted" style={{ fontSize: 13, marginTop: 2 }}>
                     {t('coding_only_note')}
                   </div>
                 ) : null}
               </div>
-              <button className="ghost small" onClick={() => setEditing(open ? null : entry.id)}>
+              <button
+                className="ghost small"
+                onClick={() => {
+                  if (editing === entry.id) setEditing(null);
+                  toggleModelCard('key:' + entry.id);
+                }}
+              >
                 {open ? t('collapse') : t('settings_btn')}
               </button>
             </div>
@@ -2071,31 +2190,6 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
                 <div>
                   <label>{t('group_name')}</label>
                   <input value={entry.label} onChange={(e) => void updateKey(entry.id, { label: e.target.value })} />
-                </div>
-                <div>
-                  <label>{t('provider')}</label>
-                  <select
-                    value={entry.provider}
-                    onChange={(e) => {
-                      const p = e.target.value as ProviderId;
-                      const preset = p === 'custom' ? null : PROVIDER_PRESETS[p];
-                      const baseUrl =
-                        p === 'cloudflare' ? cloudflareBaseUrl(entry.accountId || '') : preset?.baseUrl;
-                      void updateKey(entry.id, {
-                        provider: p,
-                        ...(preset ? { baseUrl: baseUrl || '', model: preset.model } : {}),
-                        ...(p === 'cohereCode' && !entry.apiKey
-                          ? { apiKey: existingCohereKey() }
-                          : {}),
-                      });
-                    }}
-                  >
-                    {PROVIDERS.map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.label}
-                      </option>
-                    ))}
-                  </select>
                 </div>
                 {entry.provider === 'cloudflare' ? (
                   <div>
@@ -2119,33 +2213,6 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
                         {entry.baseUrl}
                       </div>
                     ) : null}
-                  </div>
-                ) : null}
-                <div>
-                  <label>{t('model_name')}</label>
-                  <input value={entry.model} onChange={(e) => void updateKey(entry.id, { model: e.target.value })} />
-                  {entry.provider === 'cloudflare' ? (
-                    <div className="row wrap" style={{ gap: 4, marginTop: 5 }}>
-                      {CLOUDFLARE_MODELS.map((m) => (
-                        <button
-                          key={m}
-                          type="button"
-                          className="ghost small"
-                          onClick={() => void updateKey(entry.id, { model: m })}
-                        >
-                          {m.replace('@cf/', '')}
-                        </button>
-                      ))}
-                    </div>
-                  ) : null}
-                </div>
-                {entry.provider !== 'cloudflare' ? (
-                  <div>
-                    <label>{t('endpoint')}</label>
-                    <input
-                      value={entry.baseUrl}
-                      onChange={(e) => void updateKey(entry.id, { baseUrl: e.target.value })}
-                    />
                   </div>
                 ) : null}
                 <div>
@@ -2183,6 +2250,66 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
                     </button>
                   </div>
                 </div>
+                <button type="button" className="ghost small" onClick={() => toggleModelCard('adv:' + entry.id)}>
+                  {modelOpen['adv:' + entry.id] ? t('collapse') : t('model_advanced')}
+                </button>
+                {modelOpen['adv:' + entry.id] ? (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                    <p className="muted" style={{ fontSize: 13 }}>{t('model_advanced_hint')}</p>
+                <div>
+                  <label>{t('provider')}</label>
+                  <select
+                    value={entry.provider}
+                    onChange={(e) => {
+                      const p = e.target.value as ProviderId;
+                      const preset = p === 'custom' ? null : PROVIDER_PRESETS[p];
+                      const baseUrl =
+                        p === 'cloudflare' ? cloudflareBaseUrl(entry.accountId || '') : preset?.baseUrl;
+                      void updateKey(entry.id, {
+                        provider: p,
+                        ...(preset ? { baseUrl: baseUrl || '', model: preset.model } : {}),
+                        ...(p === 'cohereCode' && !entry.apiKey
+                          ? { apiKey: existingCohereKey() }
+                          : {}),
+                      });
+                    }}
+                  >
+                    {PROVIDERS.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label>{t('model_name')}</label>
+                  <input value={entry.model} onChange={(e) => void updateKey(entry.id, { model: e.target.value, manualModel: true, autoManaged: false, quarantine: false })} />
+                  {entry.provider === 'cloudflare' ? (
+                    <div className="row wrap" style={{ gap: 4, marginTop: 5 }}>
+                      {CLOUDFLARE_MODELS.map((m) => (
+                        <button
+                          key={m}
+                          type="button"
+                          className="ghost small"
+                          onClick={() => void updateKey(entry.id, { model: m, manualModel: true, autoManaged: false, quarantine: false })}
+                        >
+                          {m.replace('@cf/', '')}
+                        </button>
+                      ))}
+                    </div>
+                  ) : null}
+                </div>
+                {entry.provider !== 'cloudflare' ? (
+                  <div>
+                    <label>{t('endpoint')}</label>
+                    <input
+                      value={entry.baseUrl}
+                      onChange={(e) => void updateKey(entry.id, { baseUrl: e.target.value })}
+                    />
+                  </div>
+                ) : null}
+                  </div>
+                ) : null}
                 <div className="row">
                   <div className="grow">{t('vision_capable')}</div>
                   <input
@@ -2228,6 +2355,10 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
                 {testResult[entry.id] ? <div className="muted">{testResult[entry.id]}</div> : null}
               </div>
             ) : null}
+          </div>
+        );
+              })
+              : null}
           </div>
         );
       })}

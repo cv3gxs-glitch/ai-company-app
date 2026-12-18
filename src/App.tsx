@@ -23,6 +23,7 @@ import { loadKeys, loadSettings, saveKeys, saveSettings, type AppSettings, type 
 import { VIDEO_GEN_ENABLED } from './lib/features';
 import { initScheduleRuntime } from './lib/scheduleRuntime';
 import { maybeAutoUploadSync } from './lib/encryptedSync';
+import { syncModels } from './lib/modelSync';
 
 type Tab = 'chat' | 'ceo' | 'roundtable' | 'local' | 'browser' | 'records' | 'settings' | 'build';
 
@@ -149,7 +150,7 @@ export default function App() {
     void initScheduleRuntime();
     const onOpenTab = (e: Event) => {
       const detail = (e as CustomEvent<string>).detail;
-      if (detail === 'ceo' || detail === 'chat' || detail === 'settings') setTab(detail);
+      if (detail === 'ceo' || detail === 'chat' || detail === 'settings' || detail === 'local') setTab(detail);
     };
     window.addEventListener('ai-company:open-tab', onOpenTab);
     return () => window.removeEventListener('ai-company:open-tab', onOpenTab);
@@ -171,6 +172,21 @@ export default function App() {
       setOnboard(!done);
       setReady(true);
       recordPerf('冷啟動', typeof performance !== 'undefined' ? performance.now() : 0);
+      // 模型自動迭代（v0.50.66）：開 App 時節流同步各 provider 模型清單，
+      // 新模型自動加入隔離試用、消失的降權；不擋啟動，失敗保留內建清單。
+      void syncModels(k, {
+        protectedIds: new Set([
+          ...(s.brainOrder ?? []),
+          ...((s.ceoCodingModel || '').startsWith('key:') ? [s.ceoCodingModel.slice(4)] : []),
+        ]),
+      })
+        .then((r) => {
+          if (r.changed) {
+            setKeys(r.keys);
+            void saveKeys(r.keys);
+          }
+        })
+        .catch(() => undefined);
     });
   }, []);
 

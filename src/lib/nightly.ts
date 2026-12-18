@@ -27,6 +27,8 @@ type ScheduleRecord,
 import { createTaskRecord, listTaskRecords, transitionTask} from './taskMachine';
 import { listGoals} from './goalStore';
 import { modelStatsSummary, perfSummary} from './perf';
+import { syncModels} from './modelSync';
+import { loadKeys, loadSettings, saveKeys} from './store';
 import { isNative, LocalModel} from './native';
 
 export const NIGHTLY_SCHEDULE_ID = 'nightly-consolidation';
@@ -447,6 +449,22 @@ replaceMemoryEntries(entries);
 const byCat = new Map<string, number>();
 for (const e of entries) byCat.set(e.category, (byCat.get(e.category)?? 0) + 1);
 const daySummary = await buildDaySummary(now);
+// 模型自動迭代（v0.50.66）：夜間強制同步各 provider 模型清單
+let modelSyncLine = '';
+try {
+const [syncKeys, syncSettings] = await Promise.all([loadKeys(), loadSettings()]);
+const syncResult = await syncModels(syncKeys, {
+force: true,
+protectedIds: new Set([
+...(syncSettings.brainOrder ?? []),
+...((syncSettings.ceoCodingModel || '').startsWith('key:') ? [syncSettings.ceoCodingModel.slice(4)] : []),
+]),
+});
+if (syncResult.changed) await saveKeys(syncResult.keys);
+modelSyncLine = '模型自動迭代：新增 ' + syncResult.added.length + '、移除 ' + syncResult.removed.length + '、晉升 ' + syncResult.promoted.length + (syncResult.errors.length ? '、失敗 ' + syncResult.errors.length + ' 家' : '');
+} catch {
+/* 同步失敗不擋夜間整理 */
+}
 let recordSaved = false;
 let recordNote: string | undefined;
 if (isNative()) {
@@ -474,7 +492,7 @@ consolidation: stats,
 memoryByCategory: [...byCat.entries()].map(([category, count]) => ({ category, count})),
 diag: digestDiagnostics(listDiag(), now),
 perfLines: perfSummary(),
-modelLines: modelStatsSummary(),
+modelLines: [...(modelSyncLine ? [modelSyncLine] : []), ...modelStatsSummary()],
 daySummary,
 recordSaved,
 recordNote,

@@ -1,0 +1,193 @@
+// 模型自動迭代（v0.50.66）：CEO 自己維護模型清單，使用者只貼一次 API key。
+// 定期（開 App 節流 12 小時／夜間整理／設定頁手動）向每家 provider 問
+// 「你現在有哪些模型」，新模型自動加入（用途標籤推導＋隔離試用），
+// 消失的自動降權、連續 3 次找不到才移除。手動指定／釘選／進階手填
+// 的條目永不移除。provider 問不到就保留內建清單，不動任何條目。
+// 純邏輯（parse/merge/晉升判定）與 fetch 分開，方便 runtime 測試。
+
+import { recordDiag } from './diagnostics';
+import { listModelMemories, modelMemoryKey, recordModelSuccess } from './modelMemory';
+import { PROVIDER_PRESETS, type KeyEntry, type ProviderId } from './store';
+import {
+  mergeDiscovered,
+  modelsEndpoint,
+  modelsHeaders,
+  parseModelList,
+  shouldPromote,
+  type DiscoveredModel,
+} from './modelSyncCore';
+
+export {
+  discoveredScore,
+  mergeDiscovered,
+  modelsEndpoint,
+  modelsHeaders,
+  parseModelList,
+  shouldPromote,
+  MAX_AUTO_PER_PROVIDER,
+  MISS_LIMIT,
+  type DiscoveredModel,
+  type MergeResult,
+} from './modelSyncCore';
+
+export interface ModelSyncState {
+  lastSyncAt: number;
+  added: string[];
+  removed: string[];
+  demoted: string[];
+  promoted: string[];
+  errors: string[];
+}
+
+const STATE_KEY = 'ai-company-model-sync-v1';
+export const MODEL_SYNC_THROTTLE_MS = 12 * 60 * 60 * 1000;
+
+export function loadModelSyncState(): ModelSyncState {
+  try {
+    const raw = localStorage.getItem(STATE_KEY);
+    if (raw) {
+      const p = JSON.parse(raw) as Partial<ModelSyncState>;
+      return {
+        lastSyncAt: typeof p.lastSyncAt === 'number' ? p.lastSyncAt : 0,
+        added: Array.isArray(p.added) ? p.added : [],
+        removed: Array.isArray(p.removed) ? p.removed : [],
+        demoted: Array.isArray(p.demoted) ? p.demoted : [],
+        promoted: Array.isArray(p.promoted) ? p.promoted : [],
+        errors: Array.isArray(p.errors) ? p.errors : [],
+      };
+    }
+  } catch {
+    /* 讀不到就當沒同步過 */
+  }
+  return { lastSyncAt: 0, added: [], removed: [], demoted: [], promoted: [], errors: [] };
+}
+
+function saveModelSyncState(s: ModelSyncState): void {
+  try {
+    localStorage.setItem(STATE_KEY, JSON.stringify(s));
+  } catch {
+    /* 存不下就算了 */
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 同步執行
+// ---------------------------------------------------------------------------
+
+export interface SyncOptions {
+  force?: boolean;
+  /** 受保護條目 id（brainOrder/ceoCodingModel 等） */
+  protectedIds?: Set<string>;
+  fetchFn?: typeof fetch;
+  now?: number;
+  /** 順便探測幾顆隔離模型（小請求），成功累積晉升；0 不探測 */
+  probeLimit?: number;
+}
+
+export interface SyncResult extends ModelSyncState {
+  keys: KeyEntry[];
+  changed: boolean;
+  skipped: boolean;
+}
+
+export async function syncModels(keys: KeyEntry[], opts: SyncOptions = {}): Promise<SyncResult> {
+  const now = opts.now ?? Date.now();
+  const prev = loadModelSyncState();
+  if (!opts.force && prev.lastSyncAt && now - prev.lastSyncAt < MODEL_SYNC_THROTTLE_MS) {
+    return { ...prev, keys, changed: false, skipped: true };
+  }
+  const fetchFn = opts.fetchFn ?? fetch;
+  const protectedIds = opts.protectedIds ?? new Set<string>();
+  let next = keys;
+  const added: string[] = [];
+  const removed: string[] = [];
+  const demoted: string[] = [];
+  const promoted: string[] = [];
+  const errors: string[] = [];
+
+  // 每家 provider 取一顆有金鑰的代表條目去問清單（cohere/cohereCode 同端點
+  // 同金鑰但模型不同，各自合併才不會把 north-mini-code 誤判消失）
+  const sources = new Map<string, KeyEntry>();
+  for (const k of keys) {
+    if (!k.apiKey || !k.baseUrl || k.provider === 'custom') continue;
+    if (!sources.has(k.provider)) sources.set(k.provider, k);
+  }
+  for (const source of sources.values()) {
+    try {
+      const url = modelsEndpoint(source);
+      if (!url) continue;
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 15000);
+      const res = await fetchFn(url, { headers: modelsHeaders(source), signal: ctrl.signal });
+      clearTimeout(timer);
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const discovered = parseModelList(source.provider, await res.json());
+      if (!discovered.length) throw new Error('清單解析為空，保留內建清單');
+      const preset =
+        source.provider !== 'custom'
+          ? PROVIDER_PRESETS[source.provider as Exclude<ProviderId, 'custom'>]
+          : undefined;
+      const merged = mergeDiscovered(next, source, discovered, now, protectedIds, preset);
+      next = merged.keys;
+      added.push(...merged.added.map((m) => source.provider + ':' + m));
+      removed.push(...merged.removed.map((m) => source.provider + ':' + m));
+      demoted.push(...merged.demoted.map((m) => source.provider + ':' + m));
+    } catch (e) {
+      errors.push(source.provider + '：' + (e instanceof Error ? e.message : String(e)).slice(0, 80));
+    }
+  }
+
+  // 探測隔離模型：小請求成功會寫進模型記憶，下面晉升判定就看得到
+  const probeLimit = opts.probeLimit ?? 2;
+  if (probeLimit > 0) {
+    const quarantined = next.filter((k) => k.quarantine && k.autoManaged && k.apiKey && k.baseUrl);
+    if (quarantined.length) {
+      try {
+        const { testKey } = await import('./llm');
+        for (const k of quarantined.slice(0, probeLimit)) {
+          try {
+            await testKey(k);
+            await recordModelSuccess(k, { task: 'model-sync-probe' });
+          } catch {
+            /* 探測失敗就繼續隔離，router 備援位置還會自然試到 */
+          }
+        }
+      } catch {
+        /* llm 載入失敗不擋同步 */
+      }
+    }
+  }
+
+  // 晉升：隔離中且成功累積夠了就解除
+  try {
+    const mems = await listModelMemories();
+    const byKey = new Map(mems.map((m) => [m.key, m]));
+    next = next.map((k) => {
+      if (!k.quarantine || k.demoted) return k;
+      const mem = byKey.get(modelMemoryKey(k));
+      if (mem && shouldPromote(mem.successCount, mem.failureCount)) {
+        promoted.push(k.provider + ':' + k.model);
+        return { ...k, quarantine: false };
+      }
+      return k;
+    });
+  } catch {
+    /* 記憶讀不到就不晉升 */
+  }
+
+  const state: ModelSyncState = { lastSyncAt: now, added, removed, demoted, promoted, errors };
+  saveModelSyncState(state);
+  if (added.length || removed.length || demoted.length || promoted.length || errors.length) {
+    recordDiag({
+      category: 'tool',
+      source: 'model-sync',
+      message:
+        `模型自動迭代：新增 ${added.length}、移除 ${removed.length}、降權 ${demoted.length}、` +
+        `晉升 ${promoted.length}、失敗 ${errors.length}` +
+        (added.length ? '；新模型 ' + added.slice(0, 6).join('、') : '') +
+        (removed.length ? '；移除 ' + removed.slice(0, 6).join('、') : ''),
+      meta: { added: added.length, removed: removed.length, errors: errors.length },
+    });
+  }
+  return { ...state, keys: next, changed: JSON.stringify(next) !== JSON.stringify(keys), skipped: false };
+}

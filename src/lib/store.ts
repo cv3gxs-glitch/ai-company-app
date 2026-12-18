@@ -33,6 +33,18 @@ export interface KeyEntry {
   vision?: boolean;
   /** 這組金鑰能不能生圖；沒填就照 provider 預設 */
   image?: boolean;
+  /** v0.50.66 模型自動迭代：CEO 從 provider 模型清單自動加入的條目（共用同組金鑰） */
+  autoManaged?: boolean;
+  /** 使用者在進階區手動填的模型：自動同步永不移除/降權 */
+  manualModel?: boolean;
+  /** 新模型隔離期：路由低權重，成功累積後晉升（modelSync 判定） */
+  quarantine?: boolean;
+  discoveredAt?: number;
+  lastSeenAt?: number;
+  /** 連續幾次同步在 provider 清單找不到（autoManaged 才計，>=3 移除） */
+  missCount?: number;
+  /** 已從清單消失、降權待移除 */
+  demoted?: boolean;
 }
 
 /** 預設哪些服務的金鑰能生圖（只有使用者按過開關才會蓋掉） */

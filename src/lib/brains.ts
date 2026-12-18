@@ -51,6 +51,7 @@ function orderedBrainItems(keys: KeyEntry[], settings: AppSettings, estimatedPro
         label: k.label,
         vision: keyVision(k),
         purposes: keyPurposes(k),
+        quarantine: !!k.quarantine || !!k.demoted,
         priority: i,
         stats: modelStats(modelStatsKey(k.provider, k.model), k.label || k.model),
       })),

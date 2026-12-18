@@ -42,6 +42,7 @@ async function pickLightKeys(): Promise<KeyEntry[]> {
       model: k.model,
       label: k.label,
       purposes: keyPurposes(k),
+      quarantine: !!k.quarantine || !!k.demoted,
       priority: i,
       stats: modelStats(modelStatsKey(k.provider, k.model), k.label || k.model),
     })),
