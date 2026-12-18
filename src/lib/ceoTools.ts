@@ -696,6 +696,16 @@ async function runCeoToolInner(
     const digest = rich.map((s, i) => '[' + (i + 1) + '] ' + s.title + '：' + (s.snippet || '').slice(0, 500) + '\n' + s.url).join('\n');
     return { text: '搜尋結果：\n' + digest };
   }
+  if (name === 'stock_data') {
+    if (!onLine()) return { text: '目前沒有連網，抓不到股票數據。' };
+    const q = String(a.symbol ?? a.query ?? a.name ?? '').trim();
+    if (!q) return { text: '缺少 symbol（股票代號或名稱）。' };
+    ctx.stage('抓 FinMind 股票數據…');
+    const { fetchStockCard } = await import('./stockData');
+    const card = await fetchStockCard(q, ctx.signal);
+    if (ctx.signal?.aborted) throw makeAbortError();
+    return { text: card + '\n分析時數字只能引用上面卡片並標 [FinMind] 與日期；卡上沒有的數字明說資料不足，不要編造。' };
+  }
   if (name === 'web_fetch') {
     if (!onLine()) return { text: '目前沒有連網。' };
     const url = String(a.url ?? '').trim();
