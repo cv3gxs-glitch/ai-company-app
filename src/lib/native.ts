@@ -91,6 +91,8 @@ export interface RoundtableTask {
     symbol?: string;
     topicType?: string;
     specialist?: string;
+    roleNames?: string[];
+    chairModel?: string;
   };
   meta?: {
     calls?: number;
@@ -298,6 +300,12 @@ export interface LocalModelPlugin {
     useLocal?: boolean;
     maxRounds?: number;
     finmind?: string;
+    preset?: string;
+    chairModelId?: string;
+    roles?: Array<{
+      id: string; name: string; lens: string; items: string[];
+      deliverable: string; challenge: string; devil: boolean; modelId: string;
+    }>;
     models: Array<{
       id: string;
       label: string;
@@ -305,6 +313,8 @@ export interface LocalModelPlugin {
       baseUrl?: string;
       apiKey?: string;
       model?: string;
+      capability?: number;
+      successRate?: number | null;
     }>;
   }): Promise<{ id: string }>;
   roundtableStatus(options: { id: string }): Promise<RoundtableTask>;

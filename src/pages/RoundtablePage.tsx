@@ -12,7 +12,11 @@ import { t, useLocale } from '../lib/i18n';
 import { copyText } from '../lib/save';
 import { registerArtifact } from '../lib/artifactBus';
 import { recordError } from '../lib/diagnostics';
-import { diversifyRanked, rankCandidates } from '../lib/modelRouter';
+import { capabilityPriorForModel, diversifyRanked, rankCandidates } from '../lib/modelRouter';
+import {
+  assignRoles, classifyTopic, presetLenses, quickLenses, rolePayload,
+  type RoundtablePreset,
+} from '../lib/roundtableLensCore';
 import { modelStats, modelStatsKey } from '../lib/perf';
 import { codingScore } from '../lib/brains';
 import {
@@ -65,6 +69,7 @@ export default function RoundtablePage({ keys, pro, onNeedPro }: Props) {
   const locale = useLocale();
   const [topic, setTopic] = useState('');
   const [mode, setMode] = useState<'full' | 'quick'>('full');
+  const [preset, setPreset] = useState<RoundtablePreset>('auto');
   const [web, setWeb] = useState(true);
   const [useLocal, setUseLocal] = useState(false);
   const [finmind, setFinmind] = useState('');
@@ -312,17 +317,36 @@ export default function RoundtablePage({ keys, pro, onNeedPro }: Props) {
         baseUrl?: string;
         apiKey?: string;
         model?: string;
+        capability?: number;
+        successRate?: number | null;
       }> = routedOrder(order).map((k) => ({
         id: k.id,
         label: k.label,
         provider: k.provider,
         baseUrl: k.baseUrl,
+        capability: capabilityPriorForModel(k.provider, k.model),
+        successRate: modelStats(modelStatsKey(k.provider, k.model), k.label || k.model).successRate,
         apiKey: k.apiKey,
         model: k.model,
       }));
       if (useLocal) {
-        models.push({ id: 'local', label: t('rt_local_label'), provider: 'local', model: 'gemma-4-E2B-it' });
+        models.push({ id: 'local', label: t('rt_local_label'), provider: 'local', model: 'gemma-4-E2B-it', capability: 35 });
       }
+      // 透鏡規格單一來源（roundtableLensCore）：分類→預設組→綁角色分配
+      const cls = classifyTopic(q);
+      const chosenPreset: Exclude<RoundtablePreset, 'auto'> =
+        preset === 'auto' ? cls.preset : preset;
+      const lenses = mode === 'full' ? presetLenses(chosenPreset, cls.type) : quickLenses(chosenPreset);
+      const hints = models.map((m) => {
+        const k = order.find((x) => x.id === m.id);
+        const st = k ? modelStats(modelStatsKey(k.provider, k.model), k.label || k.model) : null;
+        return {
+          id: m.id, provider: m.provider, capability: m.capability,
+          successRate: m.successRate, avgLatencyMs: st?.avgLatencyMs ?? null,
+          local: m.provider === 'local',
+        };
+      });
+      const assigned = assignRoles(lenses, hints);
       const r = await LocalModel.roundtableStart({
         topic: q,
         mode,
@@ -330,6 +354,9 @@ export default function RoundtablePage({ keys, pro, onNeedPro }: Props) {
         useLocal,
         maxRounds: 2,
         finmind,
+        preset: chosenPreset,
+        roles: rolePayload(assigned.roles),
+        chairModelId: assigned.chairModelId,
         models,
       });
       const st = await LocalModel.roundtableStatus({ id: r.id });

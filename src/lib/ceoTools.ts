@@ -4,7 +4,9 @@
 import { isNative, LocalModel } from './native';
 import { chat } from './llm';
 import { isCodingOnlyKey, isNonTextKey, keyImage, keyPurposes, keyVision, loadFinmind, type AppSettings, type KeyEntry } from './store';
-import { tpmBudgetFor } from './modelRouter';
+import { capabilityPriorForModel, tpmBudgetFor } from './modelRouter';
+import { assignRoles, classifyTopic, presetLenses, quickLenses, rolePayload } from './roundtableLensCore';
+import { modelStats, modelStatsKey } from './perf';
 import { enrichHits, fetchPageText, generateImage, imageSearch, webSearch } from './web';
 import { VIDEO_GEN_ENABLED } from './features';
 import { buildToolPrompt, getToolDef } from './toolRegistry';
@@ -1062,6 +1064,8 @@ async function runCeoToolInner(
     const withoutBudget = roundtableKeys.filter((k) => !tpmBudgetFor(k.provider, k.baseUrl));
     const models = (withoutBudget.length >= 2 ? withoutBudget : roundtableKeys).map((k) => ({
       id: k.id, label: k.label, provider: k.provider, baseUrl: k.baseUrl, apiKey: k.apiKey, model: k.model,
+      capability: capabilityPriorForModel(k.provider, k.model),
+      successRate: modelStats(modelStatsKey(k.provider, k.model), k.label || k.model).successRate,
     }));
     if (models.length === 0) return { text: '沒有可用的雲端金鑰，圓桌開不起來。' };
     const mode = a.mode === 'full' ? 'full' : 'quick';
@@ -1079,6 +1083,11 @@ async function runCeoToolInner(
     ctx.stage('圓桌討論中…');
     let started: { id: string };
     try {
+      const cls = classifyTopic(topic);
+      const lenses = mode === 'full' ? presetLenses(cls.preset, cls.type) : quickLenses(cls.preset);
+      const assigned = assignRoles(lenses, models.map((m) => ({
+        id: m.id, provider: m.provider, capability: m.capability, successRate: m.successRate,
+      })));
       started = await LocalModel.roundtableStart({
         topic,
         mode,
@@ -1086,6 +1095,9 @@ async function runCeoToolInner(
         useLocal,
         maxRounds: 2,
         finmind,
+        preset: cls.preset,
+        roles: rolePayload(assigned.roles),
+        chairModelId: assigned.chairModelId,
         models,
       });
     } catch (e) {

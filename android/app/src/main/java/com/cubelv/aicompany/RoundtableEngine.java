@@ -18,6 +18,10 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -28,7 +32,7 @@ import java.util.regex.Pattern;
  * 幾個刻意的設計，都是為了免費模型：
  * - 獨立輪看不到彼此的答案，避免附和。
  * - 交叉輪只餵別人的核心觀點摘要，省上下文。
- * - 每則固定九項，缺兩項以上退回重寫一次。
+ * - 每席共同核心＋專屬交付物，缺兩項以上退回重寫一次；模型綁角色全場固定。
  * - 證據表、共同來源風險、停止判斷都用手寫規則算，不叫模型算。
  */
 public class RoundtableEngine {
@@ -41,29 +45,25 @@ public class RoundtableEngine {
         return INSTANCE;
     }
 
+    // v0.50.76：共同格式縮到核心觀點＋信心程度，其餘是每席專屬交付物
+    // （角色定義由前端 roundtableLensCore 傳入，單一規格來源）。
     private static final String BASE_RULE =
             "你是一場多 AI 圓桌討論的與會者。你的任務不是附和別人，是把話講清楚、講有依據。\n"
                     + "鐵律：\n"
                     + "- 只用資料卡裡的事實；卡上沒有的數字不要編，真的缺就寫「資料不足」。\n"
                     + "- 不准用「因人而異」「自行評估」帶過。\n"
                     + "- 一律繁體中文，不要簡體字。\n"
-                    + "- 只輸出下面九項，不要前言，也不要結尾的客套。\n"
-                    + "輸出格式（每一項一到兩句，整則 250 到 320 字）：\n"
-                    + "1. 問題理解：\n2. 核心觀點：\n3. 事實依據：\n4. 推論邏輯：\n"
-                    + "5. 其他可能解釋：\n6. 反方觀點：\n7. 風險與限制：\n8. 信心程度：\n9. 驗證方法：\n";
-
-    private static final String[] ITEMS = {
-            "問題理解", "核心觀點", "事實依據", "推論邏輯", "其他可能解釋",
-            "反方觀點", "風險與限制", "信心程度", "驗證方法"
-    };
+                    + "- 只輸出下面指定的項目，不要前言，也不要結尾的客套。不要寫別席負責的內容。\n"
+                    + "共同項目（每席都要）：\n"
+                    + "1. 核心觀點：（一句話講你的結論）\n"
+                    + "2. 信心程度：（高／中／低＋一句理由）\n";
 
     private final Context app;
     private final RoundtableStore store;
     private final Set<String> cancelled = Collections.synchronizedSet(new HashSet<String>());
-    private final Map<String, Long> cooldown = new HashMap<>();
+    private final Map<String, Long> cooldown = Collections.synchronizedMap(new HashMap<String, Long>());
     private volatile boolean busy = false;
-    private int cursor = 0;
-    private String lastModel = "";
+    private final ThreadLocal<String> lastModel = new ThreadLocal<>();
     private LocalLlm localLlm;
 
     private RoundtableEngine(Context ctx) {
@@ -79,6 +79,12 @@ public class RoundtableEngine {
 
     public String create(String topic, String mode, boolean web, boolean useLocal,
                          JSONArray models, String finmind, int maxRounds) throws Exception {
+        return create(topic, mode, web, useLocal, models, finmind, maxRounds, "auto", null, "");
+    }
+
+    public String create(String topic, String mode, boolean web, boolean useLocal,
+                         JSONArray models, String finmind, int maxRounds,
+                         String preset, JSONArray roles, String chairModelId) throws Exception {
         String id = "rt_" + System.currentTimeMillis() + "_" + Integer.toHexString((int) (Math.random() * 0xffff));
         JSONObject t = new JSONObject();
         t.put("id", id);
@@ -89,6 +95,9 @@ public class RoundtableEngine {
         t.put("finmind", finmind == null ? "" : finmind);
         t.put("models", models == null ? new JSONArray() : models);
         t.put("maxRounds", Math.max(1, Math.min(2, maxRounds)));
+        t.put("preset", preset == null ? "auto" : preset);
+        if (roles != null) t.put("roles", roles);
+        t.put("chairModelId", chairModelId == null ? "" : chairModelId);
         t.put("state", "queued");
         t.put("step", "排隊中");
         t.put("progress", 0);
@@ -107,9 +116,9 @@ public class RoundtableEngine {
         // 同時只跑一場；重複呼叫（服務重啟、雙擊）直接忽略，不要動到正在跑的那場
         if (busy) return;
         busy = true;
-        cursor = 0;
+        debateRound = 0;
         cooldown.clear();
-        lastModel = "";
+        lastModel.set("");
         new Thread(new Runnable() {
             @Override
             public void run() {
@@ -240,7 +249,7 @@ public class RoundtableEngine {
                     round++;
                 }
             } else {
-                t.put("stopReason", "快速版：只做獨立分析後直接裁決");
+                t.put("stopReason", "快速版：兩席獨立分析後直接裁決");
             }
 
             checkCancel(id);
@@ -531,30 +540,110 @@ public class RoundtableEngine {
     /* ============================================================ 角色 */
 
     private static class Role {
+        final String id;
         final String name;
         final String lens;
+        final List<String> items = new ArrayList<>();
+        final String deliverable;
+        final String challenge;
+        final boolean devil;
+        final String modelId;
 
-        Role(String name, String lens) {
+        Role(String id, String name, String lens, String[] items,
+             String deliverable, String challenge, boolean devil, String modelId) {
+            this.id = id;
             this.name = name;
             this.lens = lens;
+            if (items != null) for (String it : items) this.items.add(it);
+            this.deliverable = deliverable == null ? "" : deliverable;
+            this.challenge = challenge == null ? "" : challenge;
+            this.devil = devil;
+            this.modelId = modelId == null ? "" : modelId;
         }
+
+        String systemPrompt() {
+            StringBuilder sb = new StringBuilder(BASE_RULE);
+            sb.append("你負責的角度（").append(name).append("）：").append(lens).append("\n");
+            sb.append("你的專屬交付物（接在共同項目之後，標題照抄）：\n");
+            int n = 3;
+            for (String it : items) sb.append(n++).append(". ").append(it).append("：\n");
+            if (!deliverable.isEmpty()) sb.append(deliverable).append("\n");
+            sb.append("整則 250 到 380 字。");
+            return sb.toString();
+        }
+
+        List<String> requiredItems() {
+            List<String> req = new ArrayList<>();
+            req.add("核心觀點");
+            req.add("信心程度");
+            req.addAll(items);
+            return req;
+        }
+    }
+
+    private static Role lensRole(String id) {
+        if ("evidence".equals(id)) return new Role(id, "依據",
+                "只講事實、數據、來源與前提條件。每一個判斷都要指出它來自哪一條資料；沒有根據的地方直接說沒有根據。",
+                new String[]{"主張與來源對照", "資料缺口"},
+                "「主張與來源對照」逐條寫主張→來源編號（如 [網1]），沒有來源的主張標「無來源」；「資料缺口」列還缺什麼才能定案。不要寫風險清單或行動步驟。",
+                "專查引用：別人引用的編號真的存在嗎、數字跟資料卡對得上嗎、主張有沒有超出證據能支撐的範圍。", false, "");
+        if ("risk".equals(id)) return new Role(id, "風險",
+                "指出最可能出錯的地方、代價與不可逆的後果，並說清楚什麼情況下會變糟。優先找被忽略的下行風險。",
+                new String[]{"失敗情境", "觸發條件與代價"},
+                "「失敗情境」寫最可能怎麼失敗；「觸發條件與代價」寫什麼情況會觸發、代價多大、能不能挽回。不要重述事實整理或給行動清單。",
+                "專查下行：別人的結論在什麼情況下會翻車、代價被低估了多少、哪一步不可逆。", false, "");
+        if ("action".equals(id)) return new Role(id, "落地",
+                "給出可以真的執行的下一步，要具體到明天就能做；同時說清楚什麼情況下不該做。",
+                new String[]{"下一步", "停損與不做條件"},
+                "「下一步」寫明天就能做的具體動作（誰、做什麼、做到什麼程度）；「停損與不做條件」寫什麼訊號出現就停、什麼情況下根本不該做。不要重述事實或風險分析。",
+                "專查可執行性：別人的建議真的做得到嗎、成本與時間估計合理嗎、第一步是什麼。", false, "");
+        if ("devil".equals(id)) return new Role(id, "反方",
+                "你的任務是推翻前提：假設主流結論是錯的，提出最有力的替代解釋，指出大家的共識可能錯在哪。不要為了反對而反對，要給得出理由。",
+                new String[]{"前提質疑", "替代解釋"},
+                "「前提質疑」指出題目或共識裡最可疑的假設；「替代解釋」給出另一個同樣能解釋現有資料的說法，以及怎麼分辨哪個對。",
+                "專打前提：別人的論點建立在什麼未驗證的假設上，拿掉那個假設結論還成立嗎。", true, "");
+        return null;
     }
 
     private List<Role> roles(JSONObject t) {
         String topic = t.optString("topic", "");
         String type = topicType(topic);
-        List<Role> list = new ArrayList<>();
-        list.add(new Role("依據", "只講事實、數據、來源與前提條件。每一個判斷都要指出它來自哪一條資料；沒有根據的地方直接說沒有根據。"));
-        list.add(new Role("風險", "指出最可能出錯的地方、代價與不可逆的後果，並說清楚什麼情況下會變糟。優先找被忽略的下行風險。"));
-        list.add(new Role("落地", "給出可以真的執行的下一步，要具體到明天就能做；同時說清楚什麼情況下不該做。"));
         boolean full = "full".equals(t.optString("mode", "full"));
-        if (full) {
-            Role sp = specialistRole(type);
-            if (sp != null) list.add(sp);
+        List<Role> list = new ArrayList<>();
+        JSONArray given = t.optJSONArray("roles");
+        if (given != null && given.length() > 0) {
+            // 前端 roundtableLensCore 的規格（單一來源），含綁定模型
+            for (int i = 0; i < given.length(); i++) {
+                JSONObject r = given.optJSONObject(i);
+                if (r == null) continue;
+                JSONArray items = r.optJSONArray("items");
+                String[] arr = new String[items == null ? 0 : items.length()];
+                for (int j = 0; j < arr.length; j++) arr[j] = items.optString(j, "");
+                list.add(new Role(r.optString("id", ""), r.optString("name", "與會者"),
+                        r.optString("lens", ""), arr, r.optString("deliverable", ""),
+                        r.optString("challenge", ""), r.optBoolean("devil", false),
+                        r.optString("modelId", "")));
+            }
+        }
+        if (list.isEmpty()) {
+            // 後備（舊任務／沒傳規格）：完整版永遠四席，一般題第四席是反方
+            if (!full) {
+                list.add(lensRole("evidence"));
+                list.add(lensRole("risk"));
+            } else {
+                list.add(lensRole("evidence"));
+                list.add(lensRole("risk"));
+                list.add(lensRole("action"));
+                Role sp = specialistRole(type);
+                list.add(sp != null ? sp : lensRole("devil"));
+            }
         }
         try {
             meta(t).put("topicType", type);
             meta(t).put("specialist", specialistFor(type));
+            JSONArray names = new JSONArray();
+            for (Role r : list) names.put(r.name);
+            meta(t).put("roleNames", names);
         } catch (Exception ignored) {
         }
         return list;
@@ -566,51 +655,79 @@ public class RoundtableEngine {
         if ("marketing".equals(type)) return "受眾與訊息";
         if ("product".equals(type)) return "使用者需求";
         if ("tech".equals(type)) return "可行性與成本";
+        if ("health".equals(type)) return "健康證據";
+        if ("career".equals(type)) return "職涯市場";
+        if ("finance".equals(type)) return "財務規劃";
         return "";
     }
 
     private static Role specialistRole(String type) {
-        if ("investment".equals(type)) {
-            return new Role("籌碼與估值", "從籌碼與估值看：法人動向、融資增減、均線位置、本益比與殖利率。"
-                    + "說明現在的價格是貴還是便宜，以及憑什麼這樣判斷；資料不足就直接說缺什麼。");
-        }
-        if ("legal".equals(type)) {
-            return new Role("法條適用", "從法條適用看：可能涉及哪一條法律、構成要件是什麼、舉證責任在誰身上、時效多久。"
-                    + "每一條都要寫出條號與依據；沒把握就標「需要法扶或律師確認」。");
-        }
-        if ("marketing".equals(type)) {
-            return new Role("受眾與訊息", "從受眾與訊息看：這是要給誰看的、他們的痛點是什麼、訊息該用什麼切入點、走哪個渠道。"
-                    + "要具體到一句可以直接用的文案或做法。");
-        }
-        if ("product".equals(type)) {
-            return new Role("使用者需求", "從使用者需求看：誰會用、什麼情境下用、現在的替代方案是什麼、哪裡最痛。"
-                    + "優先講使用者體驗與取捨，不要講功能清單。");
-        }
-        if ("tech".equals(type)) {
-            return new Role("可行性與成本", "從可行性與成本看：技術上做不做得成、代價多少、維護成本、失敗的話怎麼退。"
-                    + "能給出替代方案就給。");
-        }
+        if ("investment".equals(type)) return new Role("specialist-investment", "籌碼與估值",
+                "從籌碼與估值看：法人動向、融資增減、均線位置、本益比與殖利率。說明現在的價格是貴還是便宜，以及憑什麼這樣判斷；資料不足就直接說缺什麼。",
+                new String[]{"籌碼面", "估值判斷"},
+                "「籌碼面」寫法人／融資／均線訊號；「估值判斷」寫貴或便宜與依據，缺資料就明說缺什麼。",
+                "專查籌碼與估值：別人的進出場理由跟籌碼訊號一致嗎，估值假設合理嗎。", false, "");
+        if ("legal".equals(type)) return new Role("specialist-legal", "法條適用",
+                "從法條適用看：可能涉及哪一條法律、構成要件是什麼、舉證責任在誰身上、時效多久。每一條都要寫出條號與依據；沒把握就標「需要法扶或律師確認」。",
+                new String[]{"可能法條", "舉證與時效"},
+                "「可能法條」寫條號與構成要件；「舉證與時效」寫誰舉證、期限多久。",
+                "專查法條：別人的法律判斷條號對嗎，構成要件真的成立嗎。", false, "");
+        if ("marketing".equals(type)) return new Role("specialist-marketing", "受眾與訊息",
+                "從受眾與訊息看：這是要給誰看的、他們的痛點是什麼、訊息該用什麼切入點、走哪個渠道。要具體到一句可以直接用的文案或做法。",
+                new String[]{"受眾與痛點", "訊息與渠道"},
+                "「受眾與痛點」寫給誰、痛什麼；「訊息與渠道」給一句可直接用的文案或做法與渠道。",
+                "專查受眾：別人的訊息真的打中受眾嗎，渠道選對了嗎。", false, "");
+        if ("product".equals(type)) return new Role("specialist-product", "使用者需求",
+                "從使用者需求看：誰會用、什麼情境下用、現在的替代方案是什麼、哪裡最痛。優先講使用者體驗與取捨，不要講功能清單。",
+                new String[]{"使用者與情境", "痛點與取捨"},
+                "「使用者與情境」寫誰在什麼時候用；「痛點與取捨」寫最痛的一點與該犧牲什麼。",
+                "專查使用者：別人的方案真的解決痛點嗎，還是做給自己看的。", false, "");
+        if ("tech".equals(type)) return new Role("specialist-tech", "可行性與成本",
+                "從可行性與成本看：技術上做不做得成、代價多少、維護成本、失敗的話怎麼退。能給出替代方案就給。",
+                new String[]{"可行性", "成本與退路"},
+                "「可行性」寫做不做得成與關鍵難點；「成本與退路」寫代價、維護負擔與失敗時怎麼退。",
+                "專查可行性：別人的做法成本被低估了嗎，有沒有更便宜的替代路徑。", false, "");
+        if ("health".equals(type)) return new Role("specialist-health", "健康證據",
+                "從健康證據看：主張有沒有研究支持、效果大小、副作用與禁忌、什麼情況該就醫而不是自己處理。不做診斷，不開藥。",
+                new String[]{"證據強度", "風險與就醫時機"},
+                "「證據強度」寫研究支持程度與效果大小；「風險與就醫時機」寫副作用、禁忌與該看醫生的訊號。",
+                "專查健康主張：別人的說法有研究支持嗎，有沒有忽略禁忌。", false, "");
+        if ("career".equals(type)) return new Role("specialist-career", "職涯市場",
+                "從職涯市場看：市場需求、技能可轉移性、機會成本、時間窗。講清楚這一步對三到五年後的選項是加分還是扣分。",
+                new String[]{"市場與機會成本", "長期選項影響"},
+                "「市場與機會成本」寫需求與放棄了什麼；「長期選項影響」寫對未來選項的影響。",
+                "專查職涯假設：別人的判斷有市場證據嗎，機會成本算進去了嗎。", false, "");
+        if ("finance".equals(type)) return new Role("specialist-finance", "財務規劃",
+                "從財務規劃看：現金流、緊急預備金、負債成本、保險缺口、稅務。先講安全邊際，再講報酬。",
+                new String[]{"現金流與安全邊際", "負債與保障缺口"},
+                "「現金流與安全邊際」寫收支與預備金是否足夠；「負債與保障缺口」寫負債成本與保險缺口。",
+                "專查財務假設：別人的計畫安全邊際夠嗎，壞情況撐得住嗎。", false, "");
         return null;
     }
 
+    /** 多標籤計分：命中關鍵字越多分數越高，不再先到先贏（與前端 classifyTopic 同規則）。 */
     private static String topicType(String q) {
-        if (has(q, "股票", "股價", "買進", "賣出", "台積", "大盤", "ETF", "投資", "持股",
-                "財報", "營收", "法人", "技術面", "進場", "停損", "殖利率", "本益比", "台股", "美股")) {
-            return "investment";
+        String[][] table = {
+                {"investment", "股票", "股價", "買進", "賣出", "台積", "大盤", "ETF", "持股", "財報", "營收", "法人", "技術面", "進場", "停損", "殖利率", "本益比", "台股", "美股", "投資"},
+                {"legal", "法律", "法條", "提告", "合約", "勞基", "判決", "賠償", "侵權", "繼承", "罰款", "訴訟"},
+                {"health", "健康", "症狀", "藥", "醫生", "醫院", "減肥", "飲食", "運動", "睡眠", "疫苗", "血壓", "血糖", "疼痛"},
+                {"career", "職涯", "轉職", "工作", "面試", "履歷", "升遷", "離職", "薪水", "求職", "職缺"},
+                {"finance", "財務規劃", "預算", "存錢", "貸款", "房貸", "保險", "退休", "緊急預備金", "負債", "記帳"},
+                {"marketing", "行銷", "受眾", "文案", "廣告", "品牌", "貼文", "轉換率", "曝光", "社群經營"},
+                {"product", "產品", "功能", "使用者", "需求", "介面", "App", "網站", "服務流程", "體驗"},
+                {"tech", "技術", "架構", "程式", "效能", "系統", "API", "伺服器", "資料庫", "部署"},
+        };
+        String best = "general";
+        int bestScore = 0;
+        for (String[] row : table) {
+            int score = 0;
+            for (int i = 1; i < row.length; i++) if (q.contains(row[i])) score++;
+            if (score > bestScore) {
+                bestScore = score;
+                best = row[0];
+            }
         }
-        if (has(q, "法律", "法條", "提告", "合約", "罰", "勞基", "判決", "賠償", "侵權", "繼承")) {
-            return "legal";
-        }
-        if (has(q, "行銷", "受眾", "文案", "廣告", "品牌", "貼文", "轉換率", "曝光")) {
-            return "marketing";
-        }
-        if (has(q, "產品", "功能", "使用者", "需求", "介面", "App", "網站", "服務流程")) {
-            return "product";
-        }
-        if (has(q, "技術", "架構", "程式", "效能", "系統", "API", "伺服器", "資料庫")) {
-            return "tech";
-        }
-        return "general";
+        return best;
     }
 
     private static boolean has(String q, String... words) {
@@ -620,68 +737,181 @@ public class RoundtableEngine {
 
     /* ============================================================ 各階段 */
 
-    private void independent(JSONObject t, List<Role> roles, String card) throws Exception {
-        String topic = t.optString("topic", "");
-        for (int i = 0; i < roles.size(); i++) {
-            Role role = roles.get(i);
-            step(t, "獨立分析：" + role.name, 22 + (int) (12.0 * i / roles.size()));
-            String sys = BASE_RULE + "\n你負責的角度：" + role.lens;
-            String user = "題目：" + topic + "\n\n共同資訊卡：\n" + card
-                    + "\n\n其他與會者這一輪看不到你的發言，請完整寫出你的判斷。";
-            String text = askNine(t, sys, user);
-            addTurn(t, "independent", role.name, text);
+    /** 一輪並行跑所有席位（盲評不變：同輪互看不到），結果照席位順序入檔。 */
+    private List<String> runParallel(final JSONObject t, final List<Role> roles,
+                                     final List<String> systems, final List<String> users,
+                                     final String stage) throws Exception {
+        int threads = Math.max(1, Math.min(4, roles.size()));
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        try {
+            List<Future<String>> futures = new ArrayList<>();
+            for (int i = 0; i < roles.size(); i++) {
+                final int idx = i;
+                futures.add(pool.submit(new Callable<String>() {
+                    @Override
+                    public String call() throws Exception {
+                        return askLens(t, roles.get(idx), systems.get(idx), users.get(idx), stage);
+                    }
+                }));
+            }
+            List<String> out = new ArrayList<>();
+            for (Future<String> f : futures) {
+                try {
+                    out.add(f.get());
+                } catch (Exception e) {
+                    Throwable cause = e.getCause() == null ? e : e.getCause();
+                    if (cause instanceof Cancelled) throw (Cancelled) cause;
+                    throw cause instanceof Exception ? (Exception) cause : new Exception(cause);
+                }
+            }
+            return out;
+        } finally {
+            pool.shutdownNow();
         }
     }
+
+    private void independent(JSONObject t, List<Role> roles, String card) throws Exception {
+        String topic = t.optString("topic", "");
+        step(t, "獨立分析（" + roles.size() + " 席並行）", 22);
+        List<String> systems = new ArrayList<>();
+        List<String> users = new ArrayList<>();
+        for (Role role : roles) {
+            systems.add(role.systemPrompt());
+            users.add("題目：" + topic + "\n\n共同資訊卡：\n" + card
+                    + "\n\n其他與會者這一輪看不到你的發言，請完整寫出你的判斷。");
+        }
+        List<String> texts = runParallel(t, roles, systems, users, "independent");
+        for (int i = 0; i < roles.size(); i++) addTurn(t, "independent", roles.get(i).name, texts.get(i));
+    }
+
+    private int debateRound = 0;
 
     private void debate(JSONObject t, List<Role> roles) throws Exception {
         String topic = t.optString("topic", "");
+        debateRound++;
         Map<String, String> core = lastCore(t);
+        boolean hasDevil = false;
+        for (Role r : roles) if (r.devil) hasDevil = true;
+        // 沒有反方席（專家題）時，質疑輪輪流指定一席當魔鬼代言人
+        int devilIdx = hasDevil ? -1 : (debateRound - 1) % roles.size();
+        step(t, "交叉質疑（各席依透鏡分工）", 42);
+        List<String> systems = new ArrayList<>();
+        List<String> users = new ArrayList<>();
         for (int i = 0; i < roles.size(); i++) {
             Role role = roles.get(i);
-            step(t, "交叉質疑：" + role.name, 42);
             StringBuilder others = new StringBuilder();
             for (Map.Entry<String, String> e : core.entrySet()) {
                 if (e.getKey().equals(role.name)) continue;
                 others.append("【").append(e.getKey()).append("】").append(cut(e.getValue(), 120)).append("\n");
             }
-            String sys = BASE_RULE + "\n你負責的角度：" + role.lens
-                    + "\n現在是交叉質疑：不要重複你自己的發言，針對別人的論點找漏洞、反例與被忽略的風險。";
-            String user = "題目：" + topic + "\n\n你的原始核心觀點：\n" + cut(core.get(role.name), 160)
+            String sys = role.systemPrompt()
+                    + "\n現在是交叉質疑。你的分工：" + role.challenge
+                    + "\n不要重複你自己的發言，針對別人的論點依你的分工找漏洞。";
+            if (i == devilIdx) {
+                sys += "\n這一輪你兼任魔鬼代言人：專門推翻大家的前提與共識，提出替代解釋。";
+            }
+            systems.add(sys);
+            users.add("題目：" + topic + "\n\n你的原始核心觀點：\n" + cut(core.get(role.name), 160)
                     + "\n\n其他人的核心觀點：\n" + others
-                    + "\n請至少指名回應兩個人的具體句子：同意哪一點、反對哪一點、憑什麼。";
-            String text = askNine(t, sys, user);
-            addTurn(t, "debate", role.name, text);
+                    + "\n請至少指名回應兩個人的具體句子：同意哪一點、反對哪一點、憑什麼。");
         }
+        List<String> texts = runParallel(t, roles, systems, users, "debate");
+        for (int i = 0; i < roles.size(); i++) addTurn(t, "debate", roles.get(i).name, texts.get(i));
     }
 
-    /** 回傳「這一輪有沒有人改變結論」；沒有任何改變就該停。 */
+    /**
+     * 回傳「這一輪有沒有人真的改變結論」：以明確的「結論變化：有」標記為準，
+     * 且核心觀點文字要真的不同；只出現「修正」等字眼不算，避免假分歧跑滿第二輪。
+     */
     private boolean reevaluate(JSONObject t, List<Role> roles) throws Exception {
         String topic = t.optString("topic", "");
+        Map<String, String> before = new HashMap<>();
+        JSONArray turns = t.optJSONArray("turns");
+        if (turns != null) {
+            for (int i = 0; i < turns.length(); i++) {
+                JSONObject row = turns.optJSONObject(i);
+                if (row != null && "independent".equals(row.optString("stage"))) {
+                    before.put(row.optString("role"), coreOf(row.optString("text")));
+                }
+            }
+        }
         Map<String, String> core = lastCore(t);
-        boolean changed = false;
-        for (int i = 0; i < roles.size(); i++) {
-            Role role = roles.get(i);
-            step(t, "重新評估：" + role.name, 52);
+        step(t, "重新評估", 52);
+        List<String> systems = new ArrayList<>();
+        List<String> users = new ArrayList<>();
+        for (Role role : roles) {
             StringBuilder others = new StringBuilder();
             for (Map.Entry<String, String> e : core.entrySet()) {
                 if (e.getKey().equals(role.name)) continue;
                 others.append("【").append(e.getKey()).append("】").append(cut(e.getValue(), 120)).append("\n");
             }
-            String sys = BASE_RULE + "\n你負責的角度：" + role.lens
-                    + "\n現在是重新評估。不准只寫「同意以上」。";
-            String user = "題目：" + topic + "\n\n你上一輪的核心觀點：\n" + cut(core.get(role.name), 160)
+            systems.add(role.systemPrompt()
+                    + "\n現在是重新評估。不准只寫「同意以上」。最後多寫一行「結論變化：有」或「結論變化：無」。");
+            users.add("題目：" + topic + "\n\n你上一輪的核心觀點：\n" + cut(core.get(role.name), 160)
                     + "\n\n其他人的質疑：\n" + others
                     + "\n請回答：你有沒有改變結論？改變了就寫改了什麼、為什麼；沒改就寫為什麼這些質疑不成立。"
-                    + "\n如果你認為還需要查一個具體的數字或消息才能定案，寫在「驗證方法」裡。";
-            String text = askNine(t, sys, user);
-            addTurn(t, "reevaluate", role.name, text);
-            String low = text;
-            if (low.contains("改變") || low.contains("修正") || low.contains("調整")
-                    || low.contains("改為") || low.contains("不再") || low.contains("撤回")) {
-                changed = true;
-            }
+                    + "\n最後一行寫「結論變化：有」或「結論變化：無」，照實寫。");
+        }
+        List<String> texts = runParallel(t, roles, systems, users, "reevaluate");
+        boolean changed = false;
+        for (int i = 0; i < roles.size(); i++) {
+            String text = texts.get(i);
+            addTurn(t, "reevaluate", roles.get(i).name, text);
+            boolean marked = text.contains("結論變化：有") || text.contains("結論變化:有");
+            String oldCore = before.get(roles.get(i).name);
+            String newCore = coreOf(text);
+            boolean reallyDifferent = oldCore == null
+                    || !oldCore.replaceAll("\\s", "").equals(newCore.replaceAll("\\s", ""));
+            if (marked && reallyDifferent) changed = true;
         }
         return changed;
+    }
+
+    /** 立場變化紀錄＋未被回答的質疑，餵給主席（不再只看最後一輪）。 */
+    private String stanceLog(JSONObject t) {
+        JSONArray turns = t.optJSONArray("turns");
+        if (turns == null) return "";
+        Map<String, String> firstCore = new LinkedHashMap<>();
+        Map<String, String> lastCoreMap = new LinkedHashMap<>();
+        Map<String, String> reevalText = new HashMap<>();
+        List<String[]> challenges = new ArrayList<>();
+        for (int i = 0; i < turns.length(); i++) {
+            JSONObject row = turns.optJSONObject(i);
+            if (row == null) continue;
+            String role = row.optString("role");
+            String stage = row.optString("stage");
+            String text = row.optString("text");
+            if ("independent".equals(stage) && !firstCore.containsKey(role)) {
+                firstCore.put(role, coreOf(text));
+            }
+            lastCoreMap.put(role, coreOf(text));
+            if ("debate".equals(stage)) challenges.add(new String[]{role, cut(coreOf(text), 100)});
+            if ("reevaluate".equals(stage)) reevalText.put(role, text);
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append("立場變化紀錄：\n");
+        for (Map.Entry<String, String> e : firstCore.entrySet()) {
+            String now = lastCoreMap.get(e.getKey());
+            boolean moved = now != null
+                    && !e.getValue().replaceAll("\\s", "").equals(now.replaceAll("\\s", ""));
+            sb.append("- ").append(e.getKey()).append(moved ? "（有移動）" : "（未移動）")
+                    .append("：最初「").append(cut(e.getValue(), 80)).append("」");
+            if (moved) sb.append(" → 現在「").append(cut(now, 80)).append("」");
+            sb.append("\n");
+        }
+        List<String> unanswered = new ArrayList<>();
+        for (String[] ch : challenges) {
+            boolean answered = false;
+            for (Map.Entry<String, String> e : reevalText.entrySet()) {
+                if (!e.getKey().equals(ch[0]) && e.getValue().contains(ch[0])) answered = true;
+            }
+            if (!answered) unanswered.add(ch[0] + " 的質疑「" + ch[1] + "」");
+        }
+        if (!unanswered.isEmpty()) {
+            sb.append("未被回答的質疑（裁決時要處理或明說為什麼不處理）：\n");
+            for (String u : unanswered) sb.append("- ").append(u).append("\n");
+        }
+        return sb.toString();
     }
 
     /**
@@ -698,22 +928,24 @@ public class RoundtableEngine {
         }
         String base = "題目：" + topic + "\n\n共同資訊卡：\n" + card
                 + "\n\n各角色最終發言：\n" + views
-                + "\n\n證據整理：\n" + evidence;
+                + "\n\n" + stanceLog(t)
+                + "\n證據整理：\n" + evidence;
         String sysAE = "你是這場圓桌的主席。根據資料卡、各角色最終發言與證據整理，寫最終報告的前五段。\n"
                 + "只寫下面五段，標題照抄、依序輸出，不要寫 F、G、H：\n"
                 + "A. 已確認事實\nB. 共同觀點\nC. 分歧\nD. 尚未解決的問題\nE. 主要風險與不確定性\n"
                 + "規則：\n"
                 + "- 資料卡沒有的數字不要寫；需要的話寫「缺這個數字」。\n"
-                + "- C 段要寫出誰跟誰不同、不同在哪一句。\n"
+                + "- C 段要寫出誰跟誰不同、不同在哪一句，並引用立場變化紀錄：誰移動了、為什麼。\n"
+                + "- D 段要包含未被回答的質疑。\n"
                 + "- 每一段至少 120 字，A~E 合計至少 500 字。\n"
                 + "- 一律繁體中文，不要簡體字，不要前言與結尾客套。";
         String sysFH = "你是這場圓桌的主席，正在延續同一份最終報告。這次只寫最後三段。\n"
                 + "只寫下面三段，標題照抄、依序輸出，前面的段不要再重寫：\n"
                 + "F. 綜合結論\nG. 建議採取的行動\nH. 後續驗證方式\n"
                 + "規則：\n"
-                + "- F 段要講清楚選這個結論、不選另一個的理由。\n"
+                + "- F 段要講清楚選這個結論、不選另一個的理由，並寫明信心程度（高／中／低＋理由）。\n"
                 + "- G 段要寫誰、什麼時候、做到什麼程度。\n"
-                + "- H 段要寫去哪裡查什麼、什麼結果算推翻這個結論。\n"
+                + "- H 段要寫去哪裡查什麼，並明寫「推翻條件：」什麼證據出現就推翻這個結論。\n"
                 + "- F 段至少 150 字，G 段至少 150 字，H 段至少 100 字。\n"
                 + "- 一律繁體中文，不要簡體字。";
         String problem = "";
@@ -825,16 +1057,45 @@ public class RoundtableEngine {
      * 裁決專用的模型呼叫：照設定的順序優先，失敗才換下一顆；
      * 全部都在冷卻時等到最早恢復再試，不直接放棄。
      */
-    private String askStrong(JSONObject t, String sys, String user, String stage, int maxTokens) throws Exception {
+    /** 候選順序：指定 id 第一，其餘雲端依能力分數降冪，地端最後。 */
+    private List<JSONObject> orderedModels(JSONObject t, String firstId) {
         JSONArray models = t.optJSONArray("models");
-        if (models == null || models.length() == 0) throw new Exception("沒有可用的模型，先到設定填金鑰");
-        int n = models.length();
+        List<JSONObject> cloud = new ArrayList<>();
+        List<JSONObject> local = new ArrayList<>();
+        JSONObject first = null;
+        if (models != null) {
+            for (int i = 0; i < models.length(); i++) {
+                JSONObject m = models.optJSONObject(i);
+                if (m == null) continue;
+                if (firstId != null && firstId.equals(m.optString("id"))) first = m;
+                else if ("local".equals(m.optString("provider"))) local.add(m);
+                else cloud.add(m);
+            }
+        }
+        Collections.sort(cloud, new java.util.Comparator<JSONObject>() {
+            @Override
+            public int compare(JSONObject a, JSONObject b) {
+                return Double.compare(b.optDouble("capability", 55), a.optDouble("capability", 55));
+            }
+        });
+        List<JSONObject> out = new ArrayList<>();
+        if (first != null) out.add(first);
+        out.addAll(cloud);
+        out.addAll(local);
+        return out;
+    }
+
+    private String askStrong(JSONObject t, String sys, String user, String stage, int maxTokens) throws Exception {
+        // 主席＝前端指定的綜合最強模型（chairModelId），不是清單第一顆（最快的）
+        List<JSONObject> ordered = orderedModels(t, t.optString("chairModelId", ""));
+        if (ordered.isEmpty()) throw new Exception("沒有可用的模型，先到設定填金鑰");
+        int n = ordered.size();
         Exception last = null;
         long deadline = System.currentTimeMillis() + 90000;
         while (System.currentTimeMillis() < deadline) {
             checkCancel(t.optString("id"));
             for (int i = 0; i < n; i++) {
-                JSONObject m = models.getJSONObject(i);
+                JSONObject m = ordered.get(i);
                 String key = m.optString("id", "");
                 Long cool = cooldown.get(key);
                 if (cool != null && cool > System.currentTimeMillis()) continue;
@@ -848,11 +1109,13 @@ public class RoundtableEngine {
                         out = httpChat(m, sys, user, maxTokens);
                     }
                     if (out == null || out.trim().isEmpty()) throw new Exception("空回覆");
-                    lastModel = label;
-                    JSONObject meta = meta(t);
-                    meta.put("calls", meta.optInt("calls") + 1);
+                    lastModel.set(label);
+                    synchronized (t) {
+                        JSONObject meta = meta(t);
+                        meta.put("calls", meta.optInt("calls") + 1);
+                        meta.put("chairModel", label);
+                    }
                     save(t);
-                    Thread.sleep(700);
                     return normalize(out);
                 } catch (Cancelled c) {
                     throw c;
@@ -864,7 +1127,7 @@ public class RoundtableEngine {
             }
             long soonest = Long.MAX_VALUE;
             for (int i = 0; i < n; i++) {
-                Long cool = cooldown.get(models.getJSONObject(i).optString("id", ""));
+                Long cool = cooldown.get(ordered.get(i).optString("id", ""));
                 if (cool != null) soonest = Math.min(soonest, cool);
             }
             long wait = soonest == Long.MAX_VALUE ? 5000 : Math.max(1500, soonest - System.currentTimeMillis() + 500);
@@ -875,6 +1138,7 @@ public class RoundtableEngine {
 
     private void logSwap(JSONObject t, String stage, String label, Exception e) {
         try {
+          synchronized (t) {
             JSONObject meta = meta(t);
             meta.put("swaps", meta.optInt("swaps") + 1);
             JSONArray log = meta.optJSONArray("swapLog");
@@ -886,6 +1150,7 @@ public class RoundtableEngine {
             row.put("error", cut(e.getMessage(), 120));
             log.put(row);
             meta.put("swapLog", log);
+          }
         } catch (Exception ignored) {
         }
     }
@@ -971,68 +1236,107 @@ public class RoundtableEngine {
             }
         }
         if (!shared) sb.append("- 目前沒有半數以上的人集中在同一個來源。\n");
+        // 證據驗真：引用編號必須真的存在於資料卡，關鍵數字必須能在卡上找到
+        Set<String> validIds = new HashSet<>();
+        StringBuilder cardText = new StringBuilder();
+        JSONObject research = t.optJSONObject("research");
+        JSONArray facts = research == null ? null : research.optJSONArray("facts");
+        if (facts != null) {
+            for (int i = 0; i < facts.length(); i++) {
+                JSONObject f = facts.optJSONObject(i);
+                if (f == null) continue;
+                validIds.add("[" + f.optString("no") + "]");
+                cardText.append(f.optString("text")).append("\n");
+            }
+        }
+        if (research != null) cardText.append(research.optString("text", ""));
+        String card = cardText.toString();
+        Pattern numPat = Pattern.compile("\\d+(\\.\\d+)?\\s*(%|％|億|萬|元|倍)");
+        for (Map.Entry<String, String> e : finals.entrySet()) {
+            Matcher m = p.matcher(e.getValue());
+            Set<String> fake = new HashSet<>();
+            while (m.find()) if (!validIds.contains(m.group(0))) fake.add(m.group(0));
+            if (!fake.isEmpty()) {
+                sb.append("- ⚠ ").append(e.getKey()).append(" 引用了不存在的來源編號 ")
+                        .append(fake.toString()).append("（疑似編造，該發言的數字不可信）\n");
+            }
+            Matcher nm = numPat.matcher(e.getValue());
+            Set<String> unverified = new HashSet<>();
+            while (nm.find()) {
+                String num = nm.group(0).replaceAll("\\s", "");
+                if (!card.replaceAll("\\s", "").contains(num)) unverified.add(num);
+            }
+            if (!unverified.isEmpty()) {
+                sb.append("- ⚠ ").append(e.getKey()).append(" 的數字在資料卡上找不到：")
+                        .append(unverified.toString()).append("（未驗證）\n");
+            }
+        }
         return sb.toString();
     }
 
-    /* ============================================================ 模型呼叫（輪替＋自動換顆） */
+    /* ============================================================ 模型呼叫（綁角色＋失敗換人） */
 
     private String ask(JSONObject t, String sys, String user, String stage) throws Exception {
         return ask(t, sys, user, stage, 1100);
     }
 
+    /** 無綁定呼叫（研究卡、翻譯）：雲端能力序，地端最後，不再輪替漂移。 */
     private String ask(JSONObject t, String sys, String user, String stage, int maxTokens) throws Exception {
-        JSONArray models = t.optJSONArray("models");
-        if (models == null || models.length() == 0) throw new Exception("沒有可用的模型，先到設定填金鑰");
-        int n = models.length();
-        int attempts = 0;
-        Exception last = null;
-        while (attempts < n * 2) {
-            checkCancel(t.optString("id"));
-            JSONObject m = models.getJSONObject(cursor % n);
-            cursor++;
-            String key = m.optString("id", "");
-            Long cool = cooldown.get(key);
-            if (cool != null && cool > System.currentTimeMillis()) {
-                attempts++;
-                continue;
+        return askOrdered(t, orderedModels(t, ""), sys, user, stage, maxTokens);
+    }
+
+    /** 綁角色呼叫：綁定模型優先，失敗冷卻後才換人（換人有紀錄）。 */
+    private String askBound(JSONObject t, Role role, String sys, String user, String stage) throws Exception {
+        List<JSONObject> ordered = orderedModels(t, role.modelId);
+        // 地端只准落地席（或快速版）；其他席位把地端移到最後備援
+        boolean localAllowed = "action".equals(role.id) || "quick".equals(t.optString("mode", "full"));
+        if (!localAllowed) {
+            List<JSONObject> cloudFirst = new ArrayList<>();
+            List<JSONObject> locals = new ArrayList<>();
+            for (JSONObject m : ordered) {
+                if ("local".equals(m.optString("provider"))) locals.add(m);
+                else cloudFirst.add(m);
             }
-            String label = m.optString("label", m.optString("model", "模型"));
-            try {
-                String out;
-                if ("local".equals(m.optString("provider"))) {
-                    out = localChat(sys, user);
-                    label = "地端 " + m.optString("model", "Gemma");
-                } else {
-                    out = httpChat(m, sys, user, maxTokens);
-                }
-                if (out == null || out.trim().isEmpty()) throw new Exception("空回覆");
-                lastModel = label;
-                JSONObject meta = meta(t);
-                meta.put("calls", meta.optInt("calls") + 1);
-                save(t);
-                // 免費額度通常一分鐘幾十次；每兩次呼叫之間喘一下，避免 429
-                Thread.sleep(700);
-                return normalize(out);
-            } catch (Cancelled c) {
-                throw c;
-            } catch (Exception e) {
-                last = e;
-                cooldown.put(key, System.currentTimeMillis() + 60000);
+            cloudFirst.addAll(locals);
+            ordered = cloudFirst;
+        }
+        return askOrdered(t, ordered, sys, user, stage, 1100);
+    }
+
+    private String askOrdered(JSONObject t, List<JSONObject> ordered, String sys, String user,
+                              String stage, int maxTokens) throws Exception {
+        if (ordered.isEmpty()) throw new Exception("沒有可用的模型，先到設定填金鑰");
+        Exception last = null;
+        for (int pass = 0; pass < 2; pass++) {
+            for (JSONObject m : ordered) {
+                checkCancel(t.optString("id"));
+                String key = m.optString("id", "");
+                Long cool = cooldown.get(key);
+                if (cool != null && cool > System.currentTimeMillis()) continue;
+                String label = m.optString("label", m.optString("model", "模型"));
                 try {
-                    JSONObject meta = meta(t);
-                    meta.put("swaps", meta.optInt("swaps") + 1);
-                    JSONArray log = meta.optJSONArray("swapLog");
-                    if (log == null) log = new JSONArray();
-                    JSONObject row = new JSONObject();
-                    row.put("at", System.currentTimeMillis());
-                    row.put("stage", stage);
-                    row.put("model", label);
-                    row.put("error", cut(e.getMessage(), 120));
-                    log.put(row);
-                    meta.put("swapLog", log);
-                } catch (Exception ignored) {
+                    String out;
+                    if ("local".equals(m.optString("provider"))) {
+                        out = localChat(sys, user);
+                        label = "地端 " + m.optString("model", "Gemma");
+                    } else {
+                        out = httpChat(m, sys, user, maxTokens);
+                    }
+                    if (out == null || out.trim().isEmpty()) throw new Exception("空回覆");
+                    lastModel.set(label);
+                    synchronized (t) {
+                        JSONObject meta = meta(t);
+                        meta.put("calls", meta.optInt("calls") + 1);
+                    }
+                    save(t);
+                    return normalize(out);
+                } catch (Cancelled c) {
+                    throw c;
+                } catch (Exception e) {
+                    last = e;
+                    cooldown.put(key, System.currentTimeMillis() + 60000);
+                    logSwap(t, stage, label, e);
                 }
-                attempts++;
             }
         }
         throw last == null ? new Exception("所有模型都失敗了") : last;
@@ -1076,7 +1380,7 @@ public class RoundtableEngine {
         return text;
     }
 
-    private String localChat(String sys, String user) throws Exception {
+    private synchronized String localChat(String sys, String user) throws Exception {
         File dir = new File(app.getFilesDir(), "models");
         File model = new File(dir, "gemma-4-E2B-it.litertlm");
         if (!model.exists()) throw new Exception("地端模型還沒下載");
@@ -1087,27 +1391,29 @@ public class RoundtableEngine {
         return out.getText();
     }
 
-    /* ============================================================ 九項格式 */
+    /* ============================================================ 透鏡格式守門 */
 
-    private String askNine(JSONObject t, String sys, String user) throws Exception {
-        String out = ask(t, sys, user, t.optString("state", ""));
+    private String askLens(JSONObject t, Role role, String sys, String user, String stage) throws Exception {
+        String out = askBound(t, role, sys, user, stage);
         if (looksLikeEcho(out)) {
-            out = ask(t, sys, user + "\n\n（上一次你把指令複述出來了，請直接寫你的九項分析。）", t.optString("state", ""));
+            out = askBound(t, role, sys, user + "\n\n（上一次你把指令複述出來了，請直接寫你的分析。）", stage);
         }
-        List<String> missing = missingItems(out);
+        List<String> missing = missingItems(out, role.requiredItems());
         if (missing.size() >= 2) {
-            String again = ask(t, sys, user + "\n\n上一次缺了：" + join(missing)
-                    + "。請重寫，九項都要有，每項最多兩句。", t.optString("state", ""));
-            if (!looksLikeEcho(again) && missingItems(again).size() < missing.size()) out = again;
+            String again = askBound(t, role, sys, user + "\n\n上一次缺了：" + join(missing)
+                    + "。請重寫，指定項目都要有，每項最多三句。", stage);
+            if (!looksLikeEcho(again) && missingItems(again, role.requiredItems()).size() < missing.size()) {
+                out = again;
+            }
         }
-        List<String> still = missingItems(out);
+        List<String> still = missingItems(out, role.requiredItems());
         if (still.size() >= 2) out = out + "\n（格式不全：缺 " + join(still) + "）";
         return out;
     }
 
-    private static List<String> missingItems(String text) {
+    private static List<String> missingItems(String text, List<String> required) {
         List<String> missing = new ArrayList<>();
-        for (String item : ITEMS) {
+        for (String item : required) {
             if (!text.contains(item)) missing.add(item);
         }
         return missing;
@@ -1117,7 +1423,7 @@ public class RoundtableEngine {
         if (text == null) return true;
         int hits = 0;
         if (text.contains("你是一場多 AI 圓桌")) hits++;
-        if (text.contains("輸出格式（每一項")) hits++;
+        if (text.contains("共同項目（每席都要）")) hits++;
         if (text.contains("鐵律：")) hits++;
         return hits >= 2;
     }
@@ -1153,9 +1459,15 @@ public class RoundtableEngine {
         if (start < 0) start = text.indexOf(':', i);
         if (start < 0) start = i + 4;
         String rest = text.substring(start + 1);
-        int end = rest.indexOf("事實依據");
-        if (end < 0) end = Math.min(rest.length(), 160);
-        return cut(rest.substring(0, end).trim(), 160);
+        int end = rest.length();
+        String[] heads = {"信心程度", "事實依據", "主張與來源對照", "失敗情境", "下一步",
+                "前提質疑", "證據品質", "使用者與情境", "可行性", "籌碼面", "可能法條",
+                "受眾與痛點", "證據強度", "市場與機會成本", "現金流與安全邊際"};
+        for (String h : heads) {
+            int at = rest.indexOf(h);
+            if (at >= 0 && at < end) end = at;
+        }
+        return cut(rest.substring(0, Math.min(end, 160)).trim(), 160);
     }
 
     /* ============================================================ 存檔與進度 */
@@ -1175,18 +1487,20 @@ public class RoundtableEngine {
     }
 
     private void addTurn(JSONObject t, String stage, String role, String text) throws Exception {
+      synchronized (t) {
         JSONArray turns = t.optJSONArray("turns");
         if (turns == null) turns = new JSONArray();
         JSONObject row = new JSONObject();
         row.put("stage", stage);
         row.put("role", role);
         row.put("text", text);
-        row.put("model", lastModel);
+        row.put("model", lastModel.get() == null ? "" : lastModel.get());
         row.put("at", System.currentTimeMillis());
         turns.put(row);
         t.put("turns", turns);
         save(t);
         emit(t);
+      }
     }
 
     private JSONObject meta(JSONObject t) throws Exception {
@@ -1199,11 +1513,13 @@ public class RoundtableEngine {
     }
 
     private void save(JSONObject t) {
+      synchronized (t) {
         try {
             store.save(t);
         } catch (Exception e) {
             Log.e(TAG, "save failed", e);
         }
+      }
     }
 
     private void emit(JSONObject t) {

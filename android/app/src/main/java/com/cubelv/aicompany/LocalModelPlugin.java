@@ -4215,10 +4215,14 @@ public class LocalModelPlugin extends Plugin {
                 call.reject("先到設定填至少一組模型金鑰");
                 return;
             }
+            JSArray roles = call.getArray("roles");
             String id = engine.create(topic.trim(), mode,
                     web == null || web, useLocal != null && useLocal,
                     list, finmind == null ? "" : finmind,
-                    rounds == null ? 2 : rounds);
+                    rounds == null ? 2 : rounds,
+                    call.getString("preset", "auto"),
+                    roles == null ? null : roles,
+                    call.getString("chairModelId", ""));
             RoundtableService.start(getContext(), id, topic.trim());
             JSObject ret = new JSObject();
             ret.put("id", id);
