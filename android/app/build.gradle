@@ -8,8 +8,8 @@ android {
         applicationId "com.cubelv.aicompany"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 163
-        versionName "0.50.57"
+        versionCode 164
+        versionName "0.50.58"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         // 手機只裝 arm64 版：本機生影片的引擎與模型本來就排除 32 位元裝置
         ndk {
@@ -73,6 +73,12 @@ android {
         jniLibs {
             // 掃描文字與聽譯共用同一份 ONNX Runtime；其他套件若也帶同名原生檔，取第一份
             pickFirst '**/libonnxruntime.so'
+        }
+        resources {
+            // JavaMail 兩顆 jar（android-mail／android-activation）都帶 META-INF/LICENSE.md
+            // 與 NOTICE.md，AGP 預設排除清單只涵蓋 .txt 版，.md 版會在
+            // mergeDebugJavaResource 因同路徑重複檔案失敗（v0.50.57 CI exit 1 無 annotation）
+            pickFirsts += ['META-INF/LICENSE.md', 'META-INF/NOTICE.md', 'META-INF/LICENSE.txt', 'META-INF/NOTICE.txt']
         }
     }
 }
