@@ -1049,6 +1049,8 @@ export const th: Record<string, string> = {
   scout_quota: "โควตาฟรี: {q}",
   scout_password: "รหัสผ่าน",
   scout_show_password: "แสดงรหัสผ่าน",
+  scout_abandon: "เลิกผู้ให้บริการนี้",
+  scout_evidence: "หลักฐาน LLM: {e}",
   advanced_title: "การตั้งค่าขั้นสูง",
   ceo_behavior_title: "พฤติกรรม CEO",
   gh_token_label: "GitHub Token (Personal Access Token)",

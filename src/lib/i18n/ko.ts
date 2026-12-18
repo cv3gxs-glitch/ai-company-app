@@ -1049,6 +1049,8 @@ export const ko: Record<string, string> = {
   scout_quota: "무료 한도: {q}",
   scout_password: "로그인 비밀번호",
   scout_show_password: "비밀번호 보기",
+  scout_abandon: "이 공급자 포기",
+  scout_evidence: "LLM 근거: {e}",
   advanced_title: "고급 설정",
   ceo_behavior_title: "CEO 동작",
   gh_token_label: "GitHub Token (Personal Access Token)",

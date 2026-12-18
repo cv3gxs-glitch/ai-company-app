@@ -1049,6 +1049,8 @@ export const vi: Record<string, string> = {
   scout_quota: "Hạn mức miễn phí: {q}",
   scout_password: "Mật khẩu",
   scout_show_password: "Xem mật khẩu",
+  scout_abandon: "Bỏ nhà cung cấp này",
+  scout_evidence: "Bằng chứng LLM: {e}",
   advanced_title: "Cài đặt nâng cao",
   ceo_behavior_title: "Hành vi CEO",
   gh_token_label: "GitHub Token (Personal Access Token)",

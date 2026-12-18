@@ -40,7 +40,9 @@ normalizeCandidate,
 parseMarkdownProviders,
 parseScoutExtraction,
 registerBlockReason,
+sanitizeRegistry,
 transitionCandidate,
+validateLlmCandidate,
 type CandidateInput,
 type CandidateStatus,
 type ProviderCandidate,
@@ -148,7 +150,12 @@ try {
 const raw = localStorage.getItem(REGISTRY_KEY);
 if (raw) {
 const parsed = JSON.parse(raw) as ProviderCandidate[];
-if (Array.isArray(parsed)) return parsed.filter((c) => c && c.id && c.name);
+if (Array.isArray(parsed)) {
+// v0.50.72：既有非 LLM（dev.to）與既有供應商（Cloudflare Workers AI）自動略過
+const clean = sanitizeRegistry(parsed.filter((c) => c && c.id && c.name), Date.now());
+if (JSON.stringify(clean)!== JSON.stringify(parsed)) saveRegistry(clean);
+return clean;
+}
 }
 } catch {
 /* 讀不到當空 */
@@ -225,7 +232,9 @@ const EXTRACT_SYSTEM =
 '{"name":"供應商名稱","signupUrl":"註冊或官網網址","endpoint":"OpenAI 相容 API 端點（不知道給空字串）",' +
 '"freeQuota":"免費額度說明","creditCardRequired":true/false/null,' +
 '"openAiCompatible":true/false/null,"notableModels":["模型名"]}。' +
-'只列真的有免費 API 的供應商，不要列新聞站、清單站本身、或要付費才有 API 的。' +
+'只列真的提供 LLM 推論 API（chat completions/文字生成模型呼叫）的供應商，必須附 endpoint 或模型名當證據；' +
+'絕對不要列社群/部落格/新聞/論壇類網站（例如 dev.to、Forem、Medium、Reddit、NewsAPI），它們的 API 不是 LLM 推論。' +
+'不要列清單站本身、或要付費才有 API 的；沒有推論證據就不要列。' +
 '網址必須出現在資料裡，不要編造。最多 15 筆，依免費額度慷慨程度排序。';
 
 async function pickLightKeys(): Promise<KeyEntry[]> {
@@ -350,6 +359,7 @@ const known = knownProviderKeys(
 keys.map((k) => ({ label: k.label, baseUrl: k.baseUrl})),
 Object.values(PROVIDER_PRESETS).map((p) => p.name),
 );
+const validCount = candidates.filter((c) => validateLlmCandidate(c).ok).length;
 const { registry, added} = mergeCandidates(loadRegistry(), candidates, known, now);
 saveRegistry(registry);
 const cfg = loadScoutConfig();
@@ -360,7 +370,7 @@ source: 'providerScout.run',
 message:
 `供應商偵察完成：新增 ${added.length} 家` +
 (added.length? '（' + added.map((c) => c.name).slice(0, 5).join('、') + '）': '') +
-`，來源成功 ${sourcesOk.length}、失敗 ${sourcesFailed.length}`,
+`，來源成功 ${sourcesOk.length}、失敗 ${sourcesFailed.length}，非 LLM 過濾 ${candidates.length - validCount} 家`,
 meta: { added: added.length, failed: sourcesFailed.length},
 });
 return { added, registry, sourcesOk, sourcesFailed};
@@ -525,7 +535,7 @@ try {
 const password = await loadOrCreatePassword(candidate.id);
 const startedAt = Date.now();
 const signup = await runSignupForm(
-{ url: candidate.signupUrl, email, password},
+{ url: candidate.signupUrl, email, password, name: email.split('@')[0]},
 deps,
 );
 if (signup.status === 'error') return fail(signup.text);
@@ -536,7 +546,7 @@ updateCandidateStatus(candidate.id, 'failed', '等待使用者處理驗證後續
 transitionTask(taskId, 'failed', { error: '等待使用者處理', step: '交接使用者'});
 return {
 ok: false,
-text: signup.text + '\n處理完後到設定頁對這家按「繼續申請」，我會接著完成。',
+text: signup.text + '\n處理完後到設定頁對這家按「繼續申請」，我會接著完成；不想申請了就按「放棄此供應商」。',
 handoff: signup.handoff,
 candidate: loadRegistry().find((c) => c.id === candidate!.id) || candidate,
 };

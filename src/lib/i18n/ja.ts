@@ -1049,6 +1049,8 @@ export const ja: Record<string, string> = {
   scout_quota: "無料枠：{q}",
   scout_password: "ログインパスワード",
   scout_show_password: "パスワード表示",
+  scout_abandon: "このプロバイダーを諦める",
+  scout_evidence: "LLM の証拠：{e}",
   advanced_title: "詳細設定",
   ceo_behavior_title: "CEO の動作",
   gh_token_label: "GitHub Token（Personal Access Token）",

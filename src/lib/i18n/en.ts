@@ -1049,6 +1049,8 @@ export const en: Record<string, string> = {
   scout_quota: "Free quota: {q}",
   scout_password: "Login password",
   scout_show_password: "Show password",
+  scout_abandon: "Abandon this provider",
+  scout_evidence: "LLM evidence: {e}",
   advanced_title: "Advanced",
   ceo_behavior_title: "CEO behavior",
   gh_token_label: "GitHub Token (Personal Access Token)",

@@ -3,6 +3,8 @@
 // 跑法：node --experimental-transform-types tests/model-sync.test.mjs
 import assert from 'node:assert/strict';
 import {
+  canonicalProviderId,
+  dedupeKeyEntries,
   mergeDiscovered,
   modelsEndpoint,
   parseModelList,
@@ -153,6 +155,61 @@ check('隔離模型路由低權重（排在正常模型後）', () => {
   );
   assert.equal(ranked[0].candidate.id, 'old');
   assert.equal(ranked[1].eligible, true, '隔離仍可當備援');
+});
+
+
+check('Cohere/Cohere 寫程式重複條目合併成一家，模型去重、用途不變', () => {
+  const base = 'https://api.cohere.ai/compatibility/v1';
+  const mkEntry = (id, provider, model, extra = {}) => ({
+    id, label: provider, provider, model, baseUrl: base, apiKey: 'same-key', createdAt: 1, ...extra,
+  });
+  const keys = [
+    mkEntry('c1', 'cohere', 'command-a-plus-05-2026'),
+    mkEntry('cc1', 'cohereCode', 'north-mini-code-1.0'),
+    // modelSync 把完整清單加進兩邊造成的重複
+    mkEntry('auto_cohere_command', 'cohere', 'command-a-plus-05-2026', { autoManaged: true, quarantine: true }),
+    mkEntry('auto_cohereCode_command', 'cohereCode', 'command-a-plus-05-2026', { autoManaged: true, quarantine: true }),
+    mkEntry('auto_cohere_north', 'cohere', 'north-mini-code-1.0', { autoManaged: true, quarantine: true }),
+    mkEntry('auto_cohereCode_north', 'cohereCode', 'north-mini-code-1.0', { autoManaged: true, quarantine: true }),
+  ];
+  const { keys: out, idMap, removed } = dedupeKeyEntries(keys, new Set(['cc1']));
+  assert.equal(out.length, 2);
+  assert.equal(removed, 4);
+  assert.ok(out.every((k) => k.provider === 'cohere'));
+  assert.deepEqual(out.map((k) => k.model).sort(), ['command-a-plus-05-2026', 'north-mini-code-1.0']);
+  // 受保護/手動條目保留 id，brainOrder 可遷移
+  assert.ok(out.some((k) => k.id === 'cc1'));
+  assert.equal(idMap.get('auto_cohereCode_north'), 'cc1');
+  // 用途以 model id 判定
+  assert.deepEqual(purposesForModel('cohere', 'north-mini-code-1.0'), ['coding']);
+  assert.ok(purposesForModel('cohere', 'command-a-plus-05-2026').includes('chat'));
+  assert.ok(!purposesForModel('cohere', 'command-a-plus-05-2026').includes('coding'));
+  assert.equal(canonicalProviderId('cohereCode'), 'cohere');
+});
+
+check('mergeDiscovered canonical 同步：cohereCode 來源不重複加 cohere 已有模型', () => {
+  const base = 'https://api.cohere.ai/compatibility/v1';
+  const keys = [
+    { id: 'c1', label: 'Cohere', provider: 'cohere', model: 'command-a-plus-05-2026', baseUrl: base, apiKey: 'k', createdAt: 1 },
+    { id: 'cc1', label: 'Cohere 寫程式', provider: 'cohereCode', model: 'north-mini-code-1.0', baseUrl: base, apiKey: 'k', createdAt: 1 },
+  ];
+  const source = keys[1];
+  const { keys: out, added } = mergeDiscovered(
+    keys, source,
+    [{ id: 'command-a-plus-05-2026' }, { id: 'north-mini-code-1.0' }],
+    1000, new Set(), { name: 'Cohere', model: 'command-a-plus-05-2026' },
+  );
+  assert.equal(added.length, 0);
+  assert.equal(out.length, 2);
+  assert.ok(out.every((k) => k.provider === 'cohere'));
+});
+
+check('不同金鑰/端點不誤合併', () => {
+  const keys = [
+    { id: 'a', label: 'X', provider: 'custom', model: 'llama-3.3-70b', baseUrl: 'https://api.x.ai/v1', apiKey: 'k1', createdAt: 1 },
+    { id: 'b', label: 'X2', provider: 'custom', model: 'llama-3.3-70b', baseUrl: 'https://api.x.ai/v1', apiKey: 'k2', createdAt: 1 },
+  ];
+  assert.equal(dedupeKeyEntries(keys).keys.length, 2);
 });
 
 console.log(passed + ' passed');

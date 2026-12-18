@@ -18,6 +18,8 @@ buildExtractScript,
 buildFillCodeScript,
 buildSignupFillScript,
 buildSignupSubmitScript,
+buildOnboardingFillScript,
+buildOnboardingNextScript,
 buildFillScript,
 buildScrollScript,
 buildSubmitScript,
@@ -32,6 +34,7 @@ validateBrowseUrl,
 type BrowseAction,
 type PageSnapshot,
 } from './ceoBrowserCore';
+import { detectCsrfError, detectOnboardingPage, deriveUsername } from './providerScoutCore';
 
 interface CeoBrowserPlugin {
 open(options: { url: string; timeoutMs?: number}): Promise<{
@@ -537,52 +540,118 @@ export async function runSignupForm(
   if (!v.ok) return { status: 'error', text: '註冊網址不合法：' + v.error, url: opts.url };
   ensureHandoffListener();
   const run = async (): Promise<SignupStepResult> => {
-    deps.stage('開啟註冊頁：' + hostOf(v.url) + '…');
-    await nativeCall(CeoBrowser.open({ url: v.url, timeoutMs: 30000 }), 35000, deps.signal);
-    await settle(30000, deps.signal);
-    let snap = await signupSnapshot(deps);
-    const cap = detectCaptcha(snap);
-    if (cap.detected) {
-      const h = await makeHandoff('註冊頁出現驗證（captcha），CEO 不能代解', snap, deps, '註冊流程暫停。');
-      return { status: 'captcha', text: h.text, url: snap.url, handoff: h.handoff };
-    }
-    deps.stage('填寫註冊表單…');
-    const fill = await evalScript(
-      buildSignupFillScript({ email: opts.email, password: opts.password, name: opts.name }),
-      20000,
-      deps.signal,
-    );
-    if (fill?.blocked === 'payment-form') {
-      return { status: 'error', text: '這家註冊要求付款資料，依規則停止不申請。', url: snap.url };
-    }
-    if (!fill?.ok) {
-      const h = await makeHandoff(
-        '註冊表單需要你親自處理（' + String(fill?.error || '找不到信箱欄位') + '）',
-        snap, deps, '註冊流程暫停。',
+    let csrfRetried = false;
+    // CSRF/authenticity token 錯誤：重載頁面重填重送一次，絕不無限迴圈
+    for (let attempt = 0; attempt < 2; attempt++) {
+      deps.stage(attempt === 0 ? '開啟註冊頁：' + hostOf(v.url) + '…' : '頁面憑證過期，重新載入再填一次…');
+      await nativeCall(CeoBrowser.open({ url: v.url, timeoutMs: 30000 }), 35000, deps.signal);
+      await settle(30000, deps.signal);
+      let snap = await signupSnapshot(deps);
+      const cap = detectCaptcha(snap);
+      if (cap.detected) {
+        const h = await makeHandoff('註冊頁出現驗證（captcha），CEO 不能代解', snap, deps, '註冊流程暫停。');
+        return { status: 'captcha', text: h.text, url: snap.url, handoff: h.handoff };
+      }
+      deps.stage('填寫註冊表單…');
+      const fill = await evalScript(
+        buildSignupFillScript({ email: opts.email, password: opts.password, name: opts.name }),
+        20000,
+        deps.signal,
       );
-      return { status: 'needs-user', text: h.text, url: snap.url, handoff: h.handoff };
+      if (fill?.blocked === 'payment-form') {
+        return { status: 'error', text: '這家註冊要求付款資料，依規則停止不申請。', url: snap.url };
+      }
+      if (!fill?.ok) {
+        // 可能已登入直接進 onboarding，往下走 onboarding 處理
+        if (!detectOnboardingPage(snap.url, snapshotText(snap))) {
+          const h = await makeHandoff(
+            '註冊表單需要你親自處理（' + String(fill?.error || '找不到信箱欄位') + '）。' +
+            '不想申請這家也可以回設定頁按「放棄此供應商」',
+            snap, deps, '註冊流程暫停。',
+          );
+          return { status: 'needs-user', text: h.text, url: snap.url, handoff: h.handoff };
+        }
+      } else {
+        await sleep(600, deps.signal);
+        deps.stage('送出註冊…');
+        const submit = await evalScript(buildSignupSubmitScript(), 20000, deps.signal);
+        if (!submit?.ok) {
+          const h = await makeHandoff('找不到註冊送出按鈕，需要你親自點。不想申請這家也可以回設定頁按「放棄此供應商」', snap, deps, '註冊流程暫停。');
+          return { status: 'needs-user', text: h.text, url: snap.url, handoff: h.handoff };
+        }
+        await settle(30000, deps.signal);
+        snap = await signupSnapshot(deps);
+      }
+      const cap2 = detectCaptcha(snap);
+      if (cap2.detected) {
+        const h = await makeHandoff('送出後出現驗證（captcha），CEO 不能代解', snap, deps, '註冊流程暫停。');
+        return { status: 'captcha', text: h.text, url: snap.url, handoff: h.handoff };
+      }
+      if (detectCsrfError(snapshotText(snap)) && !csrfRetried) {
+        csrfRetried = true;
+        continue;
+      }
+      // onboarding/個人檔案頁：合理填 name/username/bio，選填步驟 Skip，最多 3 步
+      let onboardingSteps = 0;
+      while (detectOnboardingPage(snap.url, snapshotText(snap)) && onboardingSteps < 3) {
+        onboardingSteps++;
+        deps.stage('填寫個人檔案（onboarding 第 ' + onboardingSteps + ' 步）…');
+        await evalScript(
+          buildOnboardingFillScript({
+            name: opts.name || deriveUsername(opts.email),
+            username: deriveUsername(opts.email),
+            bio: 'Building AI apps.',
+          }),
+          20000,
+          deps.signal,
+        ).catch(() => null);
+        await sleep(500, deps.signal);
+        const next = await evalScript(buildOnboardingNextScript(), 20000, deps.signal).catch(() => null);
+        if (!next?.ok) break;
+        await settle(30000, deps.signal);
+        snap = await signupSnapshot(deps);
+        if (detectCsrfError(snapshotText(snap)) && !csrfRetried) {
+          csrfRetried = true;
+          deps.stage('個人檔案頁憑證過期，重新載入再填一次…');
+          await nativeCall(CeoBrowser.open({ url: snap.url, timeoutMs: 30000 }), 35000, deps.signal);
+          await settle(30000, deps.signal);
+          snap = await signupSnapshot(deps);
+          await evalScript(
+            buildOnboardingFillScript({
+              name: opts.name || deriveUsername(opts.email),
+              username: deriveUsername(opts.email),
+              bio: 'Building AI apps.',
+            }),
+            20000,
+            deps.signal,
+          ).catch(() => null);
+          await sleep(500, deps.signal);
+          await evalScript(buildOnboardingNextScript(), 20000, deps.signal).catch(() => null);
+          await settle(30000, deps.signal);
+          snap = await signupSnapshot(deps);
+        }
+        if (detectCaptcha(snap).detected) {
+          const h = await makeHandoff('個人檔案頁出現驗證（captcha），CEO 不能代解', snap, deps, '註冊流程暫停。');
+          return { status: 'captcha', text: h.text, url: snap.url, handoff: h.handoff };
+        }
+      }
+      if (detectOnboardingPage(snap.url, snapshotText(snap)) || detectCsrfError(snapshotText(snap))) {
+        const h = await makeHandoff(
+          '註冊卡在個人檔案/憑證頁面，重試過仍無法自動完成。請你親自完成這一頁，' +
+          '或回設定頁按「放棄此供應商」略過這家',
+          snap, deps, '註冊流程暫停。',
+        );
+        return { status: 'needs-user', text: h.text, url: snap.url, handoff: h.handoff };
+      }
+      recordDiag({
+        category: 'tool',
+        source: 'ceoBrowser.signup',
+        message: '供應商註冊表單已送出',
+        meta: { host: hostOf(snap.url) },
+      });
+      return { status: 'submitted', text: snapshotText(snap), url: snap.url };
     }
-    await sleep(600, deps.signal);
-    deps.stage('送出註冊…');
-    const submit = await evalScript(buildSignupSubmitScript(), 20000, deps.signal);
-    if (!submit?.ok) {
-      const h = await makeHandoff('找不到註冊送出按鈕，需要你親自點', snap, deps, '註冊流程暫停。');
-      return { status: 'needs-user', text: h.text, url: snap.url, handoff: h.handoff };
-    }
-    await settle(30000, deps.signal);
-    snap = await signupSnapshot(deps);
-    const cap2 = detectCaptcha(snap);
-    if (cap2.detected) {
-      const h = await makeHandoff('送出後出現驗證（captcha），CEO 不能代解', snap, deps, '註冊流程暫停。');
-      return { status: 'captcha', text: h.text, url: snap.url, handoff: h.handoff };
-    }
-    recordDiag({
-      category: 'tool',
-      source: 'ceoBrowser.signup',
-      message: '供應商註冊表單已送出',
-      meta: { host: hostOf(snap.url) },
-    });
-    return { status: 'submitted', text: snapshotText(snap), url: snap.url };
+    return { status: 'error', text: '註冊頁憑證錯誤重試後仍失敗，已停止（不無限重試）。可回設定頁按「放棄此供應商」。', url: v.url };
   };
   const chained = browseChain.then(run);
   browseChain = chained.catch(() => undefined);

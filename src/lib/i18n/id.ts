@@ -1049,6 +1049,8 @@ export const id: Record<string, string> = {
   scout_quota: "Kuota gratis: {q}",
   scout_password: "Kata sandi",
   scout_show_password: "Lihat kata sandi",
+  scout_abandon: "Tinggalkan penyedia ini",
+  scout_evidence: "Bukti LLM: {e}",
   advanced_title: "Pengaturan lanjutan",
   ceo_behavior_title: "Perilaku CEO",
   gh_token_label: "GitHub Token (Personal Access Token)",

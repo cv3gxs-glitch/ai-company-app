@@ -1,6 +1,7 @@
 import { Preferences } from '@capacitor/preferences';
 import { DEFAULT_WEB_SETTINGS, type WebToolSettings } from './web';
 import { purposesForModel, PROVIDER_PURPOSE_TAGS, type ModelPurposeTag, type RoutingPreference } from './modelRouter';
+import { dedupeKeyEntries } from './keyDedupeCore';
 
 export type { RoutingPreference };
 
@@ -149,9 +150,9 @@ const LEGACY_PRESETS: Partial<Record<ProviderId, { baseUrl?: string[]; model?: s
   cohere: { model: ['command-a-03-2025'] },
 };
 
-function migrateKeys(list: KeyEntry[]): { list: KeyEntry[]; changed: boolean } {
+function migrateKeys(list: KeyEntry[]): { list: KeyEntry[]; changed: boolean; idMap: Map<string, string> } {
   let changed = false;
-  const out = list.map((k) => {
+  const mapped = list.map((k) => {
     if (!k || !k.provider || k.provider === 'custom') return k;
     const p = PROVIDER_PRESETS[k.provider];
     if (!p) return k;
@@ -174,7 +175,10 @@ function migrateKeys(list: KeyEntry[]): { list: KeyEntry[]; changed: boolean } {
     }
     return next;
   });
-  return { list: out, changed };
+  // v0.50.72：合併重複 provider 條目（Cohere/Cohere 寫程式同端點同金鑰）
+  const deduped = dedupeKeyEntries(mapped);
+  if (deduped.removed > 0 || deduped.keys.some((k, i) => k.provider !== mapped[i]?.provider)) changed = true;
+  return { list: deduped.keys, changed, idMap: deduped.idMap };
 }
 
 export async function loadKeys(): Promise<KeyEntry[]> {
@@ -183,8 +187,26 @@ export async function loadKeys(): Promise<KeyEntry[]> {
   try {
     const parsed = JSON.parse(value);
     if (!Array.isArray(parsed)) return [];
-    const { list, changed } = migrateKeys(parsed as KeyEntry[]);
+    const { list, changed, idMap } = migrateKeys(parsed as KeyEntry[]);
     if (changed) await saveKeys(list);
+    if (idMap.size) {
+      // brainOrder/ceoCodingModel 指向被合併掉的條目時改指保留條目
+      try {
+        const settings = await loadSettings();
+        let touched = false;
+        const brainOrder = settings.brainOrder.map((id) => {
+          const mappedId = idMap.get(id);
+          if (mappedId) touched = true;
+          return mappedId || id;
+        });
+        let ceoCodingModel = settings.ceoCodingModel;
+        if (ceoCodingModel.startsWith('key:')) {
+          const mappedId = idMap.get(ceoCodingModel.slice(4));
+          if (mappedId) { ceoCodingModel = 'key:' + mappedId; touched = true; }
+        }
+        if (touched) await saveSettings({ ...settings, brainOrder: [...new Set(brainOrder)], ceoCodingModel });
+      } catch { /* 設定遷移失敗不擋金鑰載入 */ }
+    }
     return list;
   } catch {
     return [];

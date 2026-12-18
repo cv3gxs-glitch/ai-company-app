@@ -2,6 +2,9 @@
 // 不 import 任何有副作用的模組，Node runtime test 可直接載入。
 import { purposesForModel } from './modelRouter.ts';
 import type { KeyEntry } from './store.ts';
+import { canonicalProviderId, dedupeKeyEntries, normalizeEndpoint } from './keyDedupeCore.ts';
+
+export { canonicalProviderId, dedupeKeyEntries };
 
 export interface DiscoveredModel {
   id: string;
@@ -154,12 +157,12 @@ export function mergeDiscovered(
   const demoted: string[] = [];
   if (!discovered.length) return { keys, added, removed, demoted };
 
-  const provider = source.provider;
+  const provider = canonicalProviderId(source.provider);
   const discoveredIds = new Set(discovered.map((m) => m.id));
+  // canonical provider＋端點相同視為同一家（cohere/cohereCode 合併同步一次）
   const sameProvider = (k: KeyEntry) =>
-    provider === 'custom'
-      ? k.provider === 'custom' && k.baseUrl === source.baseUrl
-      : k.provider === provider;
+    canonicalProviderId(k.provider) === provider &&
+    normalizeEndpoint(k.baseUrl) === normalizeEndpoint(source.baseUrl);
   const existingModels = new Set(keys.filter(sameProvider).map((k) => k.model));
 
   // 1) 既有條目：還在清單就更新 lastSeen/清 miss；autoManaged 不見了就降權計 miss
@@ -205,7 +208,7 @@ export function mergeDiscovered(
       const entry: KeyEntry = {
         id: 'auto_' + provider + '_' + hashId((provider === 'custom' ? source.baseUrl + ':' : '') + m.id),
         label: (presetName || provider) + ' · ' + m.id.split('/').pop(),
-        provider,
+        provider: provider as KeyEntry['provider'],
         model: m.id,
         baseUrl: source.baseUrl,
         accountId: source.accountId || '',
@@ -224,7 +227,8 @@ export function mergeDiscovered(
       added.push(m.id);
     }
   }
-  return { keys: next, added, removed, demoted };
+  const deduped = dedupeKeyEntries(next, protectedIds);
+  return { keys: deduped.keys, added, removed, demoted };
 }
 
 /** 隔離晉升判定：成功次數夠且成功率不差就解除隔離 */

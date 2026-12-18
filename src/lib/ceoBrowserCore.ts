@@ -574,3 +574,68 @@ return JSON.stringify({ok:true,clicked:__txt(best),score:bestScore});
 }catch(e){return JSON.stringify({ok:false,error:String(e&&e.message||e)});}})()`
   );
 }
+
+
+/** onboarding/個人檔案頁填寫（v0.50.72）：name/username/bio 合理填，選填跳過 */
+export function buildOnboardingFillScript(opts: { name: string; username: string; bio: string }): string {
+  const name = JSON.stringify(String(opts.name || ''));
+  const username = JSON.stringify(String(opts.username || ''));
+  const bio = JSON.stringify(String(opts.bio || ''));
+  return (
+    '(function(){try{' +
+    PAGE_HELPERS +
+    'var displayName=' + name + ';var username=' + username + ';var bio=' + bio + ';' +
+    `
+function setVal(el,value){
+  if(!value||(el.value&&String(el.value).trim()))return false;
+  try{el.focus();}catch(e){}
+  var proto=el.tagName==='TEXTAREA'?window.HTMLTextAreaElement.prototype:window.HTMLInputElement.prototype;
+  var desc=Object.getOwnPropertyDescriptor(proto,'value');
+  if(desc&&desc.set)desc.set.call(el,value);else el.value=value;
+  try{el.dispatchEvent(new Event('input',{bubbles:true}));}catch(e){}
+  try{el.dispatchEvent(new Event('change',{bubbles:true}));}catch(e){}
+  return true;
+}
+function hint(el){
+  var label='';
+  try{var lab=el.id?document.querySelector('label[for="'+el.id+'"]'):null;if(lab)label=lab.textContent||'';}catch(e){}
+  return ((el.type||'')+' '+(el.name||'')+' '+(el.id||'')+' '+(el.placeholder||'')+' '+label+' '+__txt(el)).toLowerCase();
+}
+var filled=[];
+var els=[].slice.call(document.querySelectorAll('input,textarea'));
+for(var i=0;i<els.length;i++){
+  var el=els[i];var type=(el.type||'text').toLowerCase();
+  if(el.disabled||el.readOnly||type==='hidden'||type==='password'||type==='email'||type==='file'||type==='checkbox')continue;
+  var h=hint(el);
+  if(/user\s?name|handle|帳號|使用者名稱/.test(h)){if(setVal(el,username))filled.push('username');}
+  else if(/\\bbio\\b|about|簡介|自我介紹/.test(h)){if(setVal(el,bio))filled.push('bio');}
+  else if(/name|姓名|名稱|display/.test(h)){if(setVal(el,displayName))filled.push('name');}
+}
+return JSON.stringify({ok:true,filled:filled});
+}catch(e){return JSON.stringify({ok:false,error:String(e&&e.message||e)});}})()`
+  );
+}
+
+/** 點 Skip/Not now/Continue/Next（onboarding 選填步驟） */
+export function buildOnboardingNextScript(): string {
+  return (
+    '(function(){try{' +
+    PAGE_HELPERS +
+    `
+var els=[].slice.call(document.querySelectorAll('button,input[type=submit],a'));
+var best=null,bestScore=-1;
+for(var i=0;i<els.length;i++){
+  var el=els[i];if(el.disabled)continue;
+  var t=__txt(el).toLowerCase();var score=-1;
+  if(/^(skip|skip for now|not now|later|跳過|稍後再說)$/.test(t.trim()))score=10;
+  else if(/continue|next|finish|done|get started|下一步|繼續|完成|開始使用/.test(t))score=8;
+  if(__isSubmit(el))score+=2;
+  if(score>bestScore){bestScore=score;best=el;}
+}
+if(!best||bestScore<0)return JSON.stringify({ok:false,error:'找不到 Skip/Continue 按鈕'});
+try{best.scrollIntoView({block:'center'});}catch(e){}
+best.click();
+return JSON.stringify({ok:true,clicked:__txt(best)});
+}catch(e){return JSON.stringify({ok:false,error:String(e&&e.message||e)});}})()`
+  );
+}

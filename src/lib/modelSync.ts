@@ -9,6 +9,8 @@ import { recordDiag } from './diagnostics';
 import { listModelMemories, modelMemoryKey, recordModelSuccess } from './modelMemory';
 import { PROVIDER_PRESETS, type KeyEntry, type ProviderId } from './store';
 import {
+  canonicalProviderId,
+  dedupeKeyEntries,
   mergeDiscovered,
   modelsEndpoint,
   modelsHeaders,
@@ -98,20 +100,19 @@ export async function syncModels(keys: KeyEntry[], opts: SyncOptions = {}): Prom
   }
   const fetchFn = opts.fetchFn ?? fetch;
   const protectedIds = opts.protectedIds ?? new Set<string>();
-  let next = keys;
+  let next = dedupeKeyEntries(keys, protectedIds).keys;
   const added: string[] = [];
   const removed: string[] = [];
   const demoted: string[] = [];
   const promoted: string[] = [];
   const errors: string[] = [];
 
-  // 每家 provider 取一顆有金鑰的代表條目去問清單（cohere/cohereCode 同端點
-  // 同金鑰但模型不同，各自合併才不會把 north-mini-code 誤判消失）
+  // 每家 canonical provider＋端點＋金鑰只同步一次（cohere/cohereCode 同一家，
+  // 用途標籤以 model id 判定，north-mini-code 仍 coding-only、command 一般）
   const sources = new Map<string, KeyEntry>();
-  for (const k of keys) {
+  for (const k of next) {
     if (!k.apiKey || !k.baseUrl) continue;
-    // custom（偵察員自動註冊的供應商）以端點分組，各家獨立同步
-    const groupKey = k.provider === 'custom' ? 'custom:' + k.baseUrl : k.provider;
+    const groupKey = canonicalProviderId(k.provider) + '|' + k.baseUrl.replace(/\/+$/, '').toLowerCase() + '|' + k.apiKey;
     if (!sources.has(groupKey)) sources.set(groupKey, k);
   }
   for (const source of sources.values()) {
@@ -125,15 +126,16 @@ export async function syncModels(keys: KeyEntry[], opts: SyncOptions = {}): Prom
       if (!res.ok) throw new Error('HTTP ' + res.status);
       const discovered = parseModelList(source.provider, await res.json());
       if (!discovered.length) throw new Error('清單解析為空，保留內建清單');
+      const canon = canonicalProviderId(source.provider);
       const preset =
-        source.provider !== 'custom'
-          ? PROVIDER_PRESETS[source.provider as Exclude<ProviderId, 'custom'>]
+        canon !== 'custom'
+          ? PROVIDER_PRESETS[canon as Exclude<ProviderId, 'custom'>]
           : undefined;
       const merged = mergeDiscovered(next, source, discovered, now, protectedIds, preset);
       next = merged.keys;
-      added.push(...merged.added.map((m) => source.provider + ':' + m));
-      removed.push(...merged.removed.map((m) => source.provider + ':' + m));
-      demoted.push(...merged.demoted.map((m) => source.provider + ':' + m));
+      added.push(...merged.added.map((m) => canon + ':' + m));
+      removed.push(...merged.removed.map((m) => canon + ':' + m));
+      demoted.push(...merged.demoted.map((m) => canon + ':' + m));
     } catch (e) {
       errors.push(source.provider + '：' + (e instanceof Error ? e.message : String(e)).slice(0, 80));
     }

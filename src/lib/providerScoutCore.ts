@@ -32,6 +32,8 @@ export interface ProviderCandidate {
   note?: string;
   /** 註冊成功後對應的金鑰條目 id */
   keyEntryId?: string;
+  /** 為什麼判定是 LLM 推論供應商（端點/模型證據，卡片顯示用） */
+  llmEvidence?: string;
 }
 
 export interface CandidateInput {
@@ -85,6 +87,170 @@ function hashId(text: string): string {
   let h = 0;
   for (let i = 0; i < text.length; i++) h = ((h << 5) - h + text.charCodeAt(i)) | 0;
   return Math.abs(h).toString(36);
+}
+
+
+// ---------------------------------------------------------------------------
+// LLM 推論供應商驗證（v0.50.72）：dev.to 這類社群/新聞 API 不是 LLM，
+// 曾被誤判申請卡在 onboarding。必須有推論證據才算候選。
+// ---------------------------------------------------------------------------
+
+const BLACKLIST_HOSTS = [
+  'dev.to', 'forem.com', 'medium.com', 'hashnode.dev', 'hashnode.com',
+  'reddit.com', 'newsapi.org', 'hackernews', 'news.ycombinator.com',
+  'producthunt.com', 'dev.to', 'substack.com', 'wordpress.com',
+  'blogger.com', 'tumblr.com', 'discord.com', 'telegram.org',
+  'wikipedia.org', 'stackoverflow.com', 'stackexchange.com',
+];
+
+const KNOWN_LLM_PROVIDER =
+  /cerebras|mistral|groq|together|fireworks|samba\s?nova|hyperbolic|novita|silicon\s?flow|openrouter|deep\s?infra|lepton|baseten|replicate|hugging\s?face|cohere|ai21|perplexity|deepseek|moonshot|kimi|zhipu|glm|qwen|dashscope|stepfun|01\.ai|yi-|minimax|baichuan|sense\s?nova|volcengine|ark|tencent|hunyuan|baidu|qianfan|nvidia|cloudflare|workers\s?ai|google|gemini|anthropic|claude|openai|xai|grok|ollama|lm\s?studio|vllm|modal|anyscale|octoai|predibase|friendli|nebius|lambda|runpod|vast|ionet|io\.net|akash|chutes|venice|nano-?gpt|pollinations|duckduckgo|llm7|api\.airforce|g4f|puter/i;
+
+const KNOWN_LLM_MODEL =
+  /gpt|claude|gemini|deepseek|qwen|llama|mistral|mixtral|glm|kimi|command|north-mini|grok|phi|gemma|yi-|ernie|hunyuan|doubao|seed|abab|minimax|moonshot|sonar|dbrx|falcon|mpt|vicuna|alpaca|wizard|orca|zephyr|openchat|nous|hermes|solar|aya|jamba|granite|nemotron|starcoder|codellama|codegemma|whisper/i;
+
+export interface LlmValidation { ok: boolean; evidence: string; reason: string }
+
+export function validateLlmCandidate(c: {
+  name: string; signupUrl: string; endpoint?: string;
+  openAiCompatible?: boolean | null; notableModels?: string[]; freeQuota?: string;
+}): LlmValidation {
+  const host = hostOf(c.signupUrl);
+  const epHost = hostOf(c.endpoint || '');
+  const nameHost = (c.name + ' ' + host + ' ' + epHost).toLowerCase();
+  if (BLACKLIST_HOSTS.some((h) => host === h || host.endsWith('.' + h))) {
+    return { ok: false, evidence: '', reason: '社群/部落格/新聞類網站，不是 LLM 推論 API' };
+  }
+  if (/\b(dev community|forem|community platform|blogging|news api|social network)\b/i.test(nameHost)) {
+    return { ok: false, evidence: '', reason: '社群/新聞平台，不是 LLM 推論 API' };
+  }
+  const models = c.notableModels || [];
+  const hasModel = models.some((m) => KNOWN_LLM_MODEL.test(m));
+  const ep = (c.endpoint || '').toLowerCase();
+  const epInference = !!ep && (/\/v1\b|chat\/completions|inference|api\./.test(ep));
+  const quotaLlm = /tokens?\s*(per|\/)\s*(day|month|minute)|llm|inference|chat completions|模型|推論/i.test(c.freeQuota || '');
+  const known = KNOWN_LLM_PROVIDER.test(nameHost);
+  const evidenceBits: string[] = [];
+  if (c.endpoint) evidenceBits.push('端點 ' + c.endpoint);
+  if (models.length) evidenceBits.push('模型 ' + models.slice(0, 3).join('、'));
+  if (c.openAiCompatible === true) evidenceBits.push('OpenAI 相容');
+  // 強證據：推論端點＋（相容或模型或已知供應商）
+  if (epInference && (c.openAiCompatible === true || hasModel || known)) {
+    return { ok: true, evidence: evidenceBits.join('｜'), reason: '' };
+  }
+  // 中證據：OpenAI 相容＋已知模型名
+  if (c.openAiCompatible === true && hasModel) {
+    return { ok: true, evidence: evidenceBits.join('｜'), reason: '' };
+  }
+  // 已知推論供應商＋額度/模型任一佐證
+  if (known && (hasModel || quotaLlm || c.openAiCompatible === true || epInference)) {
+    return { ok: true, evidence: evidenceBits.join('｜') || '已知 LLM 推論供應商', reason: '' };
+  }
+  // 額度明確講 token 推論＋模型名
+  if (quotaLlm && hasModel) {
+    return { ok: true, evidence: evidenceBits.join('｜'), reason: '' };
+  }
+  return { ok: false, evidence: '', reason: '沒有 LLM 推論證據（缺 OpenAI 相容端點或模型名）' };
+}
+
+export function isLlmCandidate(c: ProviderCandidate): boolean {
+  return validateLlmCandidate(c).ok;
+}
+
+/** 清理既有註冊表：非 LLM 候選自動略過（dev.to 事件），分數歸零 */
+export function sanitizeRegistry(
+  list: ProviderCandidate[],
+  now: number,
+  knownKeys?: Set<string>,
+): ProviderCandidate[] {
+  return list.map((c) => {
+    if (c.status !== 'registered' && c.status !== 'dismissed') {
+      const ids = providerIdentityKeys(c);
+      const knownHit = knownKeys ? [...ids].some((k) => knownKeys.has(k)) : false;
+      if (knownHit || isBuiltinProvider(c)) {
+        return {
+          ...c, score: 0, status: 'dismissed' as CandidateStatus,
+          note: '已是既有/內建供應商（' + canonicalProviderName(c.name) + '），已自動略過',
+          updatedAt: now,
+        };
+      }
+    }
+    const v = validateLlmCandidate(c);
+    if (v.ok) return c.llmEvidence ? c : { ...c, llmEvidence: v.evidence };
+    if (c.status === 'registered') return { ...c, score: 0 };
+    return {
+      ...c, score: 0, llmEvidence: '',
+      status: 'dismissed' as CandidateStatus,
+      note: '不是 LLM 推論 API（' + v.reason + '），已自動略過',
+      updatedAt: now,
+    };
+  });
+}
+
+
+// ---------------------------------------------------------------------------
+// 供應商別名正規化（v0.50.72）：Cloudflare Workers AI vs Cloudflare、
+// Google AI Studio vs Gemini 這類同家不同名要視為同一家去重。
+// ---------------------------------------------------------------------------
+
+export function rootDomain(host: string): string {
+  const parts = (host || '').toLowerCase().replace(/^www\./, '').split('.').filter(Boolean);
+  if (parts.length <= 2) return parts.join('.');
+  // co.uk / com.tw 等二級尾綴
+  if (/^(co|com|org|net|gov|edu)\.[a-z]{2}$/.test(parts.slice(-2).join('.'))) return parts.slice(-3).join('.');
+  return parts.slice(-2).join('.');
+}
+
+const ALIAS_TO_CANONICAL: Record<string, string> = {
+  cloudflareworkersai: 'cloudflare', cloudflare: 'cloudflare', workersai: 'cloudflare',
+  googleaistudio: 'gemini', aistudio: 'gemini', gemini: 'gemini', googleai: 'gemini', google: 'gemini',
+  groq: 'groq', cohere: 'cohere', openrouter: 'openrouter', openai: 'openai',
+  anthropic: 'anthropic', claude: 'anthropic', deepseek: 'deepseek',
+  nvidia: 'nvidia', nvidiabuild: 'nvidia', nim: 'nvidia', nvidiaapicatalog: 'nvidia', nvidiacatalog: 'nvidia',
+  xai: 'xai', grok: 'xai', agnes: 'agnes', agnesai: 'agnes',
+  mistral: 'mistral', mistralla: 'mistral', cerebras: 'cerebras',
+  togetherai: 'together', together: 'together', fireworksai: 'fireworks', fireworks: 'fireworks',
+  sambanova: 'sambanova', hyperbolic: 'hyperbolic', novitaai: 'novita', novita: 'novita',
+  siliconflow: 'siliconflow', deepinfra: 'deepinfra', huggingface: 'huggingface',
+  replicate: 'replicate', perplexity: 'perplexity', moonshotai: 'moonshot', moonshot: 'moonshot', kimi: 'moonshot',
+  zhipuai: 'zhipu', zhipu: 'zhipu', glm: 'zhipu', qwen: 'qwen', dashscope: 'qwen', alibaba: 'qwen',
+};
+
+/** 內建供應商 canonical id（偵察不重複推薦，含已存的 Cloudflare 候選自動略過） */
+export const BUILTIN_PROVIDER_IDS = new Set([
+  'cloudflare', 'gemini', 'groq', 'cohere', 'openrouter', 'openai',
+  'anthropic', 'deepseek', 'nvidia', 'xai', 'agnes',
+]);
+
+export function canonicalProviderName(name: string): string {
+  let n = (name || '').toLowerCase().replace(/[^a-z0-9\u4e00-\u9fff]/g, '');
+  // 去掉常見後綴詞（workersai/ai/api/platform/console/cloud）
+  n = n.replace(/(workersai|apicatalog|catalog|platform|console|api|cloud|ai)$/, '');
+  return ALIAS_TO_CANONICAL[n] || ALIAS_TO_CANONICAL[(name || '').toLowerCase().replace(/[^a-z0-9]/g, '')] || n;
+}
+
+/** 一家供應商的所有身分鍵：主機/根網域/端點/正規化名稱/別名 */
+export function providerIdentityKeys(c: {
+  name: string; signupUrl?: string; endpoint?: string; baseUrl?: string;
+}): Set<string> {
+  const out = new Set<string>();
+  for (const url of [c.signupUrl || '', c.endpoint || '', c.baseUrl || '']) {
+    const host = hostOf(url);
+    if (host) {
+      out.add('host:' + host);
+      out.add('root:' + rootDomain(host));
+      const rootName = rootDomain(host).split('.')[0];
+      if (rootName) out.add('name:' + canonicalProviderName(rootName));
+    }
+  }
+  const canon = canonicalProviderName(c.name);
+  if (canon) out.add('name:' + canon);
+  return out;
+}
+
+export function isBuiltinProvider(c: { name: string; signupUrl?: string; endpoint?: string }): boolean {
+  return BUILTIN_PROVIDER_IDS.has(canonicalProviderName(c.name)) ||
+    [...providerIdentityKeys(c)].some((k) => k.startsWith('name:') && BUILTIN_PROVIDER_IDS.has(k.slice(5)));
 }
 
 /** 評分：免綁卡、OpenAI 相容、額度大、模型強者優先；要綁卡直接壓到最低 */
@@ -147,13 +313,16 @@ export function normalizeCandidate(
     endpoint,
   };
   const key = candidateKey(name, signupUrl);
+  const validation = validateLlmCandidate({ name, signupUrl, ...base });
   return {
     id: 'scout_' + hashId(key || name + signupUrl),
     name,
     host: hostOf(signupUrl),
     signupUrl,
     ...base,
-    score: scoreCandidate(base),
+    score: validation.ok ? scoreCandidate(base) : 0,
+    llmEvidence: validation.evidence,
+    note: validation.ok ? undefined : '不是 LLM 推論 API（' + validation.reason + '）',
     status: 'new',
     source: source.slice(0, 120),
     discoveredAt: now,
@@ -172,13 +341,18 @@ export function mergeCandidates(
   now: number,
 ): { registry: ProviderCandidate[]; added: ProviderCandidate[] } {
   const byKey = new Map<string, ProviderCandidate>();
-  for (const c of existing) byKey.set(candidateKey(c.name, c.signupUrl), c);
+  const cleanExisting = sanitizeRegistry(existing, now, knownKeys);
+  for (const c of cleanExisting) byKey.set(candidateKey(c.name, c.signupUrl), c);
   const added: ProviderCandidate[] = [];
-  const registry = [...existing];
+  const registry = [...cleanExisting];
   for (const cand of incoming) {
     const key = candidateKey(cand.name, cand.signupUrl);
-    if (!key || knownKeys.has(key)) continue;
-    const prev = byKey.get(key);
+    if (!key) continue;
+    if ([...providerIdentityKeys(cand)].some((k) => knownKeys.has(k))) continue;
+    if (isBuiltinProvider(cand)) continue;
+    if (!validateLlmCandidate(cand).ok) continue; // 非 LLM 不進註冊表
+    const prev = byKey.get(key) ||
+      registry.find((c) => [...providerIdentityKeys(cand)].some((k) => providerIdentityKeys(c).has(k)));
     if (prev) {
       // 已見過（含 dismissed/registered）：不重新浮現，只補欄位
       const idx = registry.findIndex((c) => c.id === prev.id);
@@ -211,22 +385,20 @@ export function knownProviderKeys(
 ): Set<string> {
   const out = new Set<string>();
   for (const e of entries) {
-    const k = candidateKey(e.label, e.baseUrl);
-    if (k) out.add(k);
-    const nk = candidateKey(e.label, '');
-    if (nk) out.add(nk);
+    for (const k of providerIdentityKeys({ name: e.label, baseUrl: e.baseUrl })) out.add(k);
   }
   for (const n of presetNames) {
-    const k = candidateKey(n, '');
-    if (k) out.add(k);
+    for (const k of providerIdentityKeys({ name: n })) out.add(k);
   }
+  for (const id of BUILTIN_PROVIDER_IDS) out.add('name:' + id);
   // 內建供應商的註冊主機（清單裡出現時直接視為已知，不重複推薦）
   for (const h of [
     'openrouter.ai', 'aistudio.google.com', 'console.groq.com', 'build.nvidia.com',
     'dashboard.cohere.com', 'dash.cloudflare.com', 'platform.openai.com',
     'console.anthropic.com', 'platform.deepseek.com', 'console.x.ai',
     'apihub.agnes-ai.com', 'ai.google.dev', 'makersuite.google.com',
-  ]) out.add('host:' + h);
+    'developers.cloudflare.com', 'api.cloudflare.com', 'cloudflare.com',
+  ]) { out.add('host:' + h); out.add('root:' + rootDomain(h)); }
   return out;
 }
 
@@ -272,9 +444,14 @@ export function parseMarkdownProviders(md: string, max = 40): CandidateInput[] {
     // 段落後 400 字找額度/綁卡線索
     const ctx = md.slice(m.index, m.index + 500);
     const quota = ctx.match(/([^\n]{0,80}(?:requests?\/|tokens?\/|per day|per month|free tier|免費)[^\n]{0,60})/i);
+    const epMatch = ctx.match(/https?:\/\/[^\s)\]]*(?:\/v1\b|chat\/completions)[^\s)\]]*/i);
+    const modelHits = (ctx.match(/gpt[-\w.]*|claude[-\w.]*|gemini[-\w.]*|deepseek[-\w.]*|qwen[-\w.]*|llama[-\w.]*|mistral[-\w.]*|glm[-\w.]*|kimi[-\w.]*/gi) || [])
+      .map((x) => x.replace(/[.,;:]+$/, ''));
     out.push({
       name,
       signupUrl: url,
+      endpoint: epMatch ? epMatch[0].replace(/[.,;:]+$/, '') : '',
+      notableModels: [...new Set(modelHits)].slice(0, 4),
       freeQuota: quota ? quota[1].replace(/[*_`#>|]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 160) : '',
       creditCardRequired: /no credit card|免綁卡|不需要信用卡/i.test(ctx) ? false : null,
       openAiCompatible: /openai[- ]compatible|openai 相容/i.test(ctx) ? true : null,
@@ -319,6 +496,8 @@ export function registerBlockReason(c: ProviderCandidate): string | null {
   if (c.status === 'registering') return '這家正在註冊中，等它完成。';
   if (c.creditCardRequired === true) return '這家需要綁信用卡，依規則跳過不申請。';
   if (!/^https?:\/\//i.test(c.signupUrl)) return '候選沒有有效的註冊網址。';
+  const v = validateLlmCandidate(c);
+  if (!v.ok) return '這不是 LLM 推論 API（' + v.reason + '），不申請。';
   return null;
 }
 
@@ -438,7 +617,28 @@ export function formatCandidateLine(c: ProviderCandidate): string {
     c.creditCardRequired === false ? '免綁卡' : c.creditCardRequired === true ? '需綁卡（跳過）' : '綁卡未知',
     c.openAiCompatible === true ? 'OpenAI 相容' : '',
     c.notableModels.length ? '模型：' + c.notableModels.slice(0, 3).join('、') : '',
+    c.endpoint ? '端點：' + c.endpoint : '',
+    c.llmEvidence ? 'LLM 證據：' + c.llmEvidence : '',
     '分數 ' + c.score,
   ].filter(Boolean);
   return '- ' + bits.join('｜') + '\n  ' + c.signupUrl;
+}
+
+
+// ---------------------------------------------------------------------------
+// 註冊頁面狀態偵測（v0.50.72）
+// ---------------------------------------------------------------------------
+
+export function detectCsrfError(text: string): boolean {
+  return /invalid authenticity token|authenticity token|csrf|forbidden.*token|token.*expired|session expired|頁面已過期|工作階段已過期/i.test(text || '');
+}
+
+export function detectOnboardingPage(url: string, text: string): boolean {
+  if (/onboarding|build your profile|complete your profile|tell us about yourself|完善資料|建立個人檔案/i.test((url || '') + ' ' + (text || ''))) return true;
+  return /username/i.test(text || '') && /\bbio\b/i.test(text || '') && /continue|next|下一步|繼續/i.test(text || '');
+}
+
+export function deriveUsername(email: string): string {
+  const local = (email || '').split('@')[0].toLowerCase().replace(/[^a-z0-9_]/g, '');
+  return (local || 'aiuser').slice(0, 20);
 }

@@ -166,7 +166,6 @@ const PROVIDERS: Array<{ id: ProviderId; label: string }> = [
   { id: 'deepseek', label: 'DeepSeek' },
   { id: 'xai', label: 'Grok' },
   { id: 'cohere', label: 'Cohere' },
-  { id: 'cohereCode', label: 'Cohere 寫程式' },
   { id: 'groq', label: 'Groq' },
   { id: 'nvidia', label: 'NVIDIA' },
   { id: 'cloudflare', label: 'Cloudflare' },
@@ -2055,6 +2054,11 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
                   {c.notableModels.slice(0, 4).join('、')}
                 </div>
               ) : null}
+              {c.endpoint || c.llmEvidence ? (
+                <div className="muted" style={{ fontSize: 12, marginTop: 2, overflowWrap: 'anywhere' }}>
+                  {t('scout_evidence', { e: c.llmEvidence || c.endpoint })}
+                </div>
+              ) : null}
               <div className="muted" style={{ fontSize: 12, marginTop: 2, overflowWrap: 'anywhere' }}>
                 {c.signupUrl}
               </div>
@@ -2086,7 +2090,7 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
                       setScoutList(loadRegistry());
                     }}
                   >
-                    {t('scout_dismiss')}
+                    {c.status === 'failed' ? t('scout_abandon') : t('scout_dismiss')}
                   </button>
                 ) : null}
                 {c.status === 'dismissed' ? (

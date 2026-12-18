@@ -4,6 +4,14 @@
 import assert from 'node:assert/strict';
 import {
   canTransition,
+  canonicalProviderName,
+  detectCsrfError,
+  detectOnboardingPage,
+  deriveUsername,
+  isBuiltinProvider,
+  providerIdentityKeys,
+  sanitizeRegistry,
+  validateLlmCandidate,
   extractApiKey,
   extractVerification,
   generatePassword,
@@ -58,6 +66,8 @@ check('要綁卡的候選評分壓底且擋註冊', () => {
     freeQuota: 'free trial',
     creditCardRequired: true,
     openAiCompatible: true,
+    endpoint: 'https://api.cardy.ai/v1',
+    notableModels: ['gpt-4o-mini'],
   });
   assert.ok(c.score < 0);
   assert.match(registerBlockReason(c), /信用卡/);
@@ -70,9 +80,9 @@ check('scoreCandidate 額度大小排序', () => {
 });
 
 check('mergeCandidates 去重：已略過/已註冊不重現、已知供應商跳過', () => {
-  const a = mk({ name: 'Alpha', signupUrl: 'https://alpha.ai/signup', freeQuota: 'free' });
+  const a = mk({ name: 'Alpha', signupUrl: 'https://alpha.ai/signup', endpoint: 'https://api.alpha.ai/v1', openAiCompatible: true, notableModels: ['llama-3.3-70b'], freeQuota: 'free' });
   const dismissed = { ...a, status: 'dismissed' };
-  const b = mk({ name: 'Beta', signupUrl: 'https://beta.ai/', freeQuota: 'free' });
+  const b = mk({ name: 'Beta', signupUrl: 'https://beta.ai/', endpoint: 'https://api.beta.ai/v1', openAiCompatible: true, notableModels: ['qwen-2.5-72b'], freeQuota: 'free' });
   const known = knownProviderKeys([{ label: 'Groq', baseUrl: 'https://api.groq.com/openai/v1' }], ['Groq']);
   const groq = mk({ name: 'Groq', signupUrl: 'https://console.groq.com/keys' });
   const { registry, added } = mergeCandidates([dismissed], [a, b, groq], known, now);
@@ -82,8 +92,8 @@ check('mergeCandidates 去重：已略過/已註冊不重現、已知供應商�
 });
 
 check('mergeCandidates 同主機不同名字視為同一家', () => {
-  const a = mk({ name: 'Alpha AI', signupUrl: 'https://alpha.ai/signup' });
-  const b = mk({ name: 'Alpha', signupUrl: 'https://www.alpha.ai/pricing' });
+  const a = mk({ name: 'Alpha AI', signupUrl: 'https://alpha.ai/signup', endpoint: 'https://api.alpha.ai/v1', openAiCompatible: true, notableModels: ['llama-3.3-70b'] });
+  const b = mk({ name: 'Alpha', signupUrl: 'https://www.alpha.ai/pricing', endpoint: 'https://api.alpha.ai/v1', openAiCompatible: true, notableModels: ['llama-3.3-70b'] });
   const { added } = mergeCandidates([a], [b], new Set(), now);
   assert.equal(added.length, 0);
 });
@@ -112,7 +122,7 @@ check('parseMarkdownProviders 抓清單段落並跳過 github/badge', () => {
 });
 
 check('註冊狀態機合法/非法轉移', () => {
-  const c = mk({ name: 'Alpha', signupUrl: 'https://alpha.ai/' });
+  const c = mk({ name: 'Alpha', signupUrl: 'https://alpha.ai/', endpoint: 'https://api.alpha.ai/v1', openAiCompatible: true, notableModels: ['llama-3.3-70b'] });
   assert.ok(canTransition('new', 'approved'));
   assert.ok(!canTransition('new', 'registered'));
   assert.ok(!canTransition('registered', 'new'));
@@ -124,7 +134,7 @@ check('註冊狀態機合法/非法轉移', () => {
 });
 
 check('registerBlockReason 防重複帳號', () => {
-  const c = mk({ name: 'Alpha', signupUrl: 'https://alpha.ai/' });
+  const c = mk({ name: 'Alpha', signupUrl: 'https://alpha.ai/', endpoint: 'https://api.alpha.ai/v1', openAiCompatible: true, notableModels: ['llama-3.3-70b'] });
   assert.equal(registerBlockReason(c), null);
   assert.match(registerBlockReason({ ...c, status: 'registered' }), /已經註冊/);
   assert.match(registerBlockReason({ ...c, status: 'registering' }), /正在註冊/);
@@ -167,10 +177,117 @@ check('generatePassword 長度與字元類別', () => {
 });
 
 check('guessEndpoint 沒給端點時猜 api 主機', () => {
-  const c = mk({ name: 'Alpha', signupUrl: 'https://console.alpha.ai/signup' });
+  const c = mk({ name: 'Alpha', signupUrl: 'https://console.alpha.ai/signup', openAiCompatible: true, notableModels: ['llama-3.3-70b'] });
   assert.equal(guessEndpoint(c), 'https://api.alpha.ai/v1');
-  const withEp = mk({ name: 'Beta', signupUrl: 'https://beta.ai/', endpoint: 'https://api.beta.ai/v1' });
+  const withEp = mk({ name: 'Beta', signupUrl: 'https://beta.ai/', endpoint: 'https://api.beta.ai/v1', openAiCompatible: true, notableModels: ['qwen-2.5-72b'] });
   assert.equal(guessEndpoint(withEp), 'https://api.beta.ai/v1');
+});
+
+
+check('dev.to 不是 LLM：驗證失敗、score 0、擋註冊、不進註冊表', () => {
+  const dev = mk({
+    name: 'DEV Community',
+    signupUrl: 'https://dev.to/onboarding',
+    freeQuota: 'free API',
+    creditCardRequired: false,
+    openAiCompatible: true,
+    notableModels: ['gpt-4o'],
+  });
+  assert.equal(validateLlmCandidate(dev).ok, false);
+  assert.equal(dev.score, 0);
+  assert.match(registerBlockReason(dev), /不是 LLM/);
+  const { registry, added } = mergeCandidates([], [dev], new Set(), now);
+  assert.equal(added.length, 0);
+  assert.equal(registry.length, 0);
+});
+
+check('既有 dev.to 候選自動略過（sanitizeRegistry）', () => {
+  const dev = { ...mk({ name: 'DEV Community', signupUrl: 'https://dev.to/enter' }), status: 'failed' };
+  const [clean] = sanitizeRegistry([dev], now);
+  assert.equal(clean.status, 'dismissed');
+  assert.equal(clean.score, 0);
+  assert.match(clean.note, /自動略過/);
+});
+
+check('沒有推論證據的候選被過濾，有證據的通過', () => {
+  const noEvidence = mk({ name: 'Mystery', signupUrl: 'https://mystery.example/', freeQuota: 'free' });
+  assert.equal(validateLlmCandidate(noEvidence).ok, false);
+  const good = mk({
+    name: 'SambaNova', signupUrl: 'https://cloud.sambanova.ai/',
+    endpoint: 'https://api.sambanova.ai/v1', openAiCompatible: true,
+    notableModels: ['Meta-Llama-3.3-70B-Instruct'], freeQuota: 'free tier',
+  });
+  assert.equal(validateLlmCandidate(good).ok, true);
+  assert.match(good.llmEvidence, /api\.sambanova\.ai/);
+});
+
+check('Cloudflare Workers AI vs 既有 Cloudflare 條目去重', () => {
+  assert.equal(canonicalProviderName('Cloudflare Workers AI'), 'cloudflare');
+  assert.equal(canonicalProviderName('Cloudflare'), 'cloudflare');
+  assert.ok(isBuiltinProvider({ name: 'Cloudflare Workers AI', signupUrl: 'https://developers.cloudflare.com/workers-ai/' }));
+  const known = knownProviderKeys(
+    [{ label: 'Cloudflare', baseUrl: 'https://api.cloudflare.com/client/v4/accounts/abc/ai/v1' }],
+    ['Cloudflare'],
+  );
+  const cand = mk({
+    name: 'Cloudflare Workers AI',
+    signupUrl: 'https://developers.cloudflare.com/workers-ai/get-started/',
+    endpoint: 'https://api.cloudflare.com/client/v4/accounts/x/ai/v1',
+    openAiCompatible: true,
+    notableModels: ['@cf/meta/llama-3.3-70b-instruct-fp8-fast'],
+    freeQuota: '10,000 neurons per day free',
+    creditCardRequired: false,
+  });
+  const ids = providerIdentityKeys(cand);
+  assert.ok([...ids].some((k) => known.has(k)), [...ids].join(','));
+  const { added, registry } = mergeCandidates([], [cand], known, now);
+  assert.equal(added.length, 0);
+  assert.equal(registry.length, 0);
+});
+
+check('已存的 Cloudflare Workers AI 候選自動略過', () => {
+  const cand = {
+    ...mk({
+      name: 'Cloudflare Workers AI',
+      signupUrl: 'https://developers.cloudflare.com/workers-ai/',
+      endpoint: 'https://api.cloudflare.com/client/v4/accounts/x/ai/v1',
+      openAiCompatible: true, notableModels: ['llama-3.3-70b'],
+    }),
+    status: 'new',
+  };
+  const [clean] = sanitizeRegistry([cand], now);
+  assert.equal(clean.status, 'dismissed');
+  assert.match(clean.note, /既有\/內建供應商/);
+});
+
+check('CSRF/onboarding 偵測與 username 推導', () => {
+  assert.ok(detectCsrfError('Error: Invalid authenticity token'));
+  assert.ok(!detectCsrfError('Welcome back'));
+  assert.ok(detectOnboardingPage('https://dev.to/onboarding?referrer=h', 'Build your profile Name Username Bio Continue'));
+  assert.ok(!detectOnboardingPage('https://alpha.ai/keys', 'API Keys Create key'));
+  assert.equal(deriveUsername('cv3gxs+test@gmail.com'), 'cv3gxstest');
+});
+
+
+check('NVIDIA API Catalog 別名去重（已有 NVIDIA 條目）', () => {
+  assert.equal(canonicalProviderName('NVIDIA API Catalog'), 'nvidia');
+  const known = knownProviderKeys(
+    [{ label: 'NVIDIA', baseUrl: 'https://integrate.api.nvidia.com/v1' }],
+    ['NVIDIA'],
+  );
+  const cand = mk({
+    name: 'NVIDIA API Catalog',
+    signupUrl: 'https://build.nvidia.com/',
+    endpoint: 'https://integrate.api.nvidia.com/v1',
+    openAiCompatible: true,
+    notableModels: ['nvidia/nemotron-3.5-lightning-30b-a3b'],
+    freeQuota: 'free credits',
+    creditCardRequired: false,
+  });
+  const { added } = mergeCandidates([], [cand], known, now);
+  assert.equal(added.length, 0);
+  const [clean] = sanitizeRegistry([{ ...cand, status: 'new' }], now);
+  assert.equal(clean.status, 'dismissed');
 });
 
 console.log('\n' + passed + ' passed');

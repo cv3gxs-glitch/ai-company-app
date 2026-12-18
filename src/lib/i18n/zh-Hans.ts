@@ -1049,6 +1049,8 @@ export const zhHans: Record<string, string> = {
   scout_quota: "免费额度：{q}",
   scout_password: "登录密码",
   scout_show_password: "查看密码",
+  scout_abandon: "放弃此供应商",
+  scout_evidence: "LLM 证据：{e}",
   advanced_title: "高级设置",
   ceo_behavior_title: "CEO 行为",
   gh_token_label: "GitHub Token（Personal Access Token）",
