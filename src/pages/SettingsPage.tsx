@@ -31,6 +31,7 @@ import { copyText } from '../lib/save';
 import { testKey } from '../lib/llm';
 import { clearPerf, perfSummary } from '../lib/perf';
 import { clearDiag, diagSummary, exportDiagJson, listDiag } from '../lib/diagnostics';
+import { listTaskRecords } from '../lib/taskMachine';
 import { LOCALES, setLocale, t, useLocale, type Locale } from '../lib/i18n';
 import { Icon, type IconName } from '../components/icons';
 import GitHubSettingsCard from '../components/GitHubSettingsCard';
@@ -1242,6 +1243,27 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
                   .join('\n')}
               </div>
             </>
+          );
+        })()}
+        {(() => {
+          void diagVersion;
+          const interrupted = listTaskRecords().filter((r) => r.state === 'interrupted');
+          if (!interrupted.length) return null;
+          const kindText: Record<string, string> = { ceo: 'CEO', chat: '對談', roundtable: '圓桌', build: '編譯' };
+          return (
+            <div className="muted" style={{ whiteSpace: 'pre-line', marginTop: 8, fontSize: 12 }}>
+              {'中斷的任務（' + interrupted.length + '）：\n' +
+                interrupted
+                  .slice(-5)
+                  .reverse()
+                  .map(
+                    (r) =>
+                      new Date(r.updatedAt).toLocaleString() +
+                      ' [' + (kindText[r.kind] || r.kind) + '] ' +
+                      (r.label || r.id).slice(0, 60),
+                  )
+                  .join('\n')}
+            </div>
           );
         })()}
         <div className="row" style={{ marginTop: 8, gap: 6 }}>

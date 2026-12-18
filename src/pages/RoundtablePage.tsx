@@ -13,6 +13,14 @@ import { copyText } from '../lib/save';
 import { diversifyRanked, rankCandidates } from '../lib/modelRouter';
 import { modelStats, modelStatsKey } from '../lib/perf';
 import { codingScore } from '../lib/brains';
+import {
+  cancelTaskRecord,
+  failTaskRecord,
+  getTaskRecord,
+  startTaskRecord,
+  succeedTaskRecord,
+  updateTaskStep,
+} from '../lib/taskMachine';
 
 interface Props {
   keys: KeyEntry[];
@@ -80,6 +88,33 @@ export default function RoundtablePage({ keys, pro, onNeedPro }: Props) {
   const [rewriteMsg, setRewriteMsg] = useState('');
   const mounted = useRef(true);
 
+  /** 圓桌任務登記進 TaskMachine（強化階段 4，不入引擎鎖：原生非同步任務）。
+   *  同步原生狀態：live→running、done→succeeded、failed→failed、cancelled→cancelled。
+   *  已是終態就不重複轉移，避免診斷噪音；App 重開後原生還在跑會從 interrupted 回到 running。 */
+  function syncRoundtableTask(st: RoundtableTask) {
+    const id = 'roundtable:' + st.id;
+    const label = st.topic || st.id;
+    if (st.state === 'done') {
+      if (getTaskRecord(id)?.state !== 'succeeded') {
+        startTaskRecord({ id, kind: 'roundtable', label });
+        succeedTaskRecord(id);
+      }
+    } else if (st.state === 'failed') {
+      if (getTaskRecord(id)?.state !== 'failed') {
+        startTaskRecord({ id, kind: 'roundtable', label });
+        failTaskRecord(id, st.stopReason || 'roundtable failed');
+      }
+    } else if (st.state === 'cancelled') {
+      if (getTaskRecord(id)?.state !== 'cancelled') {
+        startTaskRecord({ id, kind: 'roundtable', label });
+        cancelTaskRecord(id);
+      }
+    } else {
+      if (getTaskRecord(id)?.state !== 'running') startTaskRecord({ id, kind: 'roundtable', label });
+      updateTaskStep(id, st.state);
+    }
+  }
+
   const usable = keys.filter((k) => k.apiKey && k.baseUrl && k.model && !isCodingOnlyKey(k));
 
   useEffect(() => {
@@ -106,6 +141,7 @@ export default function RoundtablePage({ keys, pro, onNeedPro }: Props) {
       setRunning(!!h.running);
       if (h.running && h.runningId) {
         const st = await LocalModel.roundtableStatus({ id: h.runningId });
+        syncRoundtableTask(st);
         if (mounted.current) setTask(st);
       }
     } catch {
@@ -121,6 +157,7 @@ export default function RoundtablePage({ keys, pro, onNeedPro }: Props) {
   useEffect(() => {
     let handle: { remove: () => Promise<void> } | null = null;
     void LocalModel.addListener('roundtableProgress', (d) => {
+      syncRoundtableTask(d);
       setTask((prev) => (prev && prev.id !== d.id ? prev : d));
       setRunning(d.state !== 'done' && d.state !== 'failed' && d.state !== 'cancelled');
     }).then((h) => {
@@ -141,6 +178,7 @@ export default function RoundtablePage({ keys, pro, onNeedPro }: Props) {
     const id = window.setInterval(() => {
       void LocalModel.roundtableStatus({ id: task.id })
         .then((next) => {
+          syncRoundtableTask(next);
           if (mounted.current) setTask(next);
         })
         .catch(() => undefined);
@@ -278,6 +316,7 @@ export default function RoundtablePage({ keys, pro, onNeedPro }: Props) {
         models,
       });
       const st = await LocalModel.roundtableStatus({ id: r.id });
+      syncRoundtableTask(st);
       setTask(st);
       setRunning(true);
       setShowHistory(false);
@@ -304,6 +343,7 @@ export default function RoundtablePage({ keys, pro, onNeedPro }: Props) {
     if (!task) return;
     try {
       await LocalModel.roundtableCancel({ id: task.id });
+      cancelTaskRecord('roundtable:' + task.id);
     } catch {
       // 取消失敗就等它跑完
     }

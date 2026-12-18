@@ -40,6 +40,8 @@ export interface ToolCtx {
   stage?: (text: string) => void;
   /** 即時聽譯開關（讓對話頁知道要不要顯示「停止聽譯」） */
   setLive?: (on: boolean) => void;
+  /** 使用者按停止的訊號（強化階段 4）：等引擎鎖時可取消離開隊列 */
+  signal?: AbortSignal;
 }
 
 function stripDataUrl(s: string): string {
@@ -166,6 +168,7 @@ function isHeavyLocalToolCall(name: string, ctx: ToolCtx): boolean {
 export async function runTool(name: string, rawArgs: Record<string, unknown>, ctx: ToolCtx): Promise<ToolResult> {
   if (isHeavyLocalToolCall(name, ctx)) {
     return withEngineLock(() => runToolInner(name, rawArgs, ctx), {
+      signal: ctx.signal,
       onWait: () => ctx.stage?.('等候地端引擎空出來…'),
     });
   }

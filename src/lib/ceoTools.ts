@@ -8,6 +8,7 @@ import { enrichHits, fetchPageText, generateImage, imageSearch, webSearch } from
 import { VIDEO_GEN_ENABLED } from './features';
 import { buildToolPrompt, getToolDef } from './toolRegistry';
 import { withEngineLock } from './engineMutex';
+import { makeAbortError } from './appError';
 import { recordDiag } from './diagnostics';
 import {
   addModelRule,
@@ -61,7 +62,7 @@ function stripDataUrl(s: string): string {
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
-      reject(new Error('__CEO_ABORT__'));
+      reject(makeAbortError());
       return;
     }
     const timer = setTimeout(() => {
@@ -70,7 +71,7 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
     }, ms);
     const onAbort = () => {
       clearTimeout(timer);
-      reject(new Error('__CEO_ABORT__'));
+      reject(makeAbortError());
     };
     signal?.addEventListener('abort', onAbort, { once: true });
   });
@@ -405,9 +406,9 @@ async function runCeoToolInner(
     if (!q) return { text: '缺少 query。' };
     ctx.stage('上網查資料…');
     const hits = await webSearch(q, ctx.settings, 5, ctx.signal);
-    if (ctx.signal?.aborted) throw new Error('__CEO_ABORT__');
+    if (ctx.signal?.aborted) throw makeAbortError();
     const rich = await enrichHits(hits, 900, 2, ctx.signal);
-    if (ctx.signal?.aborted) throw new Error('__CEO_ABORT__');
+    if (ctx.signal?.aborted) throw makeAbortError();
     if (!rich.length) return { text: '查不到「' + q + '」的結果。' };
     const digest = rich.map((s, i) => '[' + (i + 1) + '] ' + s.title + '：' + (s.snippet || '').slice(0, 500) + '\n' + s.url).join('\n');
     return { text: '搜尋結果：\n' + digest };
@@ -418,7 +419,7 @@ async function runCeoToolInner(
     if (!/^https?:\/\//i.test(url)) return { text: '網址要 http 或 https 開頭。' };
     ctx.stage('讀取網頁…');
     const text = await fetchPageText(url, Number(a.max_chars) || 4000, ctx.signal);
-    if (ctx.signal?.aborted) throw new Error('__CEO_ABORT__');
+    if (ctx.signal?.aborted) throw makeAbortError();
     if (!text.trim()) return { text: '讀不到這頁的正文。' };
     const art = addArtifact(ctx, 'text', text, '網頁內容：' + url.slice(0, 60));
     return { text: '網頁正文（' + url + '）：\n' + text + artNote(art) };
@@ -429,7 +430,7 @@ async function runCeoToolInner(
     if (!q) return { text: '缺少 query。' };
     ctx.stage('找圖片…');
     const hits = await imageSearch(q, ctx.settings, ctx.signal);
-    if (ctx.signal?.aborted) throw new Error('__CEO_ABORT__');
+    if (ctx.signal?.aborted) throw makeAbortError();
     if (!hits.length) return { text: '找不到「' + q + '」的圖片。' };
     const lines: string[] = [];
     const images: string[] = [];
@@ -764,7 +765,7 @@ async function runCeoToolInner(
         } catch {
           /* ignore */
         }
-        throw new Error('__CEO_ABORT__');
+        throw makeAbortError();
       }
       if (task.state === 'done' || task.state === 'failed' || task.state === 'cancelled') break;
       ctx.stage('圓桌討論中（' + Math.round(task.progress || 0) + '%）…');
@@ -934,7 +935,7 @@ async function runCeoToolInner(
         } catch {
           /* ignore */
         }
-        throw new Error('__CEO_ABORT__');
+        throw makeAbortError();
       }
       if (st.state === 'done' || st.state === 'error' || st.state === 'cancelled') break;
       if (st.message) ctx.stage('會議摘要：' + st.message);

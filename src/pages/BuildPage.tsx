@@ -22,6 +22,29 @@ import {
 import { loadCeoRepo, loadGhConn, useCeoState, type CeoTask } from '../lib/ceoStore';
 import { apkUninstallNotice, downloadAndInstallApk } from '../lib/apk';
 import { isNative } from '../lib/native';
+import {
+  failTaskRecord,
+  getTaskRecord,
+  startTaskRecord,
+  succeedTaskRecord,
+} from '../lib/taskMachine';
+
+/** 編譯任務登記進 TaskMachine（強化階段 4）。已是目標終態就不重複轉移。 */
+function syncBuildTask(rec: BuildRecord, status: BuildStatus, error?: string) {
+  const id = 'build:' + rec.id;
+  const cur = getTaskRecord(id)?.state;
+  if (status === 'success') {
+    if (cur === 'succeeded') return;
+    if (cur !== 'running') startTaskRecord({ id, kind: 'build', label: rec.name });
+    succeedTaskRecord(id);
+  } else if (status === 'failed' || status === 'error') {
+    if (cur === 'failed') return;
+    if (cur !== 'running') startTaskRecord({ id, kind: 'build', label: rec.name });
+    failTaskRecord(id, error || 'build failed');
+  } else if (cur !== 'running') {
+    startTaskRecord({ id, kind: 'build', label: rec.name });
+  }
+}
 
 type Mode = 'code' | 'zip' | 'script';
 type Lang = 'kotlin' | 'java';
@@ -376,11 +399,17 @@ export default function BuildPage({ onOpenSettings }: { onOpenSettings?: () => v
 
   async function startBuild(record: BuildRecord, files: ProjectFiles, zipBase64?: string) {
     const msgText = record.mode === 'zip' ? '更新專案 zip' : '更新程式碼';
-    await ensureRepo(token, record.repo, record.visibility === 'private');
-    if (record.mode === 'zip' && zipBase64) {
-      await pushZip(token, login, record.repo, zipBase64, files, msgText);
-    } else {
-      await pushFiles(token, login, record.repo, files, msgText);
+    syncBuildTask(record, 'queued');
+    try {
+      await ensureRepo(token, record.repo, record.visibility === 'private');
+      if (record.mode === 'zip' && zipBase64) {
+        await pushZip(token, login, record.repo, zipBase64, files, msgText);
+      } else {
+        await pushFiles(token, login, record.repo, files, msgText);
+      }
+    } catch (e) {
+      syncBuildTask(record, 'failed', e instanceof Error ? e.message : '送出失敗');
+      throw e;
     }
     setBuilds((prev) => [record, ...prev]);
   }
@@ -546,6 +575,7 @@ export default function BuildPage({ onOpenSettings }: { onOpenSettings?: () => v
         const run = await latestRun(tk, rec.owner, rec.repo);
         if (!run) {
           if (Date.now() - rec.createdAt > 10 * 60 * 1000) {
+            syncBuildTask(rec, 'failed', 'GitHub 一直沒有開始編譯，請看 repo 的 Actions');
             setBuilds((prev) => {
               let changed = false;
               const next = prev.map((b) => {
@@ -559,6 +589,7 @@ export default function BuildPage({ onOpenSettings }: { onOpenSettings?: () => v
           continue;
         }
         if (run.status !== 'completed') {
+          syncBuildTask(rec, 'running');
           setBuilds((prev) => {
             let changed = false;
             const next = prev.map((b) => {
@@ -574,6 +605,7 @@ export default function BuildPage({ onOpenSettings }: { onOpenSettings?: () => v
           continue;
         }
         if (run.conclusion === 'success') {
+          syncBuildTask(rec, 'success');
           const rel = await latestRelease(tk, rec.owner, rec.repo);
           const asset = rel?.assets?.find((a) => /\.apk$/i.test(a.name)) || rel?.assets?.[0];
           setBuilds((prev) => {
@@ -600,6 +632,7 @@ export default function BuildPage({ onOpenSettings }: { onOpenSettings?: () => v
           });
           setMsg('「' + rec.name + '」編譯完成了');
         } else {
+          syncBuildTask(rec, 'failed', '編譯失敗（' + (run.conclusion || '未知原因') + '）');
           setBuilds((prev) => {
             let changed = false;
             const next = prev.map((b) => {

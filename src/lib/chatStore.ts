@@ -9,6 +9,9 @@ import type { AppSettings, KeyEntry } from './store';
 import { replyLanguagePrompt, t } from './i18n';
 import { offloadMediaList } from './mediaStore';
 import { recordPerf } from './perf';
+import { withEngineLock } from './engineMutex';
+import { isAbortError, makeAbortError } from './appError';
+import { cancelTaskRecord, failTaskRecord, startTaskRecord, succeedTaskRecord } from './taskMachine';
 
 export interface ChatMsg {
   id: string;
@@ -406,10 +409,28 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
   void offloadMessageMedia(userMsg.id);
   indexLine(text, 'chat');
 
+  // 取消訊號貫穿（強化階段 4）：地端與雲端共用同一個 AbortController，
+  // stopChat 一按就 abort——等引擎鎖的會離開隊列、雲端呼叫會中止。
+  abort = new AbortController();
+  const signal = abort.signal;
+  // 對談任務登記進 TaskMachine（取消與失敗分開；App 被殺會標 interrupted）
+  const taskId = 'chat:' + userMsg.id;
+  let taskDone = false;
+  const finishTask = (outcome: 'succeeded' | 'failed' | 'cancelled', error?: unknown) => {
+    if (taskDone) return;
+    taskDone = true;
+    if (outcome === 'succeeded') succeedTaskRecord(taskId);
+    else if (outcome === 'cancelled') cancelTaskRecord(taskId);
+    else failTaskRecord(taskId, error ?? 'chat failed');
+  };
+
   if (!brain) {
+    startTaskRecord({ id: taskId, kind: 'chat', label: text });
+    finishTask('failed', t('no_brain'));
     set({ busy: false, stage: '', error: t('no_brain') });
     return;
   }
+  startTaskRecord({ id: taskId, kind: 'chat', label: text });
 
   if (brain.kind === 'local') {
     if (!isNative()) {
@@ -423,6 +444,7 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
         via: t('local_gemma'),
       };
       set({ messages: [...state.messages, note], busy: false, stage: '' });
+      finishTask('succeeded');
       await persist();
       return;
     }
@@ -485,16 +507,23 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
           imageBase64: images.length > 0 ? stripDataUrl(images[0]) : '',
           modelId,
         });
-      // 先試 8K 上下文（資料每篇 900 字）；這台手機的引擎撐不住就自動退回原本的 4K／600 字
-      let r: Awaited<ReturnType<typeof LocalModel.localChat>>;
-      try {
-        r = await ask(900, 8192);
-      } catch {
-        if (localStopped) throw new Error('stopped');
-        set({ stage: t('stage_local_prep') });
-        r = await ask(600, 4096);
-      }
-      if (localStopped) {
+      // 先試 8K 上下文（資料每篇 900 字）；這台手機的引擎撐不住就自動退回原本的 4K／600 字。
+      // 整段走 engineMutex（強化階段 4）：與 CEO／對談工具共用同一把鎖，
+      // 8K→4K 重試在同一把鎖內完成，不重新排隊；等鎖時按停止會離開隊列。
+      const r = await withEngineLock(
+        async () => {
+          try {
+            return await ask(900, 8192);
+          } catch {
+            if (localStopped || signal.aborted) throw makeAbortError();
+            set({ stage: t('stage_local_prep') });
+            return ask(600, 4096);
+          }
+        },
+        { signal, onWait: () => set({ stage: '等候地端引擎空出來…' }) },
+      );
+      if (localStopped || signal.aborted) {
+        finishTask('cancelled');
         set({ busy: false, stage: '', streaming: '', tps: 0 });
         return;
       }
@@ -512,8 +541,10 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
             online: typeof navigator === 'undefined' || navigator.onLine !== false,
             stage: (s) => set({ stage: s }),
             setLive: (on) => set({ liveActive: on }),
+            signal,
           });
           pushNote(res.text, res.images ?? [], res.sources ?? [], res.via, res.videos ?? []);
+          finishTask(signal.aborted ? 'cancelled' : 'succeeded');
           set({ busy: false, stage: '', streaming: '', tps });
           await persist();
           return;
@@ -533,13 +564,16 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
           ' · ' + (r.ms / 1000).toFixed(1) + 's' + (tps > 0 ? ' · ' + tps + ' tok/s' : ''),
       };
       set({ messages: [...state.messages, aiMsg], busy: false, stage: '', streaming: '', tps });
+      finishTask('succeeded');
       recordPerf('AI 回覆', Date.now() - turnStartedAt, '地端');
       await persist();
       indexLine(r.text, 'chat');
     } catch (e) {
-      if (localStopped) {
+      if (localStopped || signal.aborted || isAbortError(e)) {
+        finishTask('cancelled');
         set({ busy: false, stage: '', streaming: '', tps: 0 });
       } else {
+        finishTask('failed', e);
         set({
           busy: false,
           stage: '',
@@ -554,8 +588,6 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
   }
 
   const entry: KeyEntry = brain.key;
-  abort = new AbortController();
-  const signal = abort.signal;
 
   try {
     let sources: SearchHit[] = [];
@@ -592,12 +624,14 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
             online: typeof navigator === 'undefined' || navigator.onLine !== false,
             stage: (s: string) => set({ stage: s }),
             setLive: (on: boolean) => set({ liveActive: on }),
+            signal,
           };
           for (const call of t.toolCalls.slice(0, 1)) {
             set({ stage: '執行 ' + call.name + '…' });
             const res = await runTool(call.name, call.args, ctx);
             pushNote(res.text, res.images ?? [], res.sources ?? [], res.via, res.videos ?? []);
           }
+          finishTask(signal.aborted ? 'cancelled' : 'succeeded');
           set({ busy: false, stage: '', streaming: '', tps: 0 });
           await persist();
           return;
@@ -613,11 +647,13 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
             via: opts.via || entry.label || entry.model,
           };
           set({ messages: [...state.messages, aiMsg], busy: false, stage: '', streaming: '', tps: t.tps ?? 0 });
+          finishTask('succeeded');
           await persist();
           return;
         }
-      } catch {
-        // 這家不支援工具就照原本的路走
+      } catch (e) {
+        // 使用者按停止就不要再往下打一次模型；其他錯誤（不支援工具）照原本的路走
+        if (signal.aborted || isAbortError(e)) throw e;
       }
     }
 
@@ -658,14 +694,17 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
       streaming: '',
       tps: res.tps ?? 0,
     });
+    finishTask('succeeded');
     recordPerf('AI 回覆', Date.now() - turnStartedAt, entry.label || entry.model);
     await persist();
     indexLine(res.text, 'chat');
   } catch (e) {
-    if (signal.aborted) {
+    if (signal.aborted || isAbortError(e)) {
+      finishTask('cancelled');
       set({ busy: false, stage: '', streaming: '' });
       return;
     }
+    finishTask('failed', e);
     set({ busy: false, stage: '', streaming: '', error: e instanceof Error ? e.message : t('call_failed') });
   } finally {
     abort = null;

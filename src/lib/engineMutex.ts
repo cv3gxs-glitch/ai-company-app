@@ -3,7 +3,10 @@
 // 避免兩個引擎同時載入模型互相搶記憶體（例如並行唯讀批次裡的 local_chat，
 // 或助理任務與 CEO 任務同時跑地端工具）。
 // FIFO 排隊；等待中被取消（signal abort）就離開隊列、不執行，
-// 並拋出與其他工具一致的 '__CEO_ABORT__'。執行中的取消由工具本身處理。
+// 並拋出全 App 共用的取消錯誤（appError.makeAbortError，分類 user_cancel）。
+// 執行中的取消由工具本身處理。
+
+import { makeAbortError } from './appError';
 
 interface Waiter {
   grant: () => void;
@@ -22,7 +25,7 @@ export async function withEngineLock<T>(
   opts?: { signal?: AbortSignal; onWait?: () => void },
 ): Promise<T> {
   const signal = opts?.signal;
-  if (signal?.aborted) throw new Error('__CEO_ABORT__');
+  if (signal?.aborted) throw makeAbortError();
   if (locked) {
     opts?.onWait?.();
     await new Promise<void>((resolve, reject) => {
@@ -35,7 +38,7 @@ export async function withEngineLock<T>(
       const onAbort = () => {
         const i = queue.indexOf(waiter);
         if (i >= 0) queue.splice(i, 1);
-        reject(new Error('__CEO_ABORT__'));
+        reject(makeAbortError());
       };
       signal?.addEventListener('abort', onAbort, { once: true });
       queue.push(waiter);

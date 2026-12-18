@@ -38,6 +38,8 @@ import { addVideoLog, loadVideoLog, updateVideoLog } from '../lib/videoLog';
 import { localeName, t, translateTarget, useLocale } from '../lib/i18n';
 import { chat } from '../lib/llm';
 import { VIDEO_GEN_ENABLED } from '../lib/features';
+import { withEngineLock } from '../lib/engineMutex';
+import { isAbortError, makeAbortError } from '../lib/appError';
 
 interface Props {
   keys: KeyEntry[];
@@ -261,6 +263,13 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
   /** 後端對照進行中：記第幾輪、共幾輪、哪個後端，進度訊息要接在後面 */
   const compareRef = useRef<{ i: number; n: number; label: string } | null>(null);
   const [ocrBusy, setOcrBusy] = useState(false);
+  /** 地端工具（放大／OCR／翻譯／地端生圖）的取消訊號（強化階段 4）：
+   *  等引擎鎖時按停止可離開隊列；執行中按停止則丟棄結果（引擎跑完才放鎖）。 */
+  const toolAbortRef = useRef<AbortController | null>(null);
+  function beginToolAbort(): AbortSignal {
+    toolAbortRef.current = new AbortController();
+    return toolAbortRef.current.signal;
+  }
   const bottomRef = useRef<HTMLDivElement>(null);
   const touchY = useRef(0);
   const swiped = useRef(false);
@@ -880,6 +889,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
     }
     setToolBusy('upscale');
     setToolMsg(t('up_progress'));
+    const signal = beginToolAbort();
     try {
       const models = await LocalModel.listModels();
       const m = models.models.find((x) => x.id === 'ultrasharp');
@@ -890,7 +900,11 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
       const url = await readImageDataUrl(f);
       const b64 = url.includes(',') ? url.slice(url.indexOf(',') + 1) : url;
       const tile = await getModelNumber('ultrasharp', 'tile', 128);
-      const r = await LocalModel.upscale({ imageBase64: b64, tile });
+      const r = await withEngineLock(() => LocalModel.upscale({ imageBase64: b64, tile }), {
+        signal,
+        onWait: () => setToolMsg('等候地端引擎空出來…'),
+      });
+      if (signal.aborted) throw makeAbortError();
       pushNote(
         t('up_done', { w: r.width, h: r.height }),
         ['data:image/png;base64,' + r.imageBase64],
@@ -898,7 +912,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
         t('via_up'),
       );
     } catch (err) {
-      setToolErr(t('up_fail') + (err instanceof Error ? err.message : String(err)));
+      if (!isAbortError(err)) setToolErr(t('up_fail') + (err instanceof Error ? err.message : String(err)));
     } finally {
       setToolBusy('');
       setToolMsg('');
@@ -917,13 +931,18 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
     setOcrBusy(true);
     setToolErr('');
     setToolMsg(t('ocr_working'));
+    const signal = beginToolAbort();
     try {
       const url = await readImageDataUrl(f);
       const b64 = url.includes(',') ? url.slice(url.indexOf(',') + 1) : url;
       const ocrPref = await getModelSetting('ppocr', 'engine', '自動');
       const maxSide = await getModelNumber('ppocr', 'maxSide', 960);
       const ocrEngine = ocrPref === 'PP-OCRv5' ? 'ppocr' : ocrPref === 'ML Kit' ? 'mlkit' : 'auto';
-      const r = await LocalModel.ocrImage({ imageBase64: b64, engine: ocrEngine, maxSide });
+      const r = await withEngineLock(
+        () => LocalModel.ocrImage({ imageBase64: b64, engine: ocrEngine, maxSide }),
+        { signal, onWait: () => setToolMsg('等候地端引擎空出來…') },
+      );
+      if (signal.aborted) throw makeAbortError();
       const text = (r.text || '').trim();
       if (!text) {
         pushNote(t('ocr_empty'), [], [], t('via_ocr'));
@@ -933,7 +952,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
         setInput((prev) => (prev ? prev + '\n' : '') + text);
       }
     } catch (err) {
-      setToolErr(t('ocr_fail') + (err instanceof Error ? err.message : String(err)));
+      if (!isAbortError(err)) setToolErr(t('ocr_fail') + (err instanceof Error ? err.message : String(err)));
     } finally {
       setOcrBusy(false);
       setToolMsg('');
@@ -1183,11 +1202,16 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
     const b64 =
       images.length > 0 ? (images[0].includes(',') ? images[0].slice(images[0].indexOf(',') + 1) : images[0]) : '';
     setToolBusy(tool);
+    const signal = beginToolAbort();
     try {
       if (tool === 'upscale') {
         setToolMsg(t('up_progress'));
         const tile = await getModelNumber('ultrasharp', 'tile', 128);
-        const r = await LocalModel.upscale({ imageBase64: b64, tile });
+        const r = await withEngineLock(() => LocalModel.upscale({ imageBase64: b64, tile }), {
+          signal,
+          onWait: () => setToolMsg('等候地端引擎空出來…'),
+        });
+        if (signal.aborted) throw makeAbortError();
         pushNote(
           t('up_done', { w: r.width, h: r.height }),
           ['data:image/png;base64,' + r.imageBase64],
@@ -1200,11 +1224,15 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
           setToolErr(t('translate_need'));
           return;
         }
-        const r = await LocalModel.translateText({ text: body, from: 'auto', to: translateTarget(locale) });
+        const r = await withEngineLock(
+          () => LocalModel.translateText({ text: body, from: 'auto', to: translateTarget(locale) }),
+          { signal, onWait: () => setToolMsg('等候地端引擎空出來…') },
+        );
+        if (signal.aborted) throw makeAbortError();
         pushNote(r.text, [], [], t(TOOL_VIA[tool]));
       }
     } catch (e) {
-      setToolErr(e instanceof Error ? e.message : t('processing'));
+      if (!isAbortError(e)) setToolErr(e instanceof Error ? e.message : t('processing'));
     } finally {
       setToolBusy('');
     }
@@ -1360,7 +1388,12 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
     setToolErr('');
     setToolBusy('gen-local');
     setToolMsg('🖌 ' + t('iris_local_start'));
+    const signal = beginToolAbort();
     try {
+      // 釋放其他引擎＋生圖＋釋放 iris 整段入鎖（強化階段 4），
+      // 避免等鎖期間把別人正在用的引擎放掉，或生圖中被別的工具搶記憶體。
+      await withEngineLock(
+        async () => {
       if ((await getModelSetting('iris', 'free', '開')) === '開') {
         try {
           await LocalModel.freeOtherModels({ keep: 'iris' });
@@ -1373,6 +1406,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
       const lastSeed = Number(localStorage.getItem('iris.lastSeed') || '0');
       const req = fixedSeed && lastSeed > 0 ? { prompt: p, seed: lastSeed } : { prompt: p };
       const r = await LocalModel.irisGenerate(req);
+      if (signal.aborted) throw makeAbortError();
       try {
         localStorage.setItem('iris.lastSeed', String(r.seed));
       } catch {
@@ -1392,8 +1426,12 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
           /* 放不掉就算了 */
         }
       }
+        },
+        { signal, onWait: () => setToolMsg('等候地端引擎空出來…') },
+      );
+      if (signal.aborted) throw makeAbortError();
     } catch (e) {
-      setToolErr(t('kit_local_image_fail') + (e instanceof Error ? e.message : String(e)));
+      if (!isAbortError(e)) setToolErr(t('kit_local_image_fail') + (e instanceof Error ? e.message : String(e)));
     } finally {
       setToolBusy('');
     }
@@ -2460,8 +2498,16 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
             >
               <Icon name="mic" size={22} />
             </button>
-            {state.busy ? (
-              <button className="icon-btn send-btn stop" aria-label={t('stop')} title={t('stop')} onClick={stopChat}>
+            {state.busy || ocrBusy || toolBusy === 'upscale' || toolBusy === 'translate' || toolBusy === 'gen-local' ? (
+              <button
+                className="icon-btn send-btn stop"
+                aria-label={t('stop')}
+                title={t('stop')}
+                onClick={() => {
+                  toolAbortRef.current?.abort();
+                  if (state.busy) stopChat();
+                }}
+              >
                 <Icon name="stop" size={20} />
               </button>
             ) : (

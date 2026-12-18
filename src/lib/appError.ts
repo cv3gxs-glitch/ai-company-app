@@ -26,6 +26,26 @@ export interface ClassifiedError {
   userMessage: string;
 }
 
+/** 全 App 共用的取消錯誤訊息（強化階段 4：原本 CEO 專用的 '__CEO_ABORT__' 一般化）。
+ *  舊字串仍被 isAbortError 認得，既有路徑行為不變。 */
+export const ABORT_MESSAGE = '__APP_ABORT__';
+const LEGACY_ABORT_MESSAGE = '__CEO_ABORT__';
+
+/** 建立共用取消錯誤（name=AbortError，分類為 user_cancel） */
+export function makeAbortError(): Error {
+  const e = new Error(ABORT_MESSAGE);
+  e.name = 'AbortError';
+  return e;
+}
+
+/** 是否為使用者取消：共用/舊 CEO 取消字串，或原生 AbortError */
+export function isAbortError(err: unknown): boolean {
+  if (!err) return false;
+  if (err instanceof Error && (err.message === ABORT_MESSAGE || err.message === LEGACY_ABORT_MESSAGE)) return true;
+  const name = (err as { name?: string })?.name;
+  return name === 'AbortError';
+}
+
 const USER_MESSAGES: Record<AppErrorCategory, string> = {
   auth: '金鑰或權限有問題，請檢查設定裡的金鑰。',
   rate_limit: '被服務限流或免費額度暫時用完，稍等一下再試。',

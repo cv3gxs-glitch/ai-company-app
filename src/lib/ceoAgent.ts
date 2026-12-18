@@ -8,6 +8,7 @@ import { isCodingOnlyKey, keyVision, type AppSettings, type KeyEntry } from './s
 import { modelStats, modelStatsKey, recordPerf } from './perf';
 import { rankCandidates } from './modelRouter';
 import { recordError } from './diagnostics';
+import { isAbortError, makeAbortError } from './appError';
 import {
   cancelTaskRecord,
   createTaskRecord,
@@ -136,17 +137,14 @@ import {
   type CeoTaskKind,
 } from './ceoStore';
 
-const ABORT_MSG = '__CEO_ABORT__';
-
+// 取消錯誤已一般化到 appError（強化階段 4）：共用 '__APP_ABORT__'，
+// 舊 '__CEO_ABORT__' 仍被 isAbortError 認得，CEO 行為不變。
 function abortError(): Error {
-  return new Error(ABORT_MSG);
+  return makeAbortError();
 }
 
 function isAbort(e: unknown): boolean {
-  if (!e) return false;
-  if (e instanceof Error && e.message === ABORT_MSG) return true;
-  const name = (e as { name?: string })?.name;
-  return name === 'AbortError';
+  return isAbortError(e);
 }
 
 function checkAbort(signal?: AbortSignal): void {
