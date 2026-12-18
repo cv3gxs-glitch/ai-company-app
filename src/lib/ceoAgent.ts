@@ -6,6 +6,7 @@ import { codingScore } from './brains';
 import { unzipSync } from 'fflate';
 import { isCodingOnlyKey, keyVision, type AppSettings, type KeyEntry } from './store';
 import { recordPerf } from './perf';
+import { recordError } from './diagnostics';
 import { isNative, LocalModel } from './native';
 import {
   GhConflictError,
@@ -1057,6 +1058,7 @@ async function callModel(
         await recordModelFailure(key, 'empty', { message: `${who} 沒有回傳內容` });
         throw new Error(`${who} 沒有回傳內容`);
       } catch (e) {
+        recordError('ceo.model', e);
         if (isAbort(e) || opts.signal?.aborted) throw abortError();
         if (e instanceof Error && /^指定的模型|^目前唯一的雲端模型/.test(e.message)) throw e;
         const raw = e instanceof Error ? e.message : String(e);
@@ -1205,6 +1207,7 @@ async function callModel(
           opts.onAttemptFailure?.(`「${label}」沒有回傳內容，改試下一顆模型`);
           break;
         } catch (e) {
+          recordError('ceo.model', e);
           if (isAbort(e) || opts.signal?.aborted) throw abortError();
           const raw = e instanceof Error ? e.message : String(e);
           const msg = raw.replace(/\s+/g, ' ');

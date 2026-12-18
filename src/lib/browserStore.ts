@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from 'react';
 import { isNative } from './native';
 import { t } from './i18n';
+import { recordError } from './diagnostics';
 import {
   SITES,
   WebAI,
@@ -96,7 +97,8 @@ function loadSaved(): Round[] {
       }
       return { ...r, answers };
     });
-  } catch {
+  } catch (e) {
+    recordError('browserStore.load', e, 'parse');
     return [];
   }
 }
@@ -125,8 +127,9 @@ function persist(): void {
       },
     }));
     localStorage.setItem(STORE_KEY, JSON.stringify({ rounds: slim }));
-  } catch {
-    /* 存不下就算了 */
+  } catch (e) {
+    /* 存不下就算了，但至少留一筆診斷 */
+    recordError('browserStore.persist', e);
   }
 }
 
