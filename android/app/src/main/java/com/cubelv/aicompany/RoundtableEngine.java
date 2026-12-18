@@ -328,7 +328,7 @@ public class RoundtableEngine {
         r.specialist = specialistFor(r.topicType);
 
         String symbol = findSymbol(topic);
-        if (symbol.isEmpty() && !fm.isEmpty()) {
+        if (symbol.isEmpty()) {
             try {
                 symbol = RoundtableData.nameToId(fm, topic);
             } catch (Exception ignored) {
@@ -369,14 +369,12 @@ public class RoundtableEngine {
         if (!symbol.isEmpty()) {
             step(t, "抓行情與籌碼：" + symbol, 12);
             boolean ok = false;
-            if (!fm.isEmpty()) {
-                try {
-                    finmindPack(r, fm, symbol);
-                    ok = true;
-                } catch (Exception e) {
-                    addFact(r, "資料", "FinMind 這次抓不到（" + cut(e.getMessage(), 60) + "），改用 Yahoo 免費行情。",
-                            "FinMind", RoundtableData.today());
-                }
+            try {
+                finmindPack(r, fm, symbol);
+                ok = true;
+            } catch (Exception e) {
+                addFact(r, "資料", "FinMind 這次抓不到（" + cut(e.getMessage(), 60) + "），改用 Yahoo 免費行情。",
+                        "FinMind", RoundtableData.today());
             }
             if (!ok) {
                 try {
@@ -426,94 +424,215 @@ public class RoundtableEngine {
         return r;
     }
 
-    private void finmindPack(Research r, String token, String symbol) throws Exception {
+    private static String startDaysAgo(int days) {
         Calendar cal = Calendar.getInstance();
-        cal.add(Calendar.DAY_OF_YEAR, -140);
-        String start = new SimpleDateFormat("yyyy-MM-dd", Locale.TAIWAN).format(cal.getTime());
+        cal.add(Calendar.DAY_OF_YEAR, -days);
+        return new SimpleDateFormat("yyyy-MM-dd", Locale.TAIWAN).format(cal.getTime());
+    }
 
-        JSONArray price = RoundtableData.finmind(token, "TaiwanStockPrice", symbol, start);
+    private static String pct(double v) {
+        return (v >= 0 ? "+" : "") + fmt2(v) + "%";
+    }
+
+    /** FinMind 數據包（v0.50.78）：7 個資料集、程式計算、部分失敗明示缺口不吞掉。 */
+    private void finmindPack(Research r, String token, String symbol) throws Exception {
+        List<String> failed = new ArrayList<>();
+
+        JSONArray price = RoundtableData.finmind(token, "TaiwanStockPrice", symbol, startDaysAgo(400));
         if (price.length() == 0) throw new Exception("FinMind 沒有股價資料");
         List<Double> closes = new ArrayList<>();
         List<Double> vols = new ArrayList<>();
         String lastDate = "";
         for (int i = 0; i < price.length(); i++) {
             JSONObject row = price.optJSONObject(i);
-            if (row == null) continue;
+            if (row == null || row.optDouble("close", 0) <= 0) continue;
             closes.add(row.optDouble("close", 0));
             vols.add(row.optDouble("Trading_Volume", 0));
             lastDate = row.optString("date", lastDate);
         }
-        int from60 = Math.max(0, closes.size() - 60);
-        List<Double> c60 = closes.subList(from60, closes.size());
-        int from20 = Math.max(0, c60.size() - 20);
+        if (closes.isEmpty()) throw new Exception("FinMind 沒有股價資料");
+        double last = last(closes);
+        java.util.function.IntFunction<String> chg = n -> closes.size() > n
+                ? pct((last / closes.get(closes.size() - 1 - n) - 1) * 100) : "資料不足";
+        int fromYr = Math.max(0, closes.size() - 250);
         double hi = -Double.MAX_VALUE, lo = Double.MAX_VALUE;
-        for (int i = from20; i < c60.size(); i++) {
-            hi = Math.max(hi, c60.get(i));
-            lo = Math.min(lo, c60.get(i));
+        for (int i = fromYr; i < closes.size(); i++) {
+            hi = Math.max(hi, closes.get(i));
+            lo = Math.min(lo, closes.get(i));
         }
-        addFact(r, "FM1", symbol + " 收盤 " + fmt2(last(c60)) + "（" + lastDate + "）；5 日均 "
-                + fmt2(avg(c60, 5)) + "、20 日均 " + fmt2(avg(c60, 20)) + "；20 日區間 "
-                + fmt2(lo) + "～" + fmt2(hi) + "；5 日均量 " + fmt0(avg(vols, 5) / 1000) + " 張。",
+        int pos = hi > lo ? (int) Math.round((last - lo) / (hi - lo) * 100) : 0;
+        addFact(r, "FM1", symbol + " 收盤 " + fmt2(last) + "（" + lastDate + "），單日 " + chg.apply(1)
+                        + "、5 日 " + chg.apply(5) + "、20 日 " + chg.apply(20) + "、60 日 " + chg.apply(60)
+                        + "；MA5 " + fmt2(avg(closes, 5)) + "、MA20 " + fmt2(avg(closes, 20))
+                        + "、MA60 " + fmt2(avg(closes, 60)) + "；近一年區間 " + fmt2(lo) + "～" + fmt2(hi)
+                        + "，位於區間 " + pos + "% 處；5 日均量 " + fmt0(avg(vols, 5) / 1000)
+                        + " 張、20 日均量 " + fmt0(avg(vols, 20) / 1000) + " 張。",
                 "FinMind", lastDate);
 
         try {
-            JSONArray inst = RoundtableData.finmind(token, "TaiwanStockInstitutionalInvestorsBuySell", symbol, start);
-            double foreign5 = 0, foreign20 = 0, trust5 = 0, trust20 = 0;
-            int n = inst.length();
-            for (int i = 0; i < n; i++) {
+            JSONArray inst = RoundtableData.finmind(token, "TaiwanStockInstitutionalInvestorsBuySell",
+                    symbol, startDaysAgo(45));
+            if (inst.length() == 0) throw new Exception("empty");
+            // 以日期分組算近 N 個交易日（舊版以列數算，一天三列會把天數算錯）
+            java.util.TreeSet<String> dates = new java.util.TreeSet<>();
+            for (int i = 0; i < inst.length(); i++) {
                 JSONObject row = inst.optJSONObject(i);
+                if (row != null) dates.add(row.optString("date", ""));
+            }
+            List<String> dateList = new ArrayList<>(dates);
+            java.util.function.BiFunction<String, Integer, Double> sumNet = (kind, days) -> {
+                java.util.Set<String> keep = new java.util.HashSet<>(
+                        dateList.subList(Math.max(0, dateList.size() - days), dateList.size()));
+                double sum = 0;
+                for (int i = 0; i < inst.length(); i++) {
+                    JSONObject row = inst.optJSONObject(i);
+                    if (row == null || !keep.contains(row.optString("date", ""))) continue;
+                    String name = row.optString("name", "");
+                    boolean hit = kind.equals("foreign")
+                            ? name.contains("Foreign_Investor") || name.contains("Foreign_Dealer_Self")
+                            : kind.equals("trust") ? name.contains("Investment_Trust")
+                            : name.contains("Dealer_self") || name.contains("Dealer_Hedging");
+                    if (hit) sum += row.optDouble("buy", 0) - row.optDouble("sell", 0);
+                }
+                return sum / 1000;
+            };
+            addFact(r, "FM2", "三大法人買賣超（至 " + dateList.get(dateList.size() - 1) + "，張）：外資 5 日 "
+                            + fmt0(sumNet.apply("foreign", 5)) + "、20 日 " + fmt0(sumNet.apply("foreign", 20))
+                            + "；投信 5 日 " + fmt0(sumNet.apply("trust", 5)) + "、20 日 "
+                            + fmt0(sumNet.apply("trust", 20)) + "；自營商 5 日 " + fmt0(sumNet.apply("dealer", 5))
+                            + "、20 日 " + fmt0(sumNet.apply("dealer", 20)) + "。",
+                    "FinMind", dateList.get(dateList.size() - 1));
+        } catch (Exception e) {
+            failed.add("三大法人");
+        }
+
+        try {
+            JSONArray per = RoundtableData.finmind(token, "TaiwanStockPER", symbol, startDaysAgo(30));
+            if (per.length() == 0) throw new Exception("empty");
+            JSONObject row = per.optJSONObject(per.length() - 1);
+            addFact(r, "FM3", "估值（" + row.optString("date") + "）：本益比 " + fmt2(row.optDouble("PER", 0))
+                            + "、股價淨值比 " + fmt2(row.optDouble("PBR", 0)) + "、殖利率 "
+                            + fmt2(row.optDouble("dividend_yield", 0)) + "%。",
+                    "FinMind", row.optString("date"));
+        } catch (Exception e) {
+            failed.add("估值");
+        }
+
+        try {
+            JSONArray margin = RoundtableData.finmind(token, "TaiwanStockMarginPurchaseShortSale",
+                    symbol, startDaysAgo(45));
+            if (margin.length() == 0) throw new Exception("empty");
+            JSONObject lastRow = margin.optJSONObject(margin.length() - 1);
+            JSONObject prev = margin.optJSONObject(Math.max(0, margin.length() - 21));
+            double bal = lastRow.optDouble("MarginPurchaseTodayBalance", 0) / 1000;
+            double prevBal = prev.optDouble("MarginPurchaseTodayBalance", 0) / 1000;
+            double sh = lastRow.optDouble("ShortSaleTodayBalance", 0) / 1000;
+            double prevSh = prev.optDouble("ShortSaleTodayBalance", 0) / 1000;
+            addFact(r, "FM4", "融資融券（" + lastRow.optString("date") + "）：融資餘額 " + fmt0(bal)
+                            + " 張（20 交易日前 " + fmt0(prevBal) + " 張，" + (bal >= prevBal ? "增" : "減")
+                            + " " + fmt0(Math.abs(bal - prevBal)) + " 張）；融券餘額 " + fmt0(sh)
+                            + " 張（20 交易日前 " + fmt0(prevSh) + " 張）。",
+                    "FinMind", lastRow.optString("date"));
+        } catch (Exception e) {
+            failed.add("融資融券");
+        }
+
+        try {
+            JSONArray rev = RoundtableData.finmind(token, "TaiwanStockMonthRevenue", symbol, startDaysAgo(800));
+            if (rev.length() == 0) throw new Exception("empty");
+            List<JSONObject> rows = new ArrayList<>();
+            for (int i = 0; i < rev.length(); i++) {
+                JSONObject row = rev.optJSONObject(i);
+                if (row != null) rows.add(row);
+            }
+            rows.sort((a, b) -> Integer.compare(
+                    a.optInt("revenue_year") * 100 + a.optInt("revenue_month"),
+                    b.optInt("revenue_year") * 100 + b.optInt("revenue_month")));
+            JSONObject lastRow = rows.get(rows.size() - 1);
+            double rv = lastRow.optDouble("revenue", 0);
+            String mom = "資料不足", yoy = "資料不足";
+            if (rows.size() > 1 && rows.get(rows.size() - 2).optDouble("revenue", 0) > 0) {
+                mom = pct((rv / rows.get(rows.size() - 2).optDouble("revenue", 0) - 1) * 100);
+            }
+            for (JSONObject row : rows) {
+                if (row.optInt("revenue_year") == lastRow.optInt("revenue_year") - 1
+                        && row.optInt("revenue_month") == lastRow.optInt("revenue_month")
+                        && row.optDouble("revenue", 0) > 0) {
+                    yoy = pct((rv / row.optDouble("revenue", 0) - 1) * 100);
+                }
+            }
+            double cum = 0;
+            for (int i = Math.max(0, rows.size() - 12); i < rows.size(); i++) {
+                cum += rows.get(i).optDouble("revenue", 0);
+            }
+            addFact(r, "FM5", "月營收（" + lastRow.optInt("revenue_year") + "/" + lastRow.optInt("revenue_month")
+                            + "）：" + fmt2(rv / 1e8) + " 億元，MoM " + mom + "、YoY " + yoy
+                            + "；近 12 個月累計 " + fmt2(cum / 1e8) + " 億元。",
+                    "FinMind", lastRow.optString("date"));
+        } catch (Exception e) {
+            failed.add("月營收");
+        }
+
+        try {
+            JSONArray fin = RoundtableData.finmind(token, "TaiwanStockFinancialStatements",
+                    symbol, startDaysAgo(800));
+            if (fin.length() == 0) throw new Exception("empty");
+            List<JSONObject> eps = new ArrayList<>();
+            JSONObject revQ = null, gp = null, oi = null;
+            for (int i = 0; i < fin.length(); i++) {
+                JSONObject row = fin.optJSONObject(i);
                 if (row == null) continue;
-                String name = row.optString("name", "");
-                double net = row.optDouble("buy", 0) - row.optDouble("sell", 0);
-                boolean f = name.contains("Foreign_Investor") || name.contains("Foreign_Dealer_Self");
-                boolean tr = name.contains("Investment_Trust");
-                int back = n - i;
-                if (f) {
-                    if (back <= 5) foreign5 += net;
-                    foreign20 += net;
-                }
-                if (tr) {
-                    if (back <= 5) trust5 += net;
-                    trust20 += net;
-                }
+                String type = row.optString("type", "");
+                if (type.equals("EPS")) eps.add(row);
+                else if (type.equals("Revenue")) revQ = row;
+                else if (type.equals("GrossProfit")) gp = row;
+                else if (type.equals("OperatingIncome")) oi = row;
             }
-            addFact(r, "FM2", "三大法人：外資近 5 日 " + fmt0(foreign5 / 1000) + " 張、近 20 日 "
-                            + fmt0(foreign20 / 1000) + " 張；投信近 5 日 " + fmt0(trust5 / 1000)
-                            + " 張、近 20 日 " + fmt0(trust20 / 1000) + " 張（買賣超）。",
+            if (eps.isEmpty()) throw new Exception("empty");
+            eps.sort((a, b) -> a.optString("date").compareTo(b.optString("date")));
+            double ttm = 0;
+            StringBuilder each = new StringBuilder();
+            for (int i = Math.max(0, eps.size() - 4); i < eps.size(); i++) {
+                ttm += eps.get(i).optDouble("value", 0);
+                if (each.length() > 0) each.append(" / ");
+                each.append(fmt2(eps.get(i).optDouble("value", 0)));
+            }
+            JSONObject lastEps = eps.get(eps.size() - 1);
+            StringBuilder text = new StringBuilder("EPS（單季，至 " + lastEps.optString("date") + "）：最近一季 "
+                    + fmt2(lastEps.optDouble("value", 0)) + " 元，近四季合計約 " + fmt2(ttm)
+                    + " 元（各季 " + each + "）。");
+            if (revQ != null && gp != null && revQ.optDouble("value", 0) > 0) {
+                text.append("最新一季毛利率 ")
+                        .append(fmt2(gp.optDouble("value", 0) / revQ.optDouble("value", 0) * 100)).append("%");
+                if (oi != null) {
+                    text.append("、營業利益率 ")
+                            .append(fmt2(oi.optDouble("value", 0) / revQ.optDouble("value", 0) * 100)).append("%");
+                }
+                text.append("。");
+            }
+            addFact(r, "FM6", text.toString(), "FinMind", lastEps.optString("date"));
+        } catch (Exception e) {
+            failed.add("財報(EPS)");
+        }
+
+        try {
+            JSONArray sh = RoundtableData.finmind(token, "TaiwanStockShareholding", symbol, startDaysAgo(45));
+            if (sh.length() == 0) throw new Exception("empty");
+            JSONObject lastRow = sh.optJSONObject(sh.length() - 1);
+            JSONObject prev = sh.optJSONObject(Math.max(0, sh.length() - 21));
+            double ratio = lastRow.optDouble("ForeignInvestmentSharesRatio", 0);
+            if (ratio <= 0) throw new Exception("empty");
+            addFact(r, "FM7", "外資持股（" + lastRow.optString("date") + "）：" + fmt2(ratio)
+                            + "%（約 20 交易日前 " + fmt2(prev.optDouble("ForeignInvestmentSharesRatio", 0)) + "%）。",
+                    "FinMind", lastRow.optString("date"));
+        } catch (Exception e) {
+            failed.add("外資持股");
+        }
+
+        if (!failed.isEmpty()) {
+            addFact(r, "FM0", "FinMind 本次抓不到的資料：" + String.join("、", failed)
+                            + "。分析時請註明缺口，卡上沒有的數字不准推測或編造。",
                     "FinMind", RoundtableData.today());
-        } catch (Exception ignored) {
-        }
-
-        try {
-            JSONArray per = RoundtableData.finmind(token, "TaiwanStockPER", symbol, start);
-            if (per.length() > 0) {
-                JSONObject row = per.optJSONObject(per.length() - 1);
-                if (row != null) {
-                    addFact(r, "FM3", "估值：" + row.optString("date") + " 本益比 "
-                                    + fmt2(row.optDouble("PER", 0)) + "、股價淨值比 "
-                                    + fmt2(row.optDouble("PBR", 0)) + "、殖利率 "
-                                    + fmt2(row.optDouble("dividend_yield", 0)) + "%。",
-                            "FinMind", row.optString("date"));
-                }
-            }
-        } catch (Exception ignored) {
-        }
-
-        try {
-            JSONArray margin = RoundtableData.finmind(token, "TaiwanStockMarginPurchaseShortSale", symbol, start);
-            if (margin.length() > 0) {
-                JSONObject lastRow = margin.optJSONObject(margin.length() - 1);
-                if (lastRow != null) {
-                    double bal = lastRow.optDouble("MarginPurchaseTodayBalance", 0);
-                    JSONObject prev = margin.optJSONObject(Math.max(0, margin.length() - 21));
-                    double prevBal = prev == null ? bal : prev.optDouble("MarginPurchaseTodayBalance", bal);
-                    addFact(r, "FM4", "融資餘額 " + fmt0(bal / 1000) + " 張，20 個交易日前 "
-                                    + fmt0(prevBal / 1000) + " 張（" + (bal >= prevBal ? "增加" : "減少")
-                                    + " " + fmt0(Math.abs(bal - prevBal) / 1000) + " 張）。",
-                            "FinMind", lastRow.optString("date"));
-                }
-            }
-        } catch (Exception ignored) {
         }
     }
 
