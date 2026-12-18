@@ -30,6 +30,7 @@ public class CeoService extends Service {
     private static final String DONE_CHANNEL = "ceo_done";
     private static final int NOTI_ID = 4712;
     private static final int DONE_ID = 4713;
+    public static final String ACTION_STOP = "com.cubelv.aicompany.CEO_STOP";
 
     private static volatile boolean running = false;
     private static volatile boolean stopRequested = false;
@@ -190,6 +191,12 @@ public class CeoService extends Service {
     }
 
     private static Notification build(Context ctx) {
+        // 通知列停止按鈕（v0.50.84）：送 ACTION_STOP 給服務，服務轉呼叫網頁層停止任務
+        Intent stopIntent = new Intent(ctx, CeoService.class);
+        stopIntent.setAction(ACTION_STOP);
+        int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) flags |= PendingIntent.FLAG_IMMUTABLE;
+        PendingIntent stopPi = PendingIntent.getService(ctx, 1, stopIntent, flags);
         return new NotificationCompat.Builder(ctx, CHANNEL)
                 .setSmallIcon(android.R.drawable.stat_sys_upload)
                 .setContentTitle(title)
@@ -198,6 +205,7 @@ public class CeoService extends Service {
                 .setOngoing(true)
                 .setShowWhen(false)
                 .setContentIntent(openIntent(ctx, 0))
+                .addAction(android.R.drawable.ic_media_pause, "停止", stopPi)
                 .setPriority(NotificationCompat.PRIORITY_LOW)
                 .build();
     }
@@ -239,11 +247,34 @@ public class CeoService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        if (intent == null) {
+        if (intent != null && ACTION_STOP.equals(intent.getAction())) {
+            // 通知列按停止：叫網頁層停任務，服務隨即收掉（任務狀態由網頁層登記）
+            try {
+                WebView wv = webViewRef == null ? null : webViewRef.get();
+                if (wv != null) {
+                    wv.evaluateJavascript(
+                            "(function(){try{if(window.__ceoStopFromNotification){window.__ceoStopFromNotification();}}catch(e){}})()",
+                            null);
+                }
+            } catch (Throwable ignored) {
+            }
+            stop(this, "", "");
             stopSelf();
             return START_NOT_STICKY;
         }
-        return START_NOT_STICKY;
+        if (intent == null) {
+            // 被系統殺掉後重啟：任務邏輯在網頁層，服務單獨活著沒意義，收掉等 App 重開續跑
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        return START_STICKY;
+    }
+
+    /** Android 15 dataSync 前景服務逾時（約 6 小時）：通知使用者並收掉，避免被系統強制停 */
+    @Override
+    public void onTimeout(int startId) {
+        stop(this, "CEO 任務背景逾時", "前景服務已達系統上限，任務已中斷；打開 App 可按「繼續」續跑。");
+        stopSelf();
     }
 
     @Override

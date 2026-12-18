@@ -269,12 +269,21 @@ function pumpAllTimers(): void {
 /** 原生前景服務每秒呼叫一次，讓背景時的等待計時不靠被系統節流的 setTimeout */
 function installCeoBgPump(): void {
   if (typeof window === 'undefined') return;
-  const w = window as unknown as { __ceoBgPump?: () => void };
+  const w = window as unknown as { __ceoBgPump?: () => void; __ceoStopFromNotification?: () => void };
+  // 通知列「停止」按鈕（v0.50.84）：原生服務呼叫這支，等同在 App 內按停止
+  w.__ceoStopFromNotification = () => stopCeo();
   if (!bgVisibilityHooked && typeof document !== 'undefined') {
     bgVisibilityHooked = true;
     document.addEventListener('visibilitychange', () => {
       // 背景時模型串流可能被系統暫停，回到前景先檢查逾時，讓卡住的請求能中止重試
       pumpAllTimers();
+      // 切到背景的當下再確認一次前景服務還活著（v0.50.84，避免服務被系統收掉沒人重啟）
+      if (document.visibilityState === 'hidden' && activeCtx && isNative()) {
+        void LocalModel.ceoKeepAlive({
+          title: 'CEO 工作中：' + activeCtx.task.title,
+          text: activeCtx.task.phase || '背景執行中',
+        }).catch(() => undefined);
+      }
     });
   }
   if (w.__ceoBgPump) return;
@@ -286,6 +295,12 @@ function installCeoBgPump(): void {
       if (document.visibilityState === 'hidden' && now - lastBgHeartbeatLogAt >= 60000) {
         lastBgHeartbeatLogAt = now;
         logTask(activeCtx.task.id, 'bg', `背景執行心跳正常（已收到 ${bgPumpCount} 次喚醒）`);
+        if (isNative()) {
+          void LocalModel.ceoKeepAlive({
+            title: 'CEO 工作中：' + activeCtx.task.title,
+            text: activeCtx.task.phase || '背景執行中',
+          }).catch(() => undefined);
+        }
       }
     }
   };
@@ -1630,6 +1645,9 @@ async function callModel(
   // 這把金鑰這一輪不要再試（金鑰錯誤、額度用完、被限流、這次內容塞不進去）
   const deadKeys = new Set<string>();
   const oversizeKeys = new Set<string>();
+  // v0.50.84 換模黏性：單次呼叫最多試 6 顆，避免一路換下去燒 token（曾換 14 次）
+  let triedKeyCount = 0;
+  const MAX_TRIED_KEYS = 6;
   const hasFresh = candidates.some((k) => !((cooldowns[k.id] || 0) > Date.now()));
 
   for (let round = 0; round < 3; round++) {
@@ -1665,8 +1683,14 @@ async function callModel(
           }
         }
       }
+      if (triedKeyCount >= MAX_TRIED_KEYS) {
+        pushErr(`已試 ${MAX_TRIED_KEYS} 顆模型仍失敗，停止換模避免燒額度`);
+        break;
+      }
+      triedKeyCount += 1;
       triedAny = true;
       let reasoningRetried = 0;
+      let transientRetried = false;
       opts.onInfo?.(`正在等「${label}」回覆…`);
       for (let ti = 0; ti < tokenSteps.length; ti++) {
         const maxTokens = tokenSteps[ti];
@@ -1687,6 +1711,13 @@ async function callModel(
               tokens: outTokens,
               keyId: key.id,
             };
+          }
+          if (!transientRetried) {
+            transientRetried = true;
+            opts.onAttemptFailure?.(`「${label}」沒有回傳內容，同顆再試一次（黏性，不立刻換模）`);
+            await sleep(2000, opts.signal);
+            ti -= 1;
+            continue;
           }
           pushErr(label + '：沒有回傳內容（模型可能把 token 花在思考）');
           opts.onAttemptFailure?.(`「${label}」沒有回傳內容，改試下一顆模型`);
@@ -1772,6 +1803,13 @@ async function callModel(
             break;
           }
           if (/max_tokens|max_completion_tokens|maximum/i.test(msg) && ti < tokenSteps.length - 1) continue;
+          if (!transientRetried && /timeout|逾時|network|fetch|failed to fetch|50\d|502|503|504|overloaded|temporarily/i.test(msg)) {
+            transientRetried = true;
+            opts.onAttemptFailure?.(`「${label}」暫時性失敗（${msg.slice(0, 100)}），3 秒後同顆再試一次`);
+            await sleep(3000, opts.signal);
+            ti -= 1;
+            continue;
+          }
           await recordModelFailure(key, 'other', { message: msg });
           opts.onAttemptFailure?.(`「${label}」失敗，改試下一顆模型：${msg.slice(0, 160)}`);
           break;
