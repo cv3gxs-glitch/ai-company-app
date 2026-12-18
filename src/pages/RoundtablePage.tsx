@@ -479,6 +479,25 @@ export default function RoundtablePage({ keys, pro, onNeedPro }: Props) {
               {modeOpen ? '⌃' : '⌄'}
             </button>
           </div>
+          <div style={{ marginTop: 10 }}>
+            <label>{t('rt_preset')}</label>
+            <div className="row" style={{ flexWrap: 'wrap', gap: 6, marginTop: 4 }}>
+              {(['auto', 'decision', 'investment', 'productTech', 'research'] as RoundtablePreset[]).map((p) => (
+                <button
+                  key={p}
+                  className={preset === p ? 'primary small' : 'ghost small'}
+                  onClick={() => setPreset(p)}
+                >
+                  {t(p === 'auto' ? 'rt_preset_auto'
+                    : p === 'decision' ? 'rt_preset_decision'
+                    : p === 'investment' ? 'rt_preset_investment'
+                    : p === 'productTech' ? 'rt_preset_product_tech'
+                    : 'rt_preset_research')}
+                </button>
+              ))}
+            </div>
+            <div className="muted" style={{ marginTop: 4 }}>{t('rt_preset_note')}</div>
+          </div>
           {!pro ? (
             <div className="row" style={{ marginTop: 6 }}>
               <span className="muted grow">{t('pro_locked_hint')}</span>

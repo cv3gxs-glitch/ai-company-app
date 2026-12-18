@@ -1,6 +1,7 @@
 // CEO 代理人（0.42.0）：先規劃等使用者按「開始做」→ 執行（寫程式推 GitHub 編譯修錯，或直接用 App 全能力完成）
 // 支援專案記憶、程式碼工具、產物串接、用量與執行紀錄、停止取消編譯、還原到上次穩定版。
 
+import { PLANNING_ANGLES } from './roundtableLensCore';
 import { chat, pumpLlmTimers, type ChatMessage } from './llm';
 import { codingScore } from './brains';
 import { unzipSync } from 'fflate';
@@ -673,9 +674,9 @@ async function maybePlanningRoundtable(ctx: RunCtx, intentMode: CeoIntentMode): 
     const user = '【使用者需求】\n' + ctx.task.requirement.slice(0, 3000) + '\n\n' + context;
     logTask(taskId, 'plan', `規劃圓桌：${gate.reason}，先讓 ${panel.map((k) => keyLabelOf(k)).join('、')} 批評盲點與風險`);
     const settled = await Promise.allSettled(
-      panel.map((k) =>
+      panel.map((k, angleIdx) =>
         callModelWithTimeout(ctx.signal, ROUNDTABLE_TIMEOUT_MS, (signal) =>
-          callModel([{ role: 'user', content: user }], roundtableCritiqueSystemPrompt(), {
+          callModel([{ role: 'user', content: user }], roundtableCritiqueSystemPrompt(angleIdx), {
             keys: ctx.keys,
             settings: ctx.settings,
             choice: 'key:' + k.id,
@@ -683,7 +684,11 @@ async function maybePlanningRoundtable(ctx: RunCtx, intentMode: CeoIntentMode): 
             maxTokens: 500,
             purpose: 'light',
           }),
-        ).then((res) => ({ label: res.label || keyLabelOf(k), text: res.text, tokens: res.tokens })),
+        ).then((res) => ({
+          label: (res.label || keyLabelOf(k)) + '・' + PLANNING_ANGLES[angleIdx % PLANNING_ANGLES.length].name,
+          text: res.text,
+          tokens: res.tokens,
+        })),
       ),
     );
     if (ctx.signal.aborted) throw abortError();

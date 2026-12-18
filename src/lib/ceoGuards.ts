@@ -1,3 +1,4 @@
+import { planningCritiquePrompt } from './roundtableLensCore.ts';
 // CEO 迴圈守衛（v0.50.60 邏輯快贏）：純函式，方便單獨測試。
 // 1) 重複動作偵測：tool＋正規化參數指紋，連續 3 次相同就警告＋強制換模型。
 // 2) 編譯錯誤指紋：正規化錯誤文字（去路徑/行號/雜訊），重複出現強制換修法/換模型。
@@ -576,13 +577,9 @@ run: true,
 reason: input.intentMode === 'new_app'? '全新 App': '大型修改（' + largeEditScore(input.requirement).reasons.join('、') + '）',
 };
 }
-export function roundtableCritiqueSystemPrompt(): string {
-return (
-'你是規劃前的批評者，不要寫計畫本身。針對使用者的需求，指出規劃時最容易漏掉的：' +
-'需求盲點（沒講清楚但會影響做法的）、技術風險、邊界情況（空資料/離線/權限/舊版本相容等）、' +
-'以及完成後該怎麼驗證。每點一行、最多 5 點、每點 60 字內，' +
-'用「- 」開頭。只講真的相關的，不要泛泛而談，不要重述需求。'
-);
+export function roundtableCritiqueSystemPrompt(angleIndex: number = 0): string {
+// v0.50.77：批評者分工（需求盲點／技術風險／驗證方式），規格在 roundtableLensCore
+return planningCritiquePrompt(angleIndex);
 }
 /** 把多顆模型的批評整理成餵給規劃 prompt 的區塊：去重、封頂 */
 export function formatRoundtableCritique(
