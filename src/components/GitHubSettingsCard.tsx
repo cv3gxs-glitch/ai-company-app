@@ -1,18 +1,5 @@
 import { useEffect, useState } from 'react';
 import { billingActions, deleteRepo, ensureRepo, getLogin, getRepo, listMyRepos, setRepoVisibility, type BillingActions, type GhRepoItem } from '../lib/githubBuild';
-import {
-  clearRepoMemory,
-  clearRepoProjectMap,
-  deleteRepoMemoryItem,
-  formatMapForEditor,
-  formatProjectMap,
-  getRepoMemory,
-  parseMapFromEditor,
-  setRepoLastSummary,
-  updateRepoMemoryItem,
-  updateRepoProjectMap,
-  type RepoMemory,
-} from '../lib/ceoMemory';
 import { loadCeoRepo, loadGhConn, saveCeoRepo, saveGhConn, loadPendingRepoRestores, removePendingRepoRestore, type PendingRepoRestore } from '../lib/ceoStore';
 import { recoverPendingRepoRestores } from '../lib/ceoAgent';
 import { t } from '../lib/i18n';
@@ -21,7 +8,8 @@ import { t } from '../lib/i18n';
  * GitHub 與 CEO 共用設定卡：
  * 編譯機、CEO 的 GitHub token 與 CEO 目標 repo 都在這裡設定，兩邊讀同一組儲存鍵。
  * v0.50.74：還原 v0.50.70 精簡時遺失的 repo 公開/私有切換、目標 repo、
- * repo 清單管理、Actions 額度、待還原私有與專案記憶/地圖（後端與 i18n 一直都在，只少 UI）。
+ * repo 清單管理、Actions 額度與待還原私有（後端與 i18n 一直都在，只少 UI）。
+ * v0.50.75：專案記憶編輯 UI 依使用者決定移除，既有內容遷移到長期記憶。
  * token 不預填進輸入框（只露尾碼），留空＝沿用已儲存的 token。
  */
 export default function GitHubSettingsCard() {
@@ -41,15 +29,6 @@ export default function GitHubSettingsCard() {
   const [busy, setBusy] = useState('');
   const [msg, setMsg] = useState('');
   const [err, setErr] = useState('');
-  const [mem, setMem] = useState<RepoMemory | null>(null);
-  const [memMsg, setMemMsg] = useState('');
-  const [memEdit, setMemEdit] = useState<{ kind: 'notes' | 'conventions' | 'history'; index: number; text: string } | null>(null);
-  const [summaryEditing, setSummaryEditing] = useState<string | null>(null);
-  const [memAddKind, setMemAddKind] = useState<'notes' | 'conventions'>('notes');
-  const [memAdd, setMemAdd] = useState('');
-  const [mapEditing, setMapEditing] = useState(false);
-  const [mapText, setMapText] = useState('');
-  const [mapMsg, setMapMsg] = useState('');
   const [repos, setRepos] = useState<GhRepoItem[]>([]);
   const [reposBusy, setReposBusy] = useState(false);
   const [reposErr, setReposErr] = useState('');
@@ -262,22 +241,6 @@ export default function GitHubSettingsCard() {
     return !q || r.full_name.toLowerCase().includes(q);
   });
 
-  useEffect(() => {
-    let alive = true;
-    setMemMsg('');
-    void (async () => {
-      try {
-        const m = await getRepoMemory(repoInput.trim() || '_assistant');
-        if (alive) setMem(m);
-      } catch {
-        if (alive) setMem(null);
-      }
-    })();
-    return () => {
-      alive = false;
-    };
-  }, [repoInput]);
-
   async function save(verifyOnly: boolean): Promise<void> {
     const token = (tokenInput.trim() || savedToken);
     const repo = repoInput.trim();
@@ -388,111 +351,6 @@ export default function GitHubSettingsCard() {
     }
   }
 
-  async function clearMemory(): Promise<void> {
-    try {
-      await clearRepoMemory(repoInput.trim() || '_assistant');
-      setMem(null);
-      setMemMsg(t('ceo_memory_cleared'));
-    } catch {
-      setMemMsg('');
-    }
-  }
-
-  async function reloadMemory(): Promise<void> {
-    try {
-      const m = await getRepoMemory(repoInput.trim() || '_assistant');
-      setMem(m);
-    } catch {
-      setMem(null);
-    }
-  }
-
-  async function saveMemEdit(): Promise<void> {
-    const repo = repoInput.trim() || '_assistant';
-    if (!memEdit) return;
-    try {
-      await updateRepoMemoryItem(repo, memEdit.kind, memEdit.index, memEdit.text);
-      setMemEdit(null);
-      setMemMsg('記憶已更新');
-      await reloadMemory();
-    } catch (e) {
-      setMemMsg(e instanceof Error ? e.message : String(e));
-    }
-  }
-
-  async function removeMemItem(kind: 'notes' | 'conventions' | 'history', index: number): Promise<void> {
-    const repo = repoInput.trim() || '_assistant';
-    try {
-      await deleteRepoMemoryItem(repo, kind, index);
-      setMemMsg('已刪除一筆記憶');
-      await reloadMemory();
-    } catch (e) {
-      setMemMsg(e instanceof Error ? e.message : String(e));
-    }
-  }
-
-  async function addMemItem(): Promise<void> {
-    const text = memAdd.trim();
-    if (!text) return;
-    const repo = repoInput.trim() || '_assistant';
-    try {
-      await updateRepoMemoryItem(repo, memAddKind, -1, text);
-      setMemAdd('');
-      setMemMsg('已新增一筆記憶');
-      await reloadMemory();
-    } catch (e) {
-      setMemMsg(e instanceof Error ? e.message : String(e));
-    }
-  }
-
-  async function saveLastSummary(): Promise<void> {
-    if (summaryEditing === null) return;
-    const repo = repoInput.trim() || '_assistant';
-    try {
-      await setRepoLastSummary(repo, summaryEditing);
-      setSummaryEditing(null);
-      setMemMsg('已更新上次成果');
-      await reloadMemory();
-    } catch (e) {
-      setMemMsg(e instanceof Error ? e.message : String(e));
-    }
-  }
-
-  async function saveProjectMap(): Promise<void> {
-    const repo = repoInput.trim() || '_assistant';
-    setMapMsg('');
-    try {
-      const parsed = parseMapFromEditor(mapText);
-      const updated = await updateRepoProjectMap(repo, parsed, mem?.projectMap?.sha);
-      if (!updated && Object.keys(parsed).length === 0) {
-        await clearRepoProjectMap(repo);
-      }
-      setMapEditing(false);
-      setMapMsg(t('gh_map_saved'));
-      await reloadMemory();
-    } catch (e) {
-      setMapMsg(t('gh_map_save_failed', { m: e instanceof Error ? e.message : String(e) }));
-    }
-  }
-
-  async function resetProjectMap(): Promise<void> {
-    const repo = repoInput.trim() || '_assistant';
-    setMapMsg('');
-    try {
-      await clearRepoProjectMap(repo);
-      setMapEditing(false);
-      setMapMsg(t('gh_map_reset_done'));
-      await reloadMemory();
-    } catch (e) {
-      setMapMsg(t('gh_map_save_failed', { m: e instanceof Error ? e.message : String(e) }));
-    }
-  }
-
-  const memGroups: Array<{ kind: 'conventions' | 'notes' | 'history'; title: string; list: string[] }> = [
-    { kind: 'conventions', title: '慣例與規則', list: mem?.conventions || [] },
-    { kind: 'notes', title: '決策與注意事項', list: mem?.notes || [] },
-    { kind: 'history', title: '做過的任務紀錄', list: (mem?.history || []).slice().reverse() },
-  ];
   const billingLeft = billing ? Math.max(0, billing.included_minutes - billing.total_minutes_used) : null;
   const actionsZeroWarning =
     billingChecked && billingLeft !== null && billingLeft <= 0 && visibility === 'private' && !autoPublic;
@@ -850,179 +708,6 @@ export default function GitHubSettingsCard() {
         </div>
       </div>
 
-      <div style={{ marginTop: 12, borderTop: '1px solid var(--border, #ddd)', paddingTop: 10 }}>
-        <div className="row" style={{ alignItems: 'center', gap: 8 }}>
-          <div style={{ fontWeight: 600, flex: 1 }}>{t('ceo_memory')}</div>
-          <button className="ghost small" disabled={!mem} onClick={() => void clearMemory()}>
-            {t('ceo_memory_clear')}
-          </button>
-        </div>
-        <div style={{ marginTop: 8 }}>
-          <div className="row" style={{ alignItems: 'center', gap: 6 }}>
-            <span className="muted grow" style={{ fontSize: 12.5, fontWeight: 600 }}>
-              {t('gh_map_title')}
-            </span>
-            {!mapEditing ? (
-              <>
-                <button
-                  className="ghost small"
-                  onClick={() => {
-                    setMapMsg('');
-                    setMapText(formatMapForEditor(mem?.projectMap));
-                    setMapEditing(true);
-                  }}
-                >
-                  {t('gh_map_edit')}
-                </button>
-                {mem?.projectMap ? (
-                  <button className="ghost small" onClick={() => void resetProjectMap()}>
-                    {t('gh_map_reset')}
-                  </button>
-                ) : null}
-              </>
-            ) : null}
-          </div>
-          {mapEditing ? (
-            <>
-              <div className="muted" style={{ fontSize: 12, marginTop: 4, lineHeight: 1.5 }}>
-                {t('gh_map_edit_hint')}
-              </div>
-              <textarea
-                value={mapText}
-                onChange={(e) => setMapText(e.target.value)}
-                rows={9}
-                placeholder={t('gh_map_edit_ph')}
-                style={{ width: '100%', fontSize: 12.5, marginTop: 4 }}
-              />
-              <div className="row" style={{ gap: 6, marginTop: 4 }}>
-                <button className="primary small" onClick={() => void saveProjectMap()}>
-                  {t('gh_map_save')}
-                </button>
-                <button className="ghost small" onClick={() => setMapEditing(false)}>
-                  {t('cancel')}
-                </button>
-              </div>
-            </>
-          ) : mem?.projectMap ? (
-            <div
-              style={{
-                marginTop: 4,
-                fontSize: 12.5,
-                whiteSpace: 'pre-wrap',
-                wordBreak: 'break-word',
-                background: 'var(--bg-soft, transparent)',
-              }}
-            >
-              {formatProjectMap(mem.projectMap)}
-            </div>
-          ) : (
-            <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
-              {t('gh_map_empty')}
-            </div>
-          )}
-          {mapMsg ? <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>{mapMsg}</div> : null}
-        </div>
-        {!mem ? (
-          <div className="muted" style={{ fontSize: 12.5, marginTop: 4 }}>（這個 repo 還沒有記憶）</div>
-        ) : null}
-        {mem ? (
-          <div style={{ marginTop: 8, fontSize: 12.5 }}>
-            <div className="row" style={{ alignItems: 'center', gap: 6 }}>
-              <span className="muted grow">上次成果</span>
-              {summaryEditing === null ? (
-                <button className="ghost small" onClick={() => setSummaryEditing(mem.lastSummary || '')}>編輯</button>
-              ) : null}
-            </div>
-            {summaryEditing !== null ? (
-              <>
-                <textarea
-                  value={summaryEditing}
-                  onChange={(e) => setSummaryEditing(e.target.value)}
-                  rows={3}
-                  placeholder="上次成果（清空就是刪掉）"
-                  style={{ width: '100%', fontSize: 12.5 }}
-                />
-                <div className="row" style={{ gap: 6, marginTop: 4 }}>
-                  <button className="primary small" onClick={() => void saveLastSummary()}>儲存</button>
-                  <button className="ghost small" onClick={() => setSummaryEditing(null)}>取消</button>
-                </div>
-              </>
-            ) : mem.lastSummary ? (
-              <div style={{ whiteSpace: 'pre-wrap' }}>{mem.lastSummary}</div>
-            ) : (
-              <div className="muted" style={{ fontSize: 12 }}>（還沒有上次成果）</div>
-            )}
-          </div>
-        ) : null}
-        {memGroups.map((g) =>
-          g.list.length === 0 && g.kind === 'history' ? null : (
-            <div key={g.kind} style={{ marginTop: 10 }}>
-              <div className="muted" style={{ fontSize: 12.5, fontWeight: 600 }}>
-                {g.title}（{g.list.length}）
-              </div>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 4, marginTop: 4 }}>
-                {g.list.map((item, shownIdx) => {
-                  const realIdx = g.kind === 'history' ? (mem?.history?.length || 0) - 1 - shownIdx : shownIdx;
-                  const editing = memEdit && memEdit.kind === g.kind && memEdit.index === realIdx;
-                  return (
-                    <div key={g.kind + realIdx} className="mem-row">
-                      {editing ? (
-                        <>
-                          <textarea
-                            value={memEdit.text}
-                            onChange={(e) => setMemEdit({ ...memEdit, text: e.target.value })}
-                            rows={3}
-                            style={{ width: '100%', fontSize: 12.5 }}
-                          />
-                          <div className="row" style={{ gap: 6, marginTop: 4 }}>
-                            <button className="primary small" onClick={() => void saveMemEdit()}>儲存</button>
-                            <button className="ghost small" onClick={() => setMemEdit(null)}>取消</button>
-                          </div>
-                        </>
-                      ) : (
-                        <div className="row" style={{ alignItems: 'flex-start', gap: 6 }}>
-                          <span className="grow" style={{ fontSize: 12.5, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>{item}</span>
-                          <button
-                            className="ghost small"
-                            onClick={() => setMemEdit({ kind: g.kind, index: realIdx, text: item })}
-                          >
-                            編輯
-                          </button>
-                          <button className="ghost small" onClick={() => void removeMemItem(g.kind, realIdx)}>
-                            刪除
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          ),
-        )}
-        <div style={{ marginTop: 10 }}>
-          <div className="row" style={{ gap: 6 }}>
-            <select
-              value={memAddKind}
-              onChange={(e) => setMemAddKind(e.target.value === 'conventions' ? 'conventions' : 'notes')}
-              style={{ width: 130, marginBottom: 0 }}
-            >
-              <option value="notes">決策與注意事項</option>
-              <option value="conventions">慣例與規則</option>
-            </select>
-            <input
-              value={memAdd}
-              onChange={(e) => setMemAdd(e.target.value)}
-              placeholder="手動加一條記憶"
-              style={{ flex: 1, marginBottom: 0 }}
-            />
-            <button className="ghost small" disabled={!memAdd.trim()} onClick={() => void addMemItem()}>
-              新增
-            </button>
-          </div>
-        </div>
-        {memMsg ? <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>{memMsg}</div> : null}
-      </div>
     </div>
   );
 }

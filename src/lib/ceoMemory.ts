@@ -1,4 +1,5 @@
-// CEO 的專案記憶：記住每個 repo 的慣例、決策、上次成果與任務歷史。
+// CEO 的專案記憶（後端自動累積，無編輯 UI，v0.50.75 起）：記住每個 repo 的
+// 慣例、決策、上次成果與任務歷史，注入 CEO prompt。既有內容已一次性遷移到長期記憶。
 // 存在這台手機的 Preferences 裡，不上傳到 GitHub。
 
 import { Preferences } from '@capacitor/preferences';
@@ -190,51 +191,6 @@ export async function rememberRepoSummary(
   }));
 }
 
-/** 修改某一條記憶（筆記／慣例／歷史）或新增 */
-export async function updateRepoMemoryItem(
-  repo: string,
-  kind: 'notes' | 'conventions' | 'history',
-  index: number,
-  text: string,
-): Promise<void> {
-  const cleanText = clean(text);
-  await mutate(repo, (cur) => {
-    const list = [...((cur[kind] as string[] | undefined) || [])];
-    if (index < 0 || index >= list.length) {
-      if (cleanText) list.push(cleanText);
-    } else if (!cleanText) {
-      list.splice(index, 1);
-    } else {
-      list[index] = cleanText;
-    }
-    const cap = kind === 'history' ? MAX_HISTORY : MAX_NOTES;
-    while (list.length > cap) list.shift();
-    return { ...cur, [kind]: list } as RepoMemory;
-  });
-}
-
-export async function deleteRepoMemoryItem(
-  repo: string,
-  kind: 'notes' | 'conventions' | 'history',
-  index: number,
-): Promise<void> {
-  await mutate(repo, (cur) => {
-    const list = [...((cur[kind] as string[] | undefined) || [])];
-    if (index >= 0 && index < list.length) list.splice(index, 1);
-    return { ...cur, [kind]: list } as RepoMemory;
-  });
-}
-
-export async function setRepoLastSummary(repo: string, summary: string): Promise<void> {
-  await mutate(repo, (cur) => ({ ...cur, lastSummary: clean(summary) }));
-}
-
-export async function clearRepoMemory(repo: string): Promise<void> {
-  const all = { ...(await loadAll()) };
-  delete all[keyOf(repo)];
-  await saveAll(all);
-}
-
 export async function updateRepoProjectMap(
   repo: string,
   map: Partial<ProjectMap>,
@@ -256,36 +212,15 @@ export async function updateRepoProjectMap(
   return out;
 }
 
-/** 專案地圖加一條條目（給 remember kind:"map" 或設定頁手動新增用） */
-export async function addProjectMapItem(
-  repo: string,
-  section: keyof Omit<ProjectMap, 'overview' | 'sha' | 'updatedAt'>,
-  text: string,
-): Promise<void> {
-  const cleanText = clean(text);
-  if (!cleanText) return;
+/**
+ * v0.50.75 一次性遷移後清除已併入長期記憶的欄位（慣例／筆記／上次成果／地圖），
+ * 避免同一份內容在 CEO prompt 重複注入；歷史與穩定版資訊保留，
+ * 之後 CEO 自動累積的新記憶照常寫回這裡並注入。
+ */
+export async function clearMigratedRepoMemory(repo: string): Promise<void> {
   await mutate(repo, (cur) => {
-    const map: ProjectMap = { ...(cur.projectMap || {}) };
-    const list = [...(map[section] || [])];
-    if (!list.includes(cleanText)) list.push(cleanText);
-    while (list.length > MAX_MAP_ITEMS) list.shift();
-    (map as Record<string, unknown>)[section] = list;
-    map.updatedAt = Date.now();
-    return { ...cur, projectMap: map };
-  });
-}
-
-export async function updateProjectMapOverview(repo: string, overview: string): Promise<void> {
-  const text = clean(overview);
-  await mutate(repo, (cur) => ({
-    ...cur,
-    projectMap: { ...(cur.projectMap || {}), overview: text || undefined, updatedAt: Date.now() },
-  }));
-}
-
-export async function clearRepoProjectMap(repo: string): Promise<void> {
-  await mutate(repo, (cur) => {
-    const next = { ...cur };
+    const next: RepoMemory = { ...cur, notes: [], conventions: [] };
+    delete next.lastSummary;
     delete next.projectMap;
     return next;
   });
@@ -309,56 +244,6 @@ export function formatProjectMap(map: ProjectMap | undefined, maxChars = 3500): 
   if (map.sha) lines.push('地圖對應的成功 commit：' + map.sha);
   const text = lines.join('\n');
   return text.length > maxChars ? text.slice(0, maxChars) + '\n…（地圖太長，已截斷）' : text;
-}
-
-export function formatMapForEditor(map: ProjectMap | undefined): string {
-  if (!map) return '';
-  const lines: string[] = [];
-  if (map.overview) lines.push('App：' + map.overview);
-  const section = (label: string, list?: string[]) => {
-    if (!list?.length) return;
-    lines.push('[' + label + ']');
-    for (const item of list) lines.push('- ' + item);
-  };
-  section('技術', map.stack);
-  section('畫面', map.screens);
-  section('檔案', map.files);
-  section('流程', map.flows);
-  section('地雷', map.pitfalls);
-  section('驗證', map.verify);
-  return lines.join('\n');
-}
-
-export function parseMapFromEditor(text: string): Partial<ProjectMap> {
-  const out: Partial<ProjectMap> = {};
-  const buckets: Record<string, string[]> = { stack: [], screens: [], files: [], flows: [], pitfalls: [], verify: [] };
-  let current = '';
-  for (const rawLine of String(text || '').split('\n')) {
-    const line = rawLine.trim();
-    if (!line) continue;
-    if (/^App[:：]/.test(line)) {
-      out.overview = line.replace(/^App[:：]\s*/, '').trim();
-      continue;
-    }
-    const head = /^\[([^\]]+)\]$/.exec(line);
-    if (head) {
-      const label = head[1];
-      if (/技術|tech/i.test(label)) current = 'stack';
-      else if (/畫面|screen/i.test(label)) current = 'screens';
-      else if (/檔案|file/i.test(label)) current = 'files';
-      else if (/流程|flow/i.test(label)) current = 'flows';
-      else if (/地雷|pitfall|限制/i.test(label)) current = 'pitfalls';
-      else if (/驗證|verify/i.test(label)) current = 'verify';
-      else current = '';
-      continue;
-    }
-    const item = line.replace(/^[-*•]\s*/, '').trim();
-    if (item && current) buckets[current].push(item);
-  }
-  for (const [k, list] of Object.entries(buckets)) {
-    if (list.length) (out as Record<string, unknown>)[k] = list;
-  }
-  return out;
 }
 
 export function formatRepoMemory(mem: RepoMemory | null): string {
