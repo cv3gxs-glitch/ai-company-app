@@ -32,6 +32,14 @@ export interface CeoMsg {
     differentProvider?: boolean;
     notes: string[];
   };
+  /** 自動存檔的報告產物（v0.50.86）：聊天裡畫報告卡（開啟／下載／分享） */
+  report?: {
+    title: string;
+    fileName: string;
+    uri?: string;
+    location: string;
+    ragSaved: boolean;
+  };
 }
 
 export type CeoTaskStatus = 'planning' | 'waiting' | 'awaiting' | 'running' | 'success' | 'failed' | 'stopped';

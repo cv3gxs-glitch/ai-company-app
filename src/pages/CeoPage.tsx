@@ -15,6 +15,7 @@ import { getCommitDetail, getRepo, setRepoVisibility, type GhCommitDetail } from
 import { extractTextFromFile, isRichDocFile } from '../lib/extractText';
 import { getModelNumber, getModelSetting } from '../lib/modelPrefs';
 import { copyText, saveImage, shareAudio } from '../lib/save';
+import { shareReportFile } from '../lib/reportStore';
 import { displaySrc, toDataUrl } from '../lib/mediaStore';
 import { pushBackHandler } from '../lib/backHandler';
 import { isCodingOnlyKey, type AppSettings, type KeyEntry } from '../lib/store';
@@ -1827,6 +1828,40 @@ export default function CeoPage({ keys, settings }: Props) {
               <div className="msg-text md">
                 <Markdown text={m.text} artifactSource="ceo" />
               </div>
+              {m.report ? (
+                <div className="art-card report-card">
+                  <div className="art-card-head">
+                    <span className="art-card-title">📄 {m.report.title}</span>
+                  </div>
+                  <div className="report-card-loc">{m.report.location}</div>
+                  <div className="art-card-actions report-card-actions">
+                    <button
+                      className="art-btn"
+                      onClick={() =>
+                        void shareReportFile({ ...m.report!, markdown: m.text }).catch(() => undefined)
+                      }
+                    >
+                      {t('report_open')}
+                    </button>
+                    <button
+                      className="art-btn"
+                      onClick={() =>
+                        void shareReportFile({ ...m.report!, markdown: m.text }).catch(() => undefined)
+                      }
+                    >
+                      {t('report_download')}
+                    </button>
+                    <button
+                      className="art-btn"
+                      onClick={() =>
+                        void shareReportFile({ ...m.report!, markdown: m.text }).catch(() => undefined)
+                      }
+                    >
+                      {t('report_share')}
+                    </button>
+                  </div>
+                </div>
+              ) : null}
               <div className="cite">{fmtAgo(m.at)}</div>
               <div className="msg-actions">
                 <button onClick={() => void onCopy(m.text)}>{t('copy_msg')}</button>

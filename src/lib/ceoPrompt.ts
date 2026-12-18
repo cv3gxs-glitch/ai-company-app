@@ -8,6 +8,7 @@ import { cleanIncoming, sanitizeRepoName } from './ceoParse';
 import type { CeoPlan, CeoPlanOption, CeoPlanStep, CeoTask, CeoTaskKind } from './ceoStore';
 import { cautionPromptText } from './failureLearningCore';
 import { ARTIFACT_FORMAT_PROMPT } from './artifactCardCore';
+import { REPORT_SAVE_PROMPT } from './reportArtifactCore';
 
 /** prompt 組裝需要的執行環境欄位（ceoAgent 的 RunCtx 結構相容） */
 export interface CeoPromptCtx {
@@ -176,6 +177,7 @@ export function buildSystemPrompt(ctx: CeoPromptCtx): string {
   lines.push('你和使用者在同一段對話裡：請延續前文已經談過的內容，不要重複問使用者已經講過的事，也不要說自己沒有上下文。');
   lines.push(CEO_SYSTEM_RULES);
   lines.push(ARTIFACT_FORMAT_PROMPT);
+  lines.push(REPORT_SAVE_PROMPT);
   lines.push(CEO_ACTION_PROTOCOL);
   lines.push(ceoToolPromptFor(ctx.toolGroups));
   lines.push(ctx.capText);

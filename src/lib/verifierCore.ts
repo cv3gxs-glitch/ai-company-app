@@ -142,6 +142,8 @@ requirement: string;
 output: string;
 planSteps?: string[];
 actions?: string[];
+/** 研究階段取得的來源證據（v0.50.86）：驗證者要看得到，才不會把有來源的數字誤判無依據 */
+sources?: string;
 outputLabel?: string;
 cap?: number;
 }): string {
@@ -152,7 +154,8 @@ const actions = (input.actions || []).filter(Boolean).slice(-16);
 const evidenceParts: string[] = [];
 if (steps.length) evidenceParts.push('【計畫步驟】\n' + steps.map((s) => '- ' + s.slice(0, 120)).join('\n'));
 if (actions.length) evidenceParts.push('【已完成動作（證據）】\n' + actions.map((a) => a.slice(0, 120)).join('、'));
-const evidence = truncateSmart(evidenceParts.join('\n\n'), Math.floor(cap * 0.2));
+if (input.sources && input.sources.trim()) evidenceParts.push(input.sources.trim());
+const evidence = truncateSmart(evidenceParts.join('\n\n'), Math.floor(cap * (input.sources ? 0.35 : 0.2)));
 const fixed = '【原始需求】\n' + req + (evidence? '\n\n' + evidence: '') +
 '\n\n【待驗產出（' + (input.outputLabel || '助理的完成總結／答覆') + '）】\n';
 const outCap = Math.max(800, cap - fixed.length);
@@ -164,7 +167,9 @@ return (
 '你是獨立驗證者，作者是另一個模型。你的工作不是重寫，而是照 checklist 對照「原始需求」' +
 '檢查「待驗產出」，找出實質問題。逐項檢查：\n' +
 '1. completeness（完整性）：原始需求每一項是否都做到／答到，有沒有漏項或答非所問。\n' +
-'2. unsupported_claims（無依據宣稱）：產出裡的事實宣稱，是否能在原始需求、計畫步驟或已完成動作（證據）找到依據；' +
+'2. unsupported_claims（無依據宣稱）：產出裡的事實宣稱，是否能在原始需求、計畫步驟、已完成動作或「研究階段取得的來源」找到依據；' +
+'研究報告的關鍵數字／事實要在句中標來源（機構＋年份或 [S編號]）且文末有「資料來源」附錄列 URL，缺引用或附錄就是問題；' +
+'來源證據裡有的數字不要誤判無依據，來源裡沒有的機構數字／預測要指出來；' +
 '宣稱已完成但證據裡沒有、或把推測講成事實，都算問題。\n' +
 '3. numbers_dates（數字／日期）：數字、金額、百分比、日期、版本是否前後一致、與需求相符，有沒有明顯算錯或過期。\n' +
 '4. consistency（內部一致性）：產出內部是否自相矛盾（前後說法、步驟順序、結論與內容對不起來）。\n' +
@@ -289,7 +294,9 @@ return (
 issues.map((x, i) => `${i + 1}. ${formatIssueLine(x)}`).join('\n') +
 (isPlan
 ? '\n請修正這些問題後重新用 propose_plan 提出完整計畫（保留沒問題的部分），不要只解釋。'
-: '\n請直接修正這些問題（補做漏項、拿掉或標明無依據宣稱、更正數字日期），再呼叫 finish 並逐項交代。不要重做已經完成的部分。')
+: '\n請直接修正這些問題再呼叫 finish 並逐項交代，不要重做已經完成的部分。修復方式：' +
+'無依據的數字／宣稱——能從研究筆記找到來源就補上句中引用與文末「資料來源」附錄（標題、URL、日期）；' +
+'找不到來源就刪掉該數字，或改寫成明標「未經證實」的定性描述，絕不編造來源。漏項就補做、數字日期錯就更正。')
 );
 }
 

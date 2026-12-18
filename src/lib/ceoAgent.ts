@@ -225,6 +225,17 @@ import {
   type VerificationBadge,
 } from './verifierCore';
 import { healthRecordFor } from './failureLearningCore';
+import {
+  ensureSourceAppendix,
+  extractSources,
+  formatSourcesForVerifier,
+  isResearchRequirement,
+  markUnsupportedClaims,
+  reportTitleOf,
+  shouldSaveReport,
+  type ResearchSource,
+} from './reportArtifactCore';
+import { saveReportArtifact } from './reportStore';
 
 // 取消錯誤已一般化到 appError（強化階段 4）：共用 '__APP_ABORT__'，
 // 舊 '__CEO_ABORT__' 仍被 isAbortError 認得，CEO 行為不變。
@@ -477,6 +488,56 @@ type FinishCheckOutcome = {
  * 不同模型）；輸入智慧截斷封頂；驗證不可用／逾時／解析失敗一律 fail-open
  * 照常交付，只在診斷與徽章註明，不擋使用者。
  */
+
+/** 研究來源蒐集（v0.50.86）：從任務對話的工具結果抽 URL，供驗證與來源附錄共用 */
+function collectResearchSources(ctx: RunCtx, output: string): ResearchSource[] {
+  const texts: string[] = [];
+  for (const m of ctx.messages) {
+    if (typeof m.content === 'string') texts.push(m.content);
+  }
+  texts.push(output);
+  return extractSources(texts);
+}
+
+export interface FinalizedOutput {
+  text: string;
+  report?: { title: string; fileName: string; uri?: string; location: string; ragSaved: boolean };
+}
+
+/**
+ * 報告自動存檔（v0.50.86）：長報告／研究產出交付前自動寫 Markdown 檔、
+ * 加入紀錄 RAG、登記產物索引，聊天附報告卡與位置說明。
+ * 永遠不問使用者要存哪；存檔失敗也明說，不假裝。
+ */
+async function finalizeAssistantOutput(ctx: RunCtx, text: string): Promise<FinalizedOutput> {
+  if (ctx.kind === 'app' || !shouldSaveReport(ctx.task.requirement, text)) return { text };
+  const title = reportTitleOf(ctx.task.requirement, text);
+  try {
+    const saved = await saveReportArtifact({ title, markdown: text, taskId: ctx.task.id });
+    logTask(ctx.task.id, 'check', '報告已自動存檔：' + saved.location);
+    return {
+      text:
+        text +
+        '\n\n📄 報告已自動存檔：「' + title + '」— ' + saved.location +
+        '。下方報告卡可開啟／下載／分享，之後在紀錄頁或用搜尋也找得回來。',
+      report: {
+        title: saved.title,
+        fileName: saved.fileName,
+        uri: saved.uri,
+        location: saved.location,
+        ragSaved: saved.ragSaved,
+      },
+    };
+  } catch (e) {
+    recordDiag({
+      category: 'unknown',
+      source: 'ceo.report-autosave',
+      message: '報告自動存檔失敗：' + (e instanceof Error ? e.message : String(e)),
+    });
+    return { text: text + '\n\n⚠ 報告自動存檔失敗，內容只在這則訊息裡，可用複製保存。' };
+  }
+}
+
 async function runCrossModelVerification(
   ctx: RunCtx,
   output: string,
@@ -491,6 +552,7 @@ async function runCrossModelVerification(
     output,
     planSteps: opts.isPlan ? undefined : plan?.steps?.map((st) => st.title + '（' + st.status + '）'),
     actions: ctx.recentActions,
+    sources: formatSourcesForVerifier(collectResearchSources(ctx, output)),
     outputLabel: opts.isPlan ? '助理提出的計畫' : '助理的完成總結／答覆',
   });
   const failOpen = (reason: string): FinishCheckOutcome => {
@@ -624,7 +686,15 @@ async function runCrossModelVerification(
           ? '跨模型驗證仍有問題（達退回上限），照常交付並註明'
           : '跨模型驗證通過（驗證：' + label + (differentProvider ? '，與作者不同供應商' : '') + '）',
       );
-      return { decision: 'accept', summary: output + formatVerificationBadge(badge), verification: badge };
+      // 退回達上限仍有無依據宣稱：就地標記 ⚠【未經證實】，不靜默交付（v0.50.86）
+      const delivered =
+        decision === 'accept-with-note'
+          ? markUnsupportedClaims(
+              output,
+              blocking.filter((i) => i.category === 'unsupported_claims' || i.category === 'numbers_dates'),
+            )
+          : output;
+      return { decision: 'accept', summary: delivered + formatVerificationBadge(badge), verification: badge };
     } catch (e) {
       if (isAbort(e) || ctx.signal.aborted) throw abortError();
       lastError = label + ' 呼叫失敗：' + (e instanceof Error ? e.message : String(e));
@@ -663,7 +733,12 @@ async function runFinishSelfCheck(
     planNeeded: !!ctx.task.planNeeded,
   });
   if (vGate.mode === 'verify') {
-    return runCrossModelVerification(ctx, summary, { important: vGate.important });
+    // 研究報告先補來源附錄再驗證，驗證者看得到附錄與研究來源（v0.50.86）
+    const withSources =
+      ctx.kind !== 'app' && isResearchRequirement(ctx.task.requirement)
+        ? ensureSourceAppendix(summary, collectResearchSources(ctx, summary))
+        : summary;
+    return runCrossModelVerification(ctx, withSources, { important: vGate.important });
   }
   const gate = finishCheckGate({
     tier: ctx.tier,
@@ -4764,7 +4839,9 @@ async function executeTask(
         prose = check.summary;
         proseVerification = check.verification;
       }
-      addCeoMessage({ role: 'assistant', text: prose, kind: 'text', taskId, verification: proseVerification });
+      const proseFinal = await finalizeAssistantOutput(ctx, prose);
+      prose = proseFinal.text;
+      addCeoMessage({ role: 'assistant', text: prose, kind: 'text', taskId, verification: proseVerification, report: proseFinal.report });
       patchCeoTask(taskId, {
         status: 'success',
         phase: '已回覆',
@@ -4929,10 +5006,12 @@ async function executeTask(
         finishSummary = check.summary;
         finishVerification = check.verification;
       }
+      const finishFinal = await finalizeAssistantOutput(ctx, finishSummary);
+      finishSummary = finishFinal.text;
       const taskNow = getCeoTask(taskId) || ctx.task;
       const shown =
         ctx.kind === 'app' && taskNow.apkUrl ? finalMessage(taskNow, finishSummary) : finishSummary;
-      addCeoMessage({ role: 'assistant', text: shown, kind: 'text', taskId, verification: finishVerification });
+      addCeoMessage({ role: 'assistant', text: shown, kind: 'text', taskId, verification: finishVerification, report: finishFinal.report });
       patchCeoTask(taskId, {
         status: 'success',
         phase: '完成',
