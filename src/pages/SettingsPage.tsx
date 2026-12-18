@@ -49,6 +49,8 @@ import {
 } from '../lib/modelMemory';
 import { resetCeoAutoCursor } from '../lib/ceoStore';
 import { showCeoBrowser } from '../lib/ceoBrowser';
+import { loadWebAiStats, showWebAiSite } from '../lib/webAiAsk';
+import { expectedLatencyMs, successRate } from '../lib/webAiCore';
 import { listSchedules, removeSchedule } from '../lib/scheduleStore';
 import {
   hasNativeAlarms,
@@ -1053,6 +1055,44 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
         >
           {t('ceo_browser_open')}
         </button>
+        <div style={{ fontWeight: 600, marginTop: 16 }}>{t('ceo_webai_title')}</div>
+        <div className="row" style={{ alignItems: 'center', marginTop: 4 }}>
+          <div className="grow" style={{ minWidth: 0 }}>
+            <div style={{ fontWeight: 600 }}>{t('ceo_webai_toggle')}</div>
+            <p className="muted" style={{ marginTop: 4 }}>{t('ceo_webai_hint')}</p>
+          </div>
+          <input
+            type="checkbox"
+            checked={settings.ceoWebAiEnabled !== false}
+            onChange={(e) => void patchSettings({ ceoWebAiEnabled: e.target.checked })}
+          />
+        </div>
+        {(() => {
+          const stats = loadWebAiStats();
+          const line = (name: string, st: typeof stats.chatgpt) =>
+            name + '：' + (st.calls
+              ? t('ceo_webai_stats', {
+                  calls: st.calls,
+                  rate: Math.round(successRate(st) * 100),
+                  secs: Math.round(expectedLatencyMs(st) / 1000),
+                })
+              : t('ceo_webai_stats_none'));
+          return (
+            <p className="muted" style={{ marginTop: 6, fontSize: 13 }}>
+              {line('ChatGPT', stats.chatgpt)}
+              <br />
+              {line('Gemini', stats.gemini)}
+            </p>
+          );
+        })()}
+        <div className="row" style={{ marginTop: 10, gap: 8, flexWrap: 'wrap' }}>
+          <button className="ghost small" onClick={() => void showWebAiSite('chatgpt')}>
+            {t('ceo_webai_login_chatgpt')}
+          </button>
+          <button className="ghost small" onClick={() => void showWebAiSite('gemini')}>
+            {t('ceo_webai_login_gemini')}
+          </button>
+        </div>
       </SettingsCard>
       <SettingsCard title={t('sched_title')} open={!!ceoOpen['sched']} onToggle={() => toggleCeoCard('sched')}>
         <p className="muted">{t('sched_note')}</p>

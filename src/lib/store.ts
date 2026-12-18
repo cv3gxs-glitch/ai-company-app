@@ -294,6 +294,8 @@ export interface AppSettings extends WebToolSettings {
   ceoVerifierEnabled: boolean;
   /** CEO 瀏覽器（v0.50.65，預設開）：browse_web 工具操作背景 WebView；關掉後 CEO 只能用 web_search/web_fetch */
   ceoBrowserEnabled: boolean;
+  /** 網頁版 AI 調用（v0.50.87，預設開）：CEO 評估速度/品質後可用 ask_web_ai 問網頁版 ChatGPT/Gemini */
+  ceoWebAiEnabled: boolean;
   /** 選到的雲端模型不能看圖時，交給地端大腦看 */
   imageLocalFallback: boolean;
   /** 即時聽譯的來源語言：auto 自動偵測，其餘指定語言 */
@@ -320,6 +322,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   ceoPlanningRoundtable: true,
   ceoVerifierEnabled: true,
   ceoBrowserEnabled: true,
+  ceoWebAiEnabled: true,
   imageLocalFallback: true,
   liveFrom: 'auto',
   autoUpdateCheck: true,

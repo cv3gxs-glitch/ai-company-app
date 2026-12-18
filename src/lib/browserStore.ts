@@ -228,7 +228,7 @@ export async function askBrowser(
   site: WebSite,
   only: WebSite | '',
   opts?: { forceSingle?: boolean; image?: boolean },
-): Promise<{ ok: boolean; error?: string; single?: WebSite | ''; targets?: WebSite[] }> {
+): Promise<{ ok: boolean; error?: string; single?: WebSite | ''; targets?: WebSite[]; id?: string }> {
   if (!isNative()) {
     return { ok: false, error: t('br_phone_only') };
   }
@@ -279,7 +279,7 @@ export async function askBrowser(
       void WebAI.clearAttachment().catch(() => undefined);
       set({ attach: null });
     }
-    return { ok: true, single, targets };
+    return { ok: true, single, targets, id };
   } catch (e) {
     recordError('browserStore.ask', e, 'native');
     const msg = e instanceof Error ? e.message : t('br_send_fail');
@@ -296,5 +296,40 @@ export async function askBrowser(
     return { ok: false, error: msg };
   } finally {
     set({ busy: false });
+  }
+}
+
+/**
+ * 送出並等該站回答完成（v0.50.87 ask_web_ai 用）：輪詢 rounds 狀態，
+ * 逾時/取消回錯誤，不讓 CEO 任務無限等。看門狗（210 秒）仍在 askBrowser 內。
+ */
+export async function askBrowserAndWait(
+  text: string,
+  site: WebSite,
+  opts?: { timeoutMs?: number; signal?: AbortSignal },
+): Promise<{ ok: boolean; text: string; error?: string; latencyMs: number }> {
+  const started = Date.now();
+  ensureBrowserInit();
+  const sent = await askBrowser(text, site, site, { forceSingle: true });
+  if (!sent.ok || !sent.id) {
+    return { ok: false, text: '', error: sent.error || t('br_send_fail'), latencyMs: Date.now() - started };
+  }
+  const timeoutMs = opts?.timeoutMs ?? 240000;
+  for (;;) {
+    if (opts?.signal?.aborted) {
+      return { ok: false, text: '', error: 'aborted', latencyMs: Date.now() - started };
+    }
+    const round = state.rounds.find((r) => r.id === sent.id);
+    const ans = round?.answers[site];
+    if (ans?.state === 'done') {
+      return { ok: true, text: ans.text, latencyMs: Date.now() - started };
+    }
+    if (ans?.state === 'error') {
+      return { ok: false, text: '', error: ans.note || t('br_not_done'), latencyMs: Date.now() - started };
+    }
+    if (Date.now() - started > timeoutMs) {
+      return { ok: false, text: '', error: 'timeout', latencyMs: Date.now() - started };
+    }
+    await new Promise((r) => window.setTimeout(r, 1000));
   }
 }

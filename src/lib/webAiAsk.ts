@@ -1,0 +1,170 @@
+// ask_web_ai runtime（v0.50.87）：統計持久化、登入檢查/交接、送出等回答。
+// 決策（速度 vs 品質）在 webAiCore.decideWebAi；這裡只執行與記錄。
+import { isNative} from './native';
+import { askBrowserAndWait, ensureBrowserInit} from './browserStore';
+import { WebAI, SITES} from './webai';
+import { recordDiag} from './diagnostics';
+import {
+decideWebAi,
+emptyWebAiStats,
+recordWebAiResult,
+sanitizeWebAiPrompt,
+type Difficulty,
+type RoutingPref,
+type WebAiDecision,
+type WebAiSite,
+type WebAiStats,
+type WebAiTrigger,
+} from './webAiCore';
+
+const STATS_KEY = 'ai_company_webai_stats_v1';
+
+export function loadWebAiStats(): WebAiStats {
+try {
+const raw = localStorage.getItem(STATS_KEY);
+if (!raw) return emptyWebAiStats();
+const parsed = JSON.parse(raw) as Partial<WebAiStats>;
+const empty = emptyWebAiStats();
+return {
+chatgpt: {...empty.chatgpt,...(parsed.chatgpt?? {})},
+gemini: {...empty.gemini,...(parsed.gemini?? {})},
+};
+} catch {
+return emptyWebAiStats();
+}
+}
+
+function saveWebAiStats(stats: WebAiStats): void {
+try {
+localStorage.setItem(STATS_KEY, JSON.stringify(stats));
+} catch {
+/* 存不下不影響主流程 */
+}
+}
+
+/** 每任務調用計數（防迴圈，上限在 core） */
+const taskUsage = new Map<string, number>();
+export function webAiUsedThisTask(taskId?: string): number {
+return taskId? taskUsage.get(taskId)?? 0: 0;
+}
+
+export interface AskWebAiResult {
+text: string;
+decision: WebAiDecision;
+handoff?: { question: string; reason: string; url: string};
+}
+
+export async function askWebAi(opts: {
+site: WebAiSite | 'auto';
+prompt: string;
+reason: string;
+trigger: WebAiTrigger;
+difficulty: Difficulty;
+apiHealth: number;
+verifierDisagreement?: boolean;
+preference: RoutingPref;
+enabled: boolean;
+taskId?: string;
+signal?: AbortSignal;
+stage: (text: string) => void;
+}): Promise<AskWebAiResult> {
+const stats = loadWebAiStats();
+const decision = decideWebAi({
+trigger: opts.trigger,
+difficulty: opts.difficulty,
+promptChars: opts.prompt.length,
+apiHealth: opts.apiHealth,
+verifierDisagreement: opts.verifierDisagreement,
+preference: opts.preference,
+stats,
+site: opts.site,
+now: Date.now(),
+usedThisTask: webAiUsedThisTask(opts.taskId),
+enabled: opts.enabled,
+});
+const why = decision.reasons.join('；');
+if (!decision.invoke ||!decision.site) {
+return {
+decision,
+text:
+'系統評估後決定不調用網頁版 AI（' + why + '）。' +
+'請用 API 模型完成；若使用者明確要求、API 全掛或驗證未解，再以對應 trigger 呼叫。',
+};
+}
+const site = decision.site;
+const siteName = SITES.find((s) => s.id === site)?.name?? site;
+
+const clean = sanitizeWebAiPrompt(opts.prompt);
+if (clean.blocked) {
+return {
+decision,
+text: 'prompt 含大量疑似金鑰/token/密碼，已擋下不送網頁版 AI。請改寫成不含任何憑證的問題再呼叫。',
+};
+}
+if (!isNative()) {
+return { decision, text: '網頁版 AI 只能在手機 App 裡用（需要登入狀態的 WebView）。'};
+}
+
+// 登入檢查：沒登入就打開該站交接使用者，任務暫停等回覆（同 browse_web 模式）
+ensureBrowserInit();
+try {
+const st = await WebAI.state();
+const info = st.sites[site];
+if (info &&!info.loggedIn) {
+await WebAI.show({ site}).catch(() => undefined);
+return {
+decision,
+text: siteName + ' 網頁版尚未登入，已打開登入頁交給使用者。',
+handoff: {
+question:
+'需要你先登入 ' + siteName + ' 網頁版（' + (opts.reason || 'CEO 評估後需要問網頁版') +
+'）。登入完成後回覆「好了」，我會繼續。',
+reason: 'webai-login',
+url: 'https://' + (SITES.find((s) => s.id === site)?.home?? ''),
+},
+};
+}
+} catch {
+/* state 讀不到就直接送，失敗會走冷卻與錯誤回報 */
+}
+
+if (opts.taskId) taskUsage.set(opts.taskId, webAiUsedThisTask(opts.taskId) + 1);
+opts.stage(
+'評估後決定問網頁版 ' + siteName + '（' + (opts.reason || why) +
+'，預估約 ' + Math.round(decision.expectedLatencyMs / 1000) + ' 秒）…',
+);
+const r = await askBrowserAndWait(clean.text, site, { timeoutMs: 240000, signal: opts.signal});
+const ok = r.ok && r.text.trim().length > 0;
+saveWebAiStats(recordWebAiResult(loadWebAiStats(), site, ok, r.latencyMs, Date.now()));
+recordDiag({
+category: 'tool',
+source: 'ceo.ask_web_ai',
+message: siteName + (ok? ' 回答完成': ' 失敗') + '（' + Math.round(r.latencyMs / 1000) + ' 秒）',
+meta: { site, trigger: opts.trigger, score: decision.score, threshold: decision.threshold, masked: clean.masked},
+});
+if (!ok) {
+return {
+decision,
+text:
+'網頁版 ' + siteName + ' 沒有成功回答（' + (r.error || '空回答') +
+'），該站進入 10 分鐘冷卻。請改用 API 模型或另一站（site 指定）完成，不要重複呼叫同一站。',
+};
+}
+return {
+decision,
+text:
+'（調用原因：' + (opts.reason || why) +
+'；實際等待 ' + Math.round(r.latencyMs / 1000) + ' 秒' +
+(clean.masked? '；已遮蔽 ' + clean.masked + ' 處疑似憑證': '') + '）\n' +
+r.text.trim() +
+'\n（以上是網頁版 AI 的意見，綜合判斷後再回覆使用者；數字宣稱仍需來源，不要照單全收。）',
+};
+}
+
+/** 設定頁登入捷徑：打開該站 WebView 讓使用者登入 */
+export async function showWebAiSite(site: WebAiSite): Promise<void> {
+if (!isNative()) return;
+ensureBrowserInit();
+await WebAI.prepare({ site}).catch(() => undefined);
+await WebAI.show({ site}).catch(() => undefined);
+}
