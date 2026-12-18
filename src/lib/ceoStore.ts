@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from 'react';
 import { Preferences } from '@capacitor/preferences';
 import { offloadMediaList } from './mediaStore';
+import { cancelTaskRecord, createTaskRecord, transitionTask } from './taskMachine';
 
 /** CEO 分頁的對話訊息 */
 export interface CeoMetaGroup {
@@ -927,6 +928,7 @@ export function clearCeoChat(): void {
   const gid = state.activeGroupId;
   const gone = state.tasks.filter((t) => t.groupId === gid).map((t) => t.id);
   for (const id of gone) void clearCeoCheckpoint(id);
+  for (const q of state.queue.filter((q) => q.groupId === gid)) cancelTaskRecord(ceoQueueTaskId(q.id), '已取消排隊');
   set({
     messages: state.messages.filter((m) => m.groupId !== gid),
     tasks: state.tasks.filter((t) => t.groupId !== gid),
@@ -989,6 +991,7 @@ export function deleteCeoGroup(id: string): boolean {
   if (groups.length === state.groups.length) return false;
   const gone = state.tasks.filter((t) => t.groupId === id).map((t) => t.id);
   for (const tid of gone) void clearCeoCheckpoint(tid);
+  for (const q of state.queue.filter((q) => q.groupId === id)) cancelTaskRecord(ceoQueueTaskId(q.id), '已取消排隊');
   const activeGroupId = state.activeGroupId === id ? groups[0].id : state.activeGroupId;
   set({
     groups,
@@ -1030,6 +1033,21 @@ async function persistQueue(): Promise<void> {
   }
 }
 
+/** TaskMachine 佇列紀錄 id（與 CEO 任務本身的紀錄分開） */
+export function ceoQueueTaskId(queueId: string): string {
+  return 'ceo-queue:' + queueId;
+}
+
+function registerQueued(item: CeoQueueItem): void {
+  createTaskRecord({
+    id: ceoQueueTaskId(item.id),
+    kind: 'ceo',
+    label: item.text,
+    step: '排隊中',
+    resumeRef: ceoQueueTaskId(item.id),
+  });
+}
+
 export function enqueueCeoMessage(item: Omit<CeoQueueItem, 'id' | 'at'> & { groupId?: string }): CeoQueueItem {
   const full: CeoQueueItem = {
     id: makeId('q_'),
@@ -1042,6 +1060,8 @@ export function enqueueCeoMessage(item: Omit<CeoQueueItem, 'id' | 'at'> & { grou
   };
   set({ queue: [...state.queue, full] });
   void persistQueue();
+  // TaskMachine：排隊訊息登記 queued，輪到它或被取消時再轉移（行為不變）
+  registerQueued(full);
   return full;
 }
 
@@ -1050,18 +1070,24 @@ export function shiftCeoQueue(): CeoQueueItem | null {
   const [first, ...rest] = state.queue;
   set({ queue: rest });
   void persistQueue();
+  // TaskMachine：出列開始處理（舊佇列沒有紀錄時先補建 queued 再轉 running）
+  registerQueued(first);
+  transitionTask(ceoQueueTaskId(first.id), 'running', { step: '開始處理' });
   return first;
 }
 
 export function removeCeoQueued(id: string): void {
   set({ queue: state.queue.filter((q) => q.id !== id) });
   void persistQueue();
+  cancelTaskRecord(ceoQueueTaskId(id), '已取消排隊');
 }
 
 /** 清除佇列：有給 groupId 只清那一組，沒給才全部清空。 */
 export function clearCeoQueue(groupId?: string): void {
+  const removed = groupId ? state.queue.filter((q) => q.groupId === groupId) : state.queue;
   set({ queue: groupId ? state.queue.filter((q) => q.groupId !== groupId) : [] });
   void persistQueue();
+  for (const q of removed) cancelTaskRecord(ceoQueueTaskId(q.id), '已取消排隊');
 }
 
 // ---- 執行中斷點：暫存的檔案修改存起來，App 被關掉或停止後「繼續」不用從頭 ----
