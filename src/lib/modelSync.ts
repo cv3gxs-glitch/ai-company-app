@@ -6,6 +6,8 @@
 // 純邏輯（parse/merge/晉升判定）與 fetch 分開，方便 runtime 測試。
 
 import { recordDiag } from './diagnostics';
+import { applyEliteRoster, type RosterStats } from './eliteRosterCore';
+import { healthRecordFor } from './failureLearningCore';
 import { isPaymentErrorText, shouldIsolateFromHistory } from './paidModelCore';
 import { listModelMemories, modelMemoryKey, recordModelSuccess } from './modelMemory';
 import { PROVIDER_PRESETS, type KeyEntry, type ProviderId } from './store';
@@ -95,11 +97,32 @@ export interface SyncResult extends ModelSyncState {
   skipped: boolean;
 }
 
+async function rosterStats(keys: KeyEntry[]): Promise<Map<string, RosterStats>> {
+  const map = new Map<string, RosterStats>();
+  try {
+    const mems = await listModelMemories();
+    const byKey = new Map(mems.map((m) => [m.key, m]));
+    for (const k of keys) {
+      const mem = byKey.get(modelMemoryKey(k));
+      const total = (mem?.successCount ?? 0) + (mem?.failureCount ?? 0);
+      map.set(k.id, {
+        successRate: total > 0 ? (mem!.successCount / total) : null,
+        samples: total,
+        avgLatencyMs: mem?.avgLatencyMs ?? null,
+        healthScore: healthRecordFor(k.provider, k.model)?.score ?? null,
+      });
+    }
+  } catch { /* 沒統計就照能力先驗挑 */ }
+  return map;
+}
+
 export async function syncModels(keys: KeyEntry[], opts: SyncOptions = {}): Promise<SyncResult> {
   const now = opts.now ?? Date.now();
   const prev = loadModelSyncState();
   if (!opts.force && prev.lastSyncAt && now - prev.lastSyncAt < MODEL_SYNC_THROTTLE_MS) {
-    return { ...prev, keys, changed: false, skipped: true };
+    // 節流期間不抓清單，但菁英名單重分類照跑（冪等，啟動即精簡）
+    const rostered = applyEliteRoster(keys, opts.protectedIds ?? new Set(), await rosterStats(keys));
+    return { ...prev, keys: rostered.keys, changed: JSON.stringify(rostered.keys) !== JSON.stringify(keys), skipped: true };
   }
   const fetchFn = opts.fetchFn ?? fetch;
   const protectedIds = opts.protectedIds ?? new Set<string>();
@@ -164,7 +187,8 @@ export async function syncModels(keys: KeyEntry[], opts: SyncOptions = {}): Prom
   // 探測隔離試用模型（免費的才試）：小請求成功會寫進模型記憶，下面晉升判定就看得到
   const probeLimit = opts.probeLimit ?? 2;
   if (probeLimit > 0) {
-    const quarantined = next.filter((k) => k.quarantine && !k.paidIsolated && k.autoManaged && k.apiKey && k.baseUrl);
+    next = applyEliteRoster(next, protectedIds, await rosterStats(next)).keys;
+    const quarantined = next.filter((k) => k.quarantine && k.roster !== 'reserve' && !k.paidIsolated && k.autoManaged && k.apiKey && k.baseUrl);
     if (quarantined.length) {
       try {
         const { testKey } = await import('./llm');
@@ -205,6 +229,8 @@ export async function syncModels(keys: KeyEntry[], opts: SyncOptions = {}): Prom
     /* 記憶讀不到就不晉升 */
   }
 
+  const roster = applyEliteRoster(next, protectedIds, await rosterStats(next));
+  next = roster.keys;
   const state: ModelSyncState = { lastSyncAt: now, added, removed, demoted, promoted, paidIsolated, errors };
   saveModelSyncState(state);
   if (added.length || removed.length || demoted.length || promoted.length || paidIsolated.length || errors.length) {
@@ -213,7 +239,7 @@ export async function syncModels(keys: KeyEntry[], opts: SyncOptions = {}): Prom
       source: 'model-sync',
       message:
         `模型自動迭代：新增 ${added.length}、移除 ${removed.length}、降權 ${demoted.length}、付費隔離 ${paidIsolated.length}、` +
-        `晉升 ${promoted.length}、失敗 ${errors.length}` +
+        `晉升 ${promoted.length}、失敗 ${errors.length}；菁英名單主力 ${roster.active}、備援 ${roster.reserve}、付費隔離 ${roster.paid}` +
         (added.length ? '；新模型 ' + added.slice(0, 6).join('、') : '') +
         (removed.length ? '；移除 ' + removed.slice(0, 6).join('、') : ''),
       meta: { added: added.length, removed: removed.length, errors: errors.length },

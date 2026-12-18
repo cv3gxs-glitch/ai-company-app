@@ -12,7 +12,7 @@ export interface DiscoveredModel {
   free?: boolean;
 }
 
-export const MAX_AUTO_PER_PROVIDER = 12;
+export const MAX_AUTO_PER_PROVIDER = 30; // 含備援庫；主力上限 6 由 eliteRosterCore 管
 export const MISS_LIMIT = 3;
 
 function keyVisionOf(k: KeyEntry): boolean {
