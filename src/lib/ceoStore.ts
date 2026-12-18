@@ -147,6 +147,10 @@ export interface CeoTask {
   pendingQuestion?: { question: string; askedAt: number } | null;
   /** ask_user 已問次數（v0.50.60：每任務上限 2 次） */
   askCount?: number;
+  /** 難度分級（v0.50.62）：simple 直接做／normal 規劃執行／hard 完成前反思 */
+  difficultyTier?: 'simple' | 'normal' | 'hard';
+  /** 上下文壓縮快取（v0.50.62）：同一段 span 不重複壓縮，跨續跑保留最後一份 */
+  contextSummary?: { spanKey: string; summary: string; at: number };
   /** 最近一次交付前驗收摘要 */
   verification?: CeoVerification;
   // ---- 0.42.0 ----

@@ -224,6 +224,8 @@ export interface AppSettings extends WebToolSettings {
   brainOrder: string[];
   /** CEO 寫程式／修編譯時優先用的模型：'' 自動依模型寫程式能力挑、'key:<金鑰 id>' 指定某一顆 */
   ceoCodingModel: string;
+  /** 規劃圓桌（v0.50.62，預設開）：全新 App／大型修改在 propose_plan 前先讓 2–3 顆模型批評盲點 */
+  ceoPlanningRoundtable: boolean;
   /** 選到的雲端模型不能看圖時，交給地端大腦看 */
   imageLocalFallback: boolean;
   /** 即時聽譯的來源語言：auto 自動偵測，其餘指定語言 */
@@ -247,6 +249,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   autoRoute: true,
   brainOrder: [],
   ceoCodingModel: '',
+  ceoPlanningRoundtable: true,
   imageLocalFallback: true,
   liveFrom: 'auto',
   autoUpdateCheck: true,

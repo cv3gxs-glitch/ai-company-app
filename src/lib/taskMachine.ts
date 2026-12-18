@@ -39,6 +39,8 @@ export interface TaskRecord {
   errorMessage?: string;
   /** 續跑所需的參照（例如 'ceo:<taskId>' 指向既有 checkpoint），不存內容本身 */
   resumeRef?: string;
+  /** 難度分級（v0.50.62，CEO 任務）：simple/normal/hard */
+  tier?: 'simple' | 'normal' | 'hard';
 }
 
 const STORE_KEY = 'ai-company-task-machine-v1';
@@ -266,6 +268,20 @@ export function updateTaskStep(id: string, step: string): void {
     if (now - rec.updatedAt < STEP_THROTTLE_MS) return;
     rec.step = cleaned;
     rec.updatedAt = now;
+    save(records);
+  } catch {
+    /* ignore */
+  }
+}
+
+/** 記錄難度分級（v0.50.62）；紀錄不存在或寫入失敗都不影響主流程 */
+export function setTaskRecordTier(id: string, tier: 'simple' | 'normal' | 'hard'): void {
+  try {
+    const records = load();
+    const rec = records.find((r) => r.id === id);
+    if (!rec || rec.tier === tier) return;
+    rec.tier = tier;
+    rec.updatedAt = Date.now();
     save(records);
   } catch {
     /* ignore */

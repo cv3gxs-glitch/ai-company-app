@@ -6,7 +6,7 @@ import { codingScore } from './brains';
 import { unzipSync } from 'fflate';
 import { isCodingOnlyKey, keyVision, type AppSettings, type KeyEntry } from './store';
 import { modelStats, modelStatsKey, recordPerf } from './perf';
-import { rankCandidates } from './modelRouter';
+import { diversifyRanked, rankCandidates } from './modelRouter';
 import { recordDiag, recordError } from './diagnostics';
 import { formatMemoryPrompt } from './memoryProfile';
 import { formatSkillsPrompt } from './skillStore';
@@ -22,6 +22,7 @@ import {
   getTaskRecord,
   interruptTaskRecord,
   markStaleRunningInterrupted,
+  setTaskRecordTier,
   startTaskRecord,
   succeedTaskRecord,
   updateTaskStep,
@@ -169,24 +170,41 @@ import {
 } from './ceoPrompt';
 import { createStreamThrottle, type StreamThrottle } from './streamThrottle';
 import {
+  COMPRESS_MAX_PER_RUN,
+  COMPRESS_TIMEOUT_MS,
+  DIFFICULTY_LABELS,
+  ROUNDTABLE_MAX_PANEL,
+  ROUNDTABLE_TIMEOUT_MS,
   actionFingerprint,
+  applyCompression,
   askUserRejectedLine,
+  buildCompressionInput,
   buildTaskStateBlock,
   canAskUser,
+  classifyDifficulty,
   classifyIntentByRules,
   compileErrorFingerprint,
+  compressionSystemPrompt,
   decideFinishCheck,
   finishBounceLine,
-  finishCheckSkipReason,
+  finishCheckGate,
   finishIncompleteNote,
+  formatRoundtableCritique,
+  isLargeEdit,
   maybeToolFailureText,
   nextRepeat,
   parseFinishCheck,
+  planHistoryCompression,
+  reflectionSystemPrompt,
   repeatWarning,
+  roundtableCritiqueSystemPrompt,
+  shouldRunPlanningRoundtable,
   stripTaskStateBlock,
   toolFailureLine,
+  validateCompressionSummary,
   withToolFailureFeedback,
   type CeoIntentMode,
+  type DifficultyTier,
   type RepeatState,
 } from './ceoGuards';
 
@@ -405,36 +423,47 @@ function taskStateSuffix(ctx: RunCtx): string {
       steps: plan?.steps,
       recentActions: ctx.recentActions,
       blocker: ctx.lastBlocker,
+      tier: DIFFICULTY_LABELS[ctx.tier],
     })
   );
 }
 
 /**
- * 助理模式 finish 自檢（v0.50.61）：輕量模型逐項對照原始需求與總結。
- * trivial 短任務跳過；未完成退回迴圈（上限 2 次，達上限接受但註明）；
- * 自檢本身失敗一律接受 finish，不擋使用者。結果都記診斷。
+ * finish 檢查（v0.50.61 自檢＋v0.50.62 難度分級反思，共用同一個檢查點
+ * 與退回計數，不重複檢查兩次）：hard 任務用反思 prompt 嚴格批評成果 vs
+ * 原始需求（助理與 App 都做）；normal 維持既有行為（助理自檢、trivial
+ * 跳過）；simple 直接接受（動作異常多才升級自檢）。未完成退回迴圈
+ * （上限 2 次，達上限接受但註明）；檢查本身失敗一律接受 finish。
  */
 async function runFinishSelfCheck(
   ctx: RunCtx,
   summary: string,
 ): Promise<{ decision: 'accept' | 'bounce'; summary: string; bounceLine?: string }> {
   const taskId = ctx.task.id;
-  const skip = finishCheckSkipReason({ requirement: ctx.task.requirement, actionCount: ctx.totalActions });
-  if (skip) {
+  const gate = finishCheckGate({
+    tier: ctx.tier,
+    kind: ctx.kind,
+    requirement: ctx.task.requirement,
+    actionCount: ctx.totalActions,
+  });
+  if (!gate.run) {
     recordDiag({
       category: 'tool',
       source: 'ceo.finish-check',
-      message: `finish 自檢跳過（${skip}）`,
-      meta: { skipped: skip, actions: ctx.totalActions },
+      message: `finish 檢查跳過（${gate.reason}）`,
+      meta: { skipped: gate.reason, actions: ctx.totalActions, tier: ctx.tier },
     });
     return { decision: 'accept', summary };
   }
+  const checkLabel = gate.mode === 'reflection' ? '完成前反思' : 'finish 自檢';
   try {
     const plan = getCeoTask(taskId)?.plan || ctx.task.plan;
     const system =
-      '你是完成度檢查員。把使用者的原始需求逐項拆開，對照助理的總結與已完成動作，判斷每一項是否真的完成並有交代。' +
-      '只回傳一個 JSON，不要有其他文字或 code fence：{"complete":true或false,"missing":["未完成或沒交代的項目"]}。' +
-      '總結有逐項交代、或項目明顯已由工具完成，就算完成；不要吹毛求疵，不要要求總結以外的格式。';
+      gate.mode === 'reflection'
+        ? reflectionSystemPrompt()
+        : '你是完成度檢查員。把使用者的原始需求逐項拆開，對照助理的總結與已完成動作，判斷每一項是否真的完成並有交代。' +
+          '只回傳一個 JSON，不要有其他文字或 code fence：{"complete":true或false,"missing":["未完成或沒交代的項目"]}。' +
+          '總結有逐項交代、或項目明顯已由工具完成，就算完成；不要吹毛求疵，不要要求總結以外的格式。';
     const user =
       '【原始需求】\n' + ctx.task.requirement.slice(0, 3000) +
       (plan?.steps?.length ? '\n\n【計畫步驟】\n' + plan.steps.map((st) => `- ${st.title}（${st.status}）`).join('\n') : '') +
@@ -455,8 +484,8 @@ async function runFinishSelfCheck(
       recordDiag({
         category: 'parse',
         source: 'ceo.finish-check',
-        message: 'finish 自檢回覆無法解析，照常接受 finish',
-        meta: { bounces: ctx.finishBounces },
+        message: checkLabel + '回覆無法解析，照常接受 finish',
+        meta: { bounces: ctx.finishBounces, tier: ctx.tier, mode: gate.mode },
       });
       return { decision: 'accept', summary };
     }
@@ -466,27 +495,27 @@ async function runFinishSelfCheck(
       recordDiag({
         category: 'tool',
         source: 'ceo.finish-check',
-        message: `finish 自檢未通過，第 ${ctx.finishBounces} 次退回補做：${check.missing.join('；')}`,
-        meta: { bounces: ctx.finishBounces, missing: check.missing.length },
+        message: `${checkLabel}未通過，第 ${ctx.finishBounces} 次退回補做：${check.missing.join('；')}`,
+        meta: { bounces: ctx.finishBounces, missing: check.missing.length, tier: ctx.tier, mode: gate.mode },
       });
-      logTask(taskId, 'retry', `完成自檢未通過（第 ${ctx.finishBounces} 次退回）：${check.missing.join('；').slice(0, 160)}`);
+      logTask(taskId, 'retry', `${checkLabel}未通過（第 ${ctx.finishBounces} 次退回）：${check.missing.join('；').slice(0, 160)}`);
       return { decision: 'bounce', summary, bounceLine: finishBounceLine(check.missing, ctx.finishBounces) };
     }
     if (decision === 'accept-with-note') {
       recordDiag({
         category: 'tool',
         source: 'ceo.finish-check',
-        message: `finish 自檢退回達上限，接受並註明未完成：${check.missing.join('；')}`,
-        meta: { bounces: ctx.finishBounces, missing: check.missing.length },
+        message: `${checkLabel}退回達上限，接受並註明未完成：${check.missing.join('；')}`,
+        meta: { bounces: ctx.finishBounces, missing: check.missing.length, tier: ctx.tier, mode: gate.mode },
       });
-      logTask(taskId, 'retry', '完成自檢退回達上限，接受 finish 並在總結註明未完成項目');
+      logTask(taskId, 'retry', checkLabel + '退回達上限，接受 finish 並在總結註明未完成項目');
       return { decision: 'accept', summary: summary + finishIncompleteNote(check.missing) };
     }
     recordDiag({
       category: 'tool',
       source: 'ceo.finish-check',
-      message: 'finish 自檢通過',
-      meta: { bounces: ctx.finishBounces },
+      message: checkLabel + '通過',
+      meta: { bounces: ctx.finishBounces, tier: ctx.tier, mode: gate.mode },
     });
     return { decision: 'accept', summary };
   } catch (e) {
@@ -494,10 +523,204 @@ async function runFinishSelfCheck(
     recordDiag({
       category: 'tool',
       source: 'ceo.finish-check',
-      message: 'finish 自檢呼叫失敗，照常接受 finish：' + (e instanceof Error ? e.message : String(e)),
-      meta: { bounces: ctx.finishBounces },
+      message: checkLabel + '呼叫失敗，照常接受 finish：' + (e instanceof Error ? e.message : String(e)),
+      meta: { bounces: ctx.finishBounces, tier: ctx.tier, mode: gate.mode },
     });
     return { decision: 'accept', summary };
+  }
+}
+
+/**
+ * 帶逾時的模型呼叫（v0.50.62 壓縮／圓桌用）：逾時就 abort 底層請求並拋錯，
+ * 呼叫端退回原本流程，不讓輔助呼叫拖住主任務。父 signal 中止照樣傳下去。
+ */
+async function callModelWithTimeout<T>(
+  parentSignal: AbortSignal | undefined,
+  timeoutMs: number,
+  fn: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  const controller = new AbortController();
+  const onParentAbort = () => controller.abort();
+  if (parentSignal) {
+    if (parentSignal.aborted) controller.abort();
+    else parentSignal.addEventListener('abort', onParentAbort, { once: true });
+  }
+  let timer = 0;
+  try {
+    return await Promise.race([
+      fn(controller.signal),
+      new Promise<never>((_resolve, reject) => {
+        timer = window.setTimeout(() => {
+          controller.abort();
+          reject(new Error('輔助模型呼叫逾時（' + Math.round(timeoutMs / 1000) + ' 秒）'));
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) window.clearTimeout(timer);
+    if (parentSignal) parentSignal.removeEventListener('abort', onParentAbort);
+  }
+}
+
+/**
+ * 送給模型前的訊息準備（v0.50.62 上下文壓縮）：歷史超過上限時，先用
+ * 輕量模型把舊輪次壓成結構化摘要取代截斷丟棄；同一段 span 用 per-task
+ * 快取（ctx.compressCache＋任務上持久化的最後一份）不重壓；壓縮失敗／
+ * 逾時／摘要不合格／預算用完，一律退回既有 trimHistory 截斷。
+ * 不改動 ctx.messages 本身（與 trimHistory 相同，只產生送出用的檢視）。
+ */
+async function prepareModelMessages(ctx: RunCtx): Promise<ChatMessage[]> {
+  const plan = planHistoryCompression(ctx.messages);
+  if (!plan) return trimHistory(ctx.messages);
+  const cached = ctx.compressCache.get(plan.spanKey);
+  if (cached) return trimHistory(applyCompression(ctx.messages, plan, cached));
+  if (ctx.compressFailed.has(plan.spanKey) || ctx.compressionsThisRun >= COMPRESS_MAX_PER_RUN) {
+    return trimHistory(ctx.messages);
+  }
+  try {
+    logTask(ctx.task.id, 'model', `上下文壓縮中：舊輪次 ${plan.spanIndices.length} 則（約 ${Math.round(plan.spanChars / 1000)}k 字）壓成結構化摘要…`);
+    const res = await callModelWithTimeout(ctx.signal, COMPRESS_TIMEOUT_MS, (signal) =>
+      callModel(
+        [{ role: 'user', content: '【原始需求（供對照，不要重述）】\n' + ctx.task.requirement.slice(0, 1500) + '\n\n【要壓縮的舊輪次】\n' + buildCompressionInput(ctx.messages, plan) }],
+        compressionSystemPrompt(),
+        { keys: ctx.keys, settings: ctx.settings, choice: 'auto', signal, maxTokens: 1200, purpose: 'light' },
+      ),
+    );
+    ctx.callsThisRun += 1;
+    ctx.tokensThisRun += res.tokens;
+    const summary = validateCompressionSummary(res.text);
+    if (!summary) throw new Error('壓縮摘要不合格（太短或缺小節）');
+    ctx.compressCache.set(plan.spanKey, summary);
+    ctx.compressionsThisRun += 1;
+    patchCeoTask(ctx.task.id, {
+      contextSummary: { spanKey: plan.spanKey, summary, at: Date.now() },
+    });
+    recordDiag({
+      category: 'tool',
+      source: 'ceo.context-compress',
+      message: `上下文壓縮完成：${plan.spanIndices.length} 則舊輪次（${plan.spanChars} 字）→ 摘要 ${summary.length} 字（${res.label}）`,
+      meta: { spanMsgs: plan.spanIndices.length, spanChars: plan.spanChars, summaryChars: summary.length, compressions: ctx.compressionsThisRun, tier: ctx.tier },
+    });
+    logTask(ctx.task.id, 'model', `上下文壓縮完成：舊輪次壓成 ${summary.length} 字摘要（決策／已嘗試／產物／卡點／計畫狀態），最近輪次保留原文`);
+    return trimHistory(applyCompression(ctx.messages, plan, summary));
+  } catch (e) {
+    if (isAbort(e) || ctx.signal.aborted) throw abortError();
+    ctx.compressFailed.add(plan.spanKey);
+    recordDiag({
+      category: 'tool',
+      source: 'ceo.context-compress',
+      message: '上下文壓縮失敗，退回既有截斷：' + (e instanceof Error ? e.message : String(e)),
+      meta: { spanMsgs: plan.spanIndices.length, spanChars: plan.spanChars, tier: ctx.tier },
+    });
+    logTask(ctx.task.id, 'model', '上下文壓縮失敗，這輪先用原本的截斷方式繼續');
+    return trimHistory(ctx.messages);
+  }
+}
+
+/**
+ * 規劃圓桌（v0.50.62）：重大任務（new_app／大型修改）在 propose_plan 前，
+ * 用既有 ModelRouter 多樣性排序挑 2–3 顆不同供應商的輕量模型並行批評
+ * 盲點／風險，批評文字餵進規劃 prompt。設定可關（預設開）；逾時／失敗
+ * 一律回空字串照常規劃。結果與跳過原因都記診斷。
+ */
+async function maybePlanningRoundtable(ctx: RunCtx, intentMode: CeoIntentMode): Promise<string> {
+  const taskId = ctx.task.id;
+  const usable = usableKeys(ctx.keys).filter((k) => !isCodingOnlyKey(k));
+  const gate = shouldRunPlanningRoundtable({
+    intentMode,
+    requirement: ctx.task.requirement,
+    enabled: ctx.settings.ceoPlanningRoundtable !== false,
+    usableModelCount: usable.length,
+  });
+  const major = intentMode === 'new_app' || (intentMode === 'edit_app' && isLargeEdit(ctx.task.requirement));
+  if (!gate.run) {
+    if (major) {
+      recordDiag({
+        category: 'tool',
+        source: 'ceo.planning-roundtable',
+        message: '規劃圓桌跳過：' + gate.reason,
+        meta: { intent: intentMode, tier: ctx.tier },
+      });
+      logTask(taskId, 'plan', '規劃圓桌跳過：' + gate.reason);
+    }
+    return '';
+  }
+  try {
+    stageOf(ctx, '規劃圓桌批評中…');
+    let memories: Record<string, ModelMemory> = {};
+    try {
+      memories = memoryMapOf(await listModelMemories());
+    } catch {
+      memories = {};
+    }
+    // 既有圓桌 infra：輕量排序＋供應商多樣性重排，挑前 2–3 顆不同模型
+    const ordered = autoOrderedKeys(ctx.keys, ctx.settings, 'light', memories);
+    const ranked = rankCandidates(
+      ordered.map((k, i) => ({ id: k.id, provider: k.provider, model: k.model, label: k.label, priority: i })),
+      { kind: 'roundtable' },
+      { ordering: 'priority' },
+    );
+    const byId = new Map(ordered.map((k) => [k.id, k]));
+    const panel = diversifyRanked(ranked)
+      .map((r) => byId.get(r.candidate.id))
+      .filter((k): k is KeyEntry => !!k)
+      .slice(0, ROUNDTABLE_MAX_PANEL);
+    if (panel.length < 2) return '';
+    const context =
+      (ctx.task.newApp
+        ? '這是全新的 App（新 repo 從零建立）。'
+        : '這是修改既有 App（repo：' + ctx.owner + '/' + ctx.repo + '）。') +
+      (ctx.treePaths.size ? '\n目前檔案（節錄）：' + Array.from(ctx.treePaths).sort().slice(0, 60).join('、').slice(0, 1500) : '');
+    const user = '【使用者需求】\n' + ctx.task.requirement.slice(0, 3000) + '\n\n' + context;
+    logTask(taskId, 'plan', `規劃圓桌：${gate.reason}，先讓 ${panel.map((k) => keyLabelOf(k)).join('、')} 批評盲點與風險`);
+    const settled = await Promise.allSettled(
+      panel.map((k) =>
+        callModelWithTimeout(ctx.signal, ROUNDTABLE_TIMEOUT_MS, (signal) =>
+          callModel([{ role: 'user', content: user }], roundtableCritiqueSystemPrompt(), {
+            keys: ctx.keys,
+            settings: ctx.settings,
+            choice: 'key:' + k.id,
+            signal,
+            maxTokens: 500,
+            purpose: 'light',
+          }),
+        ).then((res) => ({ label: res.label || keyLabelOf(k), text: res.text, tokens: res.tokens })),
+      ),
+    );
+    if (ctx.signal.aborted) throw abortError();
+    const entries: Array<{ label: string; text: string }> = [];
+    let failures = 0;
+    for (const r of settled) {
+      if (r.status === 'fulfilled' && r.value.text.trim()) {
+        entries.push({ label: r.value.label, text: r.value.text });
+        ctx.callsThisRun += 1;
+        ctx.tokensThisRun += r.value.tokens;
+      } else {
+        failures += 1;
+      }
+    }
+    const critique = formatRoundtableCritique(entries);
+    recordDiag({
+      category: 'tool',
+      source: 'ceo.planning-roundtable',
+      message: critique
+        ? `規劃圓桌完成：${entries.length} 顆模型批評（失敗 ${failures}），批評 ${critique.length} 字餵進規劃 prompt`
+        : `規劃圓桌沒有可用批評（成功 ${entries.length}、失敗 ${failures}），照常規劃`,
+      meta: { intent: intentMode, panel: panel.length, ok: entries.length, failed: failures, tier: ctx.tier },
+    });
+    if (critique) logTask(taskId, 'plan', `規劃圓桌完成：${entries.length} 顆模型的盲點批評已餵進規劃`);
+    else logTask(taskId, 'plan', '規劃圓桌沒有可用批評，照常規劃');
+    return critique;
+  } catch (e) {
+    if (isAbort(e) || ctx.signal.aborted) throw abortError();
+    recordDiag({
+      category: 'tool',
+      source: 'ceo.planning-roundtable',
+      message: '規劃圓桌失敗，照常規劃：' + (e instanceof Error ? e.message : String(e)),
+      meta: { intent: intentMode, tier: ctx.tier },
+    });
+    logTask(taskId, 'plan', '規劃圓桌失敗，照常規劃');
+    return '';
   }
 }
 
@@ -1475,8 +1698,35 @@ interface RunCtx {
   totalActions: number;
   /** 目前卡點／最近一次工具錯誤（任務狀態注入用） */
   lastBlocker: string;
-  /** finish 自檢已退回次數（v0.50.61，上限 2） */
+  /** finish 自檢已退回次數（v0.50.61，上限 2；v0.50.62 反思共用同一計數） */
   finishBounces: number;
+  /** 難度分級（v0.50.62）：simple 直接做／normal 規劃執行／hard 完成前反思 */
+  tier: DifficultyTier;
+  /** 上下文壓縮快取（v0.50.62）：spanKey → 結構化摘要，同一段不重複壓 */
+  compressCache: Map<string, string>;
+  /** 壓縮失敗過的 spanKey：同一段不再重試，等 span 變大換新 key */
+  compressFailed: Set<string>;
+  /** 本輪執行已壓縮次數（預算上限 COMPRESS_MAX_PER_RUN） */
+  compressionsThisRun: number;
+  /** App 編譯成功路徑的反思是否已做過（只做一次，避免反思迴圈） */
+  reflectionBuildDone: boolean;
+}
+
+/** 任務的難度分級：優先用任務上已記錄的（續跑／核准不重新分級），沒有才依需求推斷 */
+function tierOfTask(task: CeoTask, kind: CeoTaskKind): DifficultyTier {
+  if (task.difficultyTier) return task.difficultyTier;
+  const intentMode: CeoIntentMode =
+    kind === 'app' ? (task.newApp ? 'new_app' : 'edit_app') : task.planNeeded ? 'assistant_plan' : 'assistant';
+  return classifyDifficulty({ intentMode, requirement: task.requirement }).tier;
+}
+
+/** 從任務上持久化的壓縮摘要種子快取（跨續跑同一段 span 不重壓） */
+function seedCompressCache(task: CeoTask): Map<string, string> {
+  const cache = new Map<string, string>();
+  if (task.contextSummary?.spanKey && task.contextSummary.summary) {
+    cache.set(task.contextSummary.spanKey, task.contextSummary.summary);
+  }
+  return cache;
 }
 
 function makeTask(requirement: string, repo: string, kind: CeoTaskKind): CeoTask {
@@ -1856,6 +2106,11 @@ async function initRepoCtx(
     totalActions: 0,
     lastBlocker: '',
     finishBounces: 0,
+    tier: tierOfTask(task, 'app'),
+    compressCache: seedCompressCache(task),
+    compressFailed: new Set(),
+    compressionsThisRun: 0,
+    reflectionBuildDone: false,
   };
   // 讓工具內的進度更新直接反映到這個任務
   ctx.toolCtx.stage = (s: string) => stageOf(ctx, s);
@@ -1936,6 +2191,11 @@ async function initAssistantCtx(
     totalActions: 0,
     lastBlocker: '',
     finishBounces: 0,
+    tier: tierOfTask(task, 'assistant'),
+    compressCache: seedCompressCache(task),
+    compressFailed: new Set(),
+    compressionsThisRun: 0,
+    reflectionBuildDone: false,
   };
   ctx.toolCtx.stage = (s: string) => stageOf(ctx, s);
   return ctx;
@@ -3790,7 +4050,7 @@ async function executePlanning(
       throw new Error('規劃步驟太多了，先停下來。請把需求再講具體一點。');
     }
     stageOf(ctx, isRevision ? '修改計畫中…' : '規劃中…');
-    const trimmed = trimHistory(ctx.messages);
+    const trimmed = await prepareModelMessages(ctx);
     setCeoStreaming('');
     const stream = createStreamUpdater();
     let res: Awaited<ReturnType<typeof callModel>>;
@@ -4019,7 +4279,7 @@ async function executeTask(
       return;
     }
     stageOf(ctx, '思考中…');
-    const trimmed = trimHistory(ctx.messages);
+    const trimmed = await prepareModelMessages(ctx);
     setCeoStreaming('');
     const thinkOnce = ctx.forceThinkOnce;
     ctx.forceThinkOnce = false;
@@ -4120,8 +4380,8 @@ async function executeTask(
         consecutiveNoOp = 0;
         continue;
       }
-      // v0.50.61：助理模式直接回文字收尾也做 finish 自檢，未完成退回補做
-      if (ctx.kind === 'assistant') {
+      // v0.50.61/62：直接回文字收尾做 finish 檢查（hard 反思／normal 助理自檢／simple 跳過，gate 決定）
+      {
         const check = await runFinishSelfCheck(ctx, prose);
         if (check.decision === 'bounce') {
           ctx.messages.push({ role: 'assistant', content: res.text.slice(0, 20000) });
@@ -4256,8 +4516,8 @@ async function executeTask(
     }
 
     if (finishSummary !== null && !committedSha) {
-      // v0.50.61：助理模式 finish 前輕量自檢，未完成退回補做（上限 2 次）
-      if (ctx.kind === 'assistant') {
+      // v0.50.61/62：finish 前檢查（hard 反思／normal 助理自檢／simple 跳過，gate 決定；共用退回計數）
+      {
         const check = await runFinishSelfCheck(ctx, finishSummary);
         if (check.decision === 'bounce') {
           if (repeatWarn) resultLines.push(repeatWarn);
@@ -4345,7 +4605,24 @@ async function executeTask(
           consecutiveNoOp = 0;
           continue;
         }
-        const summary = finishSummary || savedSummary || '程式已推上 GitHub，編譯成功。';
+        let summary = finishSummary || savedSummary || '程式已推上 GitHub，編譯成功。';
+        // v0.50.62：hard App 任務編譯成功後、交付前做一次反思（批評成果 vs 原始需求）；
+        // 有缺口退回迴圈補做（與 finish 自檢共用退回計數），只做一次避免反思迴圈。
+        if (ctx.tier === 'hard' && !ctx.reflectionBuildDone) {
+          ctx.reflectionBuildDone = true;
+          const check = await runFinishSelfCheck(ctx, summary);
+          if (check.decision === 'bounce') {
+            savedSummary = summary;
+            ctx.messages.push({
+              role: 'user',
+              content:
+                '【編譯已成功，但完成前反思發現缺口】\n' + (check.bounceLine || '') + taskStateSuffix(ctx),
+            });
+            consecutiveNoOp = 0;
+            continue;
+          }
+          summary = check.summary;
+        }
         addCeoMessage({
           role: 'assistant',
           text: finalMessage(taskNow, summary) + (outcome.summaryLine ? '\n' + outcome.summaryLine : ''),
@@ -4496,6 +4773,9 @@ async function beginRun(taskId: string, stage: string): Promise<AbortSignal> {
     step: stage,
     resumeRef: 'ceo:' + taskId,
   });
+  // v0.50.62：難度分級同步到 TaskMachine 紀錄
+  const tier = getCeoTask(taskId)?.difficultyTier;
+  if (tier) setTaskRecordTier(taskId, tier);
   doneNotified = false;
   stoppedByUser = false;
   bgPumpCount = 0;
@@ -4760,6 +5040,22 @@ async function sendCeoMessageLocked(firstText: string, input: CeoRunInput): Prom
     newApp = false;
     heavy = false;
   }
+  // v0.50.62 難度分級：simple 直接做／normal 規劃執行／hard 完成前反思。
+  // 與意圖分流共用同一次判斷結果，不另外打模型；分級記入診斷與任務狀態。
+  const intentMode: CeoIntentMode = newApp
+    ? 'new_app'
+    : wantsApp
+      ? 'edit_app'
+      : heavy
+        ? 'assistant_plan'
+        : 'assistant';
+  const difficulty = classifyDifficulty({ intentMode, requirement });
+  recordDiag({
+    category: 'tool',
+    source: 'ceo.difficulty',
+    message: `難度分級：${difficulty.tier}（${difficulty.reasons.join('、')}）`,
+    meta: { tier: difficulty.tier, intent: intentMode },
+  });
   if (wantsApp) {
     if (!conn.token) {
       addCeoMessage({
@@ -4811,6 +5107,7 @@ async function sendCeoMessageLocked(firstText: string, input: CeoRunInput): Prom
       }
     }
     const task = prepareAppTask(requirement, newApp ? '' : repoSlug, newApp);
+    task.difficultyTier = difficulty.tier;
     if (newApp) {
       task.newApp = true;
       task.repo = '';
@@ -4835,6 +5132,7 @@ async function sendCeoMessageLocked(firstText: string, input: CeoRunInput): Prom
         if (docNames.length) task.docNames = docNames.slice();
         upsertCeoTask(task);
         logTask(task.id, 'plan', '開始執行（執行模式）：' + cleanIncoming(requirement));
+        logTask(task.id, 'plan', `難度分級：${DIFFICULTY_LABELS[difficulty.tier]}（${difficulty.reasons.join('、')}）`);
         const signal = await beginRun(task.id, '執行中');
         const ctx = await initRepoCtx(task, conn.token, conn.login, input.keys, input.settings, choice, images, docsText, signal);
         ctx.mode = 'exec';
@@ -4863,6 +5161,7 @@ async function sendCeoMessageLocked(firstText: string, input: CeoRunInput): Prom
     task.phase = '規劃中';
     upsertCeoTask(task);
     logTask(task.id, 'plan', (newApp ? '開始規劃（全新的 App）：' : '開始規劃（改既有 App）：') + cleanIncoming(requirement));
+    logTask(task.id, 'plan', `難度分級：${DIFFICULTY_LABELS[difficulty.tier]}（${difficulty.reasons.join('、')}）`);
     try {
       const signal = await beginRun(task.id, '規劃中');
       const ctx = await initRepoCtx(task, conn.token, conn.login, input.keys, input.settings, choice, images, docsText, signal);
@@ -4870,7 +5169,9 @@ async function sendCeoMessageLocked(firstText: string, input: CeoRunInput): Prom
       ctx.systemPrompt = buildSystemPrompt(ctx);
       prependHistory(ctx, history);
       activeCtx = ctx;
-      await executePlanning(ctx, initialPlanPrompt(ctx, requirement, images.length), false);
+      // v0.50.62 規劃圓桌：new_app／大型修改在 propose_plan 前先批評盲點（設定可關）
+      const critique = await maybePlanningRoundtable(ctx, intentMode);
+      await executePlanning(ctx, initialPlanPrompt(ctx, requirement, images.length) + critique, false);
     } catch (e) {
       await handleTaskError(task.id, e, true);
     } finally {
@@ -4891,6 +5192,7 @@ async function sendCeoMessageLocked(firstText: string, input: CeoRunInput): Prom
 
   const repoForMemory = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(savedRepo) ? savedRepo : '';
   const task = makeTask(requirement, repoForMemory, 'assistant');
+  task.difficultyTier = difficulty.tier;
   task.planNeeded = heavy;
   if (images.length) task.images = images.slice();
   if (docsText) task.docsText = docsText;
@@ -4905,6 +5207,7 @@ async function sendCeoMessageLocked(firstText: string, input: CeoRunInput): Prom
   }
   upsertCeoTask(task);
   logTask(task.id, 'plan', heavy ? '開始規劃（助理任務）：' + cleanIncoming(requirement) : '開始執行助理任務：' + cleanIncoming(requirement));
+  logTask(task.id, 'plan', `難度分級：${DIFFICULTY_LABELS[difficulty.tier]}（${difficulty.reasons.join('、')}）`);
 
   try {
     const signal = await beginRun(task.id, heavy ? '規劃中' : '執行中');

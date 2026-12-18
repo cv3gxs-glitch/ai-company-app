@@ -228,6 +228,8 @@ export interface TaskStateInput {
   recentActions?: string[];
   /** 目前卡點／最近一次錯誤 */
   blocker?: string;
+  /** 難度分級（v0.50.62）：simple/normal/hard */
+  tier?: string;
   budget?: number;
 }
 export function buildTaskStateBlock(input: TaskStateInput): string {
@@ -246,6 +248,7 @@ export function buildTaskStateBlock(input: TaskStateInput): string {
   }
   const recent = (input.recentActions || []).filter(Boolean).slice(-8);
   lines.push('已完成動作：' + (recent.length ? recent.map((a) => a.slice(0, 40)).join('、') : '（尚無）'));
+  if (input.tier) lines.push('難度分級：' + input.tier);
   const blocker = (input.blocker || '').replace(/\s+/g, ' ').trim();
   lines.push('目前卡點：' + (blocker ? blocker.slice(0, 160) : '無'));
   let block = lines.join('\n');
@@ -299,9 +302,9 @@ export function parseFinishCheck(text: string): FinishCheckResult | null {
 }
 export type FinishCheckDecision = 'accept' | 'bounce' | 'accept-with-note';
 /** 依已退回次數決定：完整→接受；未完成且未達上限→退回；達上限→接受但註明 */
-export function decideFinishCheck(bouncesSoFar: number, check: FinishCheckResult): FinishCheckDecision {
+export function decideFinishCheck(bouncesSoFar: number, check: FinishCheckResult, maxBounces: number = FINISH_CHECK_MAX_BOUNCES): FinishCheckDecision {
   if (check.complete || check.missing.length === 0) return 'accept';
-  return bouncesSoFar < FINISH_CHECK_MAX_BOUNCES ? 'bounce' : 'accept-with-note';
+  return bouncesSoFar < maxBounces ? 'bounce' : 'accept-with-note';
 }
 /** 退回迴圈時給模型的訊息：列出未完成項目，請補做後再 finish */
 export function finishBounceLine(missing: string[], bounce: number): string {
@@ -315,4 +318,382 @@ export function finishBounceLine(missing: string[], bounce: number): string {
 /** 退回達上限仍未完成時，附在總結後面的註明 */
 export function finishIncompleteNote(missing: string[]): string {
   return '\n\n（完成自檢提醒：以下項目可能還沒完成，請你確認：' + missing.join('；') + '）';
+}
+
+// ---------------------------------------------------------------------------
+// 上下文壓縮（v0.50.62）：CEO 歷史超過上限時，不再直接截斷丟棄舊輪次，
+// 改用輕量模型把舊輪次壓成結構化摘要（決策／已嘗試方法／產物／卡點／
+// 計畫狀態），摘要取代舊輪次、最近輪次原文保留。同一段 span 以內容指紋
+// 快取（per task），不重複壓縮；壓縮失敗／逾時／摘要不合格時，呼叫端
+// 退回既有 trimHistory 截斷。這裡只放純函式：規劃 span、組 prompt、
+// 驗證摘要、套用摘要；實際呼叫模型在 ceoAgent。
+// 預算上限：觸發 80k 字、保留尾段約 34k 字、餵給壓縮器的輸入上限 60k 字
+// （單則上限 6k）、摘要上限 3k 字、每輪執行最多壓 6 次（ceoAgent 控管）。
+// ---------------------------------------------------------------------------
+export const COMPRESS_TRIGGER_CHARS = 80000;
+export const COMPRESS_KEEP_CHARS = 34000;
+export const COMPRESS_KEEP_MIN_MSGS = 8;
+export const COMPRESS_MIN_SPAN_CHARS = 24000;
+export const COMPRESS_MIN_SPAN_MSGS = 4;
+export const COMPRESS_INPUT_CAP = 60000;
+export const COMPRESS_MSG_CAP = 6000;
+export const COMPRESS_SUMMARY_CAP = 3000;
+export const COMPRESS_MAX_PER_RUN = 6;
+export const COMPRESS_TIMEOUT_MS = 45000;
+export const COMPRESS_SUMMARY_MARKER = '【先前進度摘要（系統壓縮）】';
+
+export interface HistoryMsgLike {
+role: string;
+content: unknown;
+}
+function msgText(m: HistoryMsgLike): string {
+return typeof m.content === 'string'? m.content: '';
+}
+export function historyChars(messages: HistoryMsgLike[]): number {
+return messages.reduce((n, m) => n + msgText(m).length, 0);
+}
+/** 不可壓掉的訊息：原始需求（模型要一直看得到） */
+export function isProtectedHistoryMsg(m: HistoryMsgLike): boolean {
+return msgText(m).includes('【使用者需求】');
+}
+export interface CompressionPlan {
+/** 要壓縮的訊息索引（舊→新，不含受保護訊息） */
+spanIndices: number[];
+/** 尾段原文起始索引（含）之後全部保留 */
+tailStart: number;
+/** span 內受保護訊息的索引（移到摘要之後保留原文） */
+protectedIndices: number[];
+/** span 內容指紋：同一段內容永遠同一個 key，供 per-task 快取 */
+spanKey: string;
+spanChars: number;
+totalChars: number;
+}
+/** span 指紋：逐則 role＋長度＋全文 hash，內容變了 key 就變 */
+export function compressionSpanKey(messages: HistoryMsgLike[], spanIndices: number[]): string {
+let acc = '';
+for (const i of spanIndices) {
+const text = msgText(messages[i]);
+acc += messages[i].role + ':' + text.length + ':' + fnv1a(text) + ';';
+}
+return 'span:' + fnv1a(acc) + ':' + spanIndices.length;
+}
+/**
+* 規劃壓縮：總字數超過觸發上限才需要；尾段保留最近約 keepChars 字
+* （至少 keepMinMsgs 則），其餘舊輪次（扣掉受保護訊息）為 span。
+* span 太小（壓了也省不了多少）回 null，呼叫端照舊截斷。
+*/
+export function planHistoryCompression(
+messages: HistoryMsgLike[],
+opts: { triggerChars?: number; keepChars?: number; keepMinMsgs?: number} = {},
+): CompressionPlan | null {
+const trigger = opts.triggerChars?? COMPRESS_TRIGGER_CHARS;
+const keepChars = opts.keepChars?? COMPRESS_KEEP_CHARS;
+const keepMin = opts.keepMinMsgs?? COMPRESS_KEEP_MIN_MSGS;
+const totalChars = historyChars(messages);
+if (totalChars <= trigger) return null;
+if (messages.length <= keepMin + COMPRESS_MIN_SPAN_MSGS) return null;
+let tailStart = messages.length;
+let kept = 0;
+while (tailStart > 0) {
+const idx = tailStart - 1;
+const len = msgText(messages[idx]).length;
+if (messages.length - idx > keepMin && kept + len > keepChars) break;
+kept += len;
+tailStart = idx;
+}
+const spanIndices: number[] = [];
+const protectedIndices: number[] = [];
+let spanChars = 0;
+for (let i = 0; i < tailStart; i++) {
+if (isProtectedHistoryMsg(messages[i])) {
+protectedIndices.push(i);
+} else {
+spanIndices.push(i);
+spanChars += msgText(messages[i]).length;
+}
+}
+if (spanIndices.length < COMPRESS_MIN_SPAN_MSGS || spanChars < COMPRESS_MIN_SPAN_CHARS) return null;
+return {
+spanIndices,
+tailStart,
+protectedIndices,
+spanKey: compressionSpanKey(messages, spanIndices),
+spanChars,
+totalChars,
+};
+}
+/** 組餵給壓縮器的輸入：逐則截斷、總量封頂，舊→新；已有摘要會被併入新摘要 */
+export function buildCompressionInput(
+messages: HistoryMsgLike[],
+plan: CompressionPlan,
+cap: number = COMPRESS_INPUT_CAP,
+): string {
+const parts: string[] = [];
+let used = 0;
+for (const i of plan.spanIndices) {
+const m = messages[i];
+let text = msgText(m);
+if (!text.trim()) continue;
+if (text.length > COMPRESS_MSG_CAP) {
+const head = Math.floor(COMPRESS_MSG_CAP * 0.6);
+text = text.slice(0, head) + '\n…（本則過長，中間省略）…\n' + text.slice(text.length - (COMPRESS_MSG_CAP - head));
+}
+const line = (m.role === 'user' ? '【使用者／工具結果】\n' : '【助理】\n') + text;
+if (used + line.length > cap) {
+const remain = cap - used;
+if (remain > 400) parts.push(line.slice(0, remain) + '\n…（更早內容因預算省略）');
+break;
+}
+parts.push(line);
+used += line.length;
+}
+return parts.join('\n\n');
+}
+export const COMPRESSION_SECTIONS = ['決策', '已嘗試', '產物', '卡點', '計畫狀態'] as const;
+export function compressionSystemPrompt(): string {
+return (
+'你是上下文壓縮器。把下面一段 CEO 任務的舊對話輪次壓成結構化摘要，讓接手的模型不用看原文就能繼續。' +
+'只輸出摘要本身，不要前言、不要 code fence。必須包含這五個小節（沒有內容就寫「無」）：\n' +
+'【決策】已定案的選擇與使用者偏好、限制。\n' +
+'【已嘗試】試過的方法與結果，失敗的要寫為什麼失敗，避免重蹈覆轍。\n' +
+'【產物】已建立／修改的檔案、commit、產物名稱與路徑。\n' +
+'【卡點】尚未解決的錯誤、等待事項、風險。\n' +
+'【計畫狀態】計畫步驟做到哪、接下來要做什麼。\n' +
+'保留具體名稱、路徑、數字與錯誤訊息關鍵字；不要編造原文沒有的事；總長度控制在 2500 字內。' +
+'若原文裡已有【先前進度摘要】，把它的內容併入新摘要，不要遺漏。'
+);
+}
+/** 驗證壓縮摘要：太短、缺小節視為不合格回 null（呼叫端退回截斷）；過長截到上限 */
+export function validateCompressionSummary(text: string): string | null {
+const clean = (text || '').replace(/^```[a-z]*\n?/i, '').replace(/\n?```$/, '').trim();
+if (clean.length < 80) return null;
+const hits = COMPRESSION_SECTIONS.filter((s) => clean.includes(s)).length;
+if (hits < 3) return null;
+return clean.length > COMPRESS_SUMMARY_CAP? clean.slice(0, COMPRESS_SUMMARY_CAP) + '…': clean;
+}
+/** 套用摘要：摘要訊息＋受保護原文＋尾段原文，取代 span（不改動原陣列） */
+export function applyCompression<T extends HistoryMsgLike>(
+messages: T[],
+plan: CompressionPlan,
+summary: string,
+): T[] {
+const summaryMsg = {
+role: 'user',
+content:
+COMPRESS_SUMMARY_MARKER +
+'以下是更早輪次的結構化摘要（原文已壓縮，請視為已發生的事實，不要重做已完成的部分）：\n' +
+summary,
+} as T;
+return [
+summaryMsg,
+...plan.protectedIndices.map((i) => messages[i]),
+...messages.slice(plan.tailStart),
+];
+}
+
+// ---------------------------------------------------------------------------
+// 規劃圓桌（v0.50.62）：重大任務在 propose_plan 之前，先讓 2–3 顆不同
+// 模型批評盲點／風險，批評餵進規劃 prompt。只在 new_app 與「大型修改」
+// 觸發（設定可關，預設開）；一般修改與助理任務不跑，省額度與時間。
+// 大型修改啟發式（isLargeEdit）：計分制，>=3 分算大型——
+// 需求長（>=320 字 +3、>=220 字 +2、>=120 字 +1）、多項目（分隔詞 >=3 個 +2、>=2 個 +1）、
+// 範圍詞（重構/改版/架構/遷移/同步/登入/付款/權限/離線/全域… 每類 +1，上限 +2）、
+// 提到 >=3 個檔案/模組（+1）、跨頁面/全 App（+1）。
+// 例：「把按鈕改紅色」0 分不跑；「重構設定頁架構、加同步與通知、
+// 所有頁面支援深色模式」>=5 分跑。
+// ---------------------------------------------------------------------------
+const LARGE_SCOPE_RES: RegExp[] = [
+/(重構|改版|大改|全面|整體|架構|重新設計|翻新)/,
+/(資料庫|遷移|同步|備份|還原|匯入|匯出)/,
+/(登入|帳號|付款|訂閱|權限|金鑰|加密|安全)/,
+/(通知|背景|排程|離線|推播|前景服務)/,
+/(多語系|國際化|主題|深色模式|無障礙)/,
+];
+const MULTI_ITEM_WORD_RE = /(、|以及|還要|另外|同時|順便|然後|接著|加上|還有|並且|並|也要)/g;
+export function largeEditScore(requirement: string): { score: number; reasons: string[]} {
+const raw = requirement || '';
+const compact = raw.replace(/\s+/g, '');
+const reasons: string[] = [];
+let score = 0;
+if (compact.length >= 320) {
+score += 3;
+reasons.push('需求很長（' + compact.length + ' 字）');
+} else if (compact.length >= 220) {
+score += 2;
+reasons.push('需求長（' + compact.length + ' 字）');
+} else if (compact.length >= 120) {
+score += 1;
+reasons.push('需求較長（' + compact.length + ' 字）');
+}
+const multi = (raw.match(MULTI_ITEM_WORD_RE) || []).length;
+if (multi >= 3) {
+score += 2;
+reasons.push('多項目（' + multi + ' 處）');
+} else if (multi >= 2) {
+score += 1;
+reasons.push('多項目（' + multi + ' 處）');
+}
+let scopeHits = 0;
+for (const re of LARGE_SCOPE_RES) if (re.test(raw)) scopeHits += 1;
+if (scopeHits > 0) {
+score += Math.min(2, scopeHits);
+reasons.push('涉及大範圍主題（' + scopeHits + ' 類）');
+}
+const files = new Set(raw.match(/[\w./-]+\.(kt|java|ts|tsx|js|gradle|xml|json|md)\b/gi) || []);
+if (files.size >= 3) {
+score += 1;
+reasons.push('提到多個檔案（' + files.size + ' 個）');
+}
+if (/(所有頁面|每個頁面|全部頁面|全\s*app|整個\s*app|全域|到處都要)/i.test(raw)) {
+score += 1;
+reasons.push('跨全 App 範圍');
+}
+return { score, reasons};
+}
+export const LARGE_EDIT_THRESHOLD = 3;
+export function isLargeEdit(requirement: string): boolean {
+return largeEditScore(requirement).score >= LARGE_EDIT_THRESHOLD;
+}
+export const ROUNDTABLE_MAX_PANEL = 3;
+export const ROUNDTABLE_TIMEOUT_MS = 40000;
+export const ROUNDTABLE_CRITIQUE_CAP = 2400;
+/** 圓桌 gating：開關、意圖、大型修改、可用模型數都過才跑 */
+export function shouldRunPlanningRoundtable(input: {
+intentMode: CeoIntentMode;
+requirement: string;
+enabled: boolean;
+usableModelCount: number;
+}): { run: boolean; reason: string} {
+if (!input.enabled) return { run: false, reason: '設定已關閉規劃圓桌'};
+if (input.intentMode!== 'new_app' && input.intentMode!== 'edit_app')
+return { run: false, reason: '非 App 任務不跑規劃圓桌'};
+if (input.intentMode === 'edit_app' &&!isLargeEdit(input.requirement))
+return { run: false, reason: '一般修改（非大型）不跑規劃圓桌'};
+if (input.usableModelCount < 2)
+return { run: false, reason: '可用模型少於 2 顆，圓桌批評意義不大'};
+return {
+run: true,
+reason: input.intentMode === 'new_app'? '全新 App': '大型修改（' + largeEditScore(input.requirement).reasons.join('、') + '）',
+};
+}
+export function roundtableCritiqueSystemPrompt(): string {
+return (
+'你是規劃前的批評者，不要寫計畫本身。針對使用者的需求，指出規劃時最容易漏掉的：' +
+'需求盲點（沒講清楚但會影響做法的）、技術風險、邊界情況（空資料/離線/權限/舊版本相容等）、' +
+'以及完成後該怎麼驗證。每點一行、最多 5 點、每點 60 字內，' +
+'用「- 」開頭。只講真的相關的，不要泛泛而談，不要重述需求。'
+);
+}
+/** 把多顆模型的批評整理成餵給規劃 prompt 的區塊：去重、封頂 */
+export function formatRoundtableCritique(
+entries: Array<{ label: string; text: string}>,
+cap: number = ROUNDTABLE_CRITIQUE_CAP,
+): string {
+const seen = new Set<string>();
+const blocks: string[] = [];
+for (const e of entries) {
+const lines = (e.text || '')
+.split('\n')
+.map((l) => l.trim())
+.filter((l) => l.length >= 4)
+.filter((l) => {
+const key = l.replace(/^[-*•\d.、\s]+/, '').slice(0, 40);
+if (seen.has(key)) return false;
+seen.add(key);
+return true;
+})
+.slice(0, 5);
+if (lines.length) blocks.push('（' + e.label + '）\n' + lines.join('\n'));
+}
+if (!blocks.length) return '';
+const body = blocks.join('\n');
+return (
+'\n\n【規劃前圓桌批評】規劃前先讓其他模型挑過盲點與風險，請在計畫裡逐項回應：' +
+'相關的納入步驟／風險／驗證方式，明顯不適用的可以忽略但不要照單全收。\n' +
+(body.length > cap? body.slice(0, cap) + '…': body)
+);
+}
+
+// ---------------------------------------------------------------------------
+// 難度分級（v0.50.62）：simple 直接做（最小迴圈、不加檢查）、
+// normal 照既有 plan-execute、hard/high-uncertainty finish 前加一輪反思
+// （模型批評自己的成果 vs 原始需求，缺口退回補做）。反思與既有 finish
+// 自檢共用同一個檢查點與退回計數，不重複檢查兩次：hard 用反思 prompt、
+// normal 助理任務用原本自檢、simple 跳過。分級記入診斷與任務狀態。
+// ---------------------------------------------------------------------------
+export type DifficultyTier = 'simple' | 'normal' | 'hard';
+export const DIFFICULTY_LABELS: Record<DifficultyTier, string> = {
+simple: '簡單（直接做）',
+normal: '一般（規劃執行）',
+hard: '困難／高不確定（完成前反思）',
+};
+const UNCERTAINTY_RE = /(不確定|研究|比較|評估|最佳|哪種|風險|複雜|整合|遷移|架構|最佳化|效能|相容|疑難|查不出|偶發|有時會)/;
+export function classifyDifficulty(input: {
+intentMode: CeoIntentMode;
+requirement: string;
+}): { tier: DifficultyTier; reasons: string[]} {
+const raw = input.requirement || '';
+const compact = raw.replace(/\s+/g, '');
+const reasons: string[] = [];
+if (input.intentMode === 'new_app') {
+return { tier: 'hard', reasons: ['全新 App，從零建立不確定性高']};
+}
+if (input.intentMode === 'assistant_plan') {
+return { tier: 'hard', reasons: ['重大助理任務（先規劃）']};
+}
+if (input.intentMode === 'edit_app') {
+const large = largeEditScore(raw);
+if (large.score >= LARGE_EDIT_THRESHOLD) {
+return { tier: 'hard', reasons: ['大型修改：' + large.reasons.join('、')]};
+}
+if (UNCERTAINTY_RE.test(raw) && compact.length >= 80) {
+return { tier: 'hard', reasons: ['修改含高不確定字眼且需求較長']};
+}
+return { tier: 'normal', reasons: ['一般 App 修改']};
+}
+// assistant
+const multi = (raw.match(MULTI_ITEM_WORD_RE) || []).length;
+if (compact.length >= 260 || (multi >= 3 && compact.length >= 120)) {
+return { tier: 'hard', reasons: ['助理任務需求長／多項目']};
+}
+if (UNCERTAINTY_RE.test(raw) && compact.length >= 120) {
+return { tier: 'hard', reasons: ['助理任務含高不確定字眼']};
+}
+if (compact.length <= 60 && multi === 0) {
+// 短、單一項目：直接做（最小迴圈）
+return { tier: 'simple', reasons: ['短需求、單一項目']};
+}
+return { tier: 'normal', reasons: ['一般助理任務']};
+}
+/**
+* finish 檢查 gating（反思與自檢共用一個檢查點，避免雙重檢查）：
+* - hard：一律反思（助理與 App 都做，App 編譯成功路徑由呼叫端另外觸發一次）
+* - normal：維持既有行為（只有助理模式自檢，trivial 跳過）
+* - simple：跳過；但實際動作很多（>=8）代表低估難度，升級成一般自檢
+*/
+export function finishCheckGate(input: {
+tier: DifficultyTier;
+kind: 'app' | 'assistant';
+requirement: string;
+actionCount: number;
+}): { run: boolean; mode: 'check' | 'reflection'; reason: string} {
+if (input.tier === 'hard') return { run: true, mode: 'reflection', reason: 'hard 任務完成前反思'};
+if (input.tier === 'simple') {
+if (input.actionCount >= 8)
+return { run: true, mode: 'check', reason: 'simple 但動作多（' + input.actionCount + '），升級自檢'};
+return { run: false, mode: 'check', reason: 'tier-simple'};
+}
+if (input.kind!== 'assistant') return { run: false, mode: 'check', reason: 'normal-app（編譯結果即驗證）'};
+const skip = finishCheckSkipReason({ requirement: input.requirement, actionCount: input.actionCount});
+if (skip) return { run: false, mode: 'check', reason: skip};
+return { run: true, mode: 'check', reason: 'normal 助理任務自檢'};
+}
+export function reflectionSystemPrompt(): string {
+return (
+'你是完成前的反思批評者。這是困難／高不確定任務，請嚴格批評助理自己的成果：' +
+'把原始需求逐項拆開，對照總結與已完成動作，找出沒做完、沒驗證、講得太滿（宣稱完成但沒有證據）、' +
+'或可能出錯的邊界情況。只回傳一個 JSON，不要有其他文字或 code fence：' +
+'{"complete":true或false,"missing":["缺口或未驗證項目"]}。' +
+'真的都完成且有交代才給 complete=true；有任何實質缺口就列進 missing（最多 6 項）。不要吹毛求疵格式問題。'
+);
 }

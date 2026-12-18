@@ -976,6 +976,20 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
           ) : null}
         </div>
       </SettingsCard>
+      <SettingsCard title={t('ceo_brain_title')} open={!!ceoOpen['brain']} onToggle={() => toggleCeoCard('brain')}>
+        <p className="muted">{t('ceo_brain_hint')}</p>
+        <div className="row" style={{ alignItems: 'center', marginTop: 10 }}>
+          <div className="grow">
+            <div style={{ fontWeight: 600 }}>{t('ceo_roundtable_title')}</div>
+            <p className="muted" style={{ marginTop: 4 }}>{t('ceo_roundtable_hint')}</p>
+          </div>
+          <input
+            type="checkbox"
+            checked={settings.ceoPlanningRoundtable !== false}
+            onChange={(e) => void patchSettings({ ceoPlanningRoundtable: e.target.checked })}
+          />
+        </div>
+      </SettingsCard>
       <SettingsCard title={t('sched_title')} open={!!ceoOpen['sched']} onToggle={() => toggleCeoCard('sched')}>
         <p className="muted">{t('sched_note')}</p>
         {!hasNativeAlarms() ? (
