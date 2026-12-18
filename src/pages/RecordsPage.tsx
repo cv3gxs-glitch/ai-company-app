@@ -1,7 +1,32 @@
 import { useCallback, useEffect, useState } from 'react';
+import { Browser } from '@capacitor/browser';
+import { Share } from '@capacitor/share';
 import { isNative, LocalModel, type TranscriptLine, type TranscriptRecord } from '../lib/native';
 import { t } from '../lib/i18n';
+import {
+  artifactSummary,
+  listArtifacts,
+  type ArtifactKind,
+  type ArtifactRecord,
+} from '../lib/artifactBus';
 import MeetingSummaryPanel from '../components/MeetingSummaryPanel';
+
+const ARTIFACT_KINDS: ArtifactKind[] = ['image', 'video', 'audio', 'apk', 'file', 'text'];
+
+function artifactKindLabel(kind: ArtifactKind): string {
+  return t('artifact_kind_' + kind);
+}
+
+function artifactSourceLabel(source: ArtifactRecord['source']): string {
+  return t('artifact_source_' + source);
+}
+
+function fmtSize(bytes?: number): string {
+  if (!bytes || bytes <= 0) return '';
+  if (bytes < 1024) return bytes + ' B';
+  if (bytes < 1024 * 1024) return Math.round(bytes / 1024) + ' KB';
+  return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
+}
 
 /** 聽譯紀錄：每一場存一筆，可看逐句原文＋譯文、匯出 txt／srt、刪除 */
 export default function RecordsPage() {
@@ -20,8 +45,18 @@ export default function RecordsPage() {
   const [selectMode, setSelectMode] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [confirmBulk, setConfirmBulk] = useState(false);
+  /** ArtifactBus 產物清單：依 kind 篩選（all=全部），新到舊 */
+  const [artKind, setArtKind] = useState<'all' | ArtifactKind>('all');
+  const [artifacts, setArtifacts] = useState<ArtifactRecord[]>([]);
+  const [artCounts, setArtCounts] = useState<Partial<Record<ArtifactKind, number>>>({});
+
+  const loadArtifacts = useCallback((kind: 'all' | ArtifactKind) => {
+    setArtCounts(artifactSummary().byKind);
+    setArtifacts(listArtifacts(kind === 'all' ? { limit: 100 } : { kind, limit: 100 }));
+  }, []);
 
   const load = useCallback(async () => {
+    loadArtifacts(artKind);
     if (!isNative()) return;
     try {
       const r = await LocalModel.recordsList();
@@ -29,7 +64,7 @@ export default function RecordsPage() {
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
     }
-  }, []);
+  }, [artKind, loadArtifacts]);
 
   useEffect(() => {
     void load();
@@ -122,6 +157,24 @@ export default function RecordsPage() {
       setErr(t('records_delete_fail'));
     } finally {
       setBusy(false);
+    }
+  }
+
+  /**
+   * 開啟產物：http 網址交給瀏覽器、App 資料夾檔案交給系統分享面板
+   * （與對話頁影片／語音同一套既有機制）；storage-ref（例如圓桌結論）
+   * 本體在原分頁，這裡只顯示、不開啟。
+   */
+  async function openArtifact(a: ArtifactRecord): Promise<void> {
+    setErr('');
+    try {
+      if (a.locatorType === 'url') {
+        await Browser.open({ url: a.locator });
+      } else if (a.locatorType === 'file') {
+        await Share.share({ title: a.label || artifactKindLabel(a.kind), files: [a.locator] });
+      }
+    } catch {
+      setErr(t('artifacts_open_fail'));
     }
   }
 
@@ -306,6 +359,72 @@ export default function RecordsPage() {
           ) : null}
         </div>
       ))}
+
+      <div className="row" style={{ padding: '14px 2px 4px' }}>
+        <h3 className="grow" style={{ margin: 0 }}>
+          {t('artifacts_title')}
+        </h3>
+      </div>
+      <div className="muted" style={{ fontSize: 12, padding: '0 2px 8px' }}>
+        {t('artifacts_hint')}
+      </div>
+      <div className="row" style={{ marginBottom: 8, flexWrap: 'wrap' }}>
+        <button
+          className={'ghost small' + (artKind === 'all' ? ' on' : '')}
+          onClick={() => {
+            setArtKind('all');
+            loadArtifacts('all');
+          }}
+        >
+          {t('artifacts_all')}
+        </button>
+        {ARTIFACT_KINDS.filter((k) => (artCounts[k] ?? 0) > 0).map((k) => (
+          <button
+            key={k}
+            className={'ghost small' + (artKind === k ? ' on' : '')}
+            onClick={() => {
+              setArtKind(k);
+              loadArtifacts(k);
+            }}
+          >
+            {artifactKindLabel(k)} {artCounts[k]}
+          </button>
+        ))}
+      </div>
+      {artifacts.length === 0 ? <div className="card muted">{t('artifacts_empty')}</div> : null}
+      {artifacts.map((a) => {
+        const openable = a.locatorType === 'url' || a.locatorType === 'file';
+        const body = (
+          <div className="grow">
+            <div className="rec-title">{a.label || a.locator.split('/').pop() || a.locator}</div>
+            <div className="muted rec-sub">
+              {when(a.createdAt)}
+              {' · '}
+              {artifactKindLabel(a.kind)}
+              {' · '}
+              {artifactSourceLabel(a.source)}
+              {a.tool ? ' · ' + a.tool : ''}
+              {fmtSize(a.sizeBytes) ? ' · ' + fmtSize(a.sizeBytes) : ''}
+            </div>
+          </div>
+        );
+        return (
+          <div className="card" key={a.id}>
+            {openable ? (
+              <div className="row" style={{ alignItems: 'flex-start' }}>
+                <button className="rec-head grow" onClick={() => void openArtifact(a)}>
+                  {body}
+                  <span className="rec-arrow">▸</span>
+                </button>
+              </div>
+            ) : (
+              <div className="row" style={{ alignItems: 'flex-start' }}>
+                {body}
+              </div>
+            )}
+          </div>
+        );
+      })}
     </div>
   );
 }

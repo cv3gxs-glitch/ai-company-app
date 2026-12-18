@@ -8,6 +8,7 @@ import { looksLikeAction, parseToolJson, runTool, toolPrompt, toolSpecs } from '
 import type { AppSettings, KeyEntry } from './store';
 import { replyLanguagePrompt, t } from './i18n';
 import { offloadMediaList } from './mediaStore';
+import { locatorForValue, registerArtifact, type ArtifactKind } from './artifactBus';
 import { recordPerf } from './perf';
 import { withEngineLock } from './engineMutex';
 import { isAbortError, makeAbortError } from './appError';
@@ -337,6 +338,42 @@ export function pushNote(
   void persist();
   void offloadMessageMedia(msg.id);
   indexLine(text, 'chat');
+  registerNoteMedia(msg);
+}
+
+/**
+ * ArtifactBus 補登記（強化清理批次 2）：pushNote 帶的媒體若已是 http 網址或
+ * 檔案網址（雲端生圖網址、生影片檔案、克隆語音檔…），offload 不會碰它，
+ * 之前就沒進產物索引，這裡補上。dataURL 則 locatorForValue 回 null 跳過，
+ * 等 offloadMessageMedia 落檔後由 mediaStore.persistDataUrl 登記，不存本體。
+ */
+function registerNoteMedia(msg: ChatMsg): void {
+  try {
+    const groups: Array<[ArtifactKind, string[]]> = [
+      ['image', msg.images],
+      ['video', msg.videos ?? []],
+      ['audio', msg.audios ?? []],
+    ];
+    for (const [kind, list] of groups) {
+      for (const value of list) {
+        if (typeof value !== 'string') continue;
+        const loc = locatorForValue(value);
+        if (!loc) continue;
+        registerArtifact({
+          kind,
+          source: 'chat',
+          taskId: 'chat:' + msg.id,
+          label: msg.via || msg.text.slice(0, 80),
+          locatorType: loc.locatorType,
+          locator: loc.locator,
+          mime: loc.mime,
+          sizeBytes: loc.sizeBytes,
+        });
+      }
+    }
+  } catch {
+    /* 索引登記失敗不能影響對話 */
+  }
 }
 
 export interface SendOptions {

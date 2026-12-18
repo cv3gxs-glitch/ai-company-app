@@ -10,6 +10,7 @@ import {
 import { isCodingOnlyKey, loadFinmind, type KeyEntry } from '../lib/store';
 import { t, useLocale } from '../lib/i18n';
 import { copyText } from '../lib/save';
+import { registerArtifact } from '../lib/artifactBus';
 import { diversifyRanked, rankCandidates } from '../lib/modelRouter';
 import { modelStats, modelStatsKey } from '../lib/perf';
 import { codingScore } from '../lib/brains';
@@ -95,6 +96,20 @@ export default function RoundtablePage({ keys, pro, onNeedPro }: Props) {
     const id = 'roundtable:' + st.id;
     const label = st.topic || st.id;
     if (st.state === 'done') {
+      // ArtifactBus：圓桌結論登記為文字產物。只存參照（roundtable:<id>:verdict）
+      // 與位元組長度，結論本體留在原生任務紀錄裡，不複製進索引；同 locator 去重。
+      if (st.verdict && st.verdict.trim()) {
+        registerArtifact({
+          kind: 'text',
+          source: 'roundtable',
+          taskId: id,
+          label: st.topic || st.id,
+          locatorType: 'storage-ref',
+          locator: 'roundtable:' + st.id + ':verdict',
+          mime: 'text/plain',
+          sizeBytes: new TextEncoder().encode(st.verdict).length,
+        });
+      }
       if (getTaskRecord(id)?.state !== 'succeeded') {
         startTaskRecord({ id, kind: 'roundtable', label });
         succeedTaskRecord(id);

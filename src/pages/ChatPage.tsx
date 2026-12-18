@@ -863,9 +863,16 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
     setInput('');
     pushUser(q);
     setToolBusy('rag');
+    const signal = beginToolAbort();
     try {
       const topK = await getModelNumber('embed', 'topk', 5);
-      const hits = await searchRecords(q, topK);
+      // 向量搜尋＋地端回答都是地端引擎，整段入鎖序列化（強化清理批次 2）；
+      // 等鎖時按停止可離開隊列，執行中按停止則丟棄結果。
+      const hits = await withEngineLock(() => searchRecords(q, topK), {
+        signal,
+        onWait: () => setToolMsg('等候地端引擎空出來…'),
+      });
+      if (signal.aborted) throw makeAbortError();
       if (hits.length === 0) {
         pushNote(t('rag_empty'), [], [], t('via_rag'));
         return;
@@ -875,19 +882,25 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
       let answer = '';
       try {
         const maxTok = await getModelNumber('gemma4e2b', 'maxtok', 1024);
-        const r = await LocalModel.localChat({
-          text: q,
-          system: '以下是我手機裡的紀錄。只根據這些內容回答，找不到就說找不到，不要編造。\n\n' + ctx,
-          maxNumTokens: maxTok,
-        });
+        const r = await withEngineLock(
+          () =>
+            LocalModel.localChat({
+              text: q,
+              system: '以下是我手機裡的紀錄。只根據這些內容回答，找不到就說找不到，不要編造。\n\n' + ctx,
+              maxNumTokens: maxTok,
+            }),
+          { signal, onWait: () => setToolMsg('等候地端引擎空出來…') },
+        );
         answer = (r.text || '').trim();
-      } catch {
+      } catch (e) {
+        if (isAbortError(e)) throw e;
         answer = '';
       }
+      if (signal.aborted) throw makeAbortError();
       if (answer) pushNote(answer, [], [], t('via_rag'));
       else pushNote(t('rag_no_local') + '\n\n' + ctx, [], [], t('via_rag'));
     } catch (err) {
-      setToolErr(err instanceof Error ? err.message : t('processing'));
+      if (!isAbortError(err)) setToolErr(err instanceof Error ? err.message : t('processing'));
     } finally {
       setToolBusy('');
       setToolMsg('');
@@ -918,6 +931,9 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
     return Number.isFinite(v) && v >= 1 && v <= 4 ? v : 3;
   }
 
+  /** ZipVoice 合成等引擎鎖時的取消訊號：再按一次同一則停止時 abort 等鎖 */
+  const speakAbortRef = useRef<AbortController | null>(null);
+
   /** 停掉 ZipVoice 那條播放器（系統語音由 native 自己停） */
   function stopCloneAudio(): void {
     const a = cloneAudioRef.current;
@@ -947,6 +963,8 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
       return;
     }
     const token = 'clone-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6);
+    speakAbortRef.current = new AbortController();
+    const signal = speakAbortRef.current.signal;
     speakingIdRef.current = token;
     setSpeakingText(text);
     setSpeakPhase('preparing');
@@ -954,13 +972,19 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
       const steps = await getModelNumber('zipvoice', 'steps', 8);
       setToolMsg(t('clone_first_run'));
       const t0 = Date.now();
-      const r = await LocalModel.voiceClone({
-        text,
-        refText: ref.refText,
-        refPcm: ref.pcm,
-        refRate: 16000,
-        steps,
-      });
+      // 合成入引擎鎖（強化清理批次 2）：等鎖時再按停止可取消；播放不入鎖。
+      const r = await withEngineLock(
+        () =>
+          LocalModel.voiceClone({
+            text,
+            refText: ref.refText,
+            refPcm: ref.pcm,
+            refRate: 16000,
+            steps,
+          }),
+        { signal, onWait: () => setToolMsg('等候地端引擎空出來…') },
+      );
+      if (signal.aborted) throw makeAbortError();
       setActionNote(t('took_sec', { n: String(Math.round((Date.now() - t0) / 1000)) }) + ' · ' + t('voice_label'));
       // 合成途中按了停止或換了句子，就不要突然播出來
       if (speakingIdRef.current !== token) return;
@@ -998,7 +1022,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
         setSpeakingText('');
         setSpeakPhase('idle');
         setToolMsg('');
-        setToolErr(t('clone_fail') + (e instanceof Error ? e.message : String(e)));
+        if (!isAbortError(e)) setToolErr(t('clone_fail') + (e instanceof Error ? e.message : String(e)));
       }
     }
   }
@@ -1011,6 +1035,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
     }
     setToolErr('');
     if (speakingText === text) {
+      speakAbortRef.current?.abort();
       speakingIdRef.current = '';
       setSpeakingText('');
       setSpeakPhase('idle');
@@ -2388,7 +2413,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
             >
               <Icon name="mic" size={22} />
             </button>
-            {state.busy || ocrBusy || toolBusy === 'upscale' || toolBusy === 'translate' || toolBusy === 'gen-local' ? (
+            {state.busy || ocrBusy || toolBusy === 'upscale' || toolBusy === 'translate' || toolBusy === 'gen-local' || toolBusy === 'rag' ? (
               <button
                 className="icon-btn send-btn stop"
                 aria-label={t('stop')}
