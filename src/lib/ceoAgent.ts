@@ -8,6 +8,12 @@ import { isCodingOnlyKey, keyVision, type AppSettings, type KeyEntry } from './s
 import { modelStats, modelStatsKey, recordPerf } from './perf';
 import { rankCandidates } from './modelRouter';
 import { recordError } from './diagnostics';
+import {
+  PARALLEL_READONLY_TOOL_NAMES,
+  PLAN_ALLOWED_TOOL_NAMES,
+  PLAN_BLOCKED_WRITE_TOOL_NAMES,
+  TOOL_NAMES,
+} from './toolRegistry';
 import { isNative, LocalModel } from './native';
 import {
   GhConflictError,
@@ -398,50 +404,8 @@ interface ParsedResponse {
   invalid?: string;
 }
 
-const KNOWN_TOOL_NAMES = [
-  'append_file',
-  'ask_model',
-  'ask_user',
-  'capability_status',
-  'check_run',
-  'commit',
-  'delete_file',
-  'download_model',
-  'edit_file',
-  'finish',
-  'generate_image',
-  'github_create_repo',
-  'github_list_repos',
-  'github_set_repo',
-  'github_status',
-  'image_search',
-  'image_to_video',
-  'list_artifacts',
-  'list_files',
-  'local_chat',
-  'meeting_summary',
-  'model_memory',
-  'ocr_image',
-  'plan_step',
-  'propose_plan',
-  'rag_search',
-  'read_file',
-  'read_run_log',
-  'remember',
-  'roundtable',
-  'search_code',
-  'self_check',
-  'speak_text',
-  'start_workflow',
-  'text_to_speech',
-  'translate_text',
-  'upscale_image',
-  'view_artifact',
-  'voice_clone',
-  'web_fetch',
-  'web_search',
-  'write_file',
-];
+// 工具名單一來源：toolRegistry（強化階段 3），不要在這裡手寫清單
+const KNOWN_TOOL_NAMES = TOOL_NAMES;
 const TOOL_BY_KEY = new Map(KNOWN_TOOL_NAMES.map((n) => [n.replace(/[_\-\s]/g, '').toLowerCase(), n]));
 
 /** 模型偶爾會把工具名寫成 checkrun、readfile 或 camelCase，盡量對回正式名稱 */
@@ -3184,31 +3148,11 @@ function postToolAttachments(result: CeoToolResult, label: string, taskId: strin
 // 規劃迴圈（核准前只能讀、查資料、remember、propose_plan、ask_user）
 // ---------------------------------------------------------------------------
 
-const PLAN_ALLOWED_TOOLS = new Set([
-  'list_files',
-  'read_file',
-  'search_code',
-  'web_search',
-  'web_fetch',
-  'image_search',
-  'capability_status',
-  'model_status',
-  'ask_model',
-  'local_chat',
-  'rag_search',
-]);
-const PLAN_BLOCKED_WRITE = new Set(['write_file', 'edit_file', 'append_file', 'delete_file', 'commit']);
+// 以下三組清單都由 toolRegistry 的旗標衍生（強化階段 3）
+const PLAN_ALLOWED_TOOLS = PLAN_ALLOWED_TOOL_NAMES;
+const PLAN_BLOCKED_WRITE = PLAN_BLOCKED_WRITE_TOOL_NAMES;
 /** 沒有副作用、可以並行跑的工具 */
-const PARALLEL_READONLY_TOOLS = new Set([
-  'web_search',
-  'web_fetch',
-  'image_search',
-  'ask_model',
-  'local_chat',
-  'rag_search',
-  'capability_status',
-  'model_status',
-]);
+const PARALLEL_READONLY_TOOLS = PARALLEL_READONLY_TOOL_NAMES;
 
 async function recordModelResult(
   ctx: RunCtx,

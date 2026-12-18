@@ -6,6 +6,9 @@ import { chat } from './llm';
 import { isCodingOnlyKey, keyImage, keyVision, loadFinmind, type AppSettings, type KeyEntry } from './store';
 import { enrichHits, fetchPageText, generateImage, imageSearch, webSearch } from './web';
 import { VIDEO_GEN_ENABLED } from './features';
+import { buildToolPrompt, getToolDef } from './toolRegistry';
+import { withEngineLock } from './engineMutex';
+import { recordDiag } from './diagnostics';
 import {
   addModelRule,
   findKeyForMemory,
@@ -190,65 +193,11 @@ function pickCloudKey(keys: KeyEntry[], modelHint: string): KeyEntry | null {
   return order[0] || null;
 }
 
-/** 給 CEO 系統提示看的工具清單 */
-export const CEO_TOOL_PROMPT = `你可以呼叫下列工具（在 <ceo> 動作區用 JSON 陣列，一個動作或多個動作都可以）。
-格式規定：一定要寫成 <ceo>[{"tool":"工具名稱","args":{...}}]</ceo>，結尾一定要有 </ceo>；工具名稱要照下面清單原樣寫（含底線，例如 read_file、read_run_log、check_run，不能寫成 readfile 或 checkrun）。
-
-【GitHub 連線與 repo 設定】（任何模式都能用）
-- github_status：查看 GitHub token 是否已設定、登入帳號與目前預設修改的 repo，不用參數
-- github_list_repos：列出你 GitHub 帳號看得到的 repo（名稱、公開或私有、更新時間），參數 {"limit":30}
-- github_create_repo：在你的 GitHub 帳號建立新的 repo 並設為目前要改的 repo，參數 {"name":"小寫英文名稱，例如 ledger-app","private":true,"description":"可選說明"}；名稱重複時會回報已存在，不要硬改既有 repo
-- github_set_repo：把既有的 repo 設為目前要改的 repo，參數 {"repo":"owner/repo"}
-
-【規劃與記憶】
-- propose_plan：提出完整計畫等使用者按「開始做」（規劃階段最後一定要呼叫），參數 {"goal":"目標","summary":"做法摘要","assumptions":["假設"],"options":[{"name":"方案名稱","summary":"怎麼做","pros":"優點","cons":"缺點","recommended":true}],"recommendation":"推薦哪個與原因","steps":["步驟一","步驟二"],"files":["預計改的檔案"],"openQuestions":["還想問使用者的問題"],"verification":"怎麼確認做好"}（steps 也可以寫 {"title":"...","detail":"..."}；做全新的 App 時一定要多帶 "newRepo":"新 repo 的英文小寫名稱（只用小寫英文字母、數字與連字號，例如 ledger-app）"）
-- plan_step：更新計畫步驟狀態，參數 {"id":"步驟編號或名稱","status":"pending|doing|done","note":"選填說明"}
-- remember：記下這個專案的慣例或決定，參數 {"note":"要記住的事","kind":"note|convention"}
-- ask_user：把問題直接問使用者（會結束這一輪等回覆），參數 {"question":"問題"}
-
-【GitHub repo 程式碼】（做 App 時）
-- list_files：列出 repo 檔案，參數 {"path":"資料夾前綴，可省略"}
-- read_file：讀一個檔案，參數 {"path":"檔案路徑"}
-- search_code：全 repo 搜關鍵字（含暫存修改），參數 {"query":"關鍵字","path":"可選"}
-- write_file：新增或整份覆蓋檔案，參數 {"path":"檔案路徑","content":"完整內容"}（大檔先寫前半段，再用 append_file 追加）
-- edit_file：局部修改既有檔案（優先使用），參數 {"path":"檔案路徑","edits":[{"old_text":"原文（要唯一）","new_text":"換成","replace_all":false}]}
-- append_file：把內容接在檔案最後面（或用來分段寫大檔），參數 {"path":"檔案路徑","content":"要追加的內容"}
-- delete_file：刪除檔案，參數 {"path":"檔案路徑"}
-- self_check：改完檔案、commit 之前必做的自我檢查（沒做會被系統擋下 commit），參數 {"items":[{"check":"檢查項目","result":"結果"}],"requirements":[{"requirement":"使用者要的其中一項","changes":"做了哪些修改","verification":"怎麼確認的","passed":true}],"notes":"發現與修正摘要"}。至少要有一條 requirements 對照使用者需求（每一項都要 passed:true 才能 commit），items 確認：改到的檔案語法與括號完整、import 與用到的符號都有定義、被參照的 ID／字串存在、沒有截斷或「...」省略。
-- commit：把暫存的變更推上 GitHub（會觸發 Actions 編譯；commit 前一定要先呼叫 self_check），參數 {"message":"中文 commit 訊息"}
-
-【GitHub 編譯現場】（做 App 時）
-- check_run：看最新一次或指定某一次的編譯狀態、每個工作與步驟進度，參數 {"run_id":"可選，不填看最新一次","include_log":false}
-- read_run_log：讀某次編譯某個工作的紀錄（失敗時挑失敗的工作、看錯誤原因），參數 {"run_id":"可選","job":"工作名稱關鍵字","focus":"可選，只留含這個字的行","max_chars":6000}
-- list_artifacts：列出某次編譯上傳的產物（畫面、日誌、報表），參數 {"run_id":"可選"}
-- view_artifact：下載並檢視產物內容，參數 {"artifact_id":"或 artifact_name":"名稱關鍵字","run_id":"可選","path":"檔名關鍵字，可選","max_images":3}。圖片會變成 [產物 art_N]，再用 ask_model 帶 from_artifact 讓看圖模型分析；文字檔直接回內容
-- start_workflow：手動觸發 repo 裡一支 workflow（例如只跑診斷的 workflow），參數 {"file":"檔名，例如 probe.yml","branch":"可選","inputs":{}}；之後用 check_run、read_run_log、list_artifacts 查結果
-
-【App 內建能力（雲端與地端）】
-- capability_status：列出目前有哪些模型與工具可用；model_status：列出地端模型下載狀態
-- model_memory：查看或更新 AI 模型記憶（每顆雲端模型的特長、弱點、已知 token 上限與規定）。不帶參數或 {"action":"list"} 查看全部；記住一條規定 {"key":"金鑰 label 或模型名稱","action":"rule","rule":"要記住的規定"}；更新特性 {"key":"...","action":"update","strengths":["寫程式"],"weaknesses":["長文"],"max_request_tokens":8000,"rules":["規定一"]}；移除規定 {"key":"...","action":"remove_rule","rule":"..."}；清除單一或全部記憶 {"action":"reset","key":"可選"}。這份記憶會自動注入後續 CEO 系統提示，請在發現某個模型的實際限制、強項或使用者交代的規定時主動記下來
-- ask_model：請某一顆模型回答子問題或交叉檢查，參數 {"model":"金鑰 label、模型名稱、local 或 auto","prompt":"問題","system":"可選系統提示","from_artifact":"可選要讓它看的圖片產物"}
-- local_chat：用地端 Gemma 4 E2B 回答（離線），參數 {"text":"問題","from_artifact":"可選圖片"}
-- web_search：上網查資料，參數 {"query":"關鍵字"}
-- web_fetch：讀網頁正文，參數 {"url":"網址"}
-- image_search：上網找圖，參數 {"query":"關鍵字"}
-- generate_image：生成圖片（有生圖金鑰走雲端，否則走地端 iris），參數 {"prompt":"完整描述"}；generate_image_local：強制地端生圖，同參數
-- upscale_image：把圖片放大 4 倍，參數 {"from_artifact":"可選，預設用使用者附的第一張圖"}
-- ocr_image：辨識圖片文字，參數 {"from_artifact":"可選，預設第一張附圖"}"
-- translate_text：翻譯文字（離線），參數 {"text":"文字（或 from_artifact）","to":"zh-Hant|en|ja|..."}
-- text_to_speech：把文字合成語音檔（存檔並可播放），參數 {"text":"文字（或 from_artifact）","lang":"zh-TW"}
-- speak_text：直接用系統語音唸出來，參數 {"text":"文字","lang":"zh-TW"}
-- voice_clone：用使用者設定好的參考聲音念字，參數 {"text":"文字"}
-- rag_search：搜尋 App 內的紀錄，參數 {"query":"關鍵字"}；rag_add：把一段文字加進紀錄，參數 {"text":"內容"}
-- roundtable：開多 AI 圓桌討論，參數 {"topic":"題目","mode":"quick|full","use_local":false}
-${VIDEO_GEN_ENABLED ? `- generate_video：用地端 Wan 模型生無聲短片，參數 {"prompt":"畫面描述"}
-- image_to_video：把一張圖做成短片，參數 {"from_artifact":"圖片產物","prompt":"動態描述","motion":"subtle|push|strong","seconds":4}
-` : ''}- live_translate：開始／停止即時聽譯，參數 {"action":"start|stop","from":"auto","to":"zh-Hant"}
-- meeting_summary：選一個音檔轉文字並摘要（會跳系統選檔畫面），不用參數
-- download_model：下載缺少的地端模型（很花時間、檔案很大，計畫經核准才用），參數 {"id":"模型代號，例如 gemma4e2b"}
-- finish：結束這一輪並把總結交給使用者，參數 {"summary":"給使用者看的總結"}
-
-【產物串接】工具產生的圖、音訊、影片、文字會標出「[產物 art_N …]」，下一個工具用 from_artifact:"art_N" 就能直接拿來用（例如 generate_image 完再 image_to_video、ocr_image 完再 translate_text 再 text_to_speech）。`;
+/**
+ * 給 CEO 系統提示看的工具清單：由 toolRegistry 的單一定義產生，
+ * 改工具說明請改 toolRegistry.ts 的 promptLine，不要在這裡手寫清單。
+ */
+export const CEO_TOOL_PROMPT = buildToolPrompt(VIDEO_GEN_ENABLED);
 
 export const CEO_ACTION_PROTOCOL = `要動手時，整則回覆只輸出一個 <ceo>…</ceo> 區塊，裡面是 JSON 陣列（一次可以排多個動作，照順序執行；不需要動作就跟一般聊天一樣直接回文字，不要加 <ceo>）：
 <ceo>[{"tool":"工具名稱","args":{...}}]</ceo>
@@ -276,7 +225,47 @@ let liveListener: { remove: () => void } | null = null;
 /** 即時聽譯麥克風正在聽（任務結束不會自動拔，等 live_translate stop 或使用者按停止） */
 let liveActive = false;
 
+/** 這次呼叫會不會用到重型地端引擎（registry 標記，或參數指定地端） */
+function isHeavyLocalCall(name: string, args: Record<string, unknown>): boolean {
+  if (getToolDef(name)?.heavyLocal) return true;
+  // ask_model 指定地端模型、generate_image 指定 local 時也會載入地端引擎
+  if (name === 'ask_model') {
+    const hint = String(args.model ?? 'auto');
+    return /^(local|地端)$/i.test(hint) || /gemma|地端/i.test(hint);
+  }
+  if (name === 'generate_image') return args.local === true;
+  return false;
+}
+
+/**
+ * 工具 dispatch 入口（強化階段 3）：先查 toolRegistry，
+ * 未知工具或屬於 ceoAgent 的工具記一筆本機診斷（方便發現清單漂移）；
+ * 重型地端工具走 engineMutex 序列化，避免引擎互相搶記憶體。
+ */
 export async function runCeoTool(
+  name: string,
+  args: Record<string, unknown>,
+  ctx: CeoToolCtx,
+): Promise<CeoToolResult> {
+  const def = getToolDef(name);
+  if (!def || def.owner !== 'tools') {
+    recordDiag({
+      category: 'tool',
+      source: 'ceo.tool.unknown',
+      message: '未知或非 ceoTools 的工具被呼叫：' + name,
+    });
+    return { text: '不認得的工具：' + name };
+  }
+  if (isHeavyLocalCall(name, args || {})) {
+    return withEngineLock(() => runCeoToolInner(name, args, ctx), {
+      signal: ctx.signal,
+      onWait: () => ctx.stage('等候地端引擎空出來…'),
+    });
+  }
+  return runCeoToolInner(name, args, ctx);
+}
+
+async function runCeoToolInner(
   name: string,
   args: Record<string, unknown>,
   ctx: CeoToolCtx,
