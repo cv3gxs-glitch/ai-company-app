@@ -1118,3 +1118,72 @@ export async function getRun(
 ): Promise<GhRun> {
   return gh<GhRun>(token, `/repos/${owner}/${repo}/actions/runs/${runId}`);
 }
+
+/** 建立一個新 repo（雲端腳本自動開通專用公開 repo 用） */
+export async function createRepoNamed(
+  token: string,
+  name: string,
+  isPrivate: boolean,
+  description?: string,
+): Promise<GhRepo> {
+  return gh<GhRepo>(token, '/user/repos', {
+    method: 'POST',
+    body: JSON.stringify({
+      name,
+      private: isPrivate,
+      auto_init: true,
+      description: description || '',
+      has_issues: false,
+      has_wiki: false,
+      has_projects: false,
+    }),
+  });
+}
+
+export interface GhFileContent {
+  content: string;
+  sha: string;
+}
+
+/** 讀檔案內容＋sha；檔案不存在回 null（其他錯誤照丟） */
+export async function getFileContentWithSha(
+  token: string,
+  owner: string,
+  repo: string,
+  path: string,
+): Promise<GhFileContent | null> {
+  const enc = path.split('/').map((p) => encodeURIComponent(p)).join('/');
+  try {
+    const data = await gh<{ content?: string; encoding?: string; sha?: string }>(
+      token,
+      `/repos/${owner}/${repo}/contents/${enc}`,
+    );
+    const content =
+      data.content && data.encoding === 'base64' ? fromBase64Utf8(data.content) : data.content || '';
+    return { content, sha: data.sha || '' };
+  } catch (e) {
+    if (e instanceof GhHttpError && e.status === 404) return null;
+    throw e;
+  }
+}
+
+/** 用 Contents API 新增／更新單一檔案（寫 workflow 檔用；更新要帶原 sha） */
+export async function putRepoFile(
+  token: string,
+  owner: string,
+  repo: string,
+  path: string,
+  content: string,
+  message: string,
+  sha?: string,
+): Promise<void> {
+  const enc = path.split('/').map((p) => encodeURIComponent(p)).join('/');
+  await gh<unknown>(token, `/repos/${owner}/${repo}/contents/${enc}`, {
+    method: 'PUT',
+    body: JSON.stringify({
+      message,
+      content: base64Utf8(content),
+      ...(sha ? { sha } : {}),
+    }),
+  });
+}

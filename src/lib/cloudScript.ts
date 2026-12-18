@@ -2,10 +2,11 @@
 // 上跑（workflow_dispatch），等它跑完把輸出拿回來。手機本身不能跑這些，
 // GitHub 的 ubuntu runner 可以；用的是使用者既有的 GitHub token 與 repo 設定。
 //
-// 一次性設定：目標 repo 需要一支 .github/workflows/cloud-script.yml。
-// 這支 workflow 沒辦法由 App 自動建立（token 權限與 GitHub 限制），
-// 使用者要在 GitHub 網頁貼上一次（內容見 WORKFLOW_YAML 與 docs/cloud-script-workflow.md，
-// 設定頁「雲端腳本」卡片也能一鍵複製）。偵測不到 workflow 時工具會回傳完整步驟。
+// 自動開通（v0.50.63）：CEO 用的是使用者自己的 GitHub token（權限完整），
+// 第一次使用時 App 自動建一個專用公開 repo（預設 ai-company-cloud）並用
+// Contents API 把 .github/workflows/cloud-script.yml 寫進去，公開 repo 的
+// Actions 分鐘數無限，不碰主 repo、不用切公開／私有。手動貼 workflow 只剩
+// 當 token 缺 workflow 權限時的備援（設定頁仍可一鍵複製內容）。
 //
 // 安全設計：腳本以 base64 經 workflow_dispatch inputs 傳遞（不進 shell 字串拼接），
 // workflow 裡只用 env 變數接 inputs、language 用 choice 限定三種、timeout 雙層
@@ -18,16 +19,25 @@ import { makeAbortError } from './appError';
 import { loadCeoRepo, loadGhConn } from './ceoStore';
 import { recordDiag, recordError, redactSecrets } from './diagnostics';
 import {
+  GhHttpError,
   cancelWorkflowRun,
+  createRepoNamed,
   dispatchWorkflowInputs,
+  ensureInitialCommit,
   getArtifactZip,
+  getFileContentWithSha,
   getJobLogs,
+  getLogin,
   getRepo,
+  getRepoTree,
   getRun,
   getRunJobs,
   getWorkflowStatus,
   listRunArtifacts,
   listWorkflowRuns,
+  putRepoFile,
+  setRepoVisibility,
+  type GhRepo,
   type GhRun,
 } from './githubBuild';
 import {
@@ -46,6 +56,8 @@ export const CLOUD_SCRIPT_MAX_TIMEOUT_SEC = 840;
 const OUTPUT_MAX_CHARS = 8000;
 const ARTIFACT_MAX_BYTES = 2 * 1024 * 1024;
 const REPO_CONFIG_KEY = 'ai_company_cloud_script_repo_v1';
+export const CLOUD_SCRIPT_DEFAULT_REPO = 'ai-company-cloud';
+const CLOUD_REPO_MARKER = 'AI智能公司雲端腳本專用 repo';
 
 export type CloudScriptLanguage = 'python' | 'bash' | 'node';
 
@@ -207,7 +219,7 @@ export async function checkCloudScriptSetup(): Promise<CloudScriptSetup> {
   if (!target) {
     return {
       state: 'no-repo',
-      message: '還沒有指定雲端腳本要用的 repo：請在設定頁「雲端腳本」卡片填 owner/repo，或先讓 CEO 設定目前的 repo。',
+      message: '尚未開通：按「自動開通」App 會自動建立專用公開 repo ' + CLOUD_SCRIPT_DEFAULT_REPO + ' 並寫入 workflow。',
     };
   }
   const wf = await getWorkflowStatus(conn.token, target.owner, target.repo, CLOUD_SCRIPT_WORKFLOW_FILE);
@@ -235,6 +247,185 @@ export async function checkCloudScriptSetup(): Promise<CloudScriptSetup> {
       '檢查 ' + target.slug + ' 的 workflow 失敗（' + (wf.error || '未知錯誤') +
       '）。請確認 token 有這個 repo 的 Actions 權限、repo 名稱正確。',
   };
+}
+
+
+// ---------------------------------------------------------------------------
+// 自動開通：專用公開 repo + workflow 檔（冪等，可重複檢查）
+// ---------------------------------------------------------------------------
+
+export interface ProvisionApi {
+  getLogin(token: string): Promise<{ login: string }>;
+  getRepo(token: string, owner: string, repo: string): Promise<GhRepo>;
+  createRepo(token: string, name: string): Promise<GhRepo>;
+  setPublic(token: string, owner: string, repo: string): Promise<unknown>;
+  ensureInitialCommit(token: string, owner: string, repo: string, branch: string): Promise<unknown>;
+  listTreePaths(token: string, owner: string, repo: string): Promise<string[]>;
+  getFile(token: string, owner: string, repo: string, path: string): Promise<{ content: string; sha: string } | null>;
+  putFile(token: string, owner: string, repo: string, path: string, content: string, message: string, sha?: string): Promise<void>;
+  workflowStatus(token: string, owner: string, repo: string): Promise<{ exists: boolean; state?: string; status?: number; error?: string }>;
+}
+
+const defaultProvisionApi: ProvisionApi = {
+  getLogin: (t) => getLogin(t),
+  getRepo: (t, o, r) => getRepo(t, o, r),
+  createRepo: (t, name) => createRepoNamed(t, name, false, CLOUD_REPO_MARKER + '（GitHub Actions 執行雲端腳本）'),
+  setPublic: (t, o, r) => setRepoVisibility(t, o, r, false),
+  ensureInitialCommit: (t, o, r, b) => ensureInitialCommit(t, o, r, b),
+  listTreePaths: async (t, o, r) => (await getRepoTree(t, o, r)).map((e) => e.path),
+  getFile: (t, o, r, path) => getFileContentWithSha(t, o, r, path),
+  putFile: (t, o, r, path, content, message, sha) => putRepoFile(t, o, r, path, content, message, sha),
+  workflowStatus: (t, o, r) => getWorkflowStatus(t, o, r, CLOUD_SCRIPT_WORKFLOW_FILE),
+};
+
+export interface ProvisionResult {
+  ok: boolean;
+  slug?: string;
+  created?: boolean;
+  message: string;
+  warnings: string[];
+}
+
+/** 開通錯誤分類（純函式）：講清楚缺哪個權限 */
+export function classifyProvisionError(status: number | undefined, message: string): string {
+  const m = message || '';
+  if (status === 401) return 'GitHub token 不對或已失效，請在設定頁 GitHub 分頁重新貼 token。';
+  if ((status === 403 || status === 404) && /workflow/i.test(m)) {
+    return 'token 缺少 workflow 權限，沒辦法自動寫入 ' + CLOUD_SCRIPT_WORKFLOW_PATH +
+      '。Classic token 請勾選 workflow scope；fine-grained token 請把 Workflows 設為 Read and write（同時 Contents 與 Actions 也要 Read and write）。改好權限後再按一次自動開通，或用設定頁複製 workflow 內容手動貼一次。';
+  }
+  if (status === 403 && /rate limit/i.test(m)) return 'GitHub API 觸發 rate limit，請等幾分鐘再試。';
+  if (status === 403) {
+    return 'token 權限不足（HTTP 403：' + m + '）。自動開通需要：建立 repo、Contents 讀寫、Workflows 讀寫、Actions 讀寫。Classic token 勾 repo + workflow；fine-grained token 對應勾 Administration／Contents／Workflows／Actions 的 Read and write。';
+  }
+  if (status === 422) return 'GitHub 拒絕這次操作（422：' + m + '），可能是 repo 名稱已被占用或 workflow 內容不被接受。';
+  return '自動開通失敗：' + m;
+}
+
+function errStatus(e: unknown): number | undefined {
+  if (e instanceof GhHttpError) return e.status;
+  const st = (e as { status?: unknown } | null)?.status;
+  return typeof st === 'number' ? st : undefined;
+}
+function errMsg(e: unknown): string {
+  return redactSecrets(e instanceof Error ? e.message : String(e));
+}
+
+/** 這個既有 repo 是不是我們的雲端腳本 repo（或近乎空白、可以接手） */
+export function isAdoptableCloudRepo(paths: string[], workflowContent: string | null, readmeContent: string | null): boolean {
+  if (workflowContent !== null) return true;
+  if (readmeContent && readmeContent.includes(CLOUD_REPO_MARKER)) return true;
+  const meaningful = paths.filter((p) => p !== 'README.md' && !p.startsWith('.github/'));
+  return meaningful.length === 0;
+}
+
+/**
+ * 自動開通雲端腳本：確保專用公開 repo 與 cloud-script workflow 存在。
+ * 冪等：已開通就只驗證；名稱被無關內容占用自動加 -2／-3 後綴；
+ * 既有 repo 是私有的就切公開（公開 Actions 分鐘無限，符合本 App 設計），
+ * 切不動就警告額度問題但繼續。成功後把 slug 存進設定。
+ */
+export async function provisionCloudScript(
+  opts: { api?: ProvisionApi; stage?: (text: string) => void; sleepMs?: (ms: number) => Promise<void> } = {},
+): Promise<ProvisionResult> {
+  const api = opts.api || defaultProvisionApi;
+  const stage = opts.stage || (() => undefined);
+  const warnings: string[] = [];
+  const conn = await loadGhConn();
+  if (!conn.token) {
+    return { ok: false, warnings, message: '還沒有設定 GitHub token，請先在設定頁 GitHub 分頁貼上 token（要有 repo + workflow 權限），App 就能自動開通。' };
+  }
+  const token = conn.token;
+  try {
+    stage('確認 GitHub 帳號…');
+    const { login } = await api.getLogin(token);
+    const configured = parseRepoSlug(await loadCloudScriptRepo());
+    // 使用者明確指定了別人的 repo：不能代建，只能驗證 workflow
+    if (configured && configured.owner.toLowerCase() !== login.toLowerCase()) {
+      const wf = await api.workflowStatus(token, configured.owner, configured.repo);
+      if (wf.exists) return { ok: true, slug: configured.slug, created: false, warnings, message: '已就緒：' + configured.slug + ' 的 cloud-script workflow 可以觸發。' };
+      return { ok: false, slug: configured.slug, warnings, message: '指定的 repo ' + configured.slug + ' 不在你的帳號下，App 不能代建 workflow。請把設定改成你帳號下的 repo 名稱（或留空用 ' + CLOUD_SCRIPT_DEFAULT_REPO + '），App 會自動開通；或照設定頁步驟手動貼一次。' };
+    }
+    const baseName = configured ? configured.repo : CLOUD_SCRIPT_DEFAULT_REPO;
+    const candidates = configured ? [baseName] : [baseName, baseName + '-2', baseName + '-3'];
+    let slug = '';
+    let repoInfo: GhRepo | null = null;
+    let created = false;
+    for (const name of candidates) {
+      stage('檢查 repo ' + login + '/' + name + '…');
+      let info: GhRepo | null = null;
+      try {
+        info = await api.getRepo(token, login, name);
+      } catch (e) {
+        if (errStatus(e) !== 404) throw e;
+      }
+      if (!info) {
+        stage('建立公開 repo ' + login + '/' + name + '…');
+        info = await api.createRepo(token, name);
+        created = true;
+        await api.ensureInitialCommit(token, login, name, info.default_branch || 'main').catch(() => undefined);
+      } else if (!configured) {
+        // 預設名稱已被占用：是我們的（或近乎空白）才接手，否則換下一個後綴
+        const [paths, wfFile, readme] = await Promise.all([
+          api.listTreePaths(token, login, name).catch(() => [] as string[]),
+          api.getFile(token, login, name, CLOUD_SCRIPT_WORKFLOW_PATH).catch(() => null),
+          api.getFile(token, login, name, 'README.md').catch(() => null),
+        ]);
+        if (!isAdoptableCloudRepo(paths, wfFile?.content ?? null, readme?.content ?? null)) {
+          warnings.push(login + '/' + name + ' 已有其他內容，改用下一個名稱。');
+          continue;
+        }
+      }
+      slug = login + '/' + name;
+      repoInfo = info;
+      break;
+    }
+    if (!repoInfo || !slug) {
+      return { ok: false, warnings, message: '預設名稱 ' + candidates.join('、') + ' 都被其他內容占用。請在設定頁雲端腳本卡片指定一個專用 repo 名稱，App 會自動建立。' };
+    }
+    const owner = login;
+    const repo = slug.split('/')[1];
+    if (repoInfo.private) {
+      stage('把 ' + slug + ' 切成公開（Actions 分鐘無限）…');
+      try {
+        await api.setPublic(token, owner, repo);
+        warnings.push(slug + ' 原本是私有，已切成公開（公開 repo 的 Actions 分鐘無限）。');
+      } catch (e) {
+        warnings.push(slug + ' 是私有 repo 且切公開失敗（' + errMsg(e) + '）：雲端腳本會吃私有 repo 每月 2,000 分鐘免費額度。');
+      }
+    }
+    stage('寫入 cloud-script workflow…');
+    const existing = await api.getFile(token, owner, repo, CLOUD_SCRIPT_WORKFLOW_PATH);
+    if (!existing || existing.content.trim() !== CLOUD_SCRIPT_WORKFLOW_YAML.trim()) {
+      await api.putFile(
+        token, owner, repo, CLOUD_SCRIPT_WORKFLOW_PATH, CLOUD_SCRIPT_WORKFLOW_YAML,
+        existing ? '更新 cloud-script workflow（AI智能公司自動開通）' : '新增 cloud-script workflow（AI智能公司自動開通）',
+        existing?.sha || undefined,
+      );
+    }
+    // GitHub 需要一點時間索引新 workflow，短暫重試驗證
+    stage('驗證 workflow 可觸發…');
+    let wf = await api.workflowStatus(token, owner, repo);
+    for (let i = 0; i < 4 && !wf.exists; i++) {
+      await (opts.sleepMs ? opts.sleepMs(3000) : sleep(3000));
+      wf = await api.workflowStatus(token, owner, repo);
+    }
+    if (!wf.exists) {
+      return { ok: false, slug, created, warnings, message: 'workflow 已寫入 ' + slug + '，但 GitHub 還沒索引到（或 Actions 被停用）。等一分鐘再按一次自動開通檢查；若 repo 的 Actions 分頁顯示停用，請先 Enable。' };
+    }
+    if (wf.state && wf.state !== 'active') {
+      warnings.push('workflow 狀態是 ' + wf.state + '，請到 ' + slug + ' 的 Actions 分頁把它 Enable。');
+    }
+    await saveCloudScriptRepo(slug);
+    recordDiag({ category: 'tool', source: 'cloudScript.provision', message: '雲端腳本自動開通完成：' + slug, meta: { created } });
+    return {
+      ok: true, slug, created, warnings,
+      message: '已就緒：' + slug + (created ? '（剛自動建立）' : '') + ' 的 cloud-script workflow 可以觸發，公開 repo Actions 分鐘無限。',
+    };
+  } catch (e) {
+    recordError('cloudScript.provision', e, 'tool');
+    return { ok: false, warnings, message: classifyProvisionError(errStatus(e), errMsg(e)) };
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -432,20 +623,29 @@ export async function runCloudScript(
         text: 'run_cloud_script：還沒有設定 GitHub token，雲端腳本要用使用者自己的 GitHub Actions 跑。請使用者在設定頁 GitHub 分頁貼一次 token（要有目標 repo 的 Actions 讀寫權限）。',
       };
     }
-    const target = await resolveCloudScriptTarget();
-    if (!target) {
-      failTaskRecord(taskId, '沒有指定 repo');
-      return {
-        ok: false,
-        text: 'run_cloud_script：還沒有指定雲端腳本要用的 repo。請使用者在設定頁「雲端腳本」卡片填 owner/repo，或先用 github_set_repo 設定目前的 repo。',
-      };
+    let target = await resolveCloudScriptTarget();
+    // 第一次使用或 workflow 不存在：自動開通專用公開 repo，不用使用者手動貼
+    let wf = target
+      ? await getWorkflowStatus(conn.token, target.owner, target.repo, CLOUD_SCRIPT_WORKFLOW_FILE)
+      : null;
+    if (!target || (wf && !wf.exists && wf.status === 404)) {
+      stage('自動開通雲端腳本專用 repo…');
+      const prov = await provisionCloudScript({ stage });
+      if (!prov.ok || !prov.slug) {
+        failTaskRecord(taskId, '自動開通失敗');
+        return { ok: false, text: 'run_cloud_script：' + prov.message };
+      }
+      const parsed = parseRepoSlug(prov.slug);
+      if (!parsed) {
+        failTaskRecord(taskId, '開通結果異常');
+        return { ok: false, text: 'run_cloud_script：自動開通回傳的 repo 格式異常：' + prov.slug };
+      }
+      target = { ...parsed, source: 'config' };
+      wf = await getWorkflowStatus(conn.token, target.owner, target.repo, CLOUD_SCRIPT_WORKFLOW_FILE);
     }
-
-    stage('檢查 ' + target.slug + ' 的 cloud-script workflow…');
-    const wf = await getWorkflowStatus(conn.token, target.owner, target.repo, CLOUD_SCRIPT_WORKFLOW_FILE);
-    if (!wf.exists && wf.status === 404) {
-      failTaskRecord(taskId, 'workflow 不存在');
-      return { ok: false, text: 'run_cloud_script：\n' + cloudScriptSetupGuide(target.slug) };
+    if (!target || !wf) {
+      failTaskRecord(taskId, '沒有指定 repo');
+      return { ok: false, text: 'run_cloud_script：雲端腳本 repo 尚未就緒，請到設定頁 CEO 分頁「雲端腳本」卡片按自動開通。' };
     }
     if (wf.exists && wf.state && wf.state !== 'active') {
       failTaskRecord(taskId, 'workflow 未啟用：' + wf.state);
@@ -481,14 +681,14 @@ export async function runCloudScript(
       failTaskRecord(taskId, errMsg);
       recordError('cloudScript.dispatch', new Error(errMsg), 'tool');
       if (isMissingWorkflowError(dispatched.status, errMsg)) {
-        return { ok: false, text: 'run_cloud_script：\n' + cloudScriptSetupGuide(target.slug) };
+        return { ok: false, text: 'run_cloud_script：workflow 剛開通可能還在索引中，請等一分鐘再試；若持續失敗，到設定頁 CEO 分頁「雲端腳本」卡片按自動開通檢查。' };
       }
       if (dispatched.status === 422) {
         return {
           ok: false,
           text:
             'run_cloud_script：GitHub 拒絕觸發（422：' + errMsg + '）。通常是 workflow 還沒在預設分支（' +
-            branch + '）上、或 workflow 內容跟 App 預期的 inputs 不一樣。\n' + cloudScriptSetupGuide(target.slug),
+            branch + '）上、或 workflow 內容跟 App 預期的 inputs 不一樣。到設定頁按自動開通會自動修復 workflow 內容。',
         };
       }
       if (dispatched.status === 401 || dispatched.status === 403) {

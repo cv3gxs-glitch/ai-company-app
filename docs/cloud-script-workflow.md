@@ -1,28 +1,40 @@
-# 雲端腳本 workflow（一次性設定）
+# 雲端腳本 workflow（自動開通）
 
 App 的 CEO 工具 `run_cloud_script` 會把 Python／Bash／Node 腳本送到 GitHub Actions 上跑，
-再把輸出拿回手機。它需要目標 repo 裡有一支 `.github/workflows/cloud-script.yml`。
+再把輸出拿回手機。
 
-這支 workflow 沒辦法由 App 自動建立（GitHub 限制），需要你在 GitHub 網頁貼上一次，約一分鐘：
+## 自動開通（預設，不用手動）
 
-1. 用瀏覽器打開目標 repo（預設是 CEO 目前的 repo，也可以在 App 設定頁「雲端腳本」卡片改），點上方「Actions」分頁。
+CEO 用的是你自己的 GitHub token（權限完整）。第一次使用雲端腳本、或在設定頁
+CEO 分頁「雲端腳本」卡片按「自動開通／檢查」時，App 會自動：
+
+1. 建立專用公開 repo（預設 `ai-company-cloud`，名稱被無關內容占用會自動加 `-2`、`-3`）。
+2. 用 Contents API 把 `.github/workflows/cloud-script.yml` 寫進去。
+3. 驗證 workflow 可觸發，並把 repo 存進設定。
+
+公開 repo 的 Actions 分鐘無限，不碰主 repo、不用切公開／私有。
+既有專用 repo 若是私有的，App 會自動切成公開。
+
+Token 權限需求：classic token 勾 `repo` + `workflow`；fine-grained token 把
+Administration／Contents／Workflows／Actions 設為 Read and write。
+
+## 手動備援（token 缺 workflow 權限時）
+
+1. 用瀏覽器打開目標 repo，點上方「Actions」分頁。
 2. 點「New workflow」，再點「set up a workflow yourself」。
-3. 把檔名改成 `cloud-script.yml`（完整路徑 `.github/workflows/cloud-script.yml`）。
-4. 把編輯器裡原本的內容全部刪掉，貼上下面的整份內容（App 設定頁「雲端腳本」卡片的「複製 workflow 內容」複製到的也是同一份）。
-5. 點「Commit changes」存到預設分支（main）。workflow 必須在預設分支上，GitHub 才允許手動觸發。
-
-完成後，在 App 設定頁按「檢查設定」確認就緒，CEO 就能用 `run_cloud_script` 跑腳本。
+3. 檔名改成 `cloud-script.yml`（完整路徑 `.github/workflows/cloud-script.yml`）。
+4. 刪掉編輯器原內容，貼上下面的整份內容（設定頁「複製 workflow 內容」也是同一份）。
+5. 點「Commit changes」存到預設分支（main）。
 
 ## 安全設計
 
-- 腳本以 base64 經 `workflow_dispatch` inputs 傳遞，workflow 裡只用 env 變數接 inputs，不做 shell 字串拼接。
+- 腳本以 base64 經 `workflow_dispatch` inputs 傳遞，只用 env 變數接 inputs。
 - `language` 是 choice 型別，只允許 python／bash／node。
-- 雙層逾時：job `timeout-minutes: 15`，腳本本身再用 `timeout` 指令限制（預設 300 秒，上限 840 秒）。
-- `permissions` 只有 `contents: read`，不使用任何 repo secrets；腳本裡不要放金鑰或 token。
-- 輸出存成 artifact（保留 7 天），App 取回後會遮蔽疑似金鑰並截斷顯示。
-- 私有 repo 會消耗 GitHub Actions 免費分鐘數；公開 repo 的標準 runner 免費。
+- 雙層逾時：job `timeout-minutes: 15`，腳本本身預設 300 秒、上限 840 秒。
+- `permissions` 只有 `contents: read`，不使用任何 repo secrets；腳本裡不要放金鑰。
+- 輸出存成 artifact（保留 7 天），App 取回後遮蔽疑似金鑰並截斷。
 
-## workflow 內容（.github/workflows/cloud-script.yml）
+## workflow 內容
 
 ```yaml
 name: Cloud Script

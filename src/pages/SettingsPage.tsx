@@ -109,8 +109,8 @@ import {
 import {
   CLOUD_SCRIPT_WORKFLOW_PATH,
   CLOUD_SCRIPT_WORKFLOW_YAML,
-  checkCloudScriptSetup,
   loadCloudScriptRepo,
+  provisionCloudScript,
   parseRepoSlug,
   saveCloudScriptRepo,
 } from '../lib/cloudScript';
@@ -1628,14 +1628,11 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
                 disabled={cloudBusy}
                 onClick={() => {
                   setCloudBusy(true);
-                  setCloudMsg(t('cloud_checking'));
-                  void checkCloudScriptSetup()
+                  setCloudMsg(t('cloud_autoing'));
+                  void provisionCloudScript({ stage: (text) => setCloudMsg(text) })
                     .then((r) => {
-                      if (r.state === 'ready') setCloudMsg(t('cloud_ready', { repo: r.slug || '' }));
-                      else if (r.state === 'missing-workflow') setCloudMsg(t('cloud_missing', { repo: r.slug || '' }));
-                      else if (r.state === 'no-token') setCloudMsg(t('cloud_no_token'));
-                      else if (r.state === 'no-repo') setCloudMsg(t('cloud_no_repo'));
-                      else setCloudMsg(t('cloud_status_error', { m: r.message }));
+                      if (r.slug) setCloudRepoDraft(r.slug);
+                      setCloudMsg([r.message, ...r.warnings].join('\n'));
                     })
                     .catch((e: unknown) =>
                       setCloudMsg(t('cloud_status_error', { m: e instanceof Error ? e.message : String(e) })),
@@ -1643,7 +1640,7 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
                     .finally(() => setCloudBusy(false));
                 }}
               >
-                {t('cloud_check')}
+                {cloudBusy ? t('cloud_autoing') : t('cloud_auto')}
               </button>
               <button
                 className="ghost small"
@@ -1660,7 +1657,15 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
             {cloudMsg ? (
               <div className="muted" style={{ marginTop: 8, fontSize: 13, whiteSpace: 'pre-line' }}>{cloudMsg}</div>
             ) : null}
-            <div className="muted" style={{ marginTop: 8, fontSize: 13, whiteSpace: 'pre-line' }}>
+            {parseRepoSlug(cloudRepoDraft) ? (
+              <div className="row" style={{ marginTop: 8 }}>
+                <a href={'https://github.com/' + parseRepoSlug(cloudRepoDraft)!.slug} target="_blank" rel="noreferrer">
+                  {t('cloud_open_repo')}: {parseRepoSlug(cloudRepoDraft)!.slug}
+                </a>
+              </div>
+            ) : null}
+            <div className="muted" style={{ marginTop: 12, fontSize: 13 }}>{t('cloud_manual_fallback')}</div>
+            <div className="muted" style={{ marginTop: 4, fontSize: 13, whiteSpace: 'pre-line' }}>
               {t('cloud_setup_steps', { path: CLOUD_SCRIPT_WORKFLOW_PATH })}
             </div>
           </SettingsCard>
