@@ -12,6 +12,7 @@ import { recordPerf } from './perf';
 import { withEngineLock } from './engineMutex';
 import { isAbortError, makeAbortError } from './appError';
 import { cancelTaskRecord, failTaskRecord, startTaskRecord, succeedTaskRecord } from './taskMachine';
+import { createStreamThrottle } from './streamThrottle';
 
 export interface ChatMsg {
   id: string;
@@ -384,7 +385,11 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
   const text = opts.text.trim();
   if (!text || state.busy) return;
   const turnStartedAt = Date.now();
-  let lastStreamPaint = 0;
+  // 串流渲染節流（強化階段 5）：約 50ms 合併一次，trailing flush 補畫最後一段；
+  // finishTask 時 flush 後 cancel，保證結束／取消後不會有舊文字被畫回來。
+  const streamThrottle = createStreamThrottle<{ text: string; tps: number; stage?: string }>((d) =>
+    set(d.stage !== undefined ? { streaming: d.text, tps: d.tps, stage: d.stage } : { streaming: d.text, tps: d.tps }),
+  );
   const images = opts.images ?? [];
 
   const userMsg: ChatMsg = {
@@ -419,6 +424,8 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
   const finishTask = (outcome: 'succeeded' | 'failed' | 'cancelled', error?: unknown) => {
     if (taskDone) return;
     taskDone = true;
+    streamThrottle.flush();
+    streamThrottle.cancel();
     if (outcome === 'succeeded') succeedTaskRecord(taskId);
     else if (outcome === 'cancelled') cancelTaskRecord(taskId);
     else failTaskRecord(taskId, error ?? 'chat failed');
@@ -490,10 +497,7 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
     let handle: { remove: () => void } | null = null;
     try {
       handle = await LocalModel.addListener('llmToken', (d) => {
-        const now = Date.now();
-        if (now - lastStreamPaint < 50) return;
-        lastStreamPaint = now;
-        set({ streaming: d.text, tps: d.tps });
+        streamThrottle.push({ text: d.text, tps: d.tps });
       });
     } catch {
       handle = null;
@@ -671,9 +675,7 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
           firstDeltaAt = now;
           recordPerf('首次回覆', now - turnStartedAt, entry.label || entry.model);
         }
-        if (now - lastStreamPaint < 50) return;
-        lastStreamPaint = now;
-        set({ streaming: acc, tps, stage: t('stage_reply') });
+        streamThrottle.push({ text: acc, tps, stage: t('stage_reply') });
       },
     });
 
