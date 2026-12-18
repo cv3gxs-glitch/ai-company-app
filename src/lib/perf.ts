@@ -1,4 +1,5 @@
 // 輕量效能紀錄：只存在本機，不上傳；用來比較優化前後與顯示在設定頁。
+import { healthRecordFor } from './failureLearningCore';
 export interface PerfMark {
   name: string;
   ms: number;
@@ -110,12 +111,37 @@ export function modelStats(label: string, legacyLabel?: string): ModelStats {
     }
   }
   const total = ok + fail;
+  let successRate: number | null = total > 0 ? ok / total : null;
+  let samples = arr.length;
+  // 能力健康（v0.50.79）：探測分數低／已降權的模型，成功率上限壓低，
+  // 讓所有走 modelStats 的路由（CEO／聊天／圓桌）都感受到降權，
+  // 不必每個候選組裝處都改。健康分只來自格式／JSON／工具呼叫探測，不看速度。
+  try {
+    const sep = label.indexOf(':');
+    if (sep > 0) {
+      const health = healthRecordFor(label.slice(0, sep), label.slice(sep + 1));
+      if (health && typeof health.score === 'number') {
+        const cap = health.demoted ? 0.2 : health.score < 50 ? 0.4 : health.score < 70 ? 0.7 : 1;
+        if (cap < 1) {
+          successRate = Math.min(successRate ?? cap, cap);
+          samples = Math.max(samples, 3);
+        }
+      }
+    }
+  } catch {
+    /* 健康紀錄讀不到就不調整 */
+  }
   return {
-    samples: arr.length,
+    samples,
     avgLatencyMs: arr.length ? arr.reduce((a, b) => a + b, 0) / arr.length : null,
-    successRate: total > 0 ? ok / total : null,
+    successRate,
     cooldownUntil: cooldownUntil > Date.now() ? cooldownUntil : null,
   };
+}
+
+/** 效能紀錄快照（v0.50.79 夜間失敗學習分析慢模型用） */
+export function perfMarksSnapshot(): PerfMark[] {
+  return [...marks];
 }
 
 export function perfSummary(): string[] {

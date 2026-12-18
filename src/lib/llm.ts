@@ -5,6 +5,7 @@ import {
   estimatePromptTokens,
   parseRetryAfterMs as parseRetryAfterValue,
   recordProviderTokenUsage,
+  purposesForModel,
   softCapTokens,
   tpmBudgetFor,
 } from './modelRouter';
@@ -51,6 +52,11 @@ export interface ChatOptions {
   reasoningEffort?: 'low' | 'medium' | 'high';
   /** 等模型時每 60 秒沒有新內容回報一次（讓執行紀錄看得出還在等） */
   onWaitSeconds?: (sec: number) => void;
+  /** 任務種類標籤（v0.50.79 失敗學習用）：chat/coding/general/light/probe…；
+   * 沒給時推導：寫程式專用模型=coding、帶工具=tool-call、其餘=general */
+  taskKind?: string;
+  /** 能力探測（v0.50.79）：不進延遲／成功率／效能統計，探測不看速度也不污染路由量測 */
+  skipStats?: boolean;
 }
 
 type LlmError = Error & {
@@ -639,16 +645,35 @@ export async function chat(
     return result;
   } catch (e) {
     retryAfterMs = (e as { retryAfterMs?: number })?.retryAfterMs;
+    // 失敗學習（v0.50.79）：模型失敗帶身分＋任務種類進診斷，夜間歸納注意事項。
+    // 探測與使用者取消不記（探測失敗由健康檢查自己處理）。
+    if (!opts.skipStats && !opts.signal?.aborted) {
+      const tags = purposesForModel(entry.provider, entry.model);
+      const task =
+        opts.taskKind ??
+        (tags.length === 1 && tags[0] === 'coding'
+          ? 'coding'
+          : Array.isArray(opts.tools) && opts.tools.length > 0
+            ? 'tool-call'
+            : 'general');
+      recordError('llm.chat', e, undefined, {
+        provider: entry.provider || '',
+        model: entry.model || '',
+        task,
+      });
+    }
     throw e;
   } finally {
-    const wall = Date.now() - startedAt;
-    const ms = typeof performance !== 'undefined' ? performance.now() - perfStart : wall;
-    const label = entry.label || entry.model || entry.provider || '';
-    recordPerf('模型呼叫', ms, label);
-    // 失敗不計延遲（快速出錯不代表快），改記成功率與冷卻給路由評分
-    const statsKey = modelStatsKey(entry.provider, entry.model);
-    if (succeeded) recordModelLatency(statsKey, ms);
-    if (!opts.signal?.aborted) recordModelOutcome(statsKey, succeeded, retryAfterMs);
+    if (!opts.skipStats) {
+      const wall = Date.now() - startedAt;
+      const ms = typeof performance !== 'undefined' ? performance.now() - perfStart : wall;
+      const label = entry.label || entry.model || entry.provider || '';
+      recordPerf('模型呼叫', ms, label);
+      // 失敗不計延遲（快速出錯不代表快），改記成功率與冷卻給路由評分
+      const statsKey = modelStatsKey(entry.provider, entry.model);
+      if (succeeded) recordModelLatency(statsKey, ms);
+      if (!opts.signal?.aborted) recordModelOutcome(statsKey, succeeded, retryAfterMs);
+    }
   }
 }
 

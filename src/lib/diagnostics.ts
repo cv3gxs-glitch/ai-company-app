@@ -76,13 +76,21 @@ export function recordDiag(input: {
 }
 
 /** 記錄一個錯誤物件（自動分類＋遮蔽），回傳分類結果供呼叫端參考。 */
-export function recordError(source: string, err: unknown, hint?: AppErrorCategory) {
+export function recordError(
+  source: string,
+  err: unknown,
+  hint?: AppErrorCategory,
+  extraMeta?: Record<string, string | number | boolean>,
+) {
   const c = classifyError(err, hint);
   recordDiag({
     category: c.category,
     source,
     message: c.message,
-    meta: c.status !== undefined ? { status: c.status, retryable: c.retryable } : { retryable: c.retryable },
+    meta: {
+      ...(c.status !== undefined ? { status: c.status, retryable: c.retryable } : { retryable: c.retryable }),
+      ...(extraMeta ?? {}),
+    },
   });
   return c;
 }

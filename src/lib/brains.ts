@@ -1,6 +1,7 @@
 import { isCodingOnlyKey, keyPurposes, keyVision, type AppSettings, type KeyEntry } from './store';
 import { modelStats, modelStatsKey } from './perf';
 import { capabilityPriorForModel, rankCandidates } from './modelRouter';
+import { healthRecordFor } from './failureLearningCore';
 import type { LocalModelId } from './native';
 
 /** 這次要交給誰回答 */
@@ -51,7 +52,8 @@ function orderedBrainItems(keys: KeyEntry[], settings: AppSettings, estimatedPro
         label: k.label,
         vision: keyVision(k),
         purposes: keyPurposes(k),
-        quarantine: !!k.quarantine || !!k.demoted,
+        quarantine: !!k.quarantine || !!k.demoted || !!healthRecordFor(k.provider, k.model)?.demoted,
+        healthScore: healthRecordFor(k.provider, k.model)?.score ?? null,
         capabilityScore: capabilityPriorForModel(k.provider, k.model),
         priority: i,
         stats: modelStats(modelStatsKey(k.provider, k.model), k.label || k.model),

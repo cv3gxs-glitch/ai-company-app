@@ -2,6 +2,7 @@
 // 純函式、不讀全域狀態，方便單元測試；統計與冷卻由呼叫端（perf.ts）提供。
 
 import { modalityForModel, seriesKey, compareVersions } from './modelSeriesCore.ts';
+import { healthCapabilityDelta, healthLatencyFactor } from './failureLearningCore.ts';
 
 export { modalityForModel, seriesKey, compareVersions, splitSeries } from './modelSeriesCore.ts';
 
@@ -43,6 +44,9 @@ export interface RouteCandidate {
   manual?: boolean;
   /** 新模型隔離期（v0.50.66）：低權重試用，成功累積後由 modelSync 晉升 */
   quarantine?: boolean;
+  /** 能力健康分 0-100（v0.50.79 探測：JSON／格式／工具呼叫，不看速度）；
+   * 缺省不獎不罰；低分在能力排序扣分、速度排序拉長等效延遲 */
+  healthScore?: number | null;
   /** 已從清單消失降權（v0.50.73 系列備援判定用） */
   demoted?: boolean;
   /** 用途標籤（v0.50.64）：沒給時由 provider+model 推導；任務用途不在標籤內就排到備援 */
@@ -511,10 +515,20 @@ export function rankCandidates(
       reasons.push(`寫程式適合度 ${candidate.codingScore}`);
     }
 
+    // 能力健康（v0.50.79）：探測分數調整路由權重（不看速度本身）
+    const healthDelta = healthCapabilityDelta(candidate.healthScore);
+    if (healthDelta !== 0 && ordering !== 'priority' && !opts.exactLatency) {
+      if (ordering === 'capability') {
+        score -= healthDelta;
+      } else {
+        score *= healthLatencyFactor(candidate.healthScore);
+      }
+      reasons.push(`能力健康分 ${candidate.healthScore}（權重調整 ${healthDelta > 0 ? '+' : ''}${healthDelta}）`);
+    }
     if (candidate.quarantine && !candidate.manual && !candidate.pinned) {
-      // 隔離期新模型：各排序模式都大幅降權，先在備援位置小量試用
+      // 隔離期新模型／健康降權：各排序模式都大幅降權，先在備援位置小量試用
       score = ordering === 'capability' ? score + 40 : score * 3 + 500000;
-      reasons.push('新模型隔離試用（低權重）');
+      reasons.push('隔離試用／健康降權（低權重）');
     }
     if (decision?.preferredForShortTask && ordering !== 'priority' && !purposeMismatch) {
       // 短任務優先用有 TPM 預算的快模型（Groq）：等效延遲打折／能力分加分

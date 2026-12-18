@@ -6,6 +6,7 @@ import { CEO_ACTION_PROTOCOL, CEO_SYSTEM_RULES, ceoToolPromptFor } from './ceoTo
 import type { ToolIntentGroup } from './toolRegistry';
 import { cleanIncoming, sanitizeRepoName } from './ceoParse';
 import type { CeoPlan, CeoPlanOption, CeoPlanStep, CeoTask, CeoTaskKind } from './ceoStore';
+import { cautionPromptText } from './failureLearningCore';
 
 /** prompt 組裝需要的執行環境欄位（ceoAgent 的 RunCtx 結構相容） */
 export interface CeoPromptCtx {
@@ -181,6 +182,9 @@ export function buildSystemPrompt(ctx: CeoPromptCtx): string {
   if (ctx.profileMemoryText) lines.push(ctx.profileMemoryText);
   if (ctx.skillsText) lines.push(ctx.skillsText);
   if (ctx.goalsText) lines.push(ctx.goalsText);
+  // 失敗學習注意事項（v0.50.79）：夜間從診斷歸納，600 字預算、30 天到期
+  const cautionText = cautionPromptText();
+  if (cautionText) lines.push(cautionText);
   if (ctx.chatDigest) {
     lines.push('【更早的對話摘要】（比下面最近對話更早的往來，精簡版）\n' + ctx.chatDigest);
   }
