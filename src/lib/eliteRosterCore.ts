@@ -1,0 +1,224 @@
+// 菁英名單制（v0.50.85）：每家最多 6 顆主力，其餘進備援庫。
+// 純邏輯可測。規則（使用者核准）：
+// - 每家供應商最多 6 顆 active 主力，依用途覆蓋（一般/寫程式/輕量/看圖/推理）
+//   ＋成功率/延遲/最新系列挑選；其餘 reserve 備援庫，不路由，
+//   主力全不可用（冷卻/失敗）時才作最後 fallback（modelRouter 處理）。
+// - 同一基礎模型跨供應商只留最好的 2 家 active，其餘備援。
+// - 變體（instruct/chat/量化 fp8/int4…）合併算一顆，留最好的。
+// - 手動/釘選永遠 active，不受上限。
+// - 新模型（quarantine）是挑戰者：用途槽位空/弱或同系列更新版才進主力試用，
+//   否則直接備援；晉升後重算，贏不過現任就回備援。
+import { capabilityPriorForModel, purposesForModel, type ModelPurposeTag } from './modelRouter.ts';
+import { compareVersions, seriesKey } from './modelSeriesCore.ts';
+import { canonicalProviderId } from './keyDedupeCore.ts';
+import type { KeyEntry } from './store.ts';
+
+export const MAX_ACTIVE_PER_PROVIDER = 6;
+export const MAX_PROVIDERS_PER_BASE_MODEL = 2;
+
+export interface RosterStats {
+  successRate?: number | null;
+  samples?: number;
+  avgLatencyMs?: number | null;
+  healthScore?: number | null;
+}
+
+export interface RosterResult {
+  keys: KeyEntry[];
+  active: number;
+  reserve: number;
+  paid: number;
+  /** 本次由主力降備援 / 備援升主力的 model 標籤 */
+  demotedToReserve: string[];
+  promotedToActive: string[];
+}
+
+const VARIANT_SUFFIX =
+  /[-_](instruct|chat|it|versatile|fp8|fp16|bf16|int4|int8|awq|gptq|gguf|quantized|w8a8|w4a16|turboquant)([-_].*)?$/i;
+
+/** 基礎模型鍵：跨供應商辨識同一顆（去 org、變體後綴、:free、日期） */
+export function baseModelKey(model?: string): string {
+  let m = (model || '').toLowerCase().trim();
+  m = m.replace(/^@cf\//, '');
+  if (m.includes('/')) m = m.split('/').slice(1).join('/');
+  m = m.replace(/:free$/, '').replace(/-free$/, '');
+  // 去日期段（2026-05 / 05-2026 / 20260514），版號保留（3.3 與 3.1 是不同代）
+  m = m.replace(/[-_]20\d\d[-_]\d{1,2}([ -_]\d{1,2})?/g, '');
+  m = m.replace(/[-_]\d{1,2}[-_]20\d\d/g, '');
+  m = m.replace(/[-_]20\d{6}/g, '');
+  // 變體後綴可疊（-instruct-fp8）：反覆剝
+  for (let i = 0; i < 3 && VARIANT_SUFFIX.test(m); i++) m = m.replace(VARIANT_SUFFIX, '');
+  m = m.replace(/[-_]+/g, '-').replace(/^-|-$/g, '');
+  return m;
+}
+
+/** 主力挑選分數：能力先驗＋成功率＋延遲＋健康；隔離挑戰者扣分、實測現任加分 */
+export function rosterScore(k: KeyEntry, stats?: RosterStats): number {
+  let score = capabilityPriorForModel(k.provider, k.model);
+  const samples = stats?.samples ?? 0;
+  if (typeof stats?.successRate === 'number') {
+    score += (stats.successRate - 0.5) * 60; // 100% +30、0% -30
+    if (samples >= 3) score += 8; // 實測過的現任優先於未驗證挑戰者
+  }
+  if (typeof stats?.avgLatencyMs === 'number' && stats.avgLatencyMs > 0) {
+    score -= Math.min(15, stats.avgLatencyMs / 2000); // 每 2 秒扣 1 分，上限 15
+  }
+  if (typeof stats?.healthScore === 'number') score += (stats.healthScore - 50) / 5;
+  if (k.quarantine) score -= 12; // 挑戰者要明顯更好才擠掉現任
+  if (k.demoted) score -= 25;
+  score += Math.min(10, purposesForModel(k.provider, k.model, k.vision).length * 2);
+  return score;
+}
+
+const PURPOSE_PRIORITY: ModelPurposeTag[] = ['general', 'chat', 'coding', 'light', 'vision', 'planning', 'roundtable'];
+
+function isProtected(k: KeyEntry, protectedIds: Set<string>): boolean {
+  return !!k.manualModel || protectedIds.has(k.id);
+}
+
+/**
+ * 重算菁英名單（冪等）。statsById 以 entry id 為鍵。
+ * paidIsolated 與非文字模型不參與（付費隔離維持原狀）。
+ */
+export function applyEliteRoster(
+  keys: KeyEntry[],
+  protectedIds: Set<string> = new Set(),
+  statsById: Map<string, RosterStats> = new Map(),
+): RosterResult {
+  const pool = keys.filter(
+    (k) => k.model?.trim() && !k.paidIsolated && purposesForModel(k.provider, k.model, k.vision).length > 0,
+  );
+  const scoreOf = (k: KeyEntry) => rosterScore(k, statsById.get(k.id));
+  const reserveReason = new Map<string, string>();
+  const activeIds = new Set<string>();
+
+  for (const k of pool) if (isProtected(k, protectedIds)) activeIds.add(k.id);
+
+  // 1) 變體合併：同供應商＋同基礎模型只留最好一顆候選，其餘備援
+  const variantGroups = new Map<string, KeyEntry[]>();
+  for (const k of pool) {
+    const key = canonicalProviderId(k.provider) + '|' + baseModelKey(k.model);
+    const list = variantGroups.get(key) || [];
+    list.push(k);
+    variantGroups.set(key, list);
+  }
+  const variantWinners: KeyEntry[] = [];
+  for (const list of variantGroups.values()) {
+    const sorted = [...list].sort((a, b) => scoreOf(b) - scoreOf(a));
+    variantWinners.push(sorted[0]);
+    for (const k of sorted.slice(1)) {
+      if (!activeIds.has(k.id)) reserveReason.set(k.id, '變體合併（同基礎模型留最好一顆）');
+    }
+  }
+
+  // 2) 同基礎模型跨供應商：只留最好的 2 家
+  const baseGroups = new Map<string, KeyEntry[]>();
+  for (const k of variantWinners) {
+    const key = baseModelKey(k.model);
+    const list = baseGroups.get(key) || [];
+    list.push(k);
+    baseGroups.set(key, list);
+  }
+  const crossWinners: KeyEntry[] = [];
+  for (const list of baseGroups.values()) {
+    const providers = new Set(list.map((k) => canonicalProviderId(k.provider)));
+    if (providers.size <= MAX_PROVIDERS_PER_BASE_MODEL) {
+      crossWinners.push(...list);
+      continue;
+    }
+    const sorted = [...list].sort((a, b) => scoreOf(b) - scoreOf(a));
+    const keptProviders = new Set<string>();
+    for (const k of sorted) {
+      const prov = canonicalProviderId(k.provider);
+      if (activeIds.has(k.id) || keptProviders.has(prov) || keptProviders.size < MAX_PROVIDERS_PER_BASE_MODEL) {
+        keptProviders.add(prov);
+        crossWinners.push(k);
+      } else {
+        reserveReason.set(k.id, '同模型已有更好的供應商（留 2 家）');
+      }
+    }
+  }
+
+  // 3) 每家上限 6：先用途覆蓋貪婪挑選，再依分數補滿。
+  //    同系列舊版先讓位（最新版優先，舊版備援）。
+  const byProvider = new Map<string, KeyEntry[]>();
+  for (const k of crossWinners) {
+    const prov = canonicalProviderId(k.provider);
+    const list = byProvider.get(prov) || [];
+    list.push(k);
+    byProvider.set(prov, list);
+  }
+  for (const list of byProvider.values()) {
+    const protectedHere = list.filter((k) => activeIds.has(k.id));
+    const candidates = list.filter((k) => !activeIds.has(k.id));
+    // 同系列只留最新版進候選（手動/釘選已在 active，不受影響）
+    const seriesGroups = new Map<string, KeyEntry[]>();
+    for (const k of candidates) {
+      const key = seriesKey(k.provider, k.model);
+      const g = seriesGroups.get(key) || [];
+      g.push(k);
+      seriesGroups.set(key, g);
+    }
+    const seriesWinners: KeyEntry[] = [];
+    for (const g of seriesGroups.values()) {
+      const sorted = [...g].sort(
+        (a, b) => compareVersions(b.model, a.model) || scoreOf(b) - scoreOf(a),
+      );
+      seriesWinners.push(sorted[0]);
+      for (const k of sorted.slice(1)) reserveReason.set(k.id, '同系列舊版備援');
+    }
+    const slots = Math.max(0, MAX_ACTIVE_PER_PROVIDER - protectedHere.length);
+    const covered = new Set<ModelPurposeTag>();
+    for (const k of protectedHere) {
+      for (const p of purposesForModel(k.provider, k.model, k.vision)) covered.add(p);
+    }
+    const remaining = [...seriesWinners];
+    const picked: KeyEntry[] = [];
+    // 用途覆蓋：每個未覆蓋用途挑該用途最高分者（挑戰者 quarantine 只在
+    // 用途未覆蓋或明顯勝出時才會被挑中——分數已扣 12）
+    for (const purpose of PURPOSE_PRIORITY) {
+      if (picked.length >= slots) break;
+      if (covered.has(purpose)) continue;
+      const eligible = remaining
+        .filter((k) => purposesForModel(k.provider, k.model, k.vision).includes(purpose))
+        .sort((a, b) => scoreOf(b) - scoreOf(a));
+      if (!eligible.length) continue;
+      const winner = eligible[0];
+      picked.push(winner);
+      remaining.splice(remaining.indexOf(winner), 1);
+      for (const p of purposesForModel(winner.provider, winner.model, winner.vision)) covered.add(p);
+    }
+    // 補滿名額：依分數
+    remaining.sort((a, b) => scoreOf(b) - scoreOf(a));
+    while (picked.length < slots && remaining.length) picked.push(remaining.shift()!);
+    for (const k of picked) activeIds.add(k.id);
+    for (const k of remaining) {
+      if (!reserveReason.has(k.id)) {
+        reserveReason.set(k.id, k.quarantine ? '挑戰未勝出，進備援庫' : '超出每家主力上限（6）');
+      }
+    }
+  }
+
+  const demotedToReserve: string[] = [];
+  const promotedToActive: string[] = [];
+  let active = 0;
+  let reserve = 0;
+  let paid = 0;
+  const next = keys.map((k) => {
+    if (k.paidIsolated) {
+      paid++;
+      return k.roster ? { ...k, roster: undefined, rosterReason: undefined } : k;
+    }
+    if (!pool.includes(k)) return k;
+    const isActive = activeIds.has(k.id);
+    if (isActive) active++;
+    else reserve++;
+    const roster = isActive ? ('active' as const) : ('reserve' as const);
+    const reason = isActive ? undefined : reserveReason.get(k.id) || '備援庫';
+    if (k.roster === 'active' && !isActive) demotedToReserve.push(k.provider + ':' + k.model);
+    if (k.roster === 'reserve' && isActive) promotedToActive.push(k.provider + ':' + k.model);
+    if (k.roster === roster && k.rosterReason === reason) return k;
+    return { ...k, roster, rosterReason: reason };
+  });
+  return { keys: next, active, reserve, paid, demotedToReserve, promotedToActive };
+}

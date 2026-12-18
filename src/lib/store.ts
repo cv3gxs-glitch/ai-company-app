@@ -53,6 +53,9 @@ export interface KeyEntry {
   paidReason?: string;
   /** 手動/釘選但疑似付費：保留可用，只在設定頁警告 */
   paidWarning?: boolean;
+  /** v0.50.85 菁英名單：active 主力（每家≤6）／reserve 備援庫（不路由，主力全掛才 fallback） */
+  roster?: 'active' | 'reserve';
+  rosterReason?: string;
 }
 
 /** 預設哪些服務的金鑰能生圖（只有使用者按過開關才會蓋掉） */

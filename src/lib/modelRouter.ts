@@ -51,6 +51,8 @@ export interface RouteCandidate {
   demoted?: boolean;
   /** v0.50.83 付費隔離：非免費模型永不自動路由（手動指定才可用） */
   paidIsolated?: boolean;
+  /** v0.50.85 備援庫：主力可用時不路由，全部主力不可用才作最後 fallback */
+  reserve?: boolean;
   /** 用途標籤（v0.50.64）：沒給時由 provider+model 推導；任務用途不在標籤內就排到備援 */
   purposes?: ModelPurposeTag[];
   /** 這顆模型的 TPM 預算覆寫；沒給時照 PROVIDER_TPM_BUDGETS */
@@ -416,6 +418,15 @@ export function rankCandidates(
     return null;
   };
 
+  // 菁英名單（v0.50.85）：有主力可用時備援庫一律不排；主力全冷卻/用途不符時備援才啟用
+  const hasActiveUsable = candidates.some((c) => {
+    if (c.reserve || c.paidIsolated) return false;
+    if (task.needsVision && !c.vision) return false;
+    const tags = c.purposes ?? purposesForModel(c.provider, c.model, c.vision);
+    if (!purposeAllowed(tags, task.kind) && !c.manual && !c.pinned) return false;
+    if ((c.stats?.cooldownUntil ?? 0) > now) return false;
+    return true;
+  });
   const ranked = candidates.map((candidate, index) => {
     const reasons: string[] = [];
     const stats = candidate.stats ?? {};
@@ -427,6 +438,14 @@ export function rankCandidates(
     if (candidate.paidIsolated && !candidate.manual) {
       eligible = false;
       reasons.push('付費隔離（非免費模型，不自動路由）');
+    }
+    if (candidate.reserve && !candidate.manual && !candidate.pinned) {
+      if (hasActiveUsable) {
+        eligible = false;
+        reasons.push('備援庫（主力可用時不路由）');
+      } else {
+        reasons.push('備援庫啟用（主力全不可用，最後 fallback）');
+      }
     }
     if (task.needsVision && !candidate.vision) {
       eligible = false;
