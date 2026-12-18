@@ -131,6 +131,17 @@ import {
 } from '../lib/encryptedSync';
 import { loadKeys } from '../lib/store';
 import { loadModelSyncState, syncModels, type ModelSyncState } from '../lib/modelSync';
+import {
+  loadProviderPassword,
+  loadRegistry,
+  loadScoutConfig,
+  registerProvider,
+  runScout,
+  saveScoutConfig,
+  updateCandidateStatus,
+  type ProviderCandidate,
+  type ScoutConfig,
+} from '../lib/providerScout';
 
 interface Props {
   keys: KeyEntry[];
@@ -473,6 +484,51 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
       setSyncState(loadModelSyncState());
     } catch { /* 同步失敗保留現況 */ } finally {
       setModelSyncBusy(false);
+    }
+  }
+  /** 免費 API 偵察員（v0.50.67） */
+  const [scoutCfg, setScoutCfg] = useState<ScoutConfig>(() => loadScoutConfig());
+  const [scoutList, setScoutList] = useState<ProviderCandidate[]>(() => loadRegistry());
+  const [scoutBusy, setScoutBusy] = useState('');
+  const [scoutMsg, setScoutMsg] = useState('');
+  const [scoutPasswords, setScoutPasswords] = useState<Record<string, string>>({});
+  function patchScoutCfg(patch: Partial<ScoutConfig>) {
+    setScoutCfg(saveScoutConfig({ ...loadScoutConfig(), ...patch }));
+    setSchedVersion((v) => v + 1);
+  }
+  async function runScoutNow() {
+    if (scoutBusy) return;
+    setScoutBusy('scout');
+    setScoutMsg('');
+    try {
+      const r = await runScout({ stage: (text) => setScoutMsg(text) });
+      setScoutList(loadRegistry());
+      setScoutCfg(loadScoutConfig());
+      setScoutMsg(
+        r.added.length
+          ? '找到 ' + r.added.length + ' 家新的：' + r.added.map((c) => c.name).join('、')
+          : '這次沒有新的候選（之前找到的都已處理或略過）。',
+      );
+    } catch (e) {
+      setScoutMsg('搜尋失敗：' + (e instanceof Error ? e.message : String(e)));
+    } finally {
+      setScoutBusy('');
+    }
+  }
+  async function applyCandidate(c: ProviderCandidate) {
+    if (scoutBusy) return;
+    setScoutBusy(c.id);
+    setScoutMsg('');
+    try {
+      const r = await registerProvider(c.id, { stage: (text) => setScoutMsg(text) });
+      if (r.keys) await persist(r.keys);
+      setScoutList(loadRegistry());
+      setScoutMsg(r.text);
+    } catch (e) {
+      setScoutList(loadRegistry());
+      setScoutMsg('申請失敗：' + (e instanceof Error ? e.message : String(e)));
+    } finally {
+      setScoutBusy('');
     }
   }
   const [testing, setTesting] = useState('');
@@ -1966,6 +2022,162 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
           </button>
         </div>
       </div>
+
+      <SettingsCard title={t('scout_title')} open={!!ceoOpen['provider-scout']} onToggle={() => toggleCeoCard('provider-scout')}>
+        <p className="muted">{t('scout_hint')}</p>
+        <div className="row time-row" style={{ marginTop: 8, gap: 8, alignItems: 'center' }}>
+          <div className="grow">{t('scout_enable')}</div>
+          <select
+            value={scoutCfg.weekday}
+            onChange={(e) => patchScoutCfg({ weekday: Number(e.target.value) })}
+            aria-label={t('scout_weekday')}
+            style={{ width: 'auto', flex: '0 0 auto' }}
+          >
+            {['日', '一', '二', '三', '四', '五', '六'].map((d, i) => (
+              <option key={i} value={i}>{'週' + d}</option>
+            ))}
+          </select>
+          <input
+            type="time"
+            value={String(scoutCfg.hour).padStart(2, '0') + ':' + String(scoutCfg.minute).padStart(2, '0')}
+            onChange={(e) => {
+              const m = e.target.value.match(/^(\d{1,2}):(\d{2})$/);
+              if (m) patchScoutCfg({ hour: Number(m[1]), minute: Number(m[2]) });
+            }}
+            aria-label={t('scout_time')}
+          />
+          <input
+            type="checkbox"
+            checked={scoutCfg.enabled}
+            onChange={(e) => patchScoutCfg({ enabled: e.target.checked })}
+          />
+        </div>
+        <input
+          type="email"
+          placeholder={t('scout_email')}
+          value={scoutCfg.email}
+          onChange={(e) => setScoutCfg({ ...scoutCfg, email: e.target.value })}
+          onBlur={(e) => patchScoutCfg({ email: e.target.value.trim() })}
+          style={{ marginTop: 8 }}
+        />
+        <div className="row wrap" style={{ marginTop: 8, gap: 6, alignItems: 'center' }}>
+          <button className="primary small" disabled={!!scoutBusy} onClick={() => void runScoutNow()}>
+            {scoutBusy === 'scout' ? t('scout_busy') : t('scout_run')}
+          </button>
+          <span className="muted" style={{ fontSize: 13 }}>
+            {scoutCfg.lastScoutAt
+              ? t('scout_last', { d: new Date(scoutCfg.lastScoutAt).toLocaleString() })
+              : t('scout_never')}
+          </span>
+        </div>
+        {scoutMsg ? (
+          <div className="muted" style={{ marginTop: 6, fontSize: 13, lineHeight: 1.6, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
+            {scoutMsg}
+          </div>
+        ) : null}
+        {scoutList.length === 0 ? (
+          <p className="muted" style={{ marginTop: 8 }}>{t('scout_empty')}</p>
+        ) : (
+          scoutList.slice(0, 20).map((c) => (
+            <div
+              key={c.id}
+              style={{ border: '1px solid var(--border)', borderRadius: 8, padding: 10, marginTop: 8 }}
+            >
+              <div className="row wrap" style={{ gap: 6, alignItems: 'center' }}>
+                <span style={{ fontWeight: 600 }}>{c.name}</span>
+                <span className="muted" style={{ fontSize: 12 }}>
+                  {c.creditCardRequired === false
+                    ? t('scout_no_card')
+                    : c.creditCardRequired === true
+                      ? t('scout_card')
+                      : t('scout_card_unknown')}
+                  {c.openAiCompatible === true ? ' · OpenAI' : ''}
+                  {' · ' + c.score}
+                </span>
+                {c.status === 'registered' ? (
+                  <span className="muted" style={{ fontSize: 12 }}>{t('scout_registered')}</span>
+                ) : c.status === 'failed' ? (
+                  <span className="muted" style={{ fontSize: 12 }}>{t('scout_failed')}</span>
+                ) : null}
+              </div>
+              {c.freeQuota ? (
+                <div className="muted" style={{ fontSize: 13, marginTop: 4, overflowWrap: 'anywhere' }}>
+                  {t('scout_quota', { q: c.freeQuota })}
+                </div>
+              ) : null}
+              {c.notableModels.length ? (
+                <div className="muted" style={{ fontSize: 13, marginTop: 2, overflowWrap: 'anywhere' }}>
+                  {c.notableModels.slice(0, 4).join('、')}
+                </div>
+              ) : null}
+              <div className="muted" style={{ fontSize: 12, marginTop: 2, overflowWrap: 'anywhere' }}>
+                {c.signupUrl}
+              </div>
+              {c.note && c.status === 'failed' ? (
+                <div className="muted" style={{ fontSize: 12, marginTop: 2, overflowWrap: 'anywhere' }}>
+                  {c.note}
+                </div>
+              ) : null}
+              <div className="row wrap" style={{ marginTop: 8, gap: 6 }}>
+                {c.status === 'new' || c.status === 'approved' || c.status === 'failed' ? (
+                  <button
+                    className="primary small"
+                    disabled={!!scoutBusy || c.creditCardRequired === true}
+                    onClick={() => void applyCandidate(c)}
+                  >
+                    {scoutBusy === c.id
+                      ? t('scout_busy')
+                      : c.status === 'failed'
+                        ? t('scout_continue')
+                        : t('scout_apply')}
+                  </button>
+                ) : null}
+                {c.status === 'new' || c.status === 'approved' || c.status === 'failed' ? (
+                  <button
+                    className="ghost small"
+                    disabled={!!scoutBusy}
+                    onClick={() => {
+                      updateCandidateStatus(c.id, 'dismissed');
+                      setScoutList(loadRegistry());
+                    }}
+                  >
+                    {t('scout_dismiss')}
+                  </button>
+                ) : null}
+                {c.status === 'dismissed' ? (
+                  <button
+                    className="ghost small"
+                    onClick={() => {
+                      updateCandidateStatus(c.id, 'new');
+                      setScoutList(loadRegistry());
+                    }}
+                  >
+                    {t('scout_restore')}
+                  </button>
+                ) : null}
+                {c.status === 'registered' || c.status === 'failed' ? (
+                  scoutPasswords[c.id] ? (
+                    <span className="muted" style={{ fontSize: 13, overflowWrap: 'anywhere' }}>
+                      {t('scout_password')}：{scoutPasswords[c.id]}
+                    </span>
+                  ) : (
+                    <button
+                      className="ghost small"
+                      onClick={() =>
+                        void loadProviderPassword(c.id).then((pw) =>
+                          setScoutPasswords((prev) => ({ ...prev, [c.id]: pw || '—' })),
+                        )
+                      }
+                    >
+                      {t('scout_show_password')}
+                    </button>
+                  )
+                ) : null}
+              </div>
+            </div>
+          ))
+        )}
+      </SettingsCard>
 
       <SettingsCard title={t('ceo_coding_model')} open={!!ceoOpen['coding-model']} onToggle={() => toggleCeoCard('coding-model')}>
         <div>

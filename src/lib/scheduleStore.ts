@@ -11,7 +11,7 @@ import { recordDiag, redactSecrets } from './diagnostics';
 export type ScheduleKind = 'reminder' | 'task';
 
 /** 內建排程種類：'briefing' 是晨報（沿用舊值，相容既有紀錄） */
-export type BuiltinKind = 'briefing' | 'briefing-afternoon' | 'briefing-evening' | 'nightly';
+export type BuiltinKind = 'briefing' | 'briefing-afternoon' | 'briefing-evening' | 'nightly' | 'provider-scout';
 
 export type Recurrence =
   | { type: 'once'; at: number }
@@ -119,7 +119,8 @@ function load(): ScheduleRecord[] {
         r.builtin === 'briefing' ||
         r.builtin === 'briefing-afternoon' ||
         r.builtin === 'briefing-evening' ||
-        r.builtin === 'nightly'
+        r.builtin === 'nightly' ||
+        r.builtin === 'provider-scout'
           ? r.builtin
           : undefined,
     }));

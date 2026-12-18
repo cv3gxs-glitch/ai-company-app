@@ -103,6 +103,8 @@ export const TOOL_DEFS: ToolDef[] = [
   { name: "live_translate", group: 4, owner: 'tools', promptLine: "- live_translate：開始／停止即時聽譯，參數 {\"action\":\"start|stop\",\"from\":\"auto\",\"to\":\"zh-Hant\"}" },
   { name: "meeting_summary", group: 4, owner: 'tools', promptLine: "- meeting_summary：選一個音檔轉文字並摘要（會跳系統選檔畫面），不用參數", heavyLocal: true },
   { name: "download_model", group: 4, owner: 'tools', promptLine: "- download_model：下載缺少的地端模型（很花時間、檔案很大，計畫經核准才用），參數 {\"id\":\"模型代號，例如 gemma4e2b\"}" },
+  { name: "scout_providers", group: 4, owner: 'tools', promptLine: "- scout_providers：搜尋新的免費 AI API 供應商並評估（免費額度、是否免綁卡、OpenAI 相容），結果列進設定頁候選清單等使用者決定；參數 {\"action\":\"run|list\"}，run 立即搜尋、list 只看目前候選。使用者問有沒有新的免費模型/供應商時用這個", actionLabel: "正在搜尋免費 API 供應商…" },
+  { name: "register_provider", group: 4, owner: 'tools', promptLine: "- register_provider：幫使用者申請一家偵察員找到的免費 API 供應商（用使用者自己的信箱註冊、讀 Gmail 驗證信、建 API key 並自動填入設定、隔離試用），參數 {\"name\":\"供應商名稱或候選 id\"}。界線：每家只申請一個帳號、需要綁信用卡的不申請、captcha/簡訊驗證會交接使用者親自處理。使用者明確說要申請某家才呼叫，不要自己決定申請", planBlockedWrite: true, actionLabel: "正在申請免費 API 供應商…" },
   { name: "finish", group: 4, owner: 'agent', promptLine: "- finish：結束這一輪並把總結交給使用者，參數 {\"summary\":\"給使用者看的總結\"}", actionLabel: "正在整理結果…" },
 ];
 
@@ -273,6 +275,8 @@ const TOOL_INTENT_MAP: Record<string, ToolIntentGroup[]> = {
   model_status: ['system'],
   model_memory: ['system'],
   download_model: ['system'],
+  scout_providers: ['system', 'research'],
+  register_provider: ['system'],
 };
 /** 某工具屬哪些意圖組（未登錄的新工具歸 system，確保至少一組載得到） */
 export function toolIntentGroups(name: string): ToolIntentGroup[] {

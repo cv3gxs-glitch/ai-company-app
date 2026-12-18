@@ -437,3 +437,140 @@ return JSON.stringify({ok:true,scrollY:window.scrollY||0,scrollHeight:document.d
 
 export const READY_STATE_SCRIPT =
   '(function(){try{return JSON.stringify({readyState:document.readyState,url:location.href,title:document.title||""});}catch(e){return JSON.stringify({readyState:"",error:String(e&&e.message||e)});}})()';
+
+// ---------------------------------------------------------------------------
+// 供應商註冊專用腳本（v0.50.67）：只由 providerScout 的受信任流程呼叫，
+// 不開放給 browse_web 工具參數。填使用者自己的信箱＋系統產生的密碼；
+// 付款欄位存在就回報 blocked，絕不填寫；captcha 由呼叫端偵測後交接使用者。
+// ---------------------------------------------------------------------------
+
+export function buildSignupFillScript(opts: { email: string; password: string; name?: string }): string {
+  const email = JSON.stringify(String(opts.email || ''));
+  const password = JSON.stringify(String(opts.password || ''));
+  const name = JSON.stringify(String(opts.name || ''));
+  return (
+    '(function(){try{' +
+    PAGE_HELPERS +
+    'var email=' + email + ';var password=' + password + ';var displayName=' + name + ';' +
+    `
+function setVal(el,value){
+  try{el.focus();}catch(e){}
+  var proto=el.tagName==='TEXTAREA'?window.HTMLTextAreaElement.prototype:window.HTMLInputElement.prototype;
+  var desc=Object.getOwnPropertyDescriptor(proto,'value');
+  if(desc&&desc.set)desc.set.call(el,value);else el.value=value;
+  try{el.dispatchEvent(new Event('input',{bubbles:true}));}catch(e){}
+  try{el.dispatchEvent(new Event('change',{bubbles:true}));}catch(e){}
+  try{el.dispatchEvent(new KeyboardEvent('keyup',{bubbles:true}));}catch(e){}
+}
+function hint(el){
+  return ((el.type||'')+' '+(el.name||'')+' '+(el.id||'')+' '+(el.placeholder||'')+' '+(el.autocomplete||'')+' '+__txt(el)).toLowerCase();
+}
+var inputs=[].slice.call(document.querySelectorAll('input'));
+var hasPayment=false;
+for(var i=0;i<inputs.length;i++){
+  var h=hint(inputs[i]);
+  if(/card|cc-|payment|billing|信用卡/.test(h)&&inputs[i].type!=='hidden')hasPayment=true;
+}
+if(hasPayment)return JSON.stringify({ok:false,blocked:'payment-form',error:'註冊頁要求付款資料，依規則停止'});
+var filled=[];
+var emailEl=null,passwordEls=[],nameEl=null;
+for(var j=0;j<inputs.length;j++){
+  var el=inputs[j];var type=(el.type||'text').toLowerCase();var hh=hint(el);
+  if(el.disabled||el.readOnly||type==='hidden')continue;
+  if(type==='password'){passwordEls.push(el);continue;}
+  if(!emailEl&&(type==='email'||/e-?mail|信箱|郵箱/.test(hh))){emailEl=el;continue;}
+  if(!nameEl&&displayName&&/name|username|full.?name|姓名|名稱|使用者/.test(hh)&&type!=='checkbox'){nameEl=el;continue;}
+  if(type==='checkbox'&&/agree|terms|privacy|accept|同意|條款/.test(hh)&&!el.checked){
+    el.click();filled.push('terms');
+  }
+}
+if(emailEl){setVal(emailEl,email);filled.push('email');}
+if(nameEl){setVal(nameEl,displayName);filled.push('name');}
+for(var k=0;k<passwordEls.length;k++){setVal(passwordEls[k],password);filled.push('password');}
+return JSON.stringify({ok:filled.indexOf('email')>=0,filled:filled,hasPassword:passwordEls.length>0,
+  error:filled.indexOf('email')>=0?'':'找不到信箱欄位（可能要用 Google/GitHub 登入）'});
+}catch(e){return JSON.stringify({ok:false,error:String(e&&e.message||e)});}})()`
+  );
+}
+
+export function buildSignupSubmitScript(): string {
+  return (
+    '(function(){try{' +
+    PAGE_HELPERS +
+    `
+var els=[].slice.call(document.querySelectorAll('button,input[type=submit],a'));
+var best=null,bestScore=-1;
+for(var i=0;i<els.length;i++){
+  var el=els[i];if(el.disabled)continue;
+  var t=__txt(el).toLowerCase();var score=-1;
+  if(/sign\\s?up|create account|register|get started|join|註冊|建立帳號|開始使用/.test(t))score=10;
+  else if(/continue|next|submit|下一步|繼續|送出/.test(t))score=5;
+  if(__isSubmit(el))score+=3;
+  if(score>bestScore){bestScore=score;best=el;}
+}
+if(!best||bestScore<0)return JSON.stringify({ok:false,error:'找不到註冊/送出按鈕'});
+try{best.scrollIntoView({block:'center'});}catch(e){}
+best.click();
+return JSON.stringify({ok:true,clicked:__txt(best)});
+}catch(e){return JSON.stringify({ok:false,error:String(e&&e.message||e)});}})()`
+  );
+}
+
+export function buildFillCodeScript(code: string): string {
+  const c = JSON.stringify(String(code || ''));
+  return (
+    '(function(){try{' +
+    PAGE_HELPERS +
+    'var code=' + c + ';' +
+    `
+function setVal(el,value){
+  try{el.focus();}catch(e){}
+  var proto=window.HTMLInputElement.prototype;
+  var desc=Object.getOwnPropertyDescriptor(proto,'value');
+  if(desc&&desc.set)desc.set.call(el,value);else el.value=value;
+  try{el.dispatchEvent(new Event('input',{bubbles:true}));}catch(e){}
+  try{el.dispatchEvent(new Event('change',{bubbles:true}));}catch(e){}
+}
+var inputs=[].slice.call(document.querySelectorAll('input')).filter(function(el){
+  var type=(el.type||'text').toLowerCase();
+  return !el.disabled&&type!=='hidden'&&type!=='password'&&type!=='email'&&type!=='checkbox';
+});
+var singles=inputs.filter(function(el){return (el.maxLength===1);});
+if(singles.length>=code.length&&singles.length<=10){
+  for(var i=0;i<code.length;i++)setVal(singles[i],code[i]);
+  return JSON.stringify({ok:true,via:'digit-boxes'});
+}
+var target=null;
+for(var j=0;j<inputs.length;j++){
+  var h=((inputs[j].name||'')+' '+(inputs[j].id||'')+' '+(inputs[j].placeholder||'')+' '+__txt(inputs[j])).toLowerCase();
+  if(/code|otp|verif|驗證/.test(h)){target=inputs[j];break;}
+}
+if(!target&&inputs.length===1)target=inputs[0];
+if(!target)return JSON.stringify({ok:false,error:'找不到驗證碼欄位'});
+setVal(target,code);
+return JSON.stringify({ok:true,via:'single'});
+}catch(e){return JSON.stringify({ok:false,error:String(e&&e.message||e)});}})()`
+  );
+}
+
+export function buildCreateKeyClickScript(): string {
+  return (
+    '(function(){try{' +
+    PAGE_HELPERS +
+    `
+var els=[].slice.call(document.querySelectorAll('button,a,input[type=button],input[type=submit]'));
+var best=null,bestScore=-1;
+for(var i=0;i<els.length;i++){
+  var el=els[i];if(el.disabled)continue;
+  var t=__txt(el).toLowerCase();var score=-1;
+  if(/create.*(api\\s?)?key|generate.*key|new key|建立.*金鑰|產生.*金鑰|新增.*key/.test(t))score=10;
+  else if(/api\\s?keys?|金鑰/.test(t))score=5;
+  if(score>bestScore){bestScore=score;best=el;}
+}
+if(!best||bestScore<0)return JSON.stringify({ok:false,error:'找不到建立 API key 的按鈕'});
+try{best.scrollIntoView({block:'center'});}catch(e){}
+best.click();
+return JSON.stringify({ok:true,clicked:__txt(best),score:bestScore});
+}catch(e){return JSON.stringify({ok:false,error:String(e&&e.message||e)});}})()`
+  );
+}

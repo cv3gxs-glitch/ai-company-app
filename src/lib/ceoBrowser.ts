@@ -13,7 +13,11 @@ import {
 BROWSE_ACTIONS,
 READY_STATE_SCRIPT,
 buildClickScript,
+buildCreateKeyClickScript,
 buildExtractScript,
+buildFillCodeScript,
+buildSignupFillScript,
+buildSignupSubmitScript,
 buildFillScript,
 buildScrollScript,
 buildSubmitScript,
@@ -499,4 +503,182 @@ return true;
 recordError('ceoBrowser.showManual', e, 'native');
 return false;
 }
+}
+
+// ---------------------------------------------------------------------------
+// 供應商註冊受信任助手（v0.50.67）：只給 providerScout 用，不經 browse_web
+// 工具參數。填使用者自己的信箱＋系統產生密碼；captcha／付款／簡訊驗證
+// 一律交接使用者親自處理，絕不繞過。密碼與 key 不進診斷紀錄。
+// ---------------------------------------------------------------------------
+
+export interface SignupStepResult {
+  status: 'submitted' | 'captcha' | 'needs-user' | 'error';
+  text: string;
+  url: string;
+  handoff?: { question: string; reason: string; url: string };
+}
+
+async function signupSnapshot(deps: BrowseDeps): Promise<PageSnapshot> {
+  return readSnapshot(deps, 20000);
+}
+
+function snapshotText(snap: PageSnapshot): string {
+  return formatSnapshot(snap, 12000);
+}
+
+/** 開註冊頁、填信箱/密碼、送出；captcha 或付款牆交接使用者 */
+export async function runSignupForm(
+  opts: { url: string; email: string; password: string; name?: string },
+  deps: BrowseDeps,
+): Promise<SignupStepResult> {
+  if (!deps.enabled) return { status: 'error', text: 'CEO 瀏覽器已在設定裡關閉。', url: opts.url };
+  if (!isNative()) return { status: 'error', text: '註冊流程只有手機 App 裡能用（需要原生 WebView）。', url: opts.url };
+  const v = validateBrowseUrl(opts.url);
+  if (!v.ok) return { status: 'error', text: '註冊網址不合法：' + v.error, url: opts.url };
+  ensureHandoffListener();
+  const run = async (): Promise<SignupStepResult> => {
+    deps.stage('開啟註冊頁：' + hostOf(v.url) + '…');
+    await nativeCall(CeoBrowser.open({ url: v.url, timeoutMs: 30000 }), 35000, deps.signal);
+    await settle(30000, deps.signal);
+    let snap = await signupSnapshot(deps);
+    const cap = detectCaptcha(snap);
+    if (cap.detected) {
+      const h = await makeHandoff('註冊頁出現驗證（captcha），CEO 不能代解', snap, deps, '註冊流程暫停。');
+      return { status: 'captcha', text: h.text, url: snap.url, handoff: h.handoff };
+    }
+    deps.stage('填寫註冊表單…');
+    const fill = await evalScript(
+      buildSignupFillScript({ email: opts.email, password: opts.password, name: opts.name }),
+      20000,
+      deps.signal,
+    );
+    if (fill?.blocked === 'payment-form') {
+      return { status: 'error', text: '這家註冊要求付款資料，依規則停止不申請。', url: snap.url };
+    }
+    if (!fill?.ok) {
+      const h = await makeHandoff(
+        '註冊表單需要你親自處理（' + String(fill?.error || '找不到信箱欄位') + '）',
+        snap, deps, '註冊流程暫停。',
+      );
+      return { status: 'needs-user', text: h.text, url: snap.url, handoff: h.handoff };
+    }
+    await sleep(600, deps.signal);
+    deps.stage('送出註冊…');
+    const submit = await evalScript(buildSignupSubmitScript(), 20000, deps.signal);
+    if (!submit?.ok) {
+      const h = await makeHandoff('找不到註冊送出按鈕，需要你親自點', snap, deps, '註冊流程暫停。');
+      return { status: 'needs-user', text: h.text, url: snap.url, handoff: h.handoff };
+    }
+    await settle(30000, deps.signal);
+    snap = await signupSnapshot(deps);
+    const cap2 = detectCaptcha(snap);
+    if (cap2.detected) {
+      const h = await makeHandoff('送出後出現驗證（captcha），CEO 不能代解', snap, deps, '註冊流程暫停。');
+      return { status: 'captcha', text: h.text, url: snap.url, handoff: h.handoff };
+    }
+    recordDiag({
+      category: 'tool',
+      source: 'ceoBrowser.signup',
+      message: '供應商註冊表單已送出',
+      meta: { host: hostOf(snap.url) },
+    });
+    return { status: 'submitted', text: snapshotText(snap), url: snap.url };
+  };
+  const chained = browseChain.then(run);
+  browseChain = chained.catch(() => undefined);
+  return chained;
+}
+
+/** 開任意頁並回傳快照文字（驗證連結、keys 頁用） */
+export async function browserOpenAndRead(
+  url: string,
+  deps: BrowseDeps,
+): Promise<{ text: string; url: string; captcha: boolean; handoff?: SignupStepResult['handoff'] }> {
+  const v = validateBrowseUrl(url);
+  if (!v.ok) return { text: '網址不合法：' + v.error, url, captcha: false };
+  const run = async () => {
+    await nativeCall(CeoBrowser.open({ url: v.url, timeoutMs: 30000 }), 35000, deps.signal);
+    await settle(30000, deps.signal);
+    const snap = await signupSnapshot(deps);
+    const cap = detectCaptcha(snap);
+    if (cap.detected) {
+      const h = await makeHandoff('頁面出現驗證（captcha），CEO 不能代解', snap, deps, '流程暫停。');
+      return { text: h.text, url: snap.url, captcha: true, handoff: h.handoff };
+    }
+    return { text: snapshotText(snap), url: snap.url, captcha: false };
+  };
+  const chained = browseChain.then(run);
+  browseChain = chained.catch(() => undefined);
+  return chained;
+}
+
+/** 讀目前頁面快照文字 */
+export async function browserReadText(deps: BrowseDeps): Promise<{ text: string; url: string }> {
+  const run = async () => {
+    const snap = await signupSnapshot(deps);
+    return { text: snapshotText(snap), url: snap.url };
+  };
+  const chained = browseChain.then(run);
+  browseChain = chained.catch(() => undefined);
+  return chained;
+}
+
+/** 填驗證碼並送出（信箱驗證碼；簡訊碼不會走到這裡，交接使用者） */
+export async function browserFillVerificationCode(
+  code: string,
+  deps: BrowseDeps,
+): Promise<{ ok: boolean; text: string; url: string }> {
+  const run = async () => {
+    const fill = await evalScript(buildFillCodeScript(code), 20000, deps.signal);
+    if (!fill?.ok) {
+      const snap = await signupSnapshot(deps).catch(() => null);
+      return { ok: false, text: String(fill?.error || '填驗證碼失敗'), url: snap?.url || '' };
+    }
+    await sleep(500, deps.signal);
+    await evalScript(buildSignupSubmitScript(), 20000, deps.signal).catch(() => null);
+    await settle(30000, deps.signal);
+    const snap = await signupSnapshot(deps);
+    return { ok: true, text: snapshotText(snap), url: snap.url };
+  };
+  const chained = browseChain.then(run);
+  browseChain = chained.catch(() => undefined);
+  return chained;
+}
+
+/** 點「建立 API key」類按鈕，回傳新頁面快照文字供萃取 key（原文不記錄） */
+export async function browserClickCreateKey(
+  deps: BrowseDeps,
+): Promise<{ ok: boolean; text: string; url: string }> {
+  const run = async () => {
+    const click = await evalScript(buildCreateKeyClickScript(), 20000, deps.signal);
+    if (!click?.ok) {
+      const snap = await signupSnapshot(deps).catch(() => null);
+      return {
+        ok: false,
+        text: snap ? snapshotText(snap) : String(click?.error || '找不到建立 key 按鈕'),
+        url: snap?.url || '',
+      };
+    }
+    await settle(30000, deps.signal);
+    const snap = await signupSnapshot(deps);
+    return { ok: true, text: snapshotText(snap), url: snap.url };
+  };
+  const chained = browseChain.then(run);
+  browseChain = chained.catch(() => undefined);
+  return chained;
+}
+
+/** 把瀏覽器打開交給使用者（簡訊驗證/手動完成註冊用） */
+export async function browserHandoffToUser(
+  reason: string,
+  deps: BrowseDeps,
+): Promise<{ text: string; url: string; handoff?: SignupStepResult['handoff'] }> {
+  const run = async () => {
+    const snap = lastSnapshot || (await signupSnapshot(deps).catch(() => null));
+    const h = await makeHandoff(reason, snap, deps, '流程暫停，等你處理。');
+    return { text: h.text, url: snap?.url || '', handoff: h.handoff };
+  };
+  const chained = browseChain.then(run);
+  browseChain = chained.catch(() => undefined);
+  return chained;
 }

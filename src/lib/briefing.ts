@@ -259,6 +259,8 @@ notificationsNote?: string;
 reminders: TodayReminder[];
 /** 昨夜夜間整理的自檢報告（只有晨報帶，還沒浮現過才帶） */
 nightlyReport?: string;
+/** 偵察員找到的新免費 API 供應商（只有晨報帶，v0.50.67） */
+scoutLines?: string[];
 }
 
 const WEEKDAY_LABELS = ['週日', '週一', '週二', '週三', '週四', '週五', '週六'];
@@ -349,6 +351,11 @@ String(t.getHours()).padStart(2, '0') + ':' + String(t.getMinutes()).padStart(2,
 lines.push('- ' + hhmm + ' [' + (r.kind === 'task'? '排程任務': '提醒') + '] ' + r.title);
 }
 }
+if (data.scoutLines && data.scoutLines.length) {
+lines.push('');
+lines.push('免費 API 偵察員找到新的供應商（簡報裡提一句，提醒使用者可到設定 → AI 模型按申請或略過）：');
+lines.push(...data.scoutLines);
+}
 if (data.nightlyReport) {
 lines.push('');
 lines.push('夜間整理報告（用一兩句話帶過重點即可，不要整段複述）：');
@@ -415,6 +422,16 @@ nightlyReport = report.text;
 /* 報告讀不到不擋晨報 */
 }
 }
+let scoutLines: string[] | undefined;
+if (kind === 'morning') {
+try {
+const scout = await import('./providerScout');
+const lines = scout.scoutBriefingLines();
+if (lines.length) scoutLines = lines;
+} catch {
+/* 偵察清單讀不到不擋晨報 */
+}
+}
 return {
 kind,
 dateLabel: briefingDateLabel(now),
@@ -426,6 +443,7 @@ notificationLines,
 notificationsNote,
 reminders: todaysReminders(listSchedules(), now),
 nightlyReport,
+scoutLines,
 };
 }
 

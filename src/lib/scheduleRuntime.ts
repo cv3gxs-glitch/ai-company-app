@@ -101,7 +101,7 @@ async function handleFire(fire: PendingFire): Promise<void> {
     if (!fire.missed) clearScheduleMissed(rec.id);
   }
   if (kind === 'task' && rec) {
-    const windowMs = rec.builtin === 'nightly' ? MISSED_NIGHTLY_WINDOW_MS : MISSED_TASK_WINDOW_MS;
+    const windowMs = rec.builtin === 'nightly' || rec.builtin === 'provider-scout' ? MISSED_NIGHTLY_WINDOW_MS : MISSED_TASK_WINDOW_MS;
     const tooLate = Date.now() - fire.firedAt > windowMs;
     if (tooLate) {
       await surfaceReminder(
@@ -122,6 +122,17 @@ async function handleFire(fire: PendingFire): Promise<void> {
         await nightly.runNightlyConsolidation(fire.firedAt, fire.missed);
       } catch {
         await surfaceReminder('夜間整理沒能完成，可到設定 → 夜間整理手動執行。', fire.missed, fire.firedAt);
+      }
+      return;
+    }
+    if (rec.builtin === 'provider-scout') {
+      // 免費 API 供應商偵察（v0.50.67）：本機搜尋評估，有新候選才浮現
+      clearScheduleMissed(rec.id);
+      try {
+        const scout = await import('./providerScout');
+        await scout.runScheduledScout(fire.firedAt, fire.missed);
+      } catch {
+        await surfaceReminder('供應商偵察沒能完成，可到設定 → AI 模型手動搜尋。', fire.missed, fire.firedAt);
       }
       return;
     }
@@ -209,6 +220,18 @@ export async function initScheduleRuntime(): Promise<void> {
       await nightly.surfaceNightlyReportIfDue();
     } catch {
       /* 夜間整理同步失敗不影響其他排程 */
+    }
+    try {
+      const scout = await import('./providerScout');
+      scout.syncScoutSchedule();
+    } catch {
+      /* 偵察排程同步失敗不影響其他排程 */
+    }
+    try {
+      const scout = await import('./providerScout');
+      scout.syncScoutSchedule();
+    } catch {
+      /* 偵察排程同步失敗不影響其他排程 */
     }
     await syncNativeSchedules();
     // 點通知進來：切到 CEO 分頁看提醒／任務

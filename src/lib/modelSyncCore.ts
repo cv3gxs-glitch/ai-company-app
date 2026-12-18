@@ -156,7 +156,10 @@ export function mergeDiscovered(
 
   const provider = source.provider;
   const discoveredIds = new Set(discovered.map((m) => m.id));
-  const sameProvider = (k: KeyEntry) => k.provider === provider;
+  const sameProvider = (k: KeyEntry) =>
+    provider === 'custom'
+      ? k.provider === 'custom' && k.baseUrl === source.baseUrl
+      : k.provider === provider;
   const existingModels = new Set(keys.filter(sameProvider).map((k) => k.model));
 
   // 1) 既有條目：還在清單就更新 lastSeen/清 miss；autoManaged 不見了就降權計 miss
@@ -200,7 +203,7 @@ export function mergeDiscovered(
     const presetName = preset?.name ?? source.label;
     for (const { m } of candidates) {
       const entry: KeyEntry = {
-        id: 'auto_' + provider + '_' + hashId(m.id),
+        id: 'auto_' + provider + '_' + hashId((provider === 'custom' ? source.baseUrl + ':' : '') + m.id),
         label: (presetName || provider) + ' · ' + m.id.split('/').pop(),
         provider,
         model: m.id,

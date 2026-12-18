@@ -109,8 +109,10 @@ export async function syncModels(keys: KeyEntry[], opts: SyncOptions = {}): Prom
   // 同金鑰但模型不同，各自合併才不會把 north-mini-code 誤判消失）
   const sources = new Map<string, KeyEntry>();
   for (const k of keys) {
-    if (!k.apiKey || !k.baseUrl || k.provider === 'custom') continue;
-    if (!sources.has(k.provider)) sources.set(k.provider, k);
+    if (!k.apiKey || !k.baseUrl) continue;
+    // custom（偵察員自動註冊的供應商）以端點分組，各家獨立同步
+    const groupKey = k.provider === 'custom' ? 'custom:' + k.baseUrl : k.provider;
+    if (!sources.has(groupKey)) sources.set(groupKey, k);
   }
   for (const source of sources.values()) {
     try {

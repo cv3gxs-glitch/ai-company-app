@@ -306,3 +306,61 @@ export async function toolSendEmail(args: Record<string, unknown>): Promise<stri
     return '寄信失敗：' + msg.slice(0, 200);
   }
 }
+
+// ---------- 註冊驗證信輪詢用（v0.50.67 providerScout） ----------
+
+export interface GmailRawMessage {
+  uid: number;
+  from: string;
+  subject: string;
+  date: number;
+  body: string;
+}
+
+/** 結構化搜尋（回傳摘要陣列；沒設定 Gmail 回空陣列與原因） */
+export async function searchGmailRaw(
+  args: Partial<GmailSearchArgs>,
+): Promise<{ items: GmailMessageSummary[]; error?: string }> {
+  const creds = await requireCredentials();
+  if (typeof creds === 'string') return { items: [], error: creds };
+  try {
+    const r = await GmailNative.search({
+      email: creds.email,
+      password: creds.appPassword,
+      from: args.from ?? '',
+      subject: args.subject ?? '',
+      query: args.query ?? '',
+      days: args.days ?? 1,
+      limit: Math.min(30, Math.max(1, args.limit ?? 10)),
+    });
+    if (!r.ok) {
+      return { items: [], error: gmailErrorText(r.errorType, scrubPassword(r.error ?? '', creds.appPassword)) };
+    }
+    return { items: r.items ?? [] };
+  } catch (e) {
+    return { items: [], error: scrubPassword(e instanceof Error ? e.message : String(e), creds.appPassword).slice(0, 200) };
+  }
+}
+
+/** 結構化讀信（驗證連結/碼萃取用；內文不進診斷） */
+export async function readGmailRaw(uid: number): Promise<{ message?: GmailRawMessage; error?: string }> {
+  const creds = await requireCredentials();
+  if (typeof creds === 'string') return { error: creds };
+  try {
+    const r = await GmailNative.read({ email: creds.email, password: creds.appPassword, uid });
+    if (!r.ok) {
+      return { error: gmailErrorText(r.errorType, scrubPassword(r.error ?? '', creds.appPassword)) };
+    }
+    return {
+      message: {
+        uid,
+        from: r.from ?? '',
+        subject: r.subject ?? '',
+        date: r.date ?? 0,
+        body: r.body ?? '',
+      },
+    };
+  } catch (e) {
+    return { error: scrubPassword(e instanceof Error ? e.message : String(e), creds.appPassword).slice(0, 200) };
+  }
+}
