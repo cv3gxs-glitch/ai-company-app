@@ -256,3 +256,22 @@ used += 1 + line.length;
 }
 return lines.length > 1? lines.join('\n'): '';
 }
+
+/** 整批取代技能（v0.50.57 跨裝置同步還原用）：清洗後存檔，合併判定在 encryptedSync。 */
+export function replaceSkills(skills: SkillRecord[]): number {
+  const clean = skills
+    .filter(isSkill)
+    .map((e) => ({
+      id: e.id,
+      name: redactSecrets(e.name).slice(0, MAX_NAME),
+      description: redactSecrets(String(e.description ?? '')).slice(0, MAX_DESCRIPTION),
+      steps: cleanSteps(e.steps),
+      usageCount: Math.max(0, Math.trunc(Number(e.usageCount) || 0)),
+      lastUsedAt: typeof e.lastUsedAt === 'number' && e.lastUsedAt > 0 ? e.lastUsedAt : undefined,
+      createdAt: Number(e.createdAt) || Date.now(),
+      updatedAt: Number(e.updatedAt) || Date.now(),
+    }))
+    .filter((e) => e.steps.length > 0);
+  save(clean);
+  return clean.length;
+}

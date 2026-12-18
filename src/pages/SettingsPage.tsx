@@ -114,6 +114,20 @@ import {
   parseRepoSlug,
   saveCloudScriptRepo,
 } from '../lib/cloudScript';
+import {
+  SYNC_MIN_PASSPHRASE,
+  clearSyncSetup,
+  downloadSync,
+  loadSyncBackup,
+  loadSyncConfig,
+  restoreSyncBackup,
+  saveSyncConfig,
+  setSessionPassphrase,
+  uploadSync,
+  validateSyncPath,
+  type SyncConfig,
+} from '../lib/encryptedSync';
+import { loadKeys } from '../lib/store';
 
 interface Props {
   keys: KeyEntry[];
@@ -389,6 +403,15 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
   const [cloudMsg, setCloudMsg] = useState('');
   const [cloudBusy, setCloudBusy] = useState(false);
   const [cloudCopied, setCloudCopied] = useState(false);
+  const [syncCfg, setSyncCfg] = useState<SyncConfig>(() => loadSyncConfig());
+  const [syncRepoDraft, setSyncRepoDraft] = useState(() => loadSyncConfig().repo);
+  const [syncPathDraft, setSyncPathDraft] = useState(() => loadSyncConfig().path);
+  const [syncPass, setSyncPass] = useState('');
+  const [syncPassConfirm, setSyncPassConfirm] = useState('');
+  const [syncMsg, setSyncMsg] = useState('');
+  const [syncBusy, setSyncBusy] = useState(false);
+  const [syncClearConfirm, setSyncClearConfirm] = useState(false);
+  const [syncVersion, setSyncVersion] = useState(0);
   const [notifCfg, setNotifCfg] = useState<NotificationConfig>(() => loadNotificationConfig());
   const [notifStatus, setNotifStatus] = useState<NotificationStatus | null>(null);
   const [notifRecent, setNotifRecent] = useState<PhoneNotification[]>([]);
@@ -444,6 +467,72 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
       setGmailPassword(c.appPassword);
     });
   }, [tab]);
+
+  /** 同步設定存檔（repo／路徑／開關）；密碼另外只進 session 記憶體 */
+  function persistSyncCfg(patch: Partial<SyncConfig>): SyncConfig {
+    const next = saveSyncConfig({ ...loadSyncConfig(), ...patch });
+    setSyncCfg(next);
+    return next;
+  }
+
+  /** 同步完成後把各卡片的狀態重新讀一遍（簡報／夜間／通知／目標等可能被還原改掉） */
+  function refreshAfterSync() {
+    setBriefCfgs(loadBriefingConfigs());
+    setNightlyCfg(loadNightlyConfig());
+    setNotifCfg(loadNotificationConfig());
+    void loadCloudScriptRepo().then((v) => setCloudRepoDraft(v));
+    void loadKeys().then((k) => onChange(k));
+    setGoalVersion((v) => v + 1);
+    setMemVersion((v) => v + 1);
+    setSkillVersion((v) => v + 1);
+    setSchedVersion((v) => v + 1);
+    setSyncCfg(loadSyncConfig());
+    setSyncVersion((v) => v + 1);
+  }
+
+  function runSync(direction: 'upload' | 'download') {
+    if (syncPass && syncPass.length < SYNC_MIN_PASSPHRASE) {
+      setSyncMsg(t('sync_pass_short', { n: SYNC_MIN_PASSPHRASE }));
+      return;
+    }
+    if (syncPass && syncPassConfirm && syncPass !== syncPassConfirm) {
+      setSyncMsg(t('sync_pass_mismatch'));
+      return;
+    }
+    const repo = syncRepoDraft.trim();
+    if (repo && !parseRepoSlug(repo)) {
+      setSyncMsg(t('sync_repo_invalid'));
+      return;
+    }
+    try {
+      validateSyncPath(syncPathDraft);
+    } catch (e) {
+      setSyncMsg(e instanceof Error ? e.message : String(e));
+      return;
+    }
+    if (syncPass) setSessionPassphrase(syncPass);
+    persistSyncCfg({ repo, path: syncPathDraft.trim() });
+    setSyncBusy(true);
+    setSyncMsg(t('sync_busy'));
+    void (direction === 'upload' ? uploadSync() : downloadSync())
+      .then((r) => {
+        const vars = {
+          repo: r.repo,
+          m: r.counts.memory,
+          g: r.counts.goals,
+          s: r.counts.skills,
+          r: r.counts.schedules,
+          k: r.counts.keys,
+        };
+        setSyncMsg(
+          t(direction === 'upload' ? 'sync_done_upload' : 'sync_done_download', vars) +
+            (r.repoPublic ? '\n' + t('sync_public_warn') : ''),
+        );
+        refreshAfterSync();
+      })
+      .catch((e: unknown) => setSyncMsg(e instanceof Error ? e.message : String(e)))
+      .finally(() => setSyncBusy(false));
+  }
 
   function patchNotifCfg(next: NotificationConfig) {
     setNotifCfg(saveNotificationConfig(next));
@@ -734,6 +823,185 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
             ) : null}
             <div className="muted" style={{ marginTop: 8, fontSize: 12, whiteSpace: 'pre-line' }}>
               {t('cloud_setup_steps', { path: CLOUD_SCRIPT_WORKFLOW_PATH })}
+            </div>
+          </div>
+          <div className="card">
+            <h3>{t('sync_title')}</h3>
+            <p className="muted">{t('sync_note')}</p>
+            <div className="muted" style={{ margin: '8px 0 6px', fontSize: 13 }}>{t('sync_repo_label')}</div>
+            <input
+              className="grow"
+              style={{ width: '100%' }}
+              value={syncRepoDraft}
+              placeholder="owner/repo"
+              autoCapitalize="off"
+              autoCorrect="off"
+              onChange={(e) => setSyncRepoDraft(e.target.value)}
+            />
+            <div className="muted" style={{ margin: '8px 0 6px', fontSize: 13 }}>{t('sync_path_label')}</div>
+            <input
+              className="grow"
+              style={{ width: '100%' }}
+              value={syncPathDraft}
+              placeholder="ai-company-sync.enc.json"
+              autoCapitalize="off"
+              autoCorrect="off"
+              onChange={(e) => setSyncPathDraft(e.target.value)}
+            />
+            <div className="muted" style={{ margin: '8px 0 6px', fontSize: 13 }}>{t('sync_pass_label')}</div>
+            <input
+              className="grow"
+              style={{ width: '100%' }}
+              type="password"
+              value={syncPass}
+              placeholder={t('sync_pass_ph')}
+              autoCapitalize="off"
+              autoCorrect="off"
+              onChange={(e) => setSyncPass(e.target.value)}
+            />
+            <input
+              className="grow"
+              style={{ width: '100%', marginTop: 6 }}
+              type="password"
+              value={syncPassConfirm}
+              placeholder={t('sync_pass_confirm')}
+              autoCapitalize="off"
+              autoCorrect="off"
+              onChange={(e) => setSyncPassConfirm(e.target.value)}
+            />
+            <p className="muted" style={{ marginTop: 6, fontSize: 12 }}>{t('sync_pass_session')}</p>
+            <div className="row" style={{ marginTop: 8 }}>
+              <div className="grow">{t('sync_auto')}</div>
+              <input
+                type="checkbox"
+                checked={syncCfg.autoUpload}
+                onChange={(e) => persistSyncCfg({ autoUpload: e.target.checked })}
+              />
+            </div>
+            <p className="muted" style={{ marginTop: 4, fontSize: 12 }}>{t('sync_auto_note')}</p>
+            <div className="row" style={{ marginTop: 8 }}>
+              <div className="grow">{t('sync_include_keys')}</div>
+              <input
+                type="checkbox"
+                checked={syncCfg.includeKeys}
+                onChange={(e) => persistSyncCfg({ includeKeys: e.target.checked })}
+              />
+            </div>
+            {syncCfg.includeKeys ? (
+              <p className="muted" style={{ marginTop: 4, fontSize: 12 }}>{t('sync_include_keys_warn')}</p>
+            ) : null}
+            <div className="row wrap" style={{ marginTop: 10, gap: 6 }}>
+              <button className="primary small" disabled={syncBusy} onClick={() => runSync('upload')}>
+                {t('sync_upload')}
+              </button>
+              <button className="ghost small" disabled={syncBusy} onClick={() => runSync('download')}>
+                {t('sync_download')}
+              </button>
+              <button
+                className="ghost small"
+                disabled={syncBusy}
+                onClick={() => {
+                  const repo = syncRepoDraft.trim();
+                  if (repo && !parseRepoSlug(repo)) {
+                    setSyncMsg(t('sync_repo_invalid'));
+                    return;
+                  }
+                  try {
+                    validateSyncPath(syncPathDraft);
+                  } catch (e) {
+                    setSyncMsg(e instanceof Error ? e.message : String(e));
+                    return;
+                  }
+                  if (syncPass) {
+                    if (syncPass.length < SYNC_MIN_PASSPHRASE) {
+                      setSyncMsg(t('sync_pass_short', { n: SYNC_MIN_PASSPHRASE }));
+                      return;
+                    }
+                    if (syncPassConfirm && syncPass !== syncPassConfirm) {
+                      setSyncMsg(t('sync_pass_mismatch'));
+                      return;
+                    }
+                    setSessionPassphrase(syncPass);
+                  }
+                  persistSyncCfg({ repo, path: syncPathDraft.trim() });
+                  setSyncMsg(t('sync_config_saved'));
+                }}
+              >
+                {t('sync_save_config')}
+              </button>
+            </div>
+            <div className="muted" style={{ marginTop: 8, fontSize: 12 }}>
+              {syncCfg.lastSyncAt
+                ? t('sync_last', {
+                    time: new Date(syncCfg.lastSyncAt).toLocaleString(),
+                    dir: t(syncCfg.lastDirection === 'download' ? 'sync_last_download' : 'sync_last_upload'),
+                  })
+                : t('sync_never')}
+            </div>
+            {(() => {
+              void syncVersion;
+              const backup = loadSyncBackup();
+              if (!backup) return null;
+              return (
+                <div className="row wrap" style={{ marginTop: 6, gap: 6 }}>
+                  <span className="muted grow" style={{ fontSize: 12 }}>
+                    {t('sync_backup_info', { time: new Date(backup.at).toLocaleString() })}
+                  </span>
+                  <button
+                    className="ghost small"
+                    disabled={syncBusy}
+                    onClick={() => {
+                      setSyncBusy(true);
+                      void restoreSyncBackup()
+                        .then(() => {
+                          setSyncMsg(t('sync_backup_restored'));
+                          refreshAfterSync();
+                        })
+                        .catch((e: unknown) => setSyncMsg(e instanceof Error ? e.message : String(e)))
+                        .finally(() => setSyncBusy(false));
+                    }}
+                  >
+                    {t('sync_restore_backup')}
+                  </button>
+                </div>
+              );
+            })()}
+            {syncMsg ? (
+              <div className="muted" style={{ marginTop: 8, fontSize: 13, whiteSpace: 'pre-line' }}>{syncMsg}</div>
+            ) : null}
+            <div className="muted" style={{ marginTop: 8, fontSize: 12, whiteSpace: 'pre-line' }}>
+              {t('sync_setup_steps')}
+            </div>
+            <div className="row wrap" style={{ marginTop: 8, gap: 6 }}>
+              {syncClearConfirm ? (
+                <>
+                  <span className="muted grow" style={{ fontSize: 12 }}>{t('sync_clear_confirm')}</span>
+                  <button
+                    className="ghost small"
+                    onClick={() => {
+                      clearSyncSetup();
+                      const fresh = loadSyncConfig();
+                      setSyncCfg(fresh);
+                      setSyncRepoDraft(fresh.repo);
+                      setSyncPathDraft(fresh.path);
+                      setSyncPass('');
+                      setSyncPassConfirm('');
+                      setSyncClearConfirm(false);
+                      setSyncVersion((v) => v + 1);
+                      setSyncMsg(t('sync_cleared'));
+                    }}
+                  >
+                    {t('sync_clear')}
+                  </button>
+                  <button className="ghost small" onClick={() => setSyncClearConfirm(false)}>
+                    {t('cancel')}
+                  </button>
+                </>
+              ) : (
+                <button className="ghost small" onClick={() => setSyncClearConfirm(true)}>
+                  {t('sync_clear')}
+                </button>
+              )}
             </div>
           </div>
           <GoogleBackupCard />

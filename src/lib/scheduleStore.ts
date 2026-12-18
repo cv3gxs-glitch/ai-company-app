@@ -36,6 +36,8 @@ export interface ScheduleRecord {
   fireCount: number;
   /** 內建排程標記（晨報 v0.50.53；午／晚簡報與夜間整理 v0.50.56）：觸發時走專用流程，不當一般排程任務 */
   builtin?: BuiltinKind;
+  /** 最後編輯時間（v0.50.57 跨裝置同步衝突判定；舊紀錄沒有就用 createdAt） */
+  updatedAt?: number;
 }
 
 const STORE_KEY = 'ai-company-schedules-v1';
@@ -112,6 +114,7 @@ function load(): ScheduleRecord[] {
       createdAt: Number(r.createdAt) || Date.now(),
       nextFireAt: typeof r.nextFireAt === 'number' ? r.nextFireAt : null,
       fireCount: typeof r.fireCount === 'number' && r.fireCount >= 0 ? r.fireCount : 0,
+      updatedAt: typeof r.updatedAt === 'number' && r.updatedAt > 0 ? r.updatedAt : undefined,
       builtin:
         r.builtin === 'briefing' ||
         r.builtin === 'briefing-afternoon' ||
@@ -219,6 +222,7 @@ export function addSchedule(input: ScheduleInput, now: number = Date.now()): Sch
     nextFireAt,
     fireCount: 0,
     builtin: input.builtin,
+    updatedAt: now,
   };
   const records = load();
   records.push(rec);
@@ -255,6 +259,7 @@ export function upsertScheduleWithId(
     lastFiredAt: existing?.lastFiredAt,
     fireCount: existing?.fireCount ?? 0,
     builtin: input.builtin,
+    updatedAt: now,
   };
   save([...records.filter((r) => r.id !== id), rec]);
   return rec;
@@ -444,4 +449,31 @@ export function parseScheduleArgs(
   }
   if (at <= now) return { error: '這個時間已經過去了（' + new Date(at).toLocaleString() + '），請給未來的時間。' };
   return { recurrence: { type: 'once', at } };
+}
+
+/**
+ * 整批取代「非內建」排程（v0.50.57 跨裝置同步還原用）：內建排程（簡報／夜間整理）
+ * 由設定重建、保留本機現況；還原的排程重算 nextFireAt，一次性已過期就停用保留。
+ */
+export function replaceSchedules(records: ScheduleRecord[], now: number = Date.now()): number {
+  const builtin = load().filter((r) => r.builtin);
+  const clean = records
+    .filter(isRecord)
+    .filter((r) => !r.builtin)
+    .map((r) => {
+      const nextFireAt = r.enabled === false ? null : computeNextFire(r.recurrence, now);
+      return {
+        ...r,
+        title: redactSecrets(r.title).slice(0, MAX_TITLE),
+        prompt: r.prompt ? redactSecrets(String(r.prompt)).slice(0, MAX_PROMPT) : undefined,
+        enabled: r.enabled !== false && nextFireAt !== null,
+        createdAt: Number(r.createdAt) || now,
+        updatedAt: typeof r.updatedAt === 'number' && r.updatedAt > 0 ? r.updatedAt : Number(r.createdAt) || now,
+        nextFireAt,
+        fireCount: typeof r.fireCount === 'number' && r.fireCount >= 0 ? r.fireCount : 0,
+        builtin: undefined,
+      } satisfies ScheduleRecord;
+    });
+  save([...builtin, ...clean]);
+  return clean.length;
 }

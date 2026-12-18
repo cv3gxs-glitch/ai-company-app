@@ -274,3 +274,10 @@ used += 1 + line.length;
 }
 return lines.length > 1? lines.join('\n'): '';
 }
+
+/** 整批取代目標（v0.50.57 跨裝置同步還原用）：清洗後存檔，不做去重判定（合併在 encryptedSync）。 */
+export function replaceGoals(goals: Goal[]): number {
+  const clean = goals.filter(isGoal).map(cleanGoal);
+  save(clean);
+  return clean.length;
+}

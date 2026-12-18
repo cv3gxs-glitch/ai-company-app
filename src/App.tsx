@@ -22,6 +22,7 @@ import { handleAppBack } from './lib/backHandler';
 import { loadKeys, loadSettings, saveKeys, saveSettings, type AppSettings, type KeyEntry } from './lib/store';
 import { VIDEO_GEN_ENABLED } from './lib/features';
 import { initScheduleRuntime } from './lib/scheduleRuntime';
+import { maybeAutoUploadSync } from './lib/encryptedSync';
 
 type Tab = 'chat' | 'ceo' | 'roundtable' | 'local' | 'browser' | 'records' | 'settings' | 'build';
 
@@ -134,6 +135,13 @@ export default function App() {
     return () => {
       delete w.__handleAppBack;
     };
+  }, []);
+
+  // 加密跨裝置同步自動上傳（v0.50.57）：每 30 秒檢查內容有沒有變，
+  // 有開開關＋本次開啟填過同步密碼才會上傳，內部有節流；沒開就幾乎零成本
+  useEffect(() => {
+    const timer = window.setInterval(() => void maybeAutoUploadSync(), 30000);
+    return () => window.clearInterval(timer);
   }, []);
 
   // 排程／提醒執行層（v0.50.52）：同步原生鬧鐘、浮現錯過的提醒與排程任務
