@@ -2146,6 +2146,18 @@ async function initRepoCtx(
   };
   // 讓工具內的進度更新直接反映到這個任務
   ctx.toolCtx.stage = (s: string) => stageOf(ctx, s);
+  // 平行子代理（v0.50.80）：用量計入任務護欄、派工前預檢、規劃階段禁腳本子任務
+  ctx.toolCtx.onUsage = (calls: number, tokens: number) => {
+    ctx.callsThisRun += calls;
+    ctx.tokensThisRun += tokens;
+  };
+  ctx.toolCtx.usageSnapshot = () => ({
+    calls: ctx.callsThisRun,
+    tokens: ctx.tokensThisRun,
+    maxCalls: MAX_CALLS_PER_RUN,
+    maxTokens: MAX_TOKENS_PER_RUN,
+  });
+  ctx.toolCtx.ceoMode = () => ctx.mode;
   if (task.lastFingerprint) ctx.lastFingerprint = task.lastFingerprint;
   const codingPool = usableKeys(keys);
   if (codingPool.length > 0 && codingPool.every((k) => (k.provider || '').toLowerCase() === 'agnes')) {
@@ -2230,6 +2242,18 @@ async function initAssistantCtx(
     reflectionBuildDone: false,
   };
   ctx.toolCtx.stage = (s: string) => stageOf(ctx, s);
+  // 平行子代理（v0.50.80）：用量計入任務護欄、派工前預檢、規劃階段禁腳本子任務
+  ctx.toolCtx.onUsage = (calls: number, tokens: number) => {
+    ctx.callsThisRun += calls;
+    ctx.tokensThisRun += tokens;
+  };
+  ctx.toolCtx.usageSnapshot = () => ({
+    calls: ctx.callsThisRun,
+    tokens: ctx.tokensThisRun,
+    maxCalls: MAX_CALLS_PER_RUN,
+    maxTokens: MAX_TOKENS_PER_RUN,
+  });
+  ctx.toolCtx.ceoMode = () => ctx.mode;
   return ctx;
 }
 

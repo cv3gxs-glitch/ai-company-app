@@ -98,6 +98,7 @@ export const TOOL_DEFS: ToolDef[] = [
   { name: "rag_search", group: 4, owner: 'tools', promptLine: "- rag_search：搜尋 App 內的紀錄，參數 {\"query\":\"關鍵字\"}；rag_add：把一段文字加進紀錄，參數 {\"text\":\"內容\"}", parallelReadonly: true, planAllowed: true },
   { name: "rag_add", group: 4, owner: 'tools', promptLine: "" },
   { name: "stock_data", group: 4, owner: 'tools', promptLine: "- stock_data：查台股數據卡（FinMind：股價/均線/法人/融資融券/月營收/EPS/估值/外資持股，程式計算附日期），參數 {\"symbol\":\"代號或名稱，例如 2330 或台積電\"}。使用者問任何台股個股問題，先呼叫這個拿數據再分析；數字只能引用卡上的，卡上沒有的不准編", parallelReadonly: true, planAllowed: true, actionLabel: "正在抓股票數據…" },
+  { name: "spawn_parallel", group: 4, owner: 'tools', promptLine: "- spawn_parallel：真平行子代理——把任務拆成 2-3 個彼此獨立的子任務同時派給不同供應商的模型（或雲端腳本）平行跑，牆鐘約等於最慢的一個，結果標籤化回來給你綜合。參數 {\"subtasks\":[{\"label\":\"短標籤\",\"prompt\":\"自包含的子任務說明（子代理看不到你的對話，背景/資料/輸出格式全寫進去）\",\"model\":\"可選指定模型\"},{\"label\":\"算數據\",\"kind\":\"script\",\"language\":\"python\",\"script\":\"完整腳本\"}],\"timeout_seconds\":120}。只用在子任務互不依賴、能同時進行時；有先後依賴、只有一個任務、或任務很簡單就不要用。子代理沒有工具、不能再派子任務；一次最多 3 個，失敗的子任務會分開標示、不要當成已完成", planAllowed: true, actionLabel: "正在平行派工給子代理…" },
   { name: "roundtable", group: 4, owner: 'tools', promptLine: "- roundtable：開多 AI 圓桌討論，參數 {\"topic\":\"題目\",\"mode\":\"quick|full\",\"use_local\":false}" },
   { name: "generate_video", group: 4, owner: 'tools', promptLine: "- generate_video：用地端 Wan 模型生無聲短片，參數 {\"prompt\":\"畫面描述\"}", heavyLocal: true, videoOnly: true },
   { name: "image_to_video", group: 4, owner: 'tools', promptLine: "- image_to_video：把一張圖做成短片，參數 {\"from_artifact\":\"圖片產物\",\"prompt\":\"動態描述\",\"motion\":\"subtle|push|strong\",\"seconds\":4}", heavyLocal: true, videoOnly: true },
@@ -268,6 +269,7 @@ const TOOL_INTENT_MAP: Record<string, ToolIntentGroup[]> = {
   rag_search: ['research'],
   rag_add: ['research'],
   roundtable: ['research'],
+  spawn_parallel: ['research', 'code'],
   stock_data: ['research', 'life'],
   // system：技能與模型狀態
   save_skill: ['system'],

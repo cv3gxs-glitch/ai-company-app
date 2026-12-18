@@ -208,7 +208,7 @@ export function buildSystemPrompt(ctx: CeoPromptCtx): string {
   if (ctx.mode === 'plan') {
     lines.push(
       '【現在是規劃階段】\n' +
-        '只能使用唯讀與查資料工具（list_files、read_file、search_code、web_search、web_fetch、image_search、ask_model、local_chat、rag_search、capability_status、model_status、remember、list_skills、use_skill）；' +
+        '只能使用唯讀與查資料工具（list_files、read_file、search_code、web_search、web_fetch、image_search、ask_model、spawn_parallel（只能派模型子任務平行查資料，腳本子任務規劃階段不行）、local_chat、rag_search、capability_status、model_status、remember、list_skills、use_skill）；' +
         '禁止 write_file、edit_file、append_file、delete_file、commit，也不能生圖或跑重型模型。\n' +
         '先看清楚現況（需要時讀檔案），再一次呼叫 propose_plan 提出完整、可執行的計畫（goal、summary、steps、files、verification，有取捨時給 options 與 recommendation）。' +
         '提出計畫後不用再呼叫工具，可以留一段簡短說明。若真的缺關鍵資訊才用 ask_user 問。',
