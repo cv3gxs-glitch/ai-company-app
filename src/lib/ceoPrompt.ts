@@ -22,6 +22,8 @@ export interface CeoPromptCtx {
   modelMemoryText: string;
   /** 結構化長期記憶（memoryProfile，v0.50.52），已套字數預算 */
   profileMemoryText: string;
+  /** 已學會的技能清單（skillStore，v0.50.54），已套字數預算 */
+  skillsText: string;
   chatDigest: string;
 }
 
@@ -172,6 +174,7 @@ export function buildSystemPrompt(ctx: CeoPromptCtx): string {
   lines.push('【專案記憶】\n' + ctx.memoryText);
   if (ctx.modelMemoryText) lines.push(ctx.modelMemoryText);
   if (ctx.profileMemoryText) lines.push(ctx.profileMemoryText);
+  if (ctx.skillsText) lines.push(ctx.skillsText);
   if (ctx.chatDigest) {
     lines.push('【更早的對話摘要】（比下面最近對話更早的往來，精簡版）\n' + ctx.chatDigest);
   }
@@ -195,7 +198,7 @@ export function buildSystemPrompt(ctx: CeoPromptCtx): string {
   if (ctx.mode === 'plan') {
     lines.push(
       '【現在是規劃階段】\n' +
-        '只能使用唯讀與查資料工具（list_files、read_file、search_code、web_search、web_fetch、image_search、ask_model、local_chat、rag_search、capability_status、model_status、remember）；' +
+        '只能使用唯讀與查資料工具（list_files、read_file、search_code、web_search、web_fetch、image_search、ask_model、local_chat、rag_search、capability_status、model_status、remember、list_skills、use_skill）；' +
         '禁止 write_file、edit_file、append_file、delete_file、commit，也不能生圖或跑重型模型。\n' +
         '先看清楚現況（需要時讀檔案），再一次呼叫 propose_plan 提出完整、可執行的計畫（goal、summary、steps、files、verification，有取捨時給 options 與 recommendation）。' +
         '提出計畫後不用再呼叫工具，可以留一段簡短說明。若真的缺關鍵資訊才用 ask_user 問。',

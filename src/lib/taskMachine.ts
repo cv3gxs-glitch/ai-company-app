@@ -8,7 +8,7 @@
 import { classifyError, type AppErrorCategory } from './appError';
 import { recordDiag, redactSecrets } from './diagnostics';
 
-export type TaskKind = 'ceo' | 'chat' | 'roundtable' | 'build';
+export type TaskKind = 'ceo' | 'chat' | 'roundtable' | 'build' | 'script';
 
 export type TaskState =
   | 'queued'
@@ -48,7 +48,7 @@ const MAX_ERROR = 300;
 /** step 更新節流：同一任務 2 秒內最多寫一次，避免 log 頻繁時狂寫 localStorage */
 const STEP_THROTTLE_MS = 2000;
 
-const KINDS: TaskKind[] = ['ceo', 'chat', 'roundtable', 'build'];
+const KINDS: TaskKind[] = ['ceo', 'chat', 'roundtable', 'build', 'script'];
 const STATES: TaskState[] = [
   'queued',
   'running',

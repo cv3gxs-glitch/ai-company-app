@@ -21,6 +21,8 @@ import {
 } from './scheduleStore';
 import { hasNativeAlarms, requestSchedulePermissions } from './scheduleNative';
 import { toolCreateEvent, toolListEvents } from './calendar';
+import { findSkill, listSkills, saveSkill, useSkill } from './skillStore';
+import { runCloudScript } from './cloudScript';
 import {
   addModelRule,
   findKeyForMemory,
@@ -252,7 +254,8 @@ export const CEO_SYSTEM_RULES = `你是「AI智能公司」App 裡的 CEO 代理
 5. 寫完檔案後先用 self_check 逐項自我檢查（items 加上 requirements 逐條對照使用者的需求，每項都要 passed:true），再用 commit 推上 GitHub（沒 self_check 或需求對照未全過會被擋）；還有改過沒 commit 的檔案時不能 finish。編譯失敗時系統會把 Actions log 拿回來給你修，要看真正的錯誤原因再修正。編譯成功後若這次有產物（畫面、日誌、報表），系統會要你先檢查：用 view_artifact 打開、圖片用 ask_model 帶 from_artifact 看，確認結果正常或發現問題就直接修正；原因不清楚時，可以先寫一支宣告 workflow_dispatch 的診斷用 workflow（只跑小實驗、上傳結果），用 start_workflow 觸發、check_run／read_run_log／list_artifacts／view_artifact 看結果，再改主程式。
 6. 回覆使用者一律用繁體中文（台灣用語），簡潔、直接、不誇大。
 7. 一次回覆的輸出長度有限：大檔案要分段（write_file 寫前半段、append_file 追加）；一次不要塞太多內容。
-8. 最後用 finish 或直接回文字總結（二選一，不要重複）。`;
+8. 最後用 finish 或直接回文字總結（二選一，不要重複）。
+9. 技能與雲端腳本：系統提示有【已學會的技能】清單時，任務符合某個技能就先 use_skill 拿完整步驟照做；完成一個值得重用的多步任務後，用 save_skill 把流程存成技能（名稱、什麼時候用、具體步驟）。手機跑不了的計算、抓資料、轉檔，用 run_cloud_script 把 Python／Bash／Node 腳本送到 GitHub Actions 跑；第一次用若工具回報還沒設定 workflow，把工具給的步驟完整轉達給使用者，不要自己假裝能建立 workflow。`;
 
 function toolCtxStage(ctx: CeoToolCtx) {
   return ctx;
@@ -387,6 +390,73 @@ async function runCeoToolInner(
   }
   if (name === 'create_event') {
     return { text: await toolCreateEvent(a) };
+  }
+
+  // ---- 技能（v0.50.54）----
+  if (name === 'save_skill') {
+    const skillName = String(a.name ?? a.title ?? '').trim();
+    if (!skillName) return { text: '缺少 name（技能名稱）。' };
+    const stepsRaw = a.steps ?? a.playbook ?? a.step;
+    const rec = saveSkill({
+      name: skillName,
+      description: String(a.description ?? a.desc ?? '').trim(),
+      steps: Array.isArray(stepsRaw) || typeof stepsRaw === 'string' ? (stepsRaw as string[] | string) : [],
+    });
+    if (!rec) return { text: '技能存不起來：需要 name 與至少一個 steps 步驟。' };
+    return {
+      text:
+        '已存技能「' + rec.name + '」（' + rec.steps.length + ' 步，用過 ' + rec.usageCount +
+        ' 次）。之後遇到類似任務，先用 use_skill 取用。',
+    };
+  }
+  if (name === 'list_skills') {
+    const q = String(a.query ?? a.name ?? '').trim();
+    const all = listSkills();
+    const list = q
+      ? all.filter((sk) => (sk.name + sk.description).toLowerCase().includes(q.toLowerCase()))
+      : all;
+    if (!list.length) {
+      return { text: q ? '沒有符合「' + q + '」的技能。' : '目前還沒有任何技能。完成值得重用的多步任務後，用 save_skill 存下來。' };
+    }
+    return {
+      text: list
+        .map(
+          (sk) =>
+            '- ' + sk.name + (sk.description ? '：' + sk.description : '') +
+            '（' + sk.steps.length + ' 步，用過 ' + sk.usageCount + ' 次' +
+            (sk.lastUsedAt ? '，最後使用 ' + new Date(sk.lastUsedAt).toLocaleString() : '') + '）',
+        )
+        .join('\n'),
+    };
+  }
+  if (name === 'use_skill') {
+    const q = String(a.name ?? a.query ?? a.skill ?? '').trim();
+    if (!q) return { text: '缺少 name（技能名稱或關鍵字）。先用 list_skills 看清單。' };
+    const rec = useSkill(q);
+    if (!rec) {
+      const hint = findSkill(q);
+      return {
+        text:
+          '找不到技能「' + q + '」。' +
+          (hint ? '最接近的是「' + hint.name + '」。' : '先用 list_skills 看目前有哪些技能。'),
+      };
+    }
+    return {
+      text:
+        '技能「' + rec.name + '」' + (rec.description ? '（' + rec.description + '）' : '') +
+        '，第 ' + rec.usageCount + ' 次使用。照下面步驟做：\n' +
+        rec.steps.map((step, i) => (i + 1) + '. ' + step).join('\n'),
+    };
+  }
+
+  // ---- 雲端腳本（v0.50.54）----
+  if (name === 'run_cloud_script') {
+    const r = await runCloudScript(a, { signal: ctx.signal, stage: ctx.stage });
+    if (r.output) {
+      const art = addArtifact(ctx, 'text', r.output, '雲端腳本輸出');
+      return { text: r.text + artNote(art) };
+    }
+    return { text: r.text };
   }
 
   // ---- 查詢能力與模型 ----

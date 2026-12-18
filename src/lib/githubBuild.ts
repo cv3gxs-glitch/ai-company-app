@@ -22,6 +22,8 @@ export interface GhRun {
   created_at: string;
   updated_at: string;
   event?: string;
+  name?: string;
+  display_title?: string;
   head_branch?: string;
   head_sha?: string;
 }
@@ -91,6 +93,15 @@ async function fetchWithTimeout(url: string, init: RequestInit = {}, timeoutMs =
   }
 }
 
+export class GhHttpError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'GhHttpError';
+    this.status = status;
+  }
+}
+
 async function gh<T>(token: string, path: string, init?: RequestInit): Promise<T> {
   const res = await fetchWithTimeout(API + path, {
     ...init,
@@ -120,7 +131,7 @@ async function gh<T>(token: string, path: string, init?: RequestInit): Promise<T
     if (res.status === 403 && /scope|permission|workflow/i.test(msg)) {
       msg = msg + '。請確認 token 有 repo（Contents、Actions、Workflows）權限';
     }
-    throw new Error(msg);
+    throw new GhHttpError(msg, res.status);
   }
   if (res.status === 204) return {} as T;
   return (await res.json()) as T;
@@ -1038,7 +1049,7 @@ export async function dispatchWorkflowInputs(
   workflowFile: string,
   branch: string,
   inputs?: Record<string, string>,
-): Promise<{ ok: boolean; error?: string }> {
+): Promise<{ ok: boolean; error?: string; status?: number }> {
   const name = workflowFile.split('/').pop() || workflowFile;
   try {
     const body: Record<string, unknown> = { ref: branch };
@@ -1050,6 +1061,60 @@ export async function dispatchWorkflowInputs(
     );
     return { ok: true };
   } catch (e) {
-    return { ok: false, error: e instanceof Error ? e.message : String(e) };
+    return {
+      ok: false,
+      error: e instanceof Error ? e.message : String(e),
+      status: e instanceof GhHttpError ? e.status : undefined,
+    };
   }
+}
+
+/** 查一支 workflow 是否存在（雲端腳本設定檢查用）；404 代表 repo 裡還沒有這支 workflow */
+export async function getWorkflowStatus(
+  token: string,
+  owner: string,
+  repo: string,
+  workflowFile: string,
+): Promise<{ exists: boolean; state?: string; status?: number; error?: string }> {
+  const name = workflowFile.split('/').pop() || workflowFile;
+  try {
+    const r = await gh<{ state?: string }>(
+      token,
+      `/repos/${owner}/${repo}/actions/workflows/${encodeURIComponent(name)}`,
+    );
+    return { exists: true, state: r.state };
+  } catch (e) {
+    const status = e instanceof GhHttpError ? e.status : undefined;
+    return {
+      exists: false,
+      status,
+      error: e instanceof Error ? e.message : String(e),
+    };
+  }
+}
+
+/** 列出某支 workflow 最近的 workflow_dispatch 執行（雲端腳本找自己剛觸發的那次） */
+export async function listWorkflowRuns(
+  token: string,
+  owner: string,
+  repo: string,
+  workflowFile: string,
+  perPage = 10,
+): Promise<GhRun[]> {
+  const name = workflowFile.split('/').pop() || workflowFile;
+  const r = await gh<GhRunList>(
+    token,
+    `/repos/${owner}/${repo}/actions/workflows/${encodeURIComponent(name)}/runs?event=workflow_dispatch&per_page=${perPage}`,
+  );
+  return r.workflow_runs || [];
+}
+
+/** 查單一次 workflow run 的狀態 */
+export async function getRun(
+  token: string,
+  owner: string,
+  repo: string,
+  runId: number,
+): Promise<GhRun> {
+  return gh<GhRun>(token, `/repos/${owner}/${repo}/actions/runs/${runId}`);
 }

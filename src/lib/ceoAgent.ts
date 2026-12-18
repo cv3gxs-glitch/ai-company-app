@@ -9,6 +9,7 @@ import { modelStats, modelStatsKey, recordPerf } from './perf';
 import { rankCandidates } from './modelRouter';
 import { recordError } from './diagnostics';
 import { formatMemoryPrompt } from './memoryProfile';
+import { formatSkillsPrompt } from './skillStore';
 import { scheduleMemoryExtraction } from './memoryExtract';
 import { loadKeys, loadSettings } from './store';
 import { compileErrorDigest, extractErrorLog, fingerprintOf } from './buildLog';
@@ -1219,6 +1220,8 @@ interface RunCtx {
   modelMemoryText: string;
   /** 結構化長期記憶（memoryProfile） */
   profileMemoryText: string;
+  /** 已學會的技能清單（skillStore） */
+  skillsText: string;
   /** 更早對話的精簡摘要 */
   chatDigest: string;
   /** 這一輪檔案改動後有沒有做過 self_check */
@@ -1340,7 +1343,7 @@ async function prepareContextText(
   repo: string,
   kind: CeoTaskKind,
   query = '',
-): Promise<{ capText: string; memoryText: string; modelMemoryText: string; profileMemoryText: string }> {
+): Promise<{ capText: string; memoryText: string; modelMemoryText: string; profileMemoryText: string; skillsText: string }> {
   let capText = '';
   try {
     const snap = await snapshotCapabilities(keys, settings);
@@ -1369,7 +1372,14 @@ async function prepareContextText(
   } catch {
     profileMemoryText = '';
   }
-  return { capText, memoryText, modelMemoryText, profileMemoryText };
+  // 已學會的技能（v0.50.54）：名稱＋說明而已，字數預算 800，相關者優先
+  let skillsText = '';
+  try {
+    skillsText = formatSkillsPrompt(800, query);
+  } catch {
+    skillsText = '';
+  }
+  return { capText, memoryText, modelMemoryText, profileMemoryText, skillsText };
 }
 
 function makeToolCtx(
@@ -1527,7 +1537,7 @@ async function initRepoCtx(
   }
 
   const memKey = task.newApp && !task.repo ? '_newapp:' + task.id : task.repo;
-  const { capText, memoryText, modelMemoryText, profileMemoryText } = await prepareContextText(keys, settings, memKey, 'app', task.requirement);
+  const { capText, memoryText, modelMemoryText, profileMemoryText, skillsText } = await prepareContextText(keys, settings, memKey, 'app', task.requirement);
   const artifacts: CeoArtifact[] = [];
   const toolCtx = makeToolCtx(task, keys, settings, images, docsText, signal, artifacts, memKey);
 
@@ -1591,6 +1601,7 @@ async function initRepoCtx(
     memoryText,
     modelMemoryText,
     profileMemoryText,
+    skillsText,
     chatDigest: earlierDigest(),
     selfCheckDone: restoredSelfCheck,
     verification: task.verification,
@@ -1625,7 +1636,7 @@ async function initAssistantCtx(
   signal: AbortSignal,
 ): Promise<RunCtx> {
   const repo = task.repo || '';
-  const { capText, memoryText, modelMemoryText, profileMemoryText } = await prepareContextText(keys, settings, repo, 'assistant', task.requirement);
+  const { capText, memoryText, modelMemoryText, profileMemoryText, skillsText } = await prepareContextText(keys, settings, repo, 'assistant', task.requirement);
   const artifacts: CeoArtifact[] = [];
   const toolCtx = makeToolCtx(task, keys, settings, images, docsText, signal, artifacts, '_assistant');
   const initialModelOffset = await initTaskModelOffset(task.id, keys, settings, choice, 'general');
@@ -1663,6 +1674,7 @@ async function initAssistantCtx(
     memoryText,
     modelMemoryText,
     profileMemoryText,
+    skillsText,
     chatDigest: earlierDigest(),
     selfCheckDone: false,
     verification: task.verification,

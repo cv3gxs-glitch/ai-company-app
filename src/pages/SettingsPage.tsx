@@ -72,6 +72,15 @@ import {
   listMemoryEntries,
   removeMemoryEntry,
 } from '../lib/memoryProfile';
+import { clearSkills, listSkills, removeSkill } from '../lib/skillStore';
+import {
+  CLOUD_SCRIPT_WORKFLOW_PATH,
+  CLOUD_SCRIPT_WORKFLOW_YAML,
+  checkCloudScriptSetup,
+  loadCloudScriptRepo,
+  parseRepoSlug,
+  saveCloudScriptRepo,
+} from '../lib/cloudScript';
 
 interface Props {
   keys: KeyEntry[];
@@ -333,7 +342,13 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
   const [briefCfg, setBriefCfg] = useState<BriefingConfig>(() => loadBriefingConfig());
   const [calPerm, setCalPerm] = useState<CalendarPermission | null>(null);
   const [memVersion, setMemVersion] = useState(0);
-  const [memConfirm, setMemConfirm] = useState(false);
+  const [profileMemConfirm, setProfileMemConfirm] = useState(false);
+  const [skillVersion, setSkillVersion] = useState(0);
+  const [skillClearConfirm, setSkillClearConfirm] = useState(false);
+  const [cloudRepoDraft, setCloudRepoDraft] = useState('');
+  const [cloudMsg, setCloudMsg] = useState('');
+  const [cloudBusy, setCloudBusy] = useState(false);
+  const [cloudCopied, setCloudCopied] = useState(false);
   const [latest, setLatest] = useState<AppRelease | null>(null);
   const [checking, setChecking] = useState(false);
   const [updateMsg, setUpdateMsg] = useState('');
@@ -356,6 +371,10 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
 
   useEffect(() => {
     void loadFinmind().then((v) => setFinmind(v));
+  }, []);
+
+  useEffect(() => {
+    void loadCloudScriptRepo().then((v) => setCloudRepoDraft(v));
   }, []);
 
   useEffect(() => {
@@ -558,6 +577,80 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
       {tab === 'github' ? (
         <>
           <GitHubSettingsCard />
+          <div className="card">
+            <h3>{t('cloud_title')}</h3>
+            <p className="muted">{t('cloud_note')}</p>
+            <div className="muted" style={{ margin: '8px 0 6px', fontSize: 13 }}>{t('cloud_repo_label')}</div>
+            <div className="row" style={{ gap: 6 }}>
+              <input
+                className="grow"
+                value={cloudRepoDraft}
+                placeholder="owner/repo"
+                autoCapitalize="off"
+                autoCorrect="off"
+                onChange={(e) => setCloudRepoDraft(e.target.value)}
+              />
+              <button
+                className="ghost small"
+                disabled={cloudBusy}
+                onClick={() => {
+                  const draft = cloudRepoDraft.trim();
+                  if (draft && !parseRepoSlug(draft)) {
+                    setCloudMsg(t('cloud_repo_invalid'));
+                    return;
+                  }
+                  setCloudBusy(true);
+                  void saveCloudScriptRepo(draft)
+                    .then(() => setCloudMsg(t('cloud_repo_saved')))
+                    .catch((e: unknown) => setCloudMsg(e instanceof Error ? e.message : String(e)))
+                    .finally(() => setCloudBusy(false));
+                }}
+              >
+                {t('cloud_repo_save')}
+              </button>
+            </div>
+            <div className="row" style={{ marginTop: 8, gap: 6 }}>
+              <button
+                className="ghost small"
+                disabled={cloudBusy}
+                onClick={() => {
+                  setCloudBusy(true);
+                  setCloudMsg(t('cloud_checking'));
+                  void checkCloudScriptSetup()
+                    .then((r) => {
+                      if (r.state === 'ready') setCloudMsg(t('cloud_ready', { repo: r.slug || '' }));
+                      else if (r.state === 'missing-workflow') setCloudMsg(t('cloud_missing', { repo: r.slug || '' }));
+                      else if (r.state === 'no-token') setCloudMsg(t('cloud_no_token'));
+                      else if (r.state === 'no-repo') setCloudMsg(t('cloud_no_repo'));
+                      else setCloudMsg(t('cloud_status_error', { m: r.message }));
+                    })
+                    .catch((e: unknown) =>
+                      setCloudMsg(t('cloud_status_error', { m: e instanceof Error ? e.message : String(e) })),
+                    )
+                    .finally(() => setCloudBusy(false));
+                }}
+              >
+                {t('cloud_check')}
+              </button>
+              <button
+                className="ghost small"
+                onClick={() => {
+                  void copyText(CLOUD_SCRIPT_WORKFLOW_YAML).then(() => {
+                    setCloudCopied(true);
+                    window.setTimeout(() => setCloudCopied(false), 2000);
+                  });
+                }}
+              >
+                {cloudCopied ? t('cloud_copied') : t('cloud_copy_yaml')}
+              </button>
+            </div>
+            {cloudMsg ? (
+              <div className="muted" style={{ marginTop: 8, fontSize: 13, whiteSpace: 'pre-line' }}>{cloudMsg}</div>
+            ) : null}
+            <div className="muted" style={{ marginTop: 8, fontSize: 12, whiteSpace: 'pre-line' }}>
+              {t('cloud_setup_steps', { path: CLOUD_SCRIPT_WORKFLOW_PATH })}
+            </div>
+          </div>
           <GoogleBackupCard />
         </>
       ) : null}
@@ -1432,26 +1525,89 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
           );
         })()}
         <div className="row" style={{ marginTop: 8, gap: 6 }}>
-          {memConfirm ? (
+          {profileMemConfirm ? (
             <>
               <span className="muted" style={{ fontSize: 12 }}>{t('mem_confirm_clear')}</span>
               <button
                 className="danger small"
                 onClick={() => {
                   clearMemoryEntries();
-                  setMemConfirm(false);
+                  setProfileMemConfirm(false);
                   setMemVersion((v) => v + 1);
                 }}
               >
                 {t('mem_clear_yes')}
               </button>
-              <button className="ghost small" onClick={() => setMemConfirm(false)}>
+              <button className="ghost small" onClick={() => setProfileMemConfirm(false)}>
                 {t('cancel')}
               </button>
             </>
           ) : (
-            <button className="ghost small" onClick={() => setMemConfirm(true)}>
+            <button className="ghost small" onClick={() => setProfileMemConfirm(true)}>
               {t('mem_clear')}
+            </button>
+          )}
+        </div>
+      </div>
+      <div className="card">
+        <h3>{t('skill_title')}</h3>
+        <p className="muted">{t('skill_note')}</p>
+        {(() => {
+          void skillVersion;
+          const list = listSkills();
+          if (!list.length) return <div className="muted" style={{ marginTop: 6 }}>{t('skill_empty')}</div>;
+          return (
+            <div style={{ marginTop: 6 }}>
+              {list.slice(0, 60).map((sk) => (
+                <div key={sk.id} className="row" style={{ alignItems: 'center', marginTop: 6, gap: 6 }}>
+                  <div className="grow" style={{ fontSize: 13 }}>
+                    <div>
+                      {sk.name}
+                      {sk.description ? '：' + sk.description : ''}
+                    </div>
+                    <div className="muted" style={{ fontSize: 12 }}>
+                      {t('skill_usage', { n: String(sk.usageCount), steps: String(sk.steps.length) })}
+                      {' · '}
+                      {sk.lastUsedAt
+                        ? t('skill_last_used', { d: new Date(sk.lastUsedAt).toLocaleString() })
+                        : t('skill_never_used')}
+                    </div>
+                  </div>
+                  <button
+                    className="danger small"
+                    onClick={() => {
+                      removeSkill(sk.id);
+                      setSkillVersion((v) => v + 1);
+                    }}
+                  >
+                    {t('skill_delete')}
+                  </button>
+                </div>
+              ))}
+            </div>
+          );
+        })()}
+        <div className="row" style={{ marginTop: 8, gap: 6 }}>
+          {skillClearConfirm ? (
+            <>
+              <span className="muted" style={{ fontSize: 12 }}>{t('skill_confirm_clear')}</span>
+              <button
+                className="danger small"
+                onClick={() => {
+                  clearSkills();
+                  setSkillClearConfirm(false);
+                  setSkillVersion((v) => v + 1);
+                }}
+              >
+                {t('skill_clear_yes')}
+              </button>
+              <button className="ghost small" onClick={() => setSkillClearConfirm(false)}>
+                {t('cancel')}
+              </button>
+            </>
+          ) : (
+            <button className="ghost small" onClick={() => setSkillClearConfirm(true)}>
+              {t('skill_clear')}
             </button>
           )}
         </div>
