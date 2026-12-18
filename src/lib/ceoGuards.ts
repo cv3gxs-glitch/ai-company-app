@@ -213,3 +213,106 @@ export function classifyIntentByRules(text: string, opts: {
   // 模糊案例：交給輕量模型分類器
   return null;
 }
+
+// ---------------------------------------------------------------------------
+// 任務狀態注入（v0.50.61）：每輪把精簡結構化狀態附在工具結果後面，
+// 讓換模型／長任務時模型不用從整段歷史重建進度。預算上限固定，
+// 且 ceoAgent 會先剝掉歷史裡舊的狀態區塊，只保留最新一份，避免重複膨脹。
+// ---------------------------------------------------------------------------
+export const TASK_STATE_MARKER = '【任務狀態】';
+export const TASK_STATE_BUDGET = 600;
+export interface TaskStateInput {
+  /** 計畫步驟（沒有計畫給空陣列） */
+  steps?: Array<{ title: string; status: string }>;
+  /** 已完成動作摘要（舊→新），只取最近幾筆 */
+  recentActions?: string[];
+  /** 目前卡點／最近一次錯誤 */
+  blocker?: string;
+  budget?: number;
+}
+export function buildTaskStateBlock(input: TaskStateInput): string {
+  const budget = Math.max(120, input.budget ?? TASK_STATE_BUDGET);
+  const lines: string[] = [TASK_STATE_MARKER];
+  const steps = input.steps || [];
+  if (steps.length) {
+    const done = steps.filter((s) => s.status === 'done').length;
+    const current = steps.find((s) => s.status === 'doing') || steps.find((s) => s.status !== 'done');
+    lines.push(
+      `計畫進度：${done}/${steps.length}` +
+        (current ? `，目前：${current.title.slice(0, 60)}（${current.status}）` : '，全部完成'),
+    );
+  } else {
+    lines.push('計畫進度：無計畫步驟（直接執行）');
+  }
+  const recent = (input.recentActions || []).filter(Boolean).slice(-8);
+  lines.push('已完成動作：' + (recent.length ? recent.map((a) => a.slice(0, 40)).join('、') : '（尚無）'));
+  const blocker = (input.blocker || '').replace(/\s+/g, ' ').trim();
+  lines.push('目前卡點：' + (blocker ? blocker.slice(0, 160) : '無'));
+  let block = lines.join('\n');
+  if (block.length > budget) block = block.slice(0, budget - 1) + '…';
+  return block;
+}
+/** 剝掉一段訊息尾端舊的任務狀態區塊（注入新的一份前先清，避免歷史裡堆很多份） */
+export function stripTaskStateBlock(content: string): string {
+  const at = content.lastIndexOf('\n\n' + TASK_STATE_MARKER);
+  if (at >= 0) return content.slice(0, at);
+  return content.startsWith(TASK_STATE_MARKER) ? '' : content;
+}
+
+// ---------------------------------------------------------------------------
+// 助理模式 finish 自檢（v0.50.61）：finish 前用輕量模型逐項對照原始需求，
+// 未完成就退回迴圈補做，最多退 2 次，之後接受但在總結註明未完成項目。
+// 簡單短任務跳過自檢省額度：需求去空白 <=30 字、沒有多項目跡象、
+// 且實際動作 <=2 次，視為 trivial。
+// ---------------------------------------------------------------------------
+export const FINISH_CHECK_MAX_BOUNCES = 2;
+export const FINISH_CHECK_TRIVIAL_CHARS = 30;
+const MULTI_ITEM_RE = /(、|以及|還要|另外|同時|順便|並|然後|接著|之後|第一|第二|1[.、)]|2[.、)]|[-*]\s)/;
+export function finishCheckSkipReason(input: {
+  requirement: string;
+  actionCount: number;
+}): string | null {
+  const compact = (input.requirement || '').replace(/\s+/g, '');
+  if (!compact) return 'no-requirement';
+  if (compact.length <= FINISH_CHECK_TRIVIAL_CHARS && !MULTI_ITEM_RE.test(input.requirement) && input.actionCount <= 2)
+    return 'trivial';
+  return null;
+}
+export interface FinishCheckResult {
+  complete: boolean;
+  missing: string[];
+}
+/** 解析輕量模型回的 JSON；解析不出來回 null（呼叫端照常接受 finish，不擋使用者） */
+export function parseFinishCheck(text: string): FinishCheckResult | null {
+  const m = /\{[\s\S]*\}/.exec(text || '');
+  if (!m) return null;
+  try {
+    const data = JSON.parse(m[0]) as { complete?: unknown; missing?: unknown };
+    const missing = Array.isArray(data.missing)
+      ? data.missing.map((x) => String(x).trim()).filter(Boolean).slice(0, 8)
+      : [];
+    if (typeof data.complete !== 'boolean' && missing.length === 0) return null;
+    return { complete: data.complete === true && missing.length === 0, missing };
+  } catch {
+    return null;
+  }
+}
+export type FinishCheckDecision = 'accept' | 'bounce' | 'accept-with-note';
+/** 依已退回次數決定：完整→接受；未完成且未達上限→退回；達上限→接受但註明 */
+export function decideFinishCheck(bouncesSoFar: number, check: FinishCheckResult): FinishCheckDecision {
+  if (check.complete || check.missing.length === 0) return 'accept';
+  return bouncesSoFar < FINISH_CHECK_MAX_BOUNCES ? 'bounce' : 'accept-with-note';
+}
+/** 退回迴圈時給模型的訊息：列出未完成項目，請補做後再 finish */
+export function finishBounceLine(missing: string[], bounce: number): string {
+  return (
+    `【完成自檢未通過（第 ${bounce}/${FINISH_CHECK_MAX_BOUNCES} 次退回）】` +
+    '對照使用者的原始需求，下面項目還沒完成或總結裡沒交代：\n' +
+    missing.map((x, i) => `${i + 1}. ${x}`).join('\n') +
+    '\n請直接用工具把這些補做完（做不到就照實說明原因），再呼叫 finish 並在 summary 逐項交代。不要重做已經完成的部分。'
+  );
+}
+/** 退回達上限仍未完成時，附在總結後面的註明 */
+export function finishIncompleteNote(missing: string[]): string {
+  return '\n\n（完成自檢提醒：以下項目可能還沒完成，請你確認：' + missing.join('；') + '）';
+}

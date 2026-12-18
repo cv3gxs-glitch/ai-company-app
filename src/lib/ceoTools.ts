@@ -248,6 +248,11 @@ function pickCloudKey(keys: KeyEntry[], modelHint: string): KeyEntry | null {
  */
 export const CEO_TOOL_PROMPT = buildToolPrompt(VIDEO_GEN_ENABLED);
 
+/** 依意圖組載入的工具清單（v0.50.61）；groups 省略＝全部載入 */
+export function ceoToolPromptFor(groups?: readonly import('./toolRegistry').ToolIntentGroup[]): string {
+  return buildToolPrompt(VIDEO_GEN_ENABLED, groups);
+}
+
 export const CEO_ACTION_PROTOCOL = `要動手時，整則回覆只輸出一個 <ceo>…</ceo> 區塊，裡面是 JSON 陣列（一次可以排多個動作，照順序執行；不需要動作就跟一般聊天一樣直接回文字，不要加 <ceo>）：
 <ceo>[{"tool":"工具名稱","args":{...}}]</ceo>
 也可以只放一個物件：<ceo>{"tool":"...","args":{...}}</ceo>。

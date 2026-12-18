@@ -31,8 +31,14 @@ import {
   PARALLEL_READONLY_TOOL_NAMES,
   PLAN_ALLOWED_TOOL_NAMES,
   PLAN_BLOCKED_WRITE_TOOL_NAMES,
+  TOOL_INTENT_LABELS,
   TOOL_NAMES,
+  getToolDef,
+  isToolLoaded,
+  selectToolGroups,
   toolActionLabel,
+  toolIntentGroups,
+  type ToolIntentGroup,
 } from './toolRegistry';
 import { isNative, LocalModel } from './native';
 import {
@@ -165,12 +171,19 @@ import { createStreamThrottle, type StreamThrottle } from './streamThrottle';
 import {
   actionFingerprint,
   askUserRejectedLine,
+  buildTaskStateBlock,
   canAskUser,
   classifyIntentByRules,
   compileErrorFingerprint,
+  decideFinishCheck,
+  finishBounceLine,
+  finishCheckSkipReason,
+  finishIncompleteNote,
   maybeToolFailureText,
   nextRepeat,
+  parseFinishCheck,
   repeatWarning,
+  stripTaskStateBlock,
   toolFailureLine,
   withToolFailureFeedback,
   type CeoIntentMode,
@@ -326,6 +339,166 @@ function noteActionRepeat(
     }
   }
   return warning;
+}
+
+/**
+ * 未載入工具擴組（v0.50.61）：模型呼叫了已知但未載入意圖組的工具時不硬失敗，
+ * 把該組加入載入清單、重建系統提示，回傳請模型下一輪照格式重試的訊息。
+ * 已載入（或 core）回 null，照常執行。
+ */
+function expandToolGroupIfNeeded(ctx: RunCtx, name: string): string | null {
+  if (!getToolDef(name) || isToolLoaded(name, ctx.toolGroups)) return null;
+  const group = toolIntentGroups(name).find((g) => g !== 'core') || 'system';
+  ctx.toolGroups = [...ctx.toolGroups, group];
+  ctx.systemPrompt = buildSystemPrompt(ctx);
+  recordDiag({
+    category: 'tool',
+    source: 'ceo.tool-group.expand',
+    message: `模型呼叫未載入工具 ${name}，自動載入「${TOOL_INTENT_LABELS[group]}」組並請其重試`,
+    meta: { tool: name, group, loaded: ctx.toolGroups.join(',') },
+  });
+  logTask(ctx.task.id, 'tool', `自動載入「${TOOL_INTENT_LABELS[group]}」工具組（模型要用 ${name}）`);
+  return (
+    `${name}：這個工具屬於「${TOOL_INTENT_LABELS[group]}」組，剛才系統提示還沒載入它的說明，所以這次沒有執行（不是失敗）。` +
+    `系統已把該組完整說明載入，請下一輪照正確參數格式重新呼叫 ${name}。`
+  );
+}
+
+/** 真正不認得的工具：不硬失敗，告訴模型目前載入與可自動載入的組 */
+function unknownToolLine(ctx: RunCtx, name: string): string {
+  const loaded = ['core', ...ctx.toolGroups].map((g) => TOOL_INTENT_LABELS[g as ToolIntentGroup]).join('、');
+  return (
+    `${name}：沒有這個工具。目前已載入的工具組：${loaded}；` +
+    '其他組的工具名稱列在系統提示的【尚未載入的工具組】索引，照名稱呼叫就會自動載入該組說明。' +
+    '請改用清單裡存在的工具名稱，不要自創工具名。'
+  );
+}
+
+/** 記錄本輪動作與卡點，供任務狀態注入與 finish 自檢使用 */
+function noteRoundActions(
+  ctx: RunCtx,
+  actions: Array<{ tool: string; args?: Record<string, unknown> }>,
+  resultLines: string[],
+): void {
+  for (const a of actions) {
+    const path = typeof a.args?.path === 'string' ? ' ' + a.args.path : '';
+    ctx.recentActions.push(a.tool + path);
+  }
+  if (ctx.recentActions.length > 24) ctx.recentActions = ctx.recentActions.slice(-24);
+  ctx.totalActions += actions.length;
+  const failures = resultLines.filter((l) => /失敗：|被擋下/.test(l));
+  ctx.lastBlocker = failures.length ? failures[failures.length - 1].split('\n')[0].slice(0, 160) : '';
+}
+
+/**
+ * 任務狀態區塊（v0.50.61）：附在每輪給模型的訊息尾端。
+ * 先剝掉歷史訊息裡舊的狀態區塊，只保留最新一份，避免重複膨脹。
+ */
+function taskStateSuffix(ctx: RunCtx): string {
+  for (const m of ctx.messages) {
+    if (m.role === 'user' && typeof m.content === 'string') m.content = stripTaskStateBlock(m.content);
+  }
+  const plan = getCeoTask(ctx.task.id)?.plan || ctx.task.plan;
+  return (
+    '\n\n' +
+    buildTaskStateBlock({
+      steps: plan?.steps,
+      recentActions: ctx.recentActions,
+      blocker: ctx.lastBlocker,
+    })
+  );
+}
+
+/**
+ * 助理模式 finish 自檢（v0.50.61）：輕量模型逐項對照原始需求與總結。
+ * trivial 短任務跳過；未完成退回迴圈（上限 2 次，達上限接受但註明）；
+ * 自檢本身失敗一律接受 finish，不擋使用者。結果都記診斷。
+ */
+async function runFinishSelfCheck(
+  ctx: RunCtx,
+  summary: string,
+): Promise<{ decision: 'accept' | 'bounce'; summary: string; bounceLine?: string }> {
+  const taskId = ctx.task.id;
+  const skip = finishCheckSkipReason({ requirement: ctx.task.requirement, actionCount: ctx.totalActions });
+  if (skip) {
+    recordDiag({
+      category: 'tool',
+      source: 'ceo.finish-check',
+      message: `finish 自檢跳過（${skip}）`,
+      meta: { skipped: skip, actions: ctx.totalActions },
+    });
+    return { decision: 'accept', summary };
+  }
+  try {
+    const plan = getCeoTask(taskId)?.plan || ctx.task.plan;
+    const system =
+      '你是完成度檢查員。把使用者的原始需求逐項拆開，對照助理的總結與已完成動作，判斷每一項是否真的完成並有交代。' +
+      '只回傳一個 JSON，不要有其他文字或 code fence：{"complete":true或false,"missing":["未完成或沒交代的項目"]}。' +
+      '總結有逐項交代、或項目明顯已由工具完成，就算完成；不要吹毛求疵，不要要求總結以外的格式。';
+    const user =
+      '【原始需求】\n' + ctx.task.requirement.slice(0, 3000) +
+      (plan?.steps?.length ? '\n\n【計畫步驟】\n' + plan.steps.map((st) => `- ${st.title}（${st.status}）`).join('\n') : '') +
+      '\n\n【已完成動作】\n' + (ctx.recentActions.join('、') || '（無工具動作，直接回覆）') +
+      '\n\n【助理的 finish 總結】\n' + summary.slice(0, 4000);
+    const res = await callModel([{ role: 'user', content: user }], system, {
+      keys: ctx.keys,
+      settings: ctx.settings,
+      choice: 'auto',
+      signal: ctx.signal,
+      maxTokens: 600,
+      purpose: 'light',
+    });
+    ctx.callsThisRun += 1;
+    ctx.tokensThisRun += res.tokens;
+    const check = parseFinishCheck(res.text);
+    if (!check) {
+      recordDiag({
+        category: 'parse',
+        source: 'ceo.finish-check',
+        message: 'finish 自檢回覆無法解析，照常接受 finish',
+        meta: { bounces: ctx.finishBounces },
+      });
+      return { decision: 'accept', summary };
+    }
+    const decision = decideFinishCheck(ctx.finishBounces, check);
+    if (decision === 'bounce') {
+      ctx.finishBounces += 1;
+      recordDiag({
+        category: 'tool',
+        source: 'ceo.finish-check',
+        message: `finish 自檢未通過，第 ${ctx.finishBounces} 次退回補做：${check.missing.join('；')}`,
+        meta: { bounces: ctx.finishBounces, missing: check.missing.length },
+      });
+      logTask(taskId, 'retry', `完成自檢未通過（第 ${ctx.finishBounces} 次退回）：${check.missing.join('；').slice(0, 160)}`);
+      return { decision: 'bounce', summary, bounceLine: finishBounceLine(check.missing, ctx.finishBounces) };
+    }
+    if (decision === 'accept-with-note') {
+      recordDiag({
+        category: 'tool',
+        source: 'ceo.finish-check',
+        message: `finish 自檢退回達上限，接受並註明未完成：${check.missing.join('；')}`,
+        meta: { bounces: ctx.finishBounces, missing: check.missing.length },
+      });
+      logTask(taskId, 'retry', '完成自檢退回達上限，接受 finish 並在總結註明未完成項目');
+      return { decision: 'accept', summary: summary + finishIncompleteNote(check.missing) };
+    }
+    recordDiag({
+      category: 'tool',
+      source: 'ceo.finish-check',
+      message: 'finish 自檢通過',
+      meta: { bounces: ctx.finishBounces },
+    });
+    return { decision: 'accept', summary };
+  } catch (e) {
+    if (isAbort(e) || ctx.signal.aborted) throw abortError();
+    recordDiag({
+      category: 'tool',
+      source: 'ceo.finish-check',
+      message: 'finish 自檢呼叫失敗，照常接受 finish：' + (e instanceof Error ? e.message : String(e)),
+      meta: { bounces: ctx.finishBounces },
+    });
+    return { decision: 'accept', summary };
+  }
 }
 
 /** 用快速便宜的模型判斷這則訊息要交給哪一種流程；失敗或信心不足回 null 用關鍵字規則 */
@@ -1294,6 +1467,16 @@ interface RunCtx {
   forceThinkOnce: boolean;
   /** 重複動作偵測（v0.50.60）：上一個動作指紋與連續次數 */
   repeat: RepeatState | null;
+  /** 意圖分組載入的工具組（v0.50.61，core 永遠載入；呼叫未載入工具時自動擴組） */
+  toolGroups: ToolIntentGroup[];
+  /** 最近完成動作（任務狀態注入用，上限 24 筆） */
+  recentActions: string[];
+  /** 本次執行累計動作數（finish 自檢 trivial 判斷用） */
+  totalActions: number;
+  /** 目前卡點／最近一次工具錯誤（任務狀態注入用） */
+  lastBlocker: string;
+  /** finish 自檢已退回次數（v0.50.61，上限 2） */
+  finishBounces: number;
 }
 
 function makeTask(requirement: string, repo: string, kind: CeoTaskKind): CeoTask {
@@ -1668,6 +1851,11 @@ async function initRepoCtx(
     tokensThisRun: 0,
     forceThinkOnce: false,
     repeat: null,
+    toolGroups: selectToolGroups({ kind: 'app', requirement: task.requirement }),
+    recentActions: [],
+    totalActions: 0,
+    lastBlocker: '',
+    finishBounces: 0,
   };
   // 讓工具內的進度更新直接反映到這個任務
   ctx.toolCtx.stage = (s: string) => stageOf(ctx, s);
@@ -1743,6 +1931,11 @@ async function initAssistantCtx(
     tokensThisRun: 0,
     forceThinkOnce: false,
     repeat: null,
+    toolGroups: selectToolGroups({ kind: 'assistant', requirement: task.requirement }),
+    recentActions: [],
+    totalActions: 0,
+    lastBlocker: '',
+    finishBounces: 0,
   };
   ctx.toolCtx.stage = (s: string) => stageOf(ctx, s);
   return ctx;
@@ -3670,6 +3863,18 @@ async function executePlanning(
         resultLines.push(`${name}：規劃階段還不能寫檔或 commit，請先用 propose_plan 提出計畫等使用者核准。`);
         continue;
       }
+      if (!getToolDef(name)) {
+        resultLines.push(unknownToolLine(ctx, name));
+        continue;
+      }
+      // v0.50.61：規劃階段能用的工具若未載入意圖組，先擴組請模型重試，不硬失敗
+      if (PLAN_ALLOWED_TOOLS.has(name) || planningHandlers[name] || name === 'remember') {
+        const expandLine = expandToolGroupIfNeeded(ctx, name);
+        if (expandLine) {
+          resultLines.push(expandLine);
+          continue;
+        }
+      }
       const planningHandler = planningHandlers[name];
       if (planningHandler) {
         const flow = await planningHandler(name, args);
@@ -3692,7 +3897,11 @@ async function executePlanning(
         const batch: Array<{ tool: string; args: Record<string, unknown> }> = [{ tool: name, args }];
         if (PARALLEL_READONLY_TOOLS.has(name)) {
           let j = ai + 1;
-          while (j < parsed.actions.length && PARALLEL_READONLY_TOOLS.has(parsed.actions[j].tool)) {
+          while (
+            j < parsed.actions.length &&
+            PARALLEL_READONLY_TOOLS.has(parsed.actions[j].tool) &&
+            isToolLoaded(parsed.actions[j].tool, ctx.toolGroups)
+          ) {
             batch.push({ tool: parsed.actions[j].tool, args: parsed.actions[j].args || {} });
             j++;
           }
@@ -3747,9 +3956,10 @@ async function executePlanning(
     if (parsed.prose && parsed.prose.trim()) {
       addCeoMessage({ role: 'assistant', text: parsed.prose.trim().slice(0, 500), kind: 'note', taskId });
     }
+    noteRoundActions(ctx, parsed.actions, resultLines);
     ctx.messages.push({
       role: 'user',
-      content: '【工具結果】\n' + withToolFailureFeedback(resultLines).join('\n\n'),
+      content: '【工具結果】\n' + withToolFailureFeedback(resultLines).join('\n\n') + taskStateSuffix(ctx),
     });
   }
 }
@@ -3856,7 +4066,7 @@ async function executeTask(
     }
 
     if (parsed.actions.length === 0) {
-      const prose = parsed.prose || res.text;
+      let prose = parsed.prose || res.text;
       // App 任務：編譯還沒成功時，模型只回文字不算完成。先自動催修並換下一顆模型，兩次都不動才標失敗。
       if (appBuildUnresolved(ctx)) {
         const errLine = (getCeoTask(taskId)?.error || ctx.task.error || '').trim();
@@ -3910,6 +4120,20 @@ async function executeTask(
         consecutiveNoOp = 0;
         continue;
       }
+      // v0.50.61：助理模式直接回文字收尾也做 finish 自檢，未完成退回補做
+      if (ctx.kind === 'assistant') {
+        const check = await runFinishSelfCheck(ctx, prose);
+        if (check.decision === 'bounce') {
+          ctx.messages.push({ role: 'assistant', content: res.text.slice(0, 20000) });
+          ctx.messages.push({
+            role: 'user',
+            content: check.bounceLine + taskStateSuffix(ctx),
+          });
+          consecutiveNoOp = 0;
+          continue;
+        }
+        prose = check.summary;
+      }
       addCeoMessage({ role: 'assistant', text: prose, kind: 'text', taskId });
       patchCeoTask(taskId, {
         status: 'success',
@@ -3943,6 +4167,16 @@ async function executeTask(
       const name = action.tool;
       const args = action.args || {};
       stageOf(ctx, toolActionLabel(name, args));
+      if (!getToolDef(name)) {
+        resultLines.push(unknownToolLine(ctx, name));
+        continue;
+      }
+      // v0.50.61：未載入意圖組的工具先擴組載入說明，請模型下一輪重試，不硬失敗
+      const expandLine = expandToolGroupIfNeeded(ctx, name);
+      if (expandLine) {
+        resultLines.push(expandLine);
+        continue;
+      }
       const agentHandler = agentHandlers[name];
       if (agentHandler) {
         await agentHandler(name, args);
@@ -3952,7 +4186,11 @@ async function executeTask(
       if (PARALLEL_READONLY_TOOLS.has(name)) {
         const batch: Array<{ tool: string; args: Record<string, unknown> }> = [{ tool: name, args }];
         let j = ai + 1;
-        while (j < parsed.actions.length && PARALLEL_READONLY_TOOLS.has(parsed.actions[j].tool)) {
+        while (
+          j < parsed.actions.length &&
+          PARALLEL_READONLY_TOOLS.has(parsed.actions[j].tool) &&
+          isToolLoaded(parsed.actions[j].tool, ctx.toolGroups)
+        ) {
           batch.push({ tool: parsed.actions[j].tool, args: parsed.actions[j].args || {} });
           j++;
         }
@@ -4000,6 +4238,7 @@ async function executeTask(
     committedSha = agentEnv.committedSha;
     finishSummary = agentEnv.finishSummary;
     askedQuestion = agentEnv.askedQuestion;
+    noteRoundActions(ctx, parsed.actions, resultLines);
     const repeatWarn = noteActionRepeat(ctx, parsed.actions);
     ctx.messages.push({ role: 'assistant', content: res.text.slice(0, 20000) });
 
@@ -4017,6 +4256,25 @@ async function executeTask(
     }
 
     if (finishSummary !== null && !committedSha) {
+      // v0.50.61：助理模式 finish 前輕量自檢，未完成退回補做（上限 2 次）
+      if (ctx.kind === 'assistant') {
+        const check = await runFinishSelfCheck(ctx, finishSummary);
+        if (check.decision === 'bounce') {
+          if (repeatWarn) resultLines.push(repeatWarn);
+          ctx.messages.push({
+            role: 'user',
+            content:
+              '【工具結果】\n' +
+              withToolFailureFeedback(resultLines).join('\n\n') +
+              '\n\n' +
+              check.bounceLine +
+              taskStateSuffix(ctx),
+          });
+          consecutiveNoOp = 0;
+          continue;
+        }
+        finishSummary = check.summary;
+      }
       const taskNow = getCeoTask(taskId) || ctx.task;
       const shown =
         ctx.kind === 'app' && taskNow.apkUrl ? finalMessage(taskNow, finishSummary) : finishSummary;
@@ -4065,7 +4323,7 @@ async function executeTask(
     }
     ctx.messages.push({
       role: 'user',
-      content: '【工具結果】\n' + withToolFailureFeedback(resultLines).join('\n\n'),
+      content: '【工具結果】\n' + withToolFailureFeedback(resultLines).join('\n\n') + taskStateSuffix(ctx),
     });
 
     if (committedSha) {
@@ -4083,7 +4341,7 @@ async function executeTask(
         // 這次編譯有上傳產物：讓 CEO 先看過產物再收尾（確認結果正常或發現問題直接修）
         if (outcome.checkPrompt) {
           if (finishSummary !== null) savedSummary = finishSummary;
-          ctx.messages.push({ role: 'user', content: outcome.checkPrompt });
+          ctx.messages.push({ role: 'user', content: outcome.checkPrompt + taskStateSuffix(ctx) });
           consecutiveNoOp = 0;
           continue;
         }
@@ -4182,7 +4440,7 @@ async function executeTask(
       }
       if (finishSummary !== null) savedSummary = finishSummary;
       if (outcome.prompt) {
-        ctx.messages.push({ role: 'user', content: outcome.prompt });
+        ctx.messages.push({ role: 'user', content: outcome.prompt + taskStateSuffix(ctx) });
       }
       consecutiveNoOp = 0;
       continue;

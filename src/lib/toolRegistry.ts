@@ -129,15 +129,187 @@ export const AGENT_TOOL_NAMES: string[] = TOOL_DEFS.filter((d) => d.owner === 'a
 /** 全部正式工具名（提示清單順序） */
 export const TOOL_NAMES: string[] = TOOL_DEFS.map((d) => d.name);
 
-/** 產生 CEO 系統提示的工具清單（與舊手寫字串逐字相同） */
-export function buildToolPrompt(videoGenEnabled: boolean): string {
-  const sections = TOOL_GROUP_HEADINGS.map((heading, gi) => {
-    const lines = TOOL_DEFS.filter(
-      (d) => d.group === gi && d.promptLine && (videoGenEnabled || !d.videoOnly),
-    ).map((d) => d.promptLine);
-    return heading + '\n' + lines.join('\n');
-  });
-  return TOOL_PROMPT_HEADER + '\n' + sections.join('\n\n') + '\n' + TOOL_PROMPT_FOOTER;
+/** 產生 CEO 系統提示的工具清單（不帶 groups＝全部載入，與舊版逐字相同） */
+export function buildToolPrompt(videoGenEnabled: boolean, groups?: readonly ToolIntentGroup[]): string {
+  if (!groups) {
+    const sections = TOOL_GROUP_HEADINGS.map((heading, gi) => {
+      const lines = TOOL_DEFS.filter(
+        (d) => d.group === gi && d.promptLine && (videoGenEnabled || !d.videoOnly),
+      ).map((d) => d.promptLine);
+      return heading + '\n' + lines.join('\n');
+    });
+    return TOOL_PROMPT_HEADER + '\n' + sections.join('\n\n') + '\n' + TOOL_PROMPT_FOOTER;
+  }
+  // v0.50.61 意圖分組載入：core 永遠在，其餘只載入相關組；
+  // 未載入的工具只列名稱索引，模型照名稱呼叫時系統會載入該組並請它重試。
+  const loaded = new Set<ToolIntentGroup>(['core', ...groups]);
+  const shown = new Set<string>();
+  const sections: string[] = [];
+  for (const g of TOOL_INTENT_GROUPS) {
+    if (!loaded.has(g)) continue;
+    const lines: string[] = [];
+    for (const d of TOOL_DEFS) {
+      if (!d.promptLine || shown.has(d.name)) continue;
+      if (d.videoOnly && !videoGenEnabled) continue;
+      if (!toolIntentGroups(d.name).includes(g)) continue;
+      shown.add(d.name);
+      lines.push(d.promptLine);
+    }
+    if (lines.length) sections.push(TOOL_INTENT_HEADINGS[g] + '\n' + lines.join('\n'));
+  }
+  const unloaded: string[] = [];
+  for (const g of TOOL_INTENT_GROUPS) {
+    if (g === 'core' || loaded.has(g)) continue;
+    const names = TOOL_DEFS.filter(
+      (d) =>
+        toolIntentGroups(d.name).includes(g) &&
+        !isToolLoaded(d.name, Array.from(loaded)) &&
+        (videoGenEnabled || !d.videoOnly),
+    ).map((d) => d.name);
+    if (names.length) unloaded.push(TOOL_INTENT_LABELS[g] + '：' + names.join('、'));
+  }
+  const index = unloaded.length
+    ? '\n\n【尚未載入的工具組】下面只列名稱、沒有參數說明。需要用到時直接照名稱呼叫該工具，系統會把那一組的完整說明載入系統提示，並請你下一輪照正確格式重試，不要因為沒看到說明就說做不到：\n' +
+      unloaded.join('\n')
+    : '';
+  return TOOL_PROMPT_HEADER + '\n' + sections.join('\n\n') + '\n' + TOOL_PROMPT_FOOTER + index;
+}
+
+// ---------------------------------------------------------------------------
+// 意圖分組（v0.50.61）：把既有 group 0-4 的工具依用途映射到
+// core（永遠載入）／code 寫程式／media 媒體／life 生活／research 研究／system 系統。
+// 一個工具可屬多組（例如 image_search 媒體與研究都常用）；提示只顯示一次。
+// 依任務意圖只載入相關組，省下每輪系統提示字數；模型呼叫未載入工具時
+// 由 ceoAgent 把該組加入載入清單、重建系統提示並請模型重試（不硬失敗）。
+// ---------------------------------------------------------------------------
+export type ToolIntentGroup = 'core' | 'code' | 'media' | 'life' | 'research' | 'system';
+export const TOOL_INTENT_GROUPS: ToolIntentGroup[] = ['core', 'code', 'media', 'life', 'research', 'system'];
+export const TOOL_INTENT_LABELS: Record<ToolIntentGroup, string> = {
+  core: '核心',
+  code: '寫程式',
+  media: '媒體',
+  life: '生活',
+  research: '研究',
+  system: '系統',
+};
+export const TOOL_INTENT_HEADINGS: Record<ToolIntentGroup, string> = {
+  core: '【核心工具】（任何模式都能用）',
+  code: '【寫程式：GitHub repo、編譯與雲端腳本】',
+  media: '【媒體：圖片、語音、影片、翻譯】',
+  life: '【生活：提醒、行事曆、通知、信件、目標】',
+  research: '【研究：上網、紀錄、問其他模型、圓桌】',
+  system: '【系統：模型與技能狀態】',
+};
+const TOOL_INTENT_MAP: Record<string, ToolIntentGroup[]> = {
+  // core：每個任務都可能用到，永遠載入
+  propose_plan: ['core'],
+  plan_step: ['core'],
+  remember: ['core'],
+  ask_user: ['core'],
+  finish: ['core'],
+  // code：原 group 0（GitHub 連線）、2（repo 程式碼）、3（編譯現場）
+  github_status: ['code', 'system'],
+  github_list_repos: ['code'],
+  github_create_repo: ['code'],
+  github_set_repo: ['code'],
+  list_files: ['code'],
+  read_file: ['code'],
+  search_code: ['code'],
+  write_file: ['code'],
+  edit_file: ['code'],
+  append_file: ['code'],
+  delete_file: ['code'],
+  self_check: ['code'],
+  commit: ['code'],
+  check_run: ['code'],
+  read_run_log: ['code'],
+  list_artifacts: ['code'],
+  view_artifact: ['code'],
+  start_workflow: ['code'],
+  run_cloud_script: ['code', 'research'],
+  // life：原 group 1 的排程／行事曆／通知／信件／目標
+  schedule_reminder: ['life'],
+  list_reminders: ['life'],
+  cancel_reminder: ['life'],
+  schedule_task: ['life'],
+  list_events: ['life'],
+  create_event: ['life'],
+  read_notifications: ['life'],
+  search_email: ['life', 'research'],
+  read_email: ['life'],
+  send_email: ['life'],
+  create_goal: ['life'],
+  update_goal: ['life'],
+  list_goals: ['life'],
+  // media
+  image_search: ['media', 'research'],
+  generate_image: ['media'],
+  generate_image_local: ['media'],
+  upscale_image: ['media'],
+  ocr_image: ['media', 'research'],
+  translate_text: ['media'],
+  text_to_speech: ['media'],
+  speak_text: ['media'],
+  voice_clone: ['media'],
+  generate_video: ['media'],
+  image_to_video: ['media'],
+  live_translate: ['media'],
+  meeting_summary: ['media', 'research'],
+  // research
+  ask_model: ['research', 'code'],
+  local_chat: ['research'],
+  web_search: ['research', 'code'],
+  web_fetch: ['research', 'code'],
+  rag_search: ['research'],
+  rag_add: ['research'],
+  roundtable: ['research'],
+  // system：技能與模型狀態
+  save_skill: ['system'],
+  list_skills: ['system'],
+  use_skill: ['system'],
+  capability_status: ['system'],
+  model_status: ['system'],
+  model_memory: ['system'],
+  download_model: ['system'],
+};
+/** 某工具屬哪些意圖組（未登錄的新工具歸 system，確保至少一組載得到） */
+export function toolIntentGroups(name: string): ToolIntentGroup[] {
+  return TOOL_INTENT_MAP[name] || ['system'];
+}
+/** 工具在目前載入組裡嗎（core 永遠算載入） */
+export function isToolLoaded(name: string, groups: readonly ToolIntentGroup[]): boolean {
+  const own = toolIntentGroups(name);
+  return own.includes('core') || own.some((g) => groups.includes(g));
+}
+const CODE_INTENT_RE = /(程式|寫碼|code|app|apk|github|repo|編譯|bug|修好|網站|遊戲|小工具|gradle|workflow|commit|push|腳本|script|python|javascript|kotlin)/i;
+const MEDIA_INTENT_RE = /(圖|照片|圖片|畫|影片|視頻|語音|聲音|唸|念|翻譯|聽譯|錄音|會議|ocr|辨識文字|放大|海報|頭像|插圖|動畫)/i;
+const LIFE_INTENT_RE = /(提醒|行事曆|日曆|排程|通知|信件|郵件|email|gmail|寄信|目標|待辦|鬧鐘|生日|會議邀請|約|行程)/i;
+const RESEARCH_INTENT_RE = /(查|搜尋|研究|報告|簡報|比較|新聞|資料|圓桌|討論|分析|摘要|整理|紀錄|知識|為什麼|怎麼|如何|是什麼|介紹|推薦|價格|天氣)/i;
+const SYSTEM_INTENT_RE = /(模型|下載|技能|能力|金鑰|額度|設定|狀態|記憶)/i;
+/**
+ * 依任務種類與需求文字挑要載入的意圖組（core 不用列，永遠載入）。
+ * 做 App：寫程式＋研究（查文件／問模型）＋系統（技能／模型狀態）。
+ * 助理：關鍵字命中哪組載哪組；完全沒命中（純聊天）只載研究組備用，
+ * 其餘靠未載入索引＋呼叫時自動載入。
+ */
+export function selectToolGroups(opts: {
+  kind: 'app' | 'assistant';
+  mode?: 'plan' | 'exec' | 'assistant';
+  requirement: string;
+}): ToolIntentGroup[] {
+  if (opts.kind === 'app') return ['code', 'research', 'system'];
+  const text = opts.requirement || '';
+  const groups: ToolIntentGroup[] = [];
+  if (CODE_INTENT_RE.test(text)) groups.push('code');
+  if (MEDIA_INTENT_RE.test(text)) groups.push('media');
+  if (LIFE_INTENT_RE.test(text)) groups.push('life');
+  if (RESEARCH_INTENT_RE.test(text)) groups.push('research');
+  if (SYSTEM_INTENT_RE.test(text)) groups.push('system');
+  if (groups.length === 0) groups.push('research');
+  // 助理任務也常要記技能／看目標以外的系統狀態時靠自動載入；但研究型任務
+  // 幾乎都會用到技能清單對照，系統組很小，一併載入省一輪重試。
+  if (!groups.includes('system') && groups.includes('research')) groups.push('system');
+  return groups;
 }
 
 export const PARALLEL_READONLY_TOOL_NAMES: ReadonlySet<string> = new Set(

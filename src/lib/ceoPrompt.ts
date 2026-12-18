@@ -2,7 +2,8 @@
 // 只放純函式：計畫正規化／文字化、系統 prompt 與起始 prompt 組裝；
 // 執行狀態（RunCtx）只讀取下面 CeoPromptCtx 列出的欄位。
 
-import { CEO_ACTION_PROTOCOL, CEO_SYSTEM_RULES, CEO_TOOL_PROMPT } from './ceoTools';
+import { CEO_ACTION_PROTOCOL, CEO_SYSTEM_RULES, ceoToolPromptFor } from './ceoTools';
+import type { ToolIntentGroup } from './toolRegistry';
 import { cleanIncoming, sanitizeRepoName } from './ceoParse';
 import type { CeoPlan, CeoPlanOption, CeoPlanStep, CeoTask, CeoTaskKind } from './ceoStore';
 
@@ -27,6 +28,8 @@ export interface CeoPromptCtx {
   /** 進行中的長期目標（goalStore，v0.50.56），已套字數預算 */
   goalsText: string;
   chatDigest: string;
+  /** 意圖分組載入的工具組（v0.50.61）；省略＝全部載入 */
+  toolGroups?: ToolIntentGroup[];
 }
 
 export function strList(v: unknown, max = 12): string[] {
@@ -171,7 +174,7 @@ export function buildSystemPrompt(ctx: CeoPromptCtx): string {
   lines.push('你和使用者在同一段對話裡：請延續前文已經談過的內容，不要重複問使用者已經講過的事，也不要說自己沒有上下文。');
   lines.push(CEO_SYSTEM_RULES);
   lines.push(CEO_ACTION_PROTOCOL);
-  lines.push(CEO_TOOL_PROMPT);
+  lines.push(ceoToolPromptFor(ctx.toolGroups));
   lines.push(ctx.capText);
   lines.push('【專案記憶】\n' + ctx.memoryText);
   if (ctx.modelMemoryText) lines.push(ctx.modelMemoryText);
