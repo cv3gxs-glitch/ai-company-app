@@ -54,10 +54,11 @@ captures/
 # Comment next line if keeping position of elements in Navigation Editor is relevant for you
 .idea/navEditor.xml
 
-# Keystore files
-# Uncomment the following lines if you do not want to check your keystore files in.
-#*.jks
-#*.keystore
+# Keystore files：簽章金鑰只放 GitHub Secrets，絕不進版控
+*.jks
+*.keystore
+*.p12
+keystore/
 
 # External native build folder generated in Android Studio 2.2 and later
 .externalNativeBuild

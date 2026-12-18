@@ -4,11 +4,9 @@
  * - 上傳整包 zip → 原樣放進 repo，由 workflow 解壓編譯
  * - 產生一鍵腳本（Bash / PowerShell / Python）在電腦上生出同樣的資料夾
  *
- * 專案都帶同一份 GitHub Actions 設定：固定簽章（第一次自動產生）＋版本號自動遞增，
- * 所以同一個 App 的新版可以直接覆蓋安裝、資料保留。
+ * 專案都帶同一份 GitHub Actions 設定：簽章金鑰只放該 repo 的 GitHub Secrets＋版本號自動遞增，
+ * 所以同一個 App 的新版可以直接覆蓋安裝、資料保留；金鑰與密碼絕不進版控。
  */
-
-export const KEYSTORE_PASS = 'apkfarm2026';
 
 export interface ProjectFiles {
   [path: string]: string;
@@ -115,20 +113,29 @@ jobs:
           curl -sSL -o /tmp/gradle.zip https://services.gradle.org/distributions/gradle-8.7-bin.zip
           unzip -q /tmp/gradle.zip -d /tmp
           echo "/tmp/gradle-8.7/bin" >> "$GITHUB_PATH"
-      - name: 第一次建立固定簽章（之後每次沿用）
+      - name: 還原簽章金鑰（GitHub Secrets）
+        env:
+          ANDROID_KEYSTORE_BASE64: \${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: \${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: \${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: \${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          mkdir -p keystore
-          if [ ! -f keystore/app.jks ]; then
-            keytool -genkeypair -v -keystore keystore/app.jks -alias appkey \\
-              -keyalg RSA -keysize 2048 -validity 10000 \\
-              -storepass ${KEYSTORE_PASS} -keypass ${KEYSTORE_PASS} \\
-              -dname "CN=APK Farm, O=Self, C=TW"
-            git config user.name "apk-farm-bot"
-            git config user.email "apk-farm-bot@users.noreply.github.com"
-            git add keystore/app.jks
-            git commit -m "建立固定簽章金鑰 [skip ci]"
-            git push
+          missing=""
+          [ -n "$ANDROID_KEYSTORE_BASE64" ] || missing="$missing ANDROID_KEYSTORE_BASE64"
+          [ -n "$ANDROID_KEYSTORE_PASSWORD" ] || missing="$missing ANDROID_KEYSTORE_PASSWORD"
+          [ -n "$ANDROID_KEY_ALIAS" ] || missing="$missing ANDROID_KEY_ALIAS"
+          [ -n "$ANDROID_KEY_PASSWORD" ] || missing="$missing ANDROID_KEY_PASSWORD"
+          if [ -n "$missing" ]; then
+            echo "::error::缺少 GitHub Secrets:$missing（請先在 repo 的 Settings > Secrets and variables > Actions 新增，說明見 README）"
+            exit 1
           fi
+          mkdir -p keystore
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > keystore/app.p12
+          if [ ! -s keystore/app.p12 ]; then
+            echo "::error::ANDROID_KEYSTORE_BASE64 解碼後是空檔，請確認 secret 內容是 keystore 檔案的 base64"
+            exit 1
+          fi
+          echo "ANDROID_KEYSTORE_PATH=$GITHUB_WORKSPACE/keystore/app.p12" >> "$GITHUB_ENV"
       - name: 決定專案目錄
         run: |
           if [ -f project.zip ]; then
@@ -141,13 +148,17 @@ jobs:
           fi
           echo "PROJECT_DIR=$PROJ" >> "$GITHUB_ENV"
       - name: 編譯
+        env:
+          ANDROID_KEYSTORE_PASSWORD: \${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: \${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: \${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           cd "$PROJECT_DIR"
           if [ -f gradlew ]; then
             chmod +x gradlew
-            ./gradlew assembleRelease --no-daemon -PversionCode=\${GITHUB_RUN_NUMBER} || ./gradlew assembleDebug --no-daemon
+            ./gradlew assembleRelease --no-daemon -PversionCode=\${GITHUB_RUN_NUMBER}
           else
-            gradle assembleRelease --no-daemon -PversionCode=\${GITHUB_RUN_NUMBER} || gradle assembleDebug --no-daemon
+            gradle assembleRelease --no-daemon -PversionCode=\${GITHUB_RUN_NUMBER}
           fi
       - name: 發布 APK
         env:
@@ -200,14 +211,34 @@ android {
 
     signingConfigs {
         create("release") {
-            storeFile = file("../../keystore/app.jks")
-            storePassword = "${KEYSTORE_PASS}"
-            keyAlias = "appkey"
-            keyPassword = "${KEYSTORE_PASS}"
+            // 簽章只從環境變數讀（CI 由 GitHub Secrets 注入），缺失就直接失敗
+            val missingSigningEnv = listOf(
+                "ANDROID_KEYSTORE_PASSWORD",
+                "ANDROID_KEY_ALIAS",
+                "ANDROID_KEY_PASSWORD",
+            ).filter { System.getenv(it).isNullOrEmpty() }
+            if (missingSigningEnv.isNotEmpty()) {
+                throw GradleException(
+                    "缺少簽章環境變數：" + missingSigningEnv.joinToString(", ") +
+                        "（請在 GitHub Secrets 設定 ANDROID_KEYSTORE_BASE64 / ANDROID_KEYSTORE_PASSWORD / ANDROID_KEY_ALIAS / ANDROID_KEY_PASSWORD）",
+                )
+            }
+            val keystoreFile = file(System.getenv("ANDROID_KEYSTORE_PATH") ?: "../../keystore/app.p12")
+            if (!keystoreFile.exists()) {
+                throw GradleException("找不到簽章金鑰檔：" + keystoreFile.path)
+            }
+            storeFile = keystoreFile
+            storeType = "PKCS12"
+            storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+            keyAlias = System.getenv("ANDROID_KEY_ALIAS")
+            keyPassword = System.getenv("ANDROID_KEY_PASSWORD")
         }
     }
 
     buildTypes {
+        debug {
+            signingConfig = signingConfigs.getByName("release")
+        }
         release {
             isMinifyEnabled = false
             signingConfig = signingConfigs.getByName("release")
@@ -308,6 +339,7 @@ export function singleFileProject(opts: {
 </resources>
 `;
   files['.github/workflows/build.yml'] = workflowYml();
+  files['.gitignore'] = '# 簽章金鑰只放 GitHub Secrets，絕不進版控\n*.jks\n*.keystore\n*.p12\nkeystore/\n';
   files['README.md'] = readme(opts.name, 'single');
   return files;
 }
@@ -316,6 +348,7 @@ export function singleFileProject(opts: {
 export function zipProjectFiles(name: string): ProjectFiles {
   return {
     '.github/workflows/build.yml': workflowYml(),
+    '.gitignore': '# 簽章金鑰只放 GitHub Secrets，絕不進版控\n*.jks\n*.keystore\n*.p12\nkeystore/\n',
     'README.md': readme(name, 'zip'),
   };
 }
@@ -327,7 +360,13 @@ function readme(name: string, mode: 'single' | 'zip'): string {
 
 - 編譯方式：推上 main 或手動跑 GitHub Actions 的 build-apk
 - 編好的 APK 在 Releases 的 \`build-<次數>\`
-- 固定簽章：第一次編譯自動產生 \`keystore/app.jks\`，之後沿用 → 新版本可直接覆蓋安裝
+- 固定簽章：金鑰只放 GitHub Secrets，不進 repo → 新版本可直接覆蓋安裝
+- **第一次編譯前必須先設定 Secrets**：到 repo 的 Settings → Secrets and variables → Actions，新增以下四個，缺任何一個編譯會直接失敗並提示缺哪個：
+  - \`ANDROID_KEYSTORE_BASE64\`：你自己的 keystore（.p12）檔案轉成 base64 的內容
+  - \`ANDROID_KEYSTORE_PASSWORD\`：keystore 密碼
+  - \`ANDROID_KEY_ALIAS\`：金鑰別名
+  - \`ANDROID_KEY_PASSWORD\`：金鑰密碼
+- keystore 請在本機產生並自己保管備份，不要 commit 進 repo；換金鑰後舊版 App 需先移除才能安裝新版
 ${
   mode === 'zip'
     ? '- 專案原始碼在 `project.zip`，編譯時會自動解壓'

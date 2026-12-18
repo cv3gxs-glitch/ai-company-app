@@ -25,6 +25,8 @@ android/app/src/main/assets/public/
 # 簽章檔：絕對不要進版控
 *.jks
 *.keystore
+*.p12
+keystore/
 keystore.properties
 
 # 本機解開套件用的暫存
