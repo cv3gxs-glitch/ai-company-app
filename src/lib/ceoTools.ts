@@ -9,7 +9,7 @@ import { VIDEO_GEN_ENABLED } from './features';
 import { buildToolPrompt, getToolDef } from './toolRegistry';
 import { withEngineLock } from './engineMutex';
 import { makeAbortError } from './appError';
-import { recordDiag } from './diagnostics';
+import { recordDiag, recordError } from './diagnostics';
 import { locatorForValue, registerArtifact } from './artifactBus';
 import {
   addModelRule,
@@ -283,13 +283,20 @@ export async function runCeoTool(
     });
     return { text: '不認得的工具：' + name };
   }
-  if (isHeavyLocalCall(name, args || {})) {
-    return withEngineLock(() => runCeoToolInner(name, args, ctx), {
-      signal: ctx.signal,
-      onWait: () => ctx.stage('等候地端引擎空出來…'),
-    });
+  try {
+    if (isHeavyLocalCall(name, args || {})) {
+      return await withEngineLock(() => runCeoToolInner(name, args, ctx), {
+        signal: ctx.signal,
+        onWait: () => ctx.stage('等候地端引擎空出來…'),
+      });
+    }
+    return await runCeoToolInner(name, args, ctx);
+  } catch (e) {
+    // 工具內部自己接住並回文字的失敗不在此列；這裡只記沒被接住、往上拋的。
+    // 使用者取消不算工具失敗。呼叫端（ceoAgent）只把訊息放進工具結果，不重複記。
+    if (!ctx.signal?.aborted) recordError('ceo.tool.' + name, e, 'tool');
+    throw e;
   }
-  return runCeoToolInner(name, args, ctx);
 }
 
 async function runCeoToolInner(

@@ -4,6 +4,7 @@
 // 第一次使用或換手機時，只需要登入一次 Google 帳號授權雲端硬碟權限。
 
 import { Preferences } from '@capacitor/preferences';
+import { recordError } from './diagnostics';
 
 const CONN_KEY = 'ai_company_gdrive_v1';
 const META_KEY = 'ai_company_backup_meta_v1';
@@ -163,12 +164,28 @@ async function decryptPayload(text: string): Promise<BackupPayload> {
 
 // ---- Google 授權（裝置流程：顯示一組代碼，手機或電腦打開 Google 網址輸入即完成） ----
 
+
+/** 雲端備份的網路請求要有上限：沒有逾時的話網路卡住時備份／還原會無限等下去。
+ *  一般請求 30 秒；上傳／下載備份檔給 120 秒（資料量大、網路慢時才不會誤殺）。 */
+async function fetchWithTimeout(url: string, init: RequestInit | undefined, timeoutMs: number): Promise<Response> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: ctrl.signal });
+  } catch (e) {
+    if (ctrl.signal.aborted) throw new Error('Google 雲端硬碟請求逾時（timeout），請檢查網路後再試。');
+    throw e;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function postForm(url: string, form: Record<string, string>): Promise<Record<string, unknown>> {
-  const res = await fetch(url, {
+  const res = await fetchWithTimeout(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams(form).toString(),
-  });
+  }, 30000);
   const text = await res.text();
   let data: Record<string, unknown> = {};
   try {
@@ -279,9 +296,9 @@ export async function pollGdriveDeviceAuth(session: GdriveDeviceSession): Promis
   const expiresIn = Number(data.expires_in || 3600);
   let email = '';
   try {
-    const ui = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+    const ui = await fetchWithTimeout('https://www.googleapis.com/oauth2/v3/userinfo', {
       headers: { Authorization: 'Bearer ' + accessToken },
-    });
+    }, 30000);
     if (ui.ok) {
       const info = (await ui.json()) as { email?: string };
       email = info.email || '';
@@ -330,14 +347,14 @@ interface DriveFile {
   size?: string;
 }
 
-async function driveJson<T>(token: string, url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
+async function driveJson<T>(token: string, url: string, init?: RequestInit, timeoutMs = 30000): Promise<T> {
+  const res = await fetchWithTimeout(url, {
     ...init,
     headers: {
       Authorization: 'Bearer ' + token,
       ...(init?.headers || {}),
     },
-  });
+  }, timeoutMs);
   const text = await res.text();
   let data: unknown = null;
   try {
@@ -424,6 +441,7 @@ export async function backupToGdrive(): Promise<{ at: number; size: number; pref
           headers: { 'Content-Type': 'application/octet-stream' },
           body: encText,
         },
+        120000,
       );
     } else {
       const created = await driveJson<DriveFile>(
@@ -444,6 +462,7 @@ export async function backupToGdrive(): Promise<{ at: number; size: number; pref
           headers: { 'Content-Type': 'application/octet-stream' },
           body: encText,
         },
+        120000,
       );
     }
     const size = Number(file?.size || encText.length);
@@ -457,6 +476,7 @@ export async function backupToGdrive(): Promise<{ at: number; size: number; pref
     await saveBackupMeta(nextMeta);
     return { at: payload.createdAt, size, prefCount: Object.keys(prefs).length };
   } catch (e) {
+    recordError('gdrive.backup', e);
     const msg = e instanceof Error ? e.message : String(e);
     await saveBackupMeta({ ...meta, lastError: msg });
     throw e;
@@ -472,9 +492,9 @@ export async function previewGdriveRestore(): Promise<BackupPreview> {
   const folderId = await ensureBackupFolder(token);
   const file = await findBackupFile(token, folderId);
   if (!file) throw new Error('雲端硬碟的「' + BACKUP_FOLDER_NAME + '」資料夾裡還沒有備份，請先備份一次。');
-  const res = await fetch(`${DRIVE_API}/files/${file.id}?alt=media`, {
+  const res = await fetchWithTimeout(`${DRIVE_API}/files/${file.id}?alt=media`, {
     headers: { Authorization: 'Bearer ' + token },
-  });
+  }, 120000);
   if (!res.ok) {
     const t = await res.text();
     throw new Error('下載雲端備份失敗：' + (t.slice(0, 160) || 'HTTP ' + res.status));

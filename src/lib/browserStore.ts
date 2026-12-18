@@ -159,6 +159,7 @@ export function ensureBrowserInit(): void {
   void (async () => {
     try {
       await WebAI.addListener('progress', (d: ProgressEvent) => {
+        if (d.state === 'error') recordError('browserStore.progress.' + d.site, new Error(d.message || 'webai error'), 'native');
         updateRounds((prev) =>
           prev.map((r) => {
             if (r.id !== d.requestId) return r;
@@ -240,6 +241,32 @@ export async function askBrowser(
 
   updateRounds((prev) => [...prev, { id, q: text, image, answers }]);
   set({ busy: true });
+  // 看門狗：原生端自己有 180 秒逾時，但若事件遺失（WebView 被回收等），
+  // 這一輪會永遠卡在 running。210 秒後還沒結果就標成錯誤讓使用者能重送。
+  window.setTimeout(() => {
+    const round = state.rounds.find((r) => r.id === id);
+    if (!round) return;
+    const stuck = targets.filter((x) => {
+      const st = round.answers[x].state;
+      return st === 'running' || st === 'sent';
+    });
+    if (stuck.length === 0) return;
+    for (const x of stuck) {
+      recordError('browserStore.timeout.' + x, new Error('webai timeout: no result event'), 'timeout');
+    }
+    updateRounds((prev) =>
+      prev.map((r) => {
+        if (r.id !== id) return r;
+        const next = { ...r.answers };
+        for (const x of stuck) {
+          if (next[x].state === 'running' || next[x].state === 'sent') {
+            next[x] = { ...next[x], state: 'error', note: t('br_not_done') };
+          }
+        }
+        return { ...r, answers: next };
+      }),
+    );
+  }, 210000);
   try {
     await WebAI.ask({
       text,
@@ -254,6 +281,7 @@ export async function askBrowser(
     }
     return { ok: true, single, targets };
   } catch (e) {
+    recordError('browserStore.ask', e, 'native');
     const msg = e instanceof Error ? e.message : t('br_send_fail');
     updateRounds((prev) =>
       prev.map((r) => {

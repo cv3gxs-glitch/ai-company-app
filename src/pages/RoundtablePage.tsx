@@ -11,6 +11,7 @@ import { isCodingOnlyKey, loadFinmind, type KeyEntry } from '../lib/store';
 import { t, useLocale } from '../lib/i18n';
 import { copyText } from '../lib/save';
 import { registerArtifact } from '../lib/artifactBus';
+import { recordError } from '../lib/diagnostics';
 import { diversifyRanked, rankCandidates } from '../lib/modelRouter';
 import { modelStats, modelStatsKey } from '../lib/perf';
 import { codingScore } from '../lib/brains';
@@ -229,6 +230,7 @@ export default function RoundtablePage({ keys, pro, onNeedPro }: Props) {
         setTrans(next.translation ?? next.translations?.[locale] ?? null);
       })
       .catch((e) => {
+        recordError('roundtable.translate', e, 'native');
         if (alive) setTransErr(e instanceof Error ? e.message : String(e));
       })
       .finally(() => {
@@ -337,6 +339,7 @@ export default function RoundtablePage({ keys, pro, onNeedPro }: Props) {
       setShowHistory(false);
       void loadHistory();
     } catch (e) {
+      recordError('roundtable.start', e, 'native');
       setErr(e instanceof Error ? e.message : t('rt_fail'));
     } finally {
       setBusy(false);
@@ -350,6 +353,7 @@ export default function RoundtablePage({ keys, pro, onNeedPro }: Props) {
       setShowHistory(false);
       setErr('');
     } catch (e) {
+      recordError('roundtable.open', e, 'native');
       setErr(e instanceof Error ? e.message : t('rt_fail'));
     }
   }
@@ -386,6 +390,7 @@ export default function RoundtablePage({ keys, pro, onNeedPro }: Props) {
         setTrans(null);
       }
     } catch (e) {
+      recordError('roundtable.rewrite', e, 'native');
       setRewriteMsg(e instanceof Error ? e.message : t('rt_fail'));
     } finally {
       setRewriting(false);
@@ -398,6 +403,7 @@ export default function RoundtablePage({ keys, pro, onNeedPro }: Props) {
       if (task?.id === id) setTask(null);
       void loadHistory();
     } catch (e) {
+      recordError('roundtable.delete', e, 'native');
       setErr(e instanceof Error ? e.message : t('rt_fail'));
       setTimeout(() => setErr(''), 4000);
     }
