@@ -56,10 +56,26 @@ import {
   scheduleNativeStatus,
 } from '../lib/scheduleNative';
 import {
-  loadBriefingConfig,
+  BRIEFING_KINDS,
+  loadBriefingConfigs,
   saveBriefingConfig,
   type BriefingConfig,
+  type BriefingKind,
 } from '../lib/briefing';
+import {
+  loadNightlyConfig,
+  loadNightlyReport,
+  runNightlyConsolidation,
+  saveNightlyConfig,
+  type NightlyConfig,
+} from '../lib/nightly';
+import {
+  createGoal,
+  listGoals,
+  removeGoal,
+  updateGoal,
+  type GoalStatus,
+} from '../lib/goalStore';
 import {
   calendarPermissionStatus,
   openCalendarAppSettings,
@@ -356,7 +372,14 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
   const [diagConfirm, setDiagConfirm] = useState(false);
   const [schedVersion, setSchedVersion] = useState(0);
   const [schedPerm, setSchedPerm] = useState<{ exactAlarm: boolean; notifications: boolean } | null>(null);
-  const [briefCfg, setBriefCfg] = useState<BriefingConfig>(() => loadBriefingConfig());
+  const [briefCfgs, setBriefCfgs] = useState<Record<BriefingKind, BriefingConfig>>(() =>
+    loadBriefingConfigs(),
+  );
+  const [nightlyCfg, setNightlyCfg] = useState<NightlyConfig>(() => loadNightlyConfig());
+  const [nightlyBusy, setNightlyBusy] = useState(false);
+  const [nightlyMsg, setNightlyMsg] = useState('');
+  const [goalVersion, setGoalVersion] = useState(0);
+  const [goalDraft, setGoalDraft] = useState('');
   const [calPerm, setCalPerm] = useState<CalendarPermission | null>(null);
   const [memVersion, setMemVersion] = useState(0);
   const [profileMemConfirm, setProfileMemConfirm] = useState(false);
@@ -1432,7 +1455,7 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
         ) : null}
         {(() => {
           void schedVersion;
-          const list = listSchedules().filter((r) => r.builtin !== 'briefing');
+          const list = listSchedules().filter((r) => !r.builtin);
           if (!list.length) return <div className="muted" style={{ marginTop: 6 }}>{t('sched_empty')}</div>;
           const hhmm = (h: number, m: number) =>
             String(h).padStart(2, '0') + ':' + String(m).padStart(2, '0');
@@ -1479,44 +1502,45 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
       <div className="card">
         <h3>{t('brief_title')}</h3>
         <p className="muted">{t('brief_note')}</p>
-        <div className="row" style={{ marginTop: 8 }}>
-          <div className="grow">{t('brief_enable')}</div>
-          <input
-            type="checkbox"
-            style={{ width: 22, height: 22 }}
-            checked={briefCfg.enabled}
-            onChange={(e) => {
-              const next = saveBriefingConfig({ ...briefCfg, enabled: e.target.checked });
-              setBriefCfg(next);
-              setSchedVersion((v) => v + 1);
-              if (next.enabled) {
-                // 開晨報順便要通知與行事曆權限（不給也能跑，只是少了通知／行事曆段落）
-                void requestSchedulePermissions();
-                void requestCalendarPermission().then(setCalPerm);
-              }
-            }}
-          />
-        </div>
-        <div className="row" style={{ marginTop: 8, gap: 8, alignItems: 'center' }}>
-          <div className="grow">{t('brief_time')}</div>
-          <input
-            type="time"
-            value={
-              String(briefCfg.hour).padStart(2, '0') + ':' + String(briefCfg.minute).padStart(2, '0')
-            }
-            onChange={(e) => {
-              const m = e.target.value.match(/^(\d{1,2}):(\d{2})$/);
-              if (!m) return;
-              const next = saveBriefingConfig({
-                ...briefCfg,
-                hour: Number(m[1]),
-                minute: Number(m[2]),
-              });
-              setBriefCfg(next);
-              setSchedVersion((v) => v + 1);
-            }}
-          />
-        </div>
+        {BRIEFING_KINDS.map((kind) => {
+          const cfg = briefCfgs[kind];
+          return (
+            <div key={kind} className="row" style={{ marginTop: 8, gap: 8, alignItems: 'center' }}>
+              <div className="grow">{t('brief_enable_' + kind)}</div>
+              <input
+                type="time"
+                value={
+                  String(cfg.hour).padStart(2, '0') + ':' + String(cfg.minute).padStart(2, '0')
+                }
+                onChange={(e) => {
+                  const m = e.target.value.match(/^(\d{1,2}):(\d{2})$/);
+                  if (!m) return;
+                  const next = saveBriefingConfig(
+                    { ...cfg, hour: Number(m[1]), minute: Number(m[2]) },
+                    kind,
+                  );
+                  setBriefCfgs((prev) => ({ ...prev, [kind]: next }));
+                  setSchedVersion((v) => v + 1);
+                }}
+              />
+              <input
+                type="checkbox"
+                style={{ width: 22, height: 22 }}
+                checked={cfg.enabled}
+                onChange={(e) => {
+                  const next = saveBriefingConfig({ ...cfg, enabled: e.target.checked }, kind);
+                  setBriefCfgs((prev) => ({ ...prev, [kind]: next }));
+                  setSchedVersion((v) => v + 1);
+                  if (next.enabled) {
+                    // 開簡報順便要通知與行事曆權限（不給也能跑，只是少了通知／行事曆段落）
+                    void requestSchedulePermissions();
+                    void requestCalendarPermission().then(setCalPerm);
+                  }
+                }}
+              />
+            </div>
+          );
+        })}
         <p className="muted" style={{ marginTop: 8, fontSize: 12 }}>{t('cal_note')}</p>
         {calPerm && !calPerm.supported ? (
           <p className="muted" style={{ marginTop: 6, fontSize: 12 }}>{t('cal_unsupported')}</p>
@@ -1538,6 +1562,175 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
             </div>
           </div>
         ) : null}
+      </div>
+      <div className="card">
+        <h3>{t('nightly_title')}</h3>
+        <p className="muted">{t('nightly_note')}</p>
+        <div className="row" style={{ marginTop: 8, gap: 8, alignItems: 'center' }}>
+          <div className="grow">{t('nightly_enable')}</div>
+          <input
+            type="time"
+            value={
+              String(nightlyCfg.hour).padStart(2, '0') +
+              ':' +
+              String(nightlyCfg.minute).padStart(2, '0')
+            }
+            onChange={(e) => {
+              const m = e.target.value.match(/^(\d{1,2}):(\d{2})$/);
+              if (!m) return;
+              setNightlyCfg(
+                saveNightlyConfig({ ...nightlyCfg, hour: Number(m[1]), minute: Number(m[2]) }),
+              );
+              setSchedVersion((v) => v + 1);
+            }}
+          />
+          <input
+            type="checkbox"
+            style={{ width: 22, height: 22 }}
+            checked={nightlyCfg.enabled}
+            onChange={(e) => {
+              setNightlyCfg(saveNightlyConfig({ ...nightlyCfg, enabled: e.target.checked }));
+              setSchedVersion((v) => v + 1);
+              if (e.target.checked) void requestSchedulePermissions();
+            }}
+          />
+        </div>
+        <p className="muted" style={{ marginTop: 6, fontSize: 12 }}>
+          {nightlyCfg.lastRunAt
+            ? t('nightly_last', { time: new Date(nightlyCfg.lastRunAt).toLocaleString() })
+            : t('nightly_never')}
+        </p>
+        <div className="row" style={{ marginTop: 6, gap: 6 }}>
+          <button
+            className="ghost small"
+            disabled={nightlyBusy}
+            onClick={() => {
+              setNightlyBusy(true);
+              setNightlyMsg('');
+              void runNightlyConsolidation(Date.now(), false, true)
+                .then((report) => {
+                  setNightlyCfg(loadNightlyConfig());
+                  setNightlyMsg(report ? t('nightly_done') : t('nightly_skipped'));
+                  setMemVersion((v) => v + 1);
+                })
+                .catch(() => setNightlyMsg(t('nightly_fail')))
+                .finally(() => setNightlyBusy(false));
+            }}
+          >
+            {nightlyBusy ? t('nightly_running') : t('nightly_run_now')}
+          </button>
+        </div>
+        {nightlyMsg ? (
+          <p className="muted" style={{ marginTop: 6, fontSize: 12 }}>{nightlyMsg}</p>
+        ) : null}
+        {(() => {
+          void nightlyCfg.lastRunAt;
+          const report = loadNightlyReport();
+          if (!report) return null;
+          return (
+            <details style={{ marginTop: 8 }}>
+              <summary style={{ fontSize: 13 }}>
+                {t('nightly_report', { time: new Date(report.at).toLocaleString() })}
+              </summary>
+              <pre
+                style={{
+                  whiteSpace: 'pre-wrap',
+                  fontSize: 12,
+                  marginTop: 6,
+                  fontFamily: 'inherit',
+                }}
+              >
+                {report.text}
+              </pre>
+            </details>
+          );
+        })()}
+      </div>
+      <div className="card">
+        <h3>{t('goal_title')}</h3>
+        <p className="muted">{t('goal_note')}</p>
+        <div className="row" style={{ marginTop: 8, gap: 6 }}>
+          <input
+            className="grow"
+            value={goalDraft}
+            placeholder={t('goal_add_ph')}
+            onChange={(e) => setGoalDraft(e.target.value)}
+          />
+          <button
+            className="ghost small"
+            onClick={() => {
+              if (!goalDraft.trim()) return;
+              createGoal({ title: goalDraft.trim() });
+              setGoalDraft('');
+              setGoalVersion((v) => v + 1);
+            }}
+          >
+            {t('goal_add')}
+          </button>
+        </div>
+        {(() => {
+          void goalVersion;
+          const list = listGoals();
+          if (!list.length) return <div className="muted" style={{ marginTop: 6 }}>{t('goal_empty')}</div>;
+          const nextStatus: Record<GoalStatus, GoalStatus> = {
+            active: 'done',
+            done: 'active',
+            paused: 'active',
+          };
+          return (
+            <div style={{ marginTop: 6 }}>
+              {list.map((g) => {
+                const last = g.notes.length ? g.notes[g.notes.length - 1] : null;
+                return (
+                  <div key={g.id} className="row" style={{ alignItems: 'center', marginTop: 6, gap: 6 }}>
+                    <div className="grow" style={{ fontSize: 13 }}>
+                      <div>
+                        [{t('goal_status_' + g.status)}] {g.title}
+                      </div>
+                      <div className="muted" style={{ fontSize: 12 }}>
+                        {g.nextStep ? t('goal_next', { step: g.nextStep }) : ''}
+                        {g.nextStep && last ? ' · ' : ''}
+                        {last ? last.text : ''}
+                        {!g.nextStep && !last
+                          ? t('goal_updated', { time: new Date(g.updatedAt).toLocaleString() })
+                          : ''}
+                      </div>
+                    </div>
+                    {g.status === 'active' ? (
+                      <button
+                        className="ghost small"
+                        onClick={() => {
+                          updateGoal(g.id, { status: 'paused' });
+                          setGoalVersion((v) => v + 1);
+                        }}
+                      >
+                        {t('goal_pause')}
+                      </button>
+                    ) : null}
+                    <button
+                      className="ghost small"
+                      onClick={() => {
+                        updateGoal(g.id, { status: nextStatus[g.status] });
+                        setGoalVersion((v) => v + 1);
+                      }}
+                    >
+                      {t(g.status === 'active' ? 'goal_complete' : 'goal_reopen')}
+                    </button>
+                    <button
+                      className="danger small"
+                      onClick={() => {
+                        removeGoal(g.id);
+                        setGoalVersion((v) => v + 1);
+                      }}
+                    >
+                      {t('goal_delete')}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          );
+        })()}
       </div>
       <div className="card">
         <h3>{t('mem_title')}</h3>

@@ -31,6 +31,8 @@ import { addCeoMessage, hydrateCeo } from './ceoStore';
 
 /** 排程任務錯過多久就不自動補跑（只浮現通知使用者） */
 const MISSED_TASK_WINDOW_MS = 2 * 60 * 60 * 1000;
+/** 夜間整理錯過補跑窗（v0.50.56）：整理不挑時間，24 小時內開 App 就補跑 */
+const MISSED_NIGHTLY_WINDOW_MS = 24 * 60 * 60 * 1000;
 const TICK_MS = 30_000;
 
 let initialized = false;
@@ -99,7 +101,8 @@ async function handleFire(fire: PendingFire): Promise<void> {
     if (!fire.missed) clearScheduleMissed(rec.id);
   }
   if (kind === 'task' && rec) {
-    const tooLate = Date.now() - fire.firedAt > MISSED_TASK_WINDOW_MS;
+    const windowMs = rec.builtin === 'nightly' ? MISSED_NIGHTLY_WINDOW_MS : MISSED_TASK_WINDOW_MS;
+    const tooLate = Date.now() - fire.firedAt > windowMs;
     if (tooLate) {
       await surfaceReminder(
         '排程任務「' + title + '」錯過太久沒有自動執行（原訂 ' +
@@ -110,15 +113,28 @@ async function handleFire(fire: PendingFire): Promise<void> {
       if (rec) clearScheduleMissed(rec.id);
       return;
     }
+    if (rec.builtin === 'nightly') {
+      // 夜間整理（v0.50.56）：本機輕量整理，不打擾使用者（不浮現開始訊息），
+      // 報告隔天晨報附上或早上開 App 時浮現
+      clearScheduleMissed(rec.id);
+      try {
+        const nightly = await import('./nightly');
+        await nightly.runNightlyConsolidation(fire.firedAt, fire.missed);
+      } catch {
+        await surfaceReminder('夜間整理沒能完成，可到設定 → 夜間整理手動執行。', fire.missed, fire.firedAt);
+      }
+      return;
+    }
     await surfaceReminder('排程任務開始執行：「' + title + '」', fire.missed, fire.firedAt);
     if (rec) clearScheduleMissed(rec.id);
-    if (rec.builtin === 'briefing') {
-      // 每日晨報（v0.50.53）：組裝行事曆／承諾／提醒後排進 CEO 佇列
+    if (rec.builtin) {
+      // 每日簡報（晨報 v0.50.53；午間／晚間 v0.50.56）：組裝資料後排進 CEO 佇列
       try {
         const briefing = await import('./briefing');
-        await briefing.runMorningBriefing(fire.firedAt, fire.missed);
+        const bKind = briefing.briefingKindOfBuiltin(rec.builtin);
+        if (bKind) await briefing.runBriefing(bKind, fire.firedAt, fire.missed);
       } catch {
-        await surfaceReminder('每日晨報沒能自動產生，請手動交代 CEO。', fire.missed, fire.firedAt);
+        await surfaceReminder(title + '沒能自動產生，請手動交代 CEO。', fire.missed, fire.firedAt);
       }
       return;
     }
@@ -173,12 +189,26 @@ export async function initScheduleRuntime(): Promise<void> {
         missed: true,
       });
     }
-    // 晨報開關是事實來源：依它重建／移除晨報排程（被手動刪掉也會補回）
+    // 簡報／夜間整理開關是事實來源：依它重建／移除內建排程（被手動刪掉也會補回）
     try {
       const briefing = await import('./briefing');
-      briefing.syncBriefingSchedule();
+      briefing.syncAllBriefingSchedules();
     } catch {
-      /* 晨報同步失敗不影響其他排程 */
+      /* 簡報同步失敗不影響其他排程 */
+    }
+    try {
+      const nightly = await import('./nightly');
+      nightly.syncNightlySchedule();
+      // 夜間整理錯過補跑：排程紀錄不存在時（剛更新／剛開啟）collectMissed 抓不到，
+      // 用上次整理時間判定，24 小時內錯過就現在補跑（同日已跑過會自動跳過）
+      const dueAt = nightly.missedNightlyDueAt(nightly.loadNightlyConfig(), Date.now());
+      if (dueAt !== null) {
+        await nightly.runNightlyConsolidation(dueAt, true).catch(() => null);
+      }
+      // 昨夜報告浮現（沒開晨報時；有晨報則由晨報附上並標記已浮現）
+      await nightly.surfaceNightlyReportIfDue();
+    } catch {
+      /* 夜間整理同步失敗不影響其他排程 */
     }
     await syncNativeSchedules();
     // 點通知進來：切到 CEO 分頁看提醒／任務

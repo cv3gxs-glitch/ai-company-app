@@ -10,6 +10,9 @@ import { recordDiag, redactSecrets } from './diagnostics';
 
 export type ScheduleKind = 'reminder' | 'task';
 
+/** 內建排程種類：'briefing' 是晨報（沿用舊值，相容既有紀錄） */
+export type BuiltinKind = 'briefing' | 'briefing-afternoon' | 'briefing-evening' | 'nightly';
+
 export type Recurrence =
   | { type: 'once'; at: number }
   | { type: 'daily'; hour: number; minute: number }
@@ -31,8 +34,8 @@ export interface ScheduleRecord {
   /** 錯過（App 關著／手機關機）最近一次的時間，浮現給使用者後清除 */
   lastMissedAt?: number;
   fireCount: number;
-  /** 內建排程標記（v0.50.53 晨報）：觸發時走專用流程，不當一般排程任務 */
-  builtin?: 'briefing';
+  /** 內建排程標記（晨報 v0.50.53；午／晚簡報與夜間整理 v0.50.56）：觸發時走專用流程，不當一般排程任務 */
+  builtin?: BuiltinKind;
 }
 
 const STORE_KEY = 'ai-company-schedules-v1';
@@ -109,6 +112,13 @@ function load(): ScheduleRecord[] {
       createdAt: Number(r.createdAt) || Date.now(),
       nextFireAt: typeof r.nextFireAt === 'number' ? r.nextFireAt : null,
       fireCount: typeof r.fireCount === 'number' && r.fireCount >= 0 ? r.fireCount : 0,
+      builtin:
+        r.builtin === 'briefing' ||
+        r.builtin === 'briefing-afternoon' ||
+        r.builtin === 'briefing-evening' ||
+        r.builtin === 'nightly'
+          ? r.builtin
+          : undefined,
     }));
   } catch (e) {
     recordDiag({
@@ -191,7 +201,7 @@ export interface ScheduleInput {
   title: string;
   prompt?: string;
   recurrence: Recurrence;
-  builtin?: 'briefing';
+  builtin?: BuiltinKind;
 }
 
 /** 新增排程；一次性時間已過去回傳 null（呼叫端要告訴使用者）。 */

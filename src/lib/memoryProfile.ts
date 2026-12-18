@@ -37,7 +37,8 @@ const MAX_ENTRIES = 300;
 const MAX_SUBJECT = 60;
 const MAX_TEXT = 300;
 
-function normalizeKey(s: string): string {
+/** 主題／內容正規化（去重與衝突判定共用；nightly 整理也用同一把尺） */
+export function normalizeMemoryKey(s: string): string {
 return s
 .toLowerCase()
 .replace(/[\s　，。、：:；;！!？?「」『』（）()\[\]"'’‘“”·・\-_/\\]/g, '')
@@ -156,13 +157,13 @@ if (!text) return null;
 if (!MEMORY_CATEGORIES.includes(input.category)) return null;
 const subject = redactSecrets(String(input.subject?? '').trim()).slice(0, MAX_SUBJECT) || text.slice(0, MAX_SUBJECT);
 const entries = refreshExpiry(load(), now);
-const key = normalizeKey(subject);
-const textKey = normalizeKey(text);
+const key = normalizeMemoryKey(subject);
+const textKey = normalizeMemoryKey(text);
 const existing = entries.find(
 (e) =>
 e.category === input.category &&
 e.status === 'active' &&
-(normalizeKey(e.subject) === key || normalizeKey(e.text) === textKey),
+(normalizeMemoryKey(e.subject) === key || normalizeMemoryKey(e.text) === textKey),
 );
 if (existing) {
 existing.subject = subject;
@@ -238,9 +239,9 @@ decisions: '已做的決定',
 
 /** 與查詢的相關分數：主題／內容關鍵字重疊（中文逐字二元組、英文單字） */
 export function memoryRelevance(entry: MemoryEntry, query: string): number {
-const q = normalizeKey(query);
+const q = normalizeMemoryKey(query);
 if (!q) return 0;
-const hay = normalizeKey(entry.subject + entry.text);
+const hay = normalizeMemoryKey(entry.subject + entry.text);
 let score = 0;
 if (hay.includes(q)) score += 10;
 const grams = new Set<string>();
@@ -332,4 +333,19 @@ out.push({ category, subject, text, expiresAt});
 if (out.length >= 12) break;
 }
 return out;
+}
+
+/**
+ * 整批取代記憶（v0.50.56 夜間整理用）：呼叫端先用純函式算好整理結果，
+ * 這裡只做清洗（遮蔽、截斷、丟不合法）與存檔，不做去重判定。
+ */
+export function replaceMemoryEntries(entries: MemoryEntry[]): number {
+  const clean = entries.filter(isEntry).map((e) => ({
+    ...e,
+    subject: redactSecrets(e.subject).slice(0, MAX_SUBJECT),
+    text: redactSecrets(e.text).slice(0, MAX_TEXT),
+    status: e.status === 'done' || e.status === 'expired' ? e.status : ('active' as const),
+  }));
+  save(clean);
+  return clean.length;
 }

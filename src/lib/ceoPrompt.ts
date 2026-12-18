@@ -24,6 +24,8 @@ export interface CeoPromptCtx {
   profileMemoryText: string;
   /** 已學會的技能清單（skillStore，v0.50.54），已套字數預算 */
   skillsText: string;
+  /** 進行中的長期目標（goalStore，v0.50.56），已套字數預算 */
+  goalsText: string;
   chatDigest: string;
 }
 
@@ -175,6 +177,7 @@ export function buildSystemPrompt(ctx: CeoPromptCtx): string {
   if (ctx.modelMemoryText) lines.push(ctx.modelMemoryText);
   if (ctx.profileMemoryText) lines.push(ctx.profileMemoryText);
   if (ctx.skillsText) lines.push(ctx.skillsText);
+  if (ctx.goalsText) lines.push(ctx.goalsText);
   if (ctx.chatDigest) {
     lines.push('【更早的對話摘要】（比下面最近對話更早的往來，精簡版）\n' + ctx.chatDigest);
   }

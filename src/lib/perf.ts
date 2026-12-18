@@ -141,3 +141,24 @@ export function clearPerf(): void {
     /* ignore */
   }
 }
+
+/**
+ * 本次執行（session）內每個模型的實測統計摘要（v0.50.56 夜間自檢報告用）。
+ * 統計只存記憶體、重開 App 重新量測，所以夜間報告看到的是「這次開著期間」的量測；
+ * modelRouter 的先驗延遲由呼叫端即時用已量測中位數推導，沒有持久化的先驗可調整，
+ * 這裡只彙整給報告看，不回寫路由參數。
+ */
+export function modelStatsSummary(): string[] {
+  const keys = new Set<string>([...latency.keys(), ...outcomes.keys()]);
+  const lines: string[] = [];
+  for (const key of keys) {
+    const st = modelStats(key);
+    if (!st.samples && st.successRate === null) continue;
+    const parts: string[] = [];
+    if (st.avgLatencyMs !== null) parts.push('平均 ' + Math.round(st.avgLatencyMs) + 'ms（' + st.samples + ' 次）');
+    if (st.successRate !== null) parts.push('成功率 ' + Math.round(st.successRate * 100) + '%');
+    if (st.cooldownUntil) parts.push('冷卻中');
+    lines.push(key + '：' + parts.join(' · '));
+  }
+  return lines.sort((a, b) => a.localeCompare(b, 'zh-Hant'));
+}

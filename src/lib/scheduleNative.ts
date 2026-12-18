@@ -64,10 +64,16 @@ function toNativeItem(rec: ScheduleRecord): NativeScheduleItem | null {
     title: rec.kind === 'task' ? '排程任務：' + rec.title : rec.title,
     text:
       rec.builtin === 'briefing'
-        ? '☀️ 今日晨報準備中：行事曆、承諾與提醒摘要，點開看完整簡報。'
-        : rec.kind === 'task'
-          ? (rec.prompt ?? rec.title).slice(0, 300)
-          : rec.title,
+        ? '☀️ 今日晨報準備中：行事曆、承諾、目標與通知摘要，點開看完整簡報。'
+        : rec.builtin === 'briefing-afternoon'
+          ? '🌤️ 午間簡報準備中：接下來的行程、承諾、目標與通知摘要，點開看完整簡報。'
+          : rec.builtin === 'briefing-evening'
+            ? '🌆 晚間簡報準備中：今天回顧、承諾、目標與通知摘要，點開看完整簡報。'
+            : rec.builtin === 'nightly'
+              ? '🌙 夜間整理完成中：記憶整理與自檢報告，早上會附在簡報裡。'
+              : rec.kind === 'task'
+                ? (rec.prompt ?? rec.title).slice(0, 300)
+                : rec.title,
     triggerAt: rec.nextFireAt,
     recurrenceType: r.type,
     hour: r.type === 'once' ? -1 : r.hour,

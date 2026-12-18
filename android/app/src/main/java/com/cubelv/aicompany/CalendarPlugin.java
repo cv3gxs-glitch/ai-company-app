@@ -35,7 +35,7 @@ import com.getcapacitor.annotation.PermissionCallback;
         })
 public class CalendarPlugin extends Plugin {
 
-    private boolean hasPermission(String permission) {
+    private boolean hasCalendarPermission(String permission) {
         try {
             return getContext().checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED;
         } catch (Exception e) {
@@ -45,8 +45,8 @@ public class CalendarPlugin extends Plugin {
 
     private JSObject permissionStatus() {
         JSObject ret = new JSObject();
-        ret.put("read", hasPermission(Manifest.permission.READ_CALENDAR));
-        ret.put("write", hasPermission(Manifest.permission.WRITE_CALENDAR));
+        ret.put("read", hasCalendarPermission(Manifest.permission.READ_CALENDAR));
+        ret.put("write", hasCalendarPermission(Manifest.permission.WRITE_CALENDAR));
         ret.put("sdk", android.os.Build.VERSION.SDK_INT);
         return ret;
     }
@@ -59,8 +59,8 @@ public class CalendarPlugin extends Plugin {
     /** 跳系統權限對話框（READ+WRITE 一起要），使用者選完才 resolve */
     @PluginMethod
     public void requestCalendarPermission(PluginCall call) {
-        if (hasPermission(Manifest.permission.READ_CALENDAR)
-                && hasPermission(Manifest.permission.WRITE_CALENDAR)) {
+        if (hasCalendarPermission(Manifest.permission.READ_CALENDAR)
+                && hasCalendarPermission(Manifest.permission.WRITE_CALENDAR)) {
             call.resolve(permissionStatus());
             return;
         }
@@ -95,7 +95,7 @@ public class CalendarPlugin extends Plugin {
     @PluginMethod
     public void listEvents(PluginCall call) {
         JSObject ret = new JSObject();
-        if (!hasPermission(Manifest.permission.READ_CALENDAR)) {
+        if (!hasCalendarPermission(Manifest.permission.READ_CALENDAR)) {
             ret.put("ok", false);
             ret.put("error", "permission");
             ret.put("events", new JSArray());
@@ -213,8 +213,8 @@ public class CalendarPlugin extends Plugin {
     public void createEvent(PluginCall call) {
         JSObject ret = new JSObject();
         // 挑可寫入行事曆要讀 Calendars 表，讀寫權限缺一不可（同屬 CALENDAR 群組，通常一起授予）
-        if (!hasPermission(Manifest.permission.WRITE_CALENDAR)
-                || !hasPermission(Manifest.permission.READ_CALENDAR)) {
+        if (!hasCalendarPermission(Manifest.permission.WRITE_CALENDAR)
+                || !hasCalendarPermission(Manifest.permission.READ_CALENDAR)) {
             ret.put("ok", false);
             ret.put("error", "permission");
             call.resolve(ret);
