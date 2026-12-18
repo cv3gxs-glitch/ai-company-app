@@ -123,12 +123,23 @@ public final class RoundtableData {
 
     /* ------------------------------------------------------------ FinMind */
 
-    /** FinMind v4 資料集；status 不是 200 就丟錯，讓上層換備援。 */
+    // FinMind 快取（v0.50.78）：省免費額度，一般資料 4 小時、股票全表 7 天
+    private static final Map<String, Object[]> FM_CACHE = new LinkedHashMap<>();
+
+    /** FinMind v4 資料集；token 可選（沒填額度較低但能抓）；status 不是 200 就丟錯。 */
     public static JSONArray finmind(String token, String dataset, String dataId, String startDate)
             throws Exception {
-        if (token == null || token.trim().isEmpty()) throw new Exception("沒有 FinMind 金鑰");
+        String cacheKey = dataset + "|" + dataId + "|" + startDate;
+        long ttl = "TaiwanStockInfo".equals(dataset) ? 7L * 86400000L : 4L * 3600000L;
+        synchronized (FM_CACHE) {
+            Object[] hit = FM_CACHE.get(cacheKey);
+            if (hit != null && System.currentTimeMillis() - (Long) hit[0] < ttl) {
+                return (JSONArray) hit[1];
+            }
+        }
         String url = "https://api.finmindtrade.com/api/v4/data?dataset=" + enc(dataset)
-                + "&data_id=" + enc(dataId) + "&start_date=" + enc(startDate) + "&token=" + enc(token);
+                + "&data_id=" + enc(dataId) + "&start_date=" + enc(startDate)
+                + (token == null || token.trim().isEmpty() ? "" : "&token=" + enc(token.trim()));
         String body = get(url);
         JSONObject o = new JSONObject(body);
         int status = o.optInt("status", 0);
@@ -136,7 +147,14 @@ public final class RoundtableData {
             throw new Exception("FinMind " + dataset + " 回應 " + status + "：" + cut(o.optString("msg"), 80));
         }
         JSONArray data = o.optJSONArray("data");
-        return data == null ? new JSONArray() : data;
+        if (data == null) data = new JSONArray();
+        synchronized (FM_CACHE) {
+            FM_CACHE.put(cacheKey, new Object[]{System.currentTimeMillis(), data});
+            while (FM_CACHE.size() > 40) {
+                FM_CACHE.remove(FM_CACHE.keySet().iterator().next());
+            }
+        }
+        return data;
     }
 
     /** 股票名稱對代號：抓一次全表，呼叫端自己決定要不要快取。 */
