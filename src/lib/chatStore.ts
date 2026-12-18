@@ -14,6 +14,8 @@ import { withEngineLock } from './engineMutex';
 import { isAbortError, makeAbortError } from './appError';
 import { cancelTaskRecord, failTaskRecord, startTaskRecord, succeedTaskRecord } from './taskMachine';
 import { createStreamThrottle } from './streamThrottle';
+import { formatMemoryPrompt } from './memoryProfile';
+import { scheduleMemoryExtraction } from './memoryExtract';
 
 export interface ChatMsg {
   id: string;
@@ -396,7 +398,7 @@ function stripDataUrl(s: string): string {
   return i >= 0 ? s.slice(i + 1) : s;
 }
 
-function buildSystem(settings: AppSettings, sources: SearchHit[]): string {
+function buildSystem(settings: AppSettings, sources: SearchHit[], query = ''): string {
   const parts: string[] = [];
   parts.push(replyLanguagePrompt());
   if (settings.systemPrompt.trim()) parts.push(settings.systemPrompt.trim());
@@ -405,6 +407,13 @@ function buildSystem(settings: AppSettings, sources: SearchHit[]): string {
       '不確定的地方直接說不確定，不要編造數字或來源。' +
       '使用者如果明確要求換一種語言，照他的要求，之後再回到介面語言。',
   );
+  // 結構化長期記憶（v0.50.52）：與這句話相關者優先，字數預算 800
+  try {
+    const mem = formatMemoryPrompt(800, query);
+    if (mem) parts.push(mem);
+  } catch {
+    /* 記憶讀取失敗不影響回答 */
+  }
   if (sources.length > 0) {
     parts.push(
       '【網路查到的資料】下面這些是剛剛即時查到的內容，請把其中跟問題有關的部分整合進答案，' +
@@ -520,6 +529,7 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
       const sys = buildSystem(
         settings,
         rich.map((h) => ({ ...h, snippet: (h.snippet || '').slice(0, snip) })),
+        text,
       );
       const format =
         rich.length > 0
@@ -609,6 +619,7 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
       recordPerf('AI 回覆', Date.now() - turnStartedAt, '地端');
       await persist();
       indexLine(r.text, 'chat');
+      scheduleMemoryExtraction('chat', text, r.text);
     } catch (e) {
       if (localStopped || signal.aborted || isAbortError(e)) {
         finishTask('cancelled');
@@ -651,7 +662,7 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
       set({ stage: t('stage_pick_tool'), streamingVia: (entry.label || entry.model) });
       try {
         const t = await chat(entry, history, {
-          systemPrompt: buildSystem(settings, sources),
+          systemPrompt: buildSystem(settings, sources, text),
           images,
           signal,
           maxTokens: 400,
@@ -702,7 +713,7 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
 
     let firstDeltaAt = 0;
     const res = await chat(entry, history, {
-      systemPrompt: buildSystem(settings, sources),
+      systemPrompt: buildSystem(settings, sources, text),
       images,
       signal,
       reasoningEffort: settings.fastMode === false ? undefined : 'low',
@@ -737,6 +748,7 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
     recordPerf('AI 回覆', Date.now() - turnStartedAt, entry.label || entry.model);
     await persist();
     indexLine(res.text, 'chat');
+    scheduleMemoryExtraction('chat', text, res.text);
   } catch (e) {
     if (signal.aborted || isAbortError(e)) {
       finishTask('cancelled');

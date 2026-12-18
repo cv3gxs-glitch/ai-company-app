@@ -14,7 +14,9 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(LocalModelPlugin.class);
         registerPlugin(WebAIPlugin.class);
         registerPlugin(SystemSpeechPlugin.class);
+        registerPlugin(SchedulePlugin.class);
         super.onCreate(savedInstanceState);
+        captureScheduleLaunch(getIntent());
         installCrashLogger();
         try {
             WebView wv = getBridge() != null ? getBridge().getWebView() : null;
@@ -26,6 +28,24 @@ public class MainActivity extends BridgeActivity {
             }
         } catch (Throwable ignored) {
         }
+    }
+
+    /** 點提醒通知開啟 App：把排程 id 交給 SchedulePlugin，JS 啟動時讀取並切到 CEO 分頁 */
+    private void captureScheduleLaunch(Intent intent) {
+        try {
+            if (intent != null) {
+                String id = intent.getStringExtra(ScheduleAlarms.EXTRA_ID);
+                if (id != null && !id.isEmpty()) SchedulePlugin.launchScheduleId = id;
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        captureScheduleLaunch(intent);
     }
 
     @Override

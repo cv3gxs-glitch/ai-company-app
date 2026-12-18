@@ -8,6 +8,9 @@ import { isCodingOnlyKey, keyVision, type AppSettings, type KeyEntry } from './s
 import { modelStats, modelStatsKey, recordPerf } from './perf';
 import { rankCandidates } from './modelRouter';
 import { recordError } from './diagnostics';
+import { formatMemoryPrompt } from './memoryProfile';
+import { scheduleMemoryExtraction } from './memoryExtract';
+import { loadKeys, loadSettings } from './store';
 import { compileErrorDigest, extractErrorLog, fingerprintOf } from './buildLog';
 import { isAbortError, makeAbortError } from './appError';
 import {
@@ -1214,6 +1217,8 @@ interface RunCtx {
   memoryText: string;
   /** CEO 自己累積的 AI 模型特性、上限與規定 */
   modelMemoryText: string;
+  /** 結構化長期記憶（memoryProfile） */
+  profileMemoryText: string;
   /** 更早對話的精簡摘要 */
   chatDigest: string;
   /** 這一輪檔案改動後有沒有做過 self_check */
@@ -1334,7 +1339,8 @@ async function prepareContextText(
   settings: AppSettings,
   repo: string,
   kind: CeoTaskKind,
-): Promise<{ capText: string; memoryText: string; modelMemoryText: string }> {
+  query = '',
+): Promise<{ capText: string; memoryText: string; modelMemoryText: string; profileMemoryText: string }> {
   let capText = '';
   try {
     const snap = await snapshotCapabilities(keys, settings);
@@ -1356,7 +1362,14 @@ async function prepareContextText(
   } catch {
     modelMemoryText = '';
   }
-  return { capText, memoryText, modelMemoryText };
+  // 結構化長期記憶（v0.50.52）：與本次需求相關者優先，字數預算 1200
+  let profileMemoryText = '';
+  try {
+    profileMemoryText = formatMemoryPrompt(1200, query);
+  } catch {
+    profileMemoryText = '';
+  }
+  return { capText, memoryText, modelMemoryText, profileMemoryText };
 }
 
 function makeToolCtx(
@@ -1514,7 +1527,7 @@ async function initRepoCtx(
   }
 
   const memKey = task.newApp && !task.repo ? '_newapp:' + task.id : task.repo;
-  const { capText, memoryText, modelMemoryText } = await prepareContextText(keys, settings, memKey, 'app');
+  const { capText, memoryText, modelMemoryText, profileMemoryText } = await prepareContextText(keys, settings, memKey, 'app', task.requirement);
   const artifacts: CeoArtifact[] = [];
   const toolCtx = makeToolCtx(task, keys, settings, images, docsText, signal, artifacts, memKey);
 
@@ -1577,6 +1590,7 @@ async function initRepoCtx(
     capText,
     memoryText,
     modelMemoryText,
+    profileMemoryText,
     chatDigest: earlierDigest(),
     selfCheckDone: restoredSelfCheck,
     verification: task.verification,
@@ -1611,7 +1625,7 @@ async function initAssistantCtx(
   signal: AbortSignal,
 ): Promise<RunCtx> {
   const repo = task.repo || '';
-  const { capText, memoryText, modelMemoryText } = await prepareContextText(keys, settings, repo, 'assistant');
+  const { capText, memoryText, modelMemoryText, profileMemoryText } = await prepareContextText(keys, settings, repo, 'assistant', task.requirement);
   const artifacts: CeoArtifact[] = [];
   const toolCtx = makeToolCtx(task, keys, settings, images, docsText, signal, artifacts, '_assistant');
   const initialModelOffset = await initTaskModelOffset(task.id, keys, settings, choice, 'general');
@@ -1648,6 +1662,7 @@ async function initAssistantCtx(
     capText,
     memoryText,
     modelMemoryText,
+    profileMemoryText,
     chatDigest: earlierDigest(),
     selfCheckDone: false,
     verification: task.verification,
@@ -4123,6 +4138,7 @@ async function beginRun(taskId: string, stage: string): Promise<AbortSignal> {
 }
 
 function finishRun(): void {
+  const finishedTaskId = currentRunTaskId;
   // TaskMachine 收尾：依任務最終狀態登記（handleTaskError 已登記終態時不重複轉移）
   if (currentRunTaskId) {
     const rec = getTaskRecord(currentRunTaskId);
@@ -4146,6 +4162,15 @@ function finishRun(): void {
   setCeoRuntime({ busy: false, stage: '', activeTaskId: '' });
   // 每次任務結束後自動備份到 Google 雲端硬碟（有連接才會執行，做去抖）
   scheduleAutoBackup();
+  // 背景萃取長期記憶（v0.50.52）：輕量模型、節流、失敗靜默，不擋主流程
+  try {
+    const doneTask = finishedTaskId ? getCeoTask(finishedTaskId) : null;
+    if (doneTask && doneTask.status === 'success') {
+      scheduleMemoryExtraction('ceo', doneTask.requirement, doneTask.phase || '');
+    }
+  } catch {
+    /* 萃取排程失敗不影響主流程 */
+  }
   const notified = doneNotified;
   doneNotified = false;
   const wasStopped = stoppedByUser;
@@ -5352,6 +5377,28 @@ export async function sendCeoMessage(text: string, input: CeoRunInput): Promise<
   } finally {
     endRunLock();
   }
+}
+
+/**
+ * 排程任務觸發入口（v0.50.52，scheduleRuntime 呼叫）：把指令排進 CEO 佇列。
+ * App 本次還沒跑過 CEO（沒有 lastRunInput）就自己載入金鑰與設定；
+ * 忙碌中就排隊，閒置就立刻 pump。前景服務由 CEO 執行流程自己撐起。
+ */
+export async function runScheduledCeoTask(prompt: string, title: string): Promise<void> {
+  const text = prompt.trim();
+  if (!text) return;
+  await ensureCeoHydrated();
+  if (!lastRunInput) {
+    const [keys, settings] = await Promise.all([loadKeys(), loadSettings()]);
+    lastRunInput = { keys, settings };
+  }
+  addCeoMessage({
+    role: 'assistant',
+    text: '⏰ 排程任務「' + (title || text.slice(0, 40)) + '」已排進 CEO 佇列執行。',
+    kind: 'note',
+  });
+  enqueueCeoMessage({ text });
+  window.setTimeout(() => void pumpQueue(), 60);
 }
 
 export async function approveCeoPlan(taskId: string, input: CeoRunInput): Promise<void> {

@@ -20,6 +20,8 @@ export interface CeoPromptCtx {
   capText: string;
   memoryText: string;
   modelMemoryText: string;
+  /** 結構化長期記憶（memoryProfile，v0.50.52），已套字數預算 */
+  profileMemoryText: string;
   chatDigest: string;
 }
 
@@ -169,6 +171,7 @@ export function buildSystemPrompt(ctx: CeoPromptCtx): string {
   lines.push(ctx.capText);
   lines.push('【專案記憶】\n' + ctx.memoryText);
   if (ctx.modelMemoryText) lines.push(ctx.modelMemoryText);
+  if (ctx.profileMemoryText) lines.push(ctx.profileMemoryText);
   if (ctx.chatDigest) {
     lines.push('【更早的對話摘要】（比下面最近對話更早的往來，精簡版）\n' + ctx.chatDigest);
   }

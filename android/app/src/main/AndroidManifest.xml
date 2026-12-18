@@ -86,6 +86,21 @@
             android:exported="false"
             android:foregroundServiceType="dataSync" />
 
+        <!-- 排程鬧鐘觸發（v0.50.52）：AlarmManager 到時間叫這支跳通知 -->
+        <receiver
+            android:name=".ScheduleReceiver"
+            android:exported="false" />
+
+        <!-- 開機／App 更新後重註冊排程鬧鐘（系統保護廣播，exported=true 安全） -->
+        <receiver
+            android:name=".BootReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"
@@ -104,6 +119,13 @@
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <!-- 下載模型時顯示進度通知；Android 13 以後要使用者同意 -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- 提醒／排程精確鬧鐘（v0.50.52）：側載 App 不受 Play 政策限制，
+         USE_EXACT_ALARM 在 Android 13+ 自動授予；SCHEDULE_EXACT_ALARM 給 Android 12 使用者授予。
+         拿不到精確權限時程式退回非精確鬧鐘，提醒可能延遲但不會消失。 -->
+    <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
+    <!-- 開機後重註冊排程鬧鐘 -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <!-- Android 15 起生影片走 mediaProcessing 前景服務 -->

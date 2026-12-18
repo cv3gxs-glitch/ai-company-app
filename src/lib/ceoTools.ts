@@ -12,6 +12,15 @@ import { makeAbortError } from './appError';
 import { recordDiag, recordError } from './diagnostics';
 import { locatorForValue, registerArtifact } from './artifactBus';
 import {
+  addSchedule,
+  describeRecurrence,
+  findSchedule,
+  listSchedules,
+  parseScheduleArgs,
+  removeSchedule,
+} from './scheduleStore';
+import { hasNativeAlarms, requestSchedulePermissions } from './scheduleNative';
+import {
   addModelRule,
   findKeyForMemory,
   formatModelMemoryPrompt,
@@ -315,6 +324,60 @@ async function runCeoToolInner(
     const kind = a.kind === 'convention' ? 'convention' : 'note';
     await ctx.remember(note, kind);
     return { text: '已記進專案記憶：' + note.slice(0, 120) };
+  }
+
+  // ---- 排程與提醒（v0.50.52）----
+  if (name === 'schedule_reminder' || name === 'schedule_task') {
+    const isTask = name === 'schedule_task';
+    const text = String(a.text ?? a.title ?? a.prompt ?? '').trim();
+    const prompt = String(a.prompt ?? a.text ?? '').trim();
+    if (isTask && !prompt) return { text: '缺少 prompt（要 CEO 之後做的事）。' };
+    if (!isTask && !text) return { text: '缺少 text（提醒內容）。' };
+    const parsed = parseScheduleArgs(a);
+    if ('error' in parsed) return { text: parsed.error };
+    const rec = addSchedule({
+      kind: isTask ? 'task' : 'reminder',
+      title: (isTask ? String(a.title ?? '').trim() || prompt.slice(0, 40) : text).slice(0, 200),
+      prompt: isTask ? prompt : undefined,
+      recurrence: parsed.recurrence,
+    });
+    if (!rec) return { text: '這個時間已經過去了，請給未來的時間。' };
+    // 第一次設排程時順便要通知權限（不給也能存，只是收不到通知）
+    void requestSchedulePermissions();
+    const nativeNote = hasNativeAlarms()
+      ? '到時間會跳通知' + (isTask ? '並自動排進 CEO 佇列執行' : '') + '。'
+      : '目前環境沒有原生鬧鐘（iOS／網頁），App 開著時會觸發，關著時下次開啟會浮現錯過的' +
+        (isTask ? '任務' : '提醒') + '。';
+    return {
+      text:
+        (isTask ? '已排程任務' : '已設定提醒') + '（id：' + rec.id + '）：「' + rec.title + '」' +
+        describeRecurrence(rec.recurrence) +
+        '，下次觸發 ' + new Date(rec.nextFireAt ?? 0).toLocaleString() + '。' + nativeNote,
+    };
+  }
+  if (name === 'list_reminders') {
+    const list = listSchedules();
+    if (!list.length) return { text: '目前沒有任何提醒或排程任務。' };
+    return {
+      text: list
+        .map(
+          (r) =>
+            '- [' + (r.kind === 'task' ? '排程任務' : '提醒') + '] ' + r.title +
+            '｜' + describeRecurrence(r.recurrence) +
+            '｜下次 ' + (r.nextFireAt ? new Date(r.nextFireAt).toLocaleString() : '無（已結束）') +
+            (r.enabled ? '' : '｜已停用') +
+            '｜id：' + r.id,
+        )
+        .join('\n'),
+    };
+  }
+  if (name === 'cancel_reminder') {
+    const q = String(a.id ?? a.title ?? a.query ?? '').trim();
+    if (!q) return { text: '缺少 id（或標題關鍵字）。先用 list_reminders 看清單。' };
+    const rec = findSchedule(q);
+    if (!rec) return { text: '找不到符合「' + q + '」的排程。先用 list_reminders 看清單。' };
+    removeSchedule(rec.id);
+    return { text: '已取消' + (rec.kind === 'task' ? '排程任務' : '提醒') + '：「' + rec.title + '」（' + describeRecurrence(rec.recurrence) + '）。' };
   }
 
   // ---- 查詢能力與模型 ----

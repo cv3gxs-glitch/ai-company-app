@@ -48,6 +48,14 @@ import {
   type ModelMemory,
 } from '../lib/modelMemory';
 import { resetCeoAutoCursor } from '../lib/ceoStore';
+import { listSchedules, removeSchedule } from '../lib/scheduleStore';
+import { hasNativeAlarms, openExactAlarmSettings, scheduleNativeStatus } from '../lib/scheduleNative';
+import {
+  clearMemoryEntries,
+  completeCommitment,
+  listMemoryEntries,
+  removeMemoryEntry,
+} from '../lib/memoryProfile';
 
 interface Props {
   keys: KeyEntry[];
@@ -304,6 +312,10 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
   const [diagMsg, setDiagMsg] = useState('');
   const [diagManual, setDiagManual] = useState('');
   const [diagConfirm, setDiagConfirm] = useState(false);
+  const [schedVersion, setSchedVersion] = useState(0);
+  const [schedPerm, setSchedPerm] = useState<{ exactAlarm: boolean; notifications: boolean } | null>(null);
+  const [memVersion, setMemVersion] = useState(0);
+  const [memConfirm, setMemConfirm] = useState(false);
   const [latest, setLatest] = useState<AppRelease | null>(null);
   const [checking, setChecking] = useState(false);
   const [updateMsg, setUpdateMsg] = useState('');
@@ -327,6 +339,10 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
   useEffect(() => {
     void loadFinmind().then((v) => setFinmind(v));
   }, []);
+
+  useEffect(() => {
+    void scheduleNativeStatus().then(setSchedPerm);
+  }, [schedVersion]);
 
   async function testFinmind() {
     setFinmindBusy(true);
@@ -1221,6 +1237,139 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
         >
           {t('perf_clear')}
         </button>
+      </div>
+      <div className="card">
+        <h3>{t('sched_title')}</h3>
+        <p className="muted">{t('sched_note')}</p>
+        {!hasNativeAlarms() ? (
+          <p className="muted" style={{ marginTop: 6, fontSize: 12 }}>{t('sched_no_native')}</p>
+        ) : schedPerm && (!schedPerm.exactAlarm || !schedPerm.notifications) ? (
+          <div style={{ marginTop: 6 }}>
+            <p className="muted" style={{ fontSize: 12 }}>{t('sched_perm_note')}</p>
+            {!schedPerm.exactAlarm ? (
+              <button className="ghost small" style={{ marginTop: 6 }} onClick={() => void openExactAlarmSettings()}>
+                {t('sched_open_exact')}
+              </button>
+            ) : null}
+          </div>
+        ) : null}
+        {(() => {
+          void schedVersion;
+          const list = listSchedules();
+          if (!list.length) return <div className="muted" style={{ marginTop: 6 }}>{t('sched_empty')}</div>;
+          const hhmm = (h: number, m: number) =>
+            String(h).padStart(2, '0') + ':' + String(m).padStart(2, '0');
+          return (
+            <div style={{ marginTop: 6 }}>
+              {list.map((r) => {
+                const rec = r.recurrence;
+                const when =
+                  rec.type === 'once'
+                    ? t('sched_once') + ' ' + new Date(rec.at).toLocaleString()
+                    : rec.type === 'daily'
+                      ? t('sched_every_day', { time: hhmm(rec.hour, rec.minute) })
+                      : t('sched_every_week', { day: t('wd_' + rec.weekday), time: hhmm(rec.hour, rec.minute) });
+                return (
+                  <div key={r.id} className="row" style={{ alignItems: 'center', marginTop: 6, gap: 6 }}>
+                    <div className="grow" style={{ fontSize: 13 }}>
+                      <div>
+                        [{t(r.kind === 'task' ? 'sched_kind_task' : 'sched_kind_reminder')}] {r.title}
+                      </div>
+                      <div className="muted" style={{ fontSize: 12 }}>
+                        {when}
+                        {' · '}
+                        {r.enabled && r.nextFireAt
+                          ? t('sched_next', { time: new Date(r.nextFireAt).toLocaleString() })
+                          : t('sched_disabled')}
+                      </div>
+                    </div>
+                    <button
+                      className="danger small"
+                      onClick={() => {
+                        removeSchedule(r.id);
+                        setSchedVersion((v) => v + 1);
+                      }}
+                    >
+                      {t('sched_delete')}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          );
+        })()}
+      </div>
+      <div className="card">
+        <h3>{t('mem_title')}</h3>
+        <p className="muted">{t('mem_note')}</p>
+        {(() => {
+          void memVersion;
+          const list = listMemoryEntries();
+          if (!list.length) return <div className="muted" style={{ marginTop: 6 }}>{t('mem_empty')}</div>;
+          return (
+            <div style={{ marginTop: 6 }}>
+              {list.slice(0, 60).map((e) => (
+                <div key={e.id} className="row" style={{ alignItems: 'center', marginTop: 6, gap: 6 }}>
+                  <div className="grow" style={{ fontSize: 13 }}>
+                    <div>
+                      [{t('mem_cat_' + e.category)}] {e.subject}：{e.text}
+                      {e.status === 'done' ? '（' + t('mem_done') + '）' : ''}
+                      {e.status === 'expired' ? '（' + t('mem_expired') + '）' : ''}
+                    </div>
+                    <div className="muted" style={{ fontSize: 12 }}>
+                      {new Date(e.updatedAt).toLocaleString()}
+                      {e.expiresAt ? ' · ' + new Date(e.expiresAt).toLocaleDateString() : ''}
+                    </div>
+                  </div>
+                  {e.category === 'commitments' && e.status === 'active' ? (
+                    <button
+                      className="ghost small"
+                      onClick={() => {
+                        completeCommitment(e.id);
+                        setMemVersion((v) => v + 1);
+                      }}
+                    >
+                      {t('mem_complete')}
+                    </button>
+                  ) : null}
+                  <button
+                    className="danger small"
+                    onClick={() => {
+                      removeMemoryEntry(e.id);
+                      setMemVersion((v) => v + 1);
+                    }}
+                  >
+                    {t('mem_delete')}
+                  </button>
+                </div>
+              ))}
+            </div>
+          );
+        })()}
+        <div className="row" style={{ marginTop: 8, gap: 6 }}>
+          {memConfirm ? (
+            <>
+              <span className="muted" style={{ fontSize: 12 }}>{t('mem_confirm_clear')}</span>
+              <button
+                className="danger small"
+                onClick={() => {
+                  clearMemoryEntries();
+                  setMemConfirm(false);
+                  setMemVersion((v) => v + 1);
+                }}
+              >
+                {t('mem_clear_yes')}
+              </button>
+              <button className="ghost small" onClick={() => setMemConfirm(false)}>
+                {t('cancel')}
+              </button>
+            </>
+          ) : (
+            <button className="ghost small" onClick={() => setMemConfirm(true)}>
+              {t('mem_clear')}
+            </button>
+          )}
+        </div>
       </div>
       <div className="card">
         <h3>{t('diag_title')}</h3>

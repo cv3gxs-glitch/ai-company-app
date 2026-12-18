@@ -21,6 +21,7 @@ import { loadEntitlement, toStatus, type Entitlement, type ProStatus } from './l
 import { handleAppBack } from './lib/backHandler';
 import { loadKeys, loadSettings, saveKeys, saveSettings, type AppSettings, type KeyEntry } from './lib/store';
 import { VIDEO_GEN_ENABLED } from './lib/features';
+import { initScheduleRuntime } from './lib/scheduleRuntime';
 
 type Tab = 'chat' | 'ceo' | 'roundtable' | 'local' | 'browser' | 'records' | 'settings' | 'build';
 
@@ -133,6 +134,17 @@ export default function App() {
     return () => {
       delete w.__handleAppBack;
     };
+  }, []);
+
+  // 排程／提醒執行層（v0.50.52）：同步原生鬧鐘、浮現錯過的提醒與排程任務
+  useEffect(() => {
+    void initScheduleRuntime();
+    const onOpenTab = (e: Event) => {
+      const detail = (e as CustomEvent<string>).detail;
+      if (detail === 'ceo' || detail === 'chat' || detail === 'settings') setTab(detail);
+    };
+    window.addEventListener('ai-company:open-tab', onOpenTab);
+    return () => window.removeEventListener('ai-company:open-tab', onOpenTab);
   }, []);
 
   useEffect(() => {
