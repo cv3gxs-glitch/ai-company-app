@@ -97,6 +97,7 @@ export const TOOL_DEFS: ToolDef[] = [
   { name: "voice_clone", group: 4, owner: 'tools', promptLine: "- voice_clone：用使用者設定好的參考聲音念字，參數 {\"text\":\"文字\"}", heavyLocal: true },
   { name: "rag_search", group: 4, owner: 'tools', promptLine: "- rag_search：搜尋 App 內的紀錄，參數 {\"query\":\"關鍵字\"}；rag_add：把一段文字加進紀錄，參數 {\"text\":\"內容\"}", parallelReadonly: true, planAllowed: true },
   { name: "rag_add", group: 4, owner: 'tools', promptLine: "" },
+  { name: "stock_data", group: 4, owner: 'tools', promptLine: "- stock_data：查台股數據卡（FinMind：股價/均線/法人/融資融券/月營收/EPS/估值/外資持股，程式計算附日期），參數 {\"symbol\":\"代號或名稱，例如 2330 或台積電\"}。使用者問任何台股個股問題，先呼叫這個拿數據再分析；數字只能引用卡上的，卡上沒有的不准編", parallelReadonly: true, planAllowed: true, actionLabel: "正在抓股票數據…" },
   { name: "roundtable", group: 4, owner: 'tools', promptLine: "- roundtable：開多 AI 圓桌討論，參數 {\"topic\":\"題目\",\"mode\":\"quick|full\",\"use_local\":false}" },
   { name: "generate_video", group: 4, owner: 'tools', promptLine: "- generate_video：用地端 Wan 模型生無聲短片，參數 {\"prompt\":\"畫面描述\"}", heavyLocal: true, videoOnly: true },
   { name: "image_to_video", group: 4, owner: 'tools', promptLine: "- image_to_video：把一張圖做成短片，參數 {\"from_artifact\":\"圖片產物\",\"prompt\":\"動態描述\",\"motion\":\"subtle|push|strong\",\"seconds\":4}", heavyLocal: true, videoOnly: true },
@@ -267,6 +268,7 @@ const TOOL_INTENT_MAP: Record<string, ToolIntentGroup[]> = {
   rag_search: ['research'],
   rag_add: ['research'],
   roundtable: ['research'],
+  stock_data: ['research', 'life'],
   // system：技能與模型狀態
   save_skill: ['system'],
   list_skills: ['system'],

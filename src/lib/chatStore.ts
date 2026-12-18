@@ -398,7 +398,7 @@ function stripDataUrl(s: string): string {
   return i >= 0 ? s.slice(i + 1) : s;
 }
 
-function buildSystem(settings: AppSettings, sources: SearchHit[], query = ''): string {
+function buildSystem(settings: AppSettings, sources: SearchHit[], query = '', stockCard = ''): string {
   const parts: string[] = [];
   parts.push(replyLanguagePrompt());
   if (settings.systemPrompt.trim()) parts.push(settings.systemPrompt.trim());
@@ -413,6 +413,9 @@ function buildSystem(settings: AppSettings, sources: SearchHit[], query = ''): s
     if (mem) parts.push(mem);
   } catch {
     /* 記憶讀取失敗不影響回答 */
+  }
+  if (stockCard) {
+    parts.push('【股票數據卡】下面是剛從 FinMind 抓的台股數據（程式計算、附日期）。股票數字只能引用這張卡並標 [FinMind]；卡上沒有的數字明說資料不足，不要編造或用記憶補。\n\n' + stockCard);
   }
   if (sources.length > 0) {
     parts.push(
@@ -643,6 +646,12 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
 
   try {
     let sources: SearchHit[] = [];
+    // 台股問題自動抓 FinMind 數據卡（v0.50.78），偵測不到或抓失敗不擋回答
+    let stockCard = '';
+    try {
+      const { stockCardForChat } = await import('./stockData');
+      stockCard = await stockCardForChat(text, signal);
+    } catch { stockCard = ''; }
     if (opts.useWeb) {
       set({ stage: t('stage_web') });
       const hits = await webSearch(text, settings, 5);
@@ -662,7 +671,7 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
       set({ stage: t('stage_pick_tool'), streamingVia: (entry.label || entry.model) });
       try {
         const t = await chat(entry, history, {
-          systemPrompt: buildSystem(settings, sources, text),
+          systemPrompt: buildSystem(settings, sources, text, stockCard),
           images,
           signal,
           maxTokens: 400,
@@ -713,7 +722,7 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
 
     let firstDeltaAt = 0;
     const res = await chat(entry, history, {
-      systemPrompt: buildSystem(settings, sources, text),
+      systemPrompt: buildSystem(settings, sources, text, stockCard),
       images,
       signal,
       reasoningEffort: settings.routingPreference === 'speed' ? 'low' : undefined,
