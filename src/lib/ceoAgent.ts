@@ -9,6 +9,18 @@ import { modelStats, modelStatsKey, recordPerf } from './perf';
 import { rankCandidates } from './modelRouter';
 import { recordError } from './diagnostics';
 import {
+  cancelTaskRecord,
+  createTaskRecord,
+  failTaskRecord,
+  getTaskRecord,
+  interruptTaskRecord,
+  markStaleRunningInterrupted,
+  startTaskRecord,
+  succeedTaskRecord,
+  updateTaskStep,
+  waitUserTaskRecord,
+} from './taskMachine';
+import {
   PARALLEL_READONLY_TOOL_NAMES,
   PLAN_ALLOWED_TOOL_NAMES,
   PLAN_BLOCKED_WRITE_TOOL_NAMES,
@@ -224,6 +236,8 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 }
 
 let currentAbort: AbortController | null = null;
+/** 本輪 beginRun 的任務 id，供 finishRun 對應 TaskMachine 收尾 */
+let currentRunTaskId = '';
 let activeCtx: RunCtx | null = null;
 let lastRunInput: CeoRunInput | null = null;
 let pumping = false;
@@ -277,6 +291,8 @@ function sanitizeRepoName(raw: unknown): string {
 
 function logTask(taskId: string, kind: string, text: string): void {
   try {
+    // TaskMachine：同步目前步驟（只在 running 時、內部節流，不影響流程）
+    updateTaskStep(taskId, text);
     addCeoTaskLog(taskId, kind, text);
     setCeoActivity({ taskId, kind, text });
   } catch {
@@ -4583,6 +4599,15 @@ async function cleanupKeepAlive(): Promise<void> {
 // ---------------------------------------------------------------------------
 
 async function beginRun(taskId: string, stage: string): Promise<AbortSignal> {
+  // TaskMachine：任務開始（或續跑／重試）統一登記，App 被殺掉時下次啟動會標 interrupted
+  currentRunTaskId = taskId;
+  startTaskRecord({
+    id: taskId,
+    kind: 'ceo',
+    label: getCeoTask(taskId)?.title || stage,
+    step: stage,
+    resumeRef: 'ceo:' + taskId,
+  });
   doneNotified = false;
   stoppedByUser = false;
   bgPumpCount = 0;
@@ -4602,6 +4627,21 @@ async function beginRun(taskId: string, stage: string): Promise<AbortSignal> {
 }
 
 function finishRun(): void {
+  // TaskMachine 收尾：依任務最終狀態登記（handleTaskError 已登記終態時不重複轉移）
+  if (currentRunTaskId) {
+    const rec = getTaskRecord(currentRunTaskId);
+    if (rec && (rec.state === 'running' || rec.state === 'queued')) {
+      const task = getCeoTask(currentRunTaskId);
+      const phase = task?.phase || '';
+      if (task?.status === 'success') succeedTaskRecord(currentRunTaskId, phase || '完成');
+      else if (task?.status === 'failed') failTaskRecord(currentRunTaskId, task.error || phase || '執行失敗', phase);
+      else if (task?.status === 'waiting' || task?.status === 'awaiting' || phase === '等你回覆')
+        waitUserTaskRecord(currentRunTaskId, phase || '等你確認');
+      else if (phase === '已停止' || phase === '已取消') cancelTaskRecord(currentRunTaskId, phase);
+      else interruptTaskRecord(currentRunTaskId, phase || '未完成結束');
+    }
+    currentRunTaskId = '';
+  }
   currentAbort = null;
   activeCtx = null;
   clearCeoStreaming();
@@ -5165,6 +5205,12 @@ export async function cancelCeoTask(taskId: string): Promise<void> {
     stopCeo();
     return;
   }
+  // TaskMachine：取消與失敗分開登記（沒有紀錄的舊任務先建立）
+  const existingRec = getTaskRecord(taskId);
+  if (!existingRec)
+    createTaskRecord({ id: taskId, kind: 'ceo', label: task.title, resumeRef: 'ceo:' + taskId });
+  if (!existingRec || ['queued', 'running', 'waiting_user', 'interrupted'].includes(existingRec.state))
+    cancelTaskRecord(taskId, '已取消');
   patchCeoTask(taskId, {
     status: 'stopped',
     phase: '已取消',
@@ -5716,6 +5762,7 @@ async function handleTaskError(taskId: string, e: unknown, userFacing: boolean):
     } catch {
       /* ignore */
     }
+    cancelTaskRecord(taskId, '已停止');
     patchCeoTask(taskId, { status: 'stopped', phase: '已停止', error: '' });
     logTask(taskId, 'stop', canceledCi ? '使用者停止，已取消編譯' : '使用者停止');
     if (userFacing) {
@@ -5733,6 +5780,7 @@ async function handleTaskError(taskId: string, e: unknown, userFacing: boolean):
     return;
   }
   const msg = e instanceof Error ? e.message : String(e);
+  failTaskRecord(taskId, e, '執行失敗');
   patchCeoTask(taskId, { status: 'failed', phase: '執行失敗', error: msg.slice(0, 800) });
   logTask(taskId, 'error', '失敗：' + msg.slice(0, 200));
   addCeoMessage({ role: 'assistant', text: '任務中斷：' + msg, kind: 'error', taskId });
@@ -5744,6 +5792,21 @@ async function handleTaskError(taskId: string, e: unknown, userFacing: boolean):
 export async function ensureCeoHydrated(): Promise<void> {
   await hydrateCeo();
   void recoverPendingRepoRestores();
+  // TaskMachine：上一輪還在跑就被關掉的任務標 interrupted，並提示可按「繼續」續跑
+  const activeId = getCeoState().busy ? getCeoState().activeTaskId : '';
+  const stale = markStaleRunningInterrupted(activeId ? [activeId] : []);
+  for (const rec of stale) {
+    if (rec.kind !== 'ceo') continue;
+    const task = getCeoTask(rec.id);
+    if (!task) continue;
+    logTask(rec.id, 'stop', '上次執行中 App 被關掉，任務已標記中斷，進度已保留');
+    addCeoMessage({
+      role: 'assistant',
+      text: '上次任務「' + (task.title || rec.label || '未命名') + '」執行到一半 App 被關掉了，進度已保留。按任務上的「繼續」可以接著做。',
+      kind: 'note',
+      taskId: rec.id,
+    });
+  }
 }
 
 // ---------------------------------------------------------------------------
