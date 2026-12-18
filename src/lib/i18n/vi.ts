@@ -1051,6 +1051,7 @@ export const vi: Record<string, string> = {
   scout_show_password: "Xem mật khẩu",
   scout_abandon: "Bỏ nhà cung cấp này",
   scout_evidence: "Bằng chứng LLM: {e}",
+  models_older_backup: "Bản cũ dự phòng ({n})",
   advanced_title: "Cài đặt nâng cao",
   ceo_behavior_title: "Hành vi CEO",
   gh_token_label: "GitHub Token (Personal Access Token)",

@@ -1051,6 +1051,7 @@ export const ko: Record<string, string> = {
   scout_show_password: "비밀번호 보기",
   scout_abandon: "이 공급자 포기",
   scout_evidence: "LLM 근거: {e}",
+  models_older_backup: "이전 버전 백업 ({n})",
   advanced_title: "고급 설정",
   ceo_behavior_title: "CEO 동작",
   gh_token_label: "GitHub Token (Personal Access Token)",

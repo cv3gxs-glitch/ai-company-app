@@ -132,6 +132,7 @@ import {
   type SyncConfig,
 } from '../lib/encryptedSync';
 import { loadKeys } from '../lib/store';
+import { splitSeries } from '../lib/modelSeriesCore';
 import { loadModelSyncState, syncModels, type ModelSyncState } from '../lib/modelSync';
 import {
   loadProviderPassword,
@@ -2345,7 +2346,10 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
               <span className={'settings-card-chevron' + (groupOpen ? ' open' : '')} aria-hidden="true">▾</span>
             </button>
             {groupOpen
-              ? group.map((entry) => {
+              ? (() => {
+                  const { newest, older } = splitSeries(group);
+                  const olderOpen = !!modelOpen['older:' + prov.id];
+                  const renderEntry = (entry: KeyEntry) => {
         const open = !!modelOpen['key:' + entry.id] || editing === entry.id;
         return (
           <div key={entry.id} style={{ border: '1px solid var(--border)', borderRadius: 8, padding: 10, marginTop: 8 }}>
@@ -2555,7 +2559,27 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
             ) : null}
           </div>
         );
-              })
+                  };
+                  return (
+                    <>
+                      {newest.map(renderEntry)}
+                      {older.length ? (
+                        <>
+                          <button
+                            type="button"
+                            className="ghost small"
+                            style={{ marginTop: 8 }}
+                            aria-expanded={olderOpen}
+                            onClick={() => toggleModelCard('older:' + prov.id)}
+                          >
+                            {t('models_older_backup', { n: older.length })} {olderOpen ? '▾' : '▸'}
+                          </button>
+                          {olderOpen ? older.map(renderEntry) : null}
+                        </>
+                      ) : null}
+                    </>
+                  );
+                })()
               : null}
           </div>
         );

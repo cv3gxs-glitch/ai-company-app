@@ -2,7 +2,8 @@
 // pinned/quarantine 不被偏好覆蓋、能力先驗。
 // 跑法：node --experimental-transform-types tests/routing.test.mjs
 import assert from 'node:assert/strict';
-import { capabilityPriorForModel, rankCandidates } from '../src/lib/modelRouter.ts';
+import { capabilityPriorForModel, purposesForModel, rankCandidates } from '../src/lib/modelRouter.ts';
+import { compareVersions, modalityForModel, seriesKey, splitSeries } from '../src/lib/modelSeriesCore.ts';
 
 let passed = 0;
 function check(name, fn) {
@@ -79,6 +80,68 @@ check('能力先驗：旗艦 > 中階 > 小模型', () => {
   assert.ok(capabilityPriorForModel('anthropic', 'claude-opus-4') > capabilityPriorForModel('gemini', 'gemini-2.5-pro'));
   assert.ok(capabilityPriorForModel('gemini', 'gemini-2.5-pro') > capabilityPriorForModel('groq', 'llama-3.1-8b-instant'));
   assert.ok(capabilityPriorForModel('cohere', 'north-mini-code-1.0') >= 80);
+});
+
+
+const agnesList = [
+  'agnes-image-2.0', 'agnes-image-2.1', 'agnes-image-2.5-flash',
+  'agnes-2.5-flash', 'agnes-3.0-flash', 'agnes-2.5-pro', 'agnes-3.0-pro',
+  'agnes-video-2.0', 'agnes-video-2.5',
+];
+
+check('Agnes 系列分組：同系列只留最新，pro/flash 分開', () => {
+  assert.equal(seriesKey('agnes', 'agnes-image-2.0'), seriesKey('agnes', 'agnes-image-2.5-flash'));
+  assert.equal(seriesKey('agnes', 'agnes-2.5-flash'), seriesKey('agnes', 'agnes-3.0-flash'));
+  assert.notEqual(seriesKey('agnes', 'agnes-3.0-flash'), seriesKey('agnes', 'agnes-3.0-pro'));
+  const { newest, older } = splitSeries(agnesList.map((model) => ({ provider: 'agnes', model })));
+  assert.deepEqual(newest.map((e) => e.model).sort(),
+    ['agnes-3.0-flash', 'agnes-3.0-pro', 'agnes-image-2.5-flash', 'agnes-video-2.5']);
+  assert.equal(older.length, 5);
+  assert.ok(compareVersions('agnes-3.0-flash', 'agnes-2.5-flash') > 0);
+  assert.ok(compareVersions('command-a-plus-05-2026', 'command-a-plus-03-2025') > 0);
+  assert.ok(compareVersions('gemini-flash-latest', 'gemini-3-flash') > 0);
+});
+
+check('模態標籤：agnes image/video 不進文字路由', () => {
+  assert.equal(modalityForModel('agnes-image-2.5-flash'), 'image');
+  assert.equal(modalityForModel('agnes-video-2.5'), 'video');
+  assert.equal(modalityForModel('agnes-3.0-flash'), 'text');
+  assert.deepEqual(purposesForModel('agnes', 'agnes-image-2.5-flash', true), []);
+  assert.deepEqual(purposesForModel('agnes', 'agnes-video-2.5', true), []);
+  assert.ok(purposesForModel('agnes', 'agnes-3.0-flash', true).includes('chat'));
+  const ranked = rankCandidates(
+    agnesList.map((model, i) => ({ id: model, provider: 'agnes', model, priority: i })),
+    { kind: 'chat' }, { ordering: 'priority' },
+  );
+  const eligible = ranked.filter((r) => r.eligible).map((r) => r.candidate.model);
+  assert.deepEqual(eligible.sort(), ['agnes-3.0-flash', 'agnes-3.0-pro']);
+});
+
+check('舊版備援：最新版冷卻/失敗時舊版啟用，手動舊版照用', () => {
+  const now = 1_700_000_000_000;
+  const mk = (model, extra = {}) => ({ id: model, provider: 'agnes', model, priority: 0, ...extra });
+  const healthy = rankCandidates(
+    [mk('agnes-2.5-flash'), mk('agnes-3.0-flash')], { kind: 'chat' }, { now },
+  );
+  assert.equal(healthy.find((r) => r.candidate.model === 'agnes-2.5-flash').eligible, false);
+  const cooling = rankCandidates(
+    [mk('agnes-2.5-flash'), mk('agnes-3.0-flash', { stats: { cooldownUntil: now + 60000 } })],
+    { kind: 'chat' }, { now },
+  );
+  assert.equal(cooling.find((r) => r.candidate.model === 'agnes-2.5-flash').eligible, true);
+  const failed = rankCandidates(
+    [mk('agnes-2.5-flash'), mk('agnes-3.0-flash', { quarantine: true, stats: { samples: 5, successRate: 0.2 } })],
+    { kind: 'chat' }, { now },
+  );
+  assert.equal(failed.find((r) => r.candidate.model === 'agnes-2.5-flash').eligible, true);
+  const manual = rankCandidates(
+    [mk('agnes-2.5-flash', { manual: true }), mk('agnes-3.0-flash')], { kind: 'chat' }, { now },
+  );
+  assert.equal(manual.find((r) => r.candidate.model === 'agnes-2.5-flash').eligible, true);
+  const pinned = rankCandidates(
+    [mk('agnes-2.5-flash', { pinned: true }), mk('agnes-3.0-flash')], { kind: 'chat' }, { now },
+  );
+  assert.equal(pinned.find((r) => r.candidate.model === 'agnes-2.5-flash').eligible, true);
 });
 
 console.log('\n' + passed + ' passed');

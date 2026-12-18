@@ -1051,6 +1051,7 @@ export const en: Record<string, string> = {
   scout_show_password: "Show password",
   scout_abandon: "Abandon this provider",
   scout_evidence: "LLM evidence: {e}",
+  models_older_backup: "Older backups ({n})",
   advanced_title: "Advanced",
   ceo_behavior_title: "CEO behavior",
   gh_token_label: "GitHub Token (Personal Access Token)",

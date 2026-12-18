@@ -1,6 +1,10 @@
 // 統一模型路由核心（強化階段 2）：Chat 先接，CEO／圓桌之後共用同一份評分。
 // 純函式、不讀全域狀態，方便單元測試；統計與冷卻由呼叫端（perf.ts）提供。
 
+import { modalityForModel, seriesKey, compareVersions } from './modelSeriesCore.ts';
+
+export { modalityForModel, seriesKey, compareVersions, splitSeries } from './modelSeriesCore.ts';
+
 export type RouteTaskKind = 'chat' | 'coding' | 'vision' | 'roundtable' | 'planning' | 'light' | 'general';
 
 /** 自動挑模型的單一路由偏好（v0.50.71，取代舊「速度優先」開關）：
@@ -39,6 +43,8 @@ export interface RouteCandidate {
   manual?: boolean;
   /** 新模型隔離期（v0.50.66）：低權重試用，成功累積後由 modelSync 晉升 */
   quarantine?: boolean;
+  /** 已從清單消失降權（v0.50.73 系列備援判定用） */
+  demoted?: boolean;
   /** 用途標籤（v0.50.64）：沒給時由 provider+model 推導；任務用途不在標籤內就排到備援 */
   purposes?: ModelPurposeTag[];
   /** 這顆模型的 TPM 預算覆寫；沒給時照 PROVIDER_TPM_BUDGETS */
@@ -164,6 +170,9 @@ export function purposesForModel(
   }
   // 沒填模型名稱時才用 provider 條目推斷（cohereCode 條目預設就是 north-mini-code-1.0）
   if (p === 'coherecode' && !m) return ['coding'];
+  // 模態偵測（v0.50.73）：生圖/生影片/語音/embedding 不進文字路由
+  // （agnes-image-*/agnes-video-* 曾被誤標 chat/general/light/vision/roundtable）
+  if (modalityForModel(m) !== 'text') return [];
   if (NON_TEXT_MODEL.test(m)) return [];
   if (CODING_ONLY_MODEL.test(m)) return ['coding'];
   if (VISION_ONLY_MODEL.test(m)) return ['vision', 'chat'];
@@ -371,6 +380,36 @@ export function rankCandidates(
     .filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0);
   const prior = opts.priorLatencyMs ?? median(measured) ?? DEFAULT_PRIOR_MS;
 
+  // 同系列只用最新版（v0.50.73）：舊版排備援，最新版冷卻/失敗時才啟用；
+  // 手動指定/釘選的舊版照用。
+  const seriesGroups = new Map<string, RouteCandidate[]>();
+  for (const c of candidates) {
+    if (!c.model) continue;
+    const key = seriesKey(c.provider, c.model);
+    const list = seriesGroups.get(key) || [];
+    list.push(c);
+    seriesGroups.set(key, list);
+  }
+  const newerUsable = (candidate: RouteCandidate): RouteCandidate | null => {
+    if (!candidate.model) return null;
+    const list = seriesGroups.get(seriesKey(candidate.provider, candidate.model)) || [];
+    const newer = list.filter((c) => c !== candidate && compareVersions(c.model, candidate.model) > 0);
+    for (const c of newer.sort((a, b) => compareVersions(b.model, a.model))) {
+      const st = c.stats ?? {};
+      if ((st.cooldownUntil ?? 0) > now) continue;
+      if (c.demoted) continue;
+      const sr = st.successRate;
+      const samples = st.samples ?? 0;
+      if (typeof sr === 'number' && samples >= 3 && sr < 0.3) continue; // 最新版實測失敗
+      if (c.quarantine && typeof sr === 'number' && samples >= 3 && sr < 0.6) continue; // 隔離試用失敗
+      const tags = c.purposes ?? purposesForModel(c.provider, c.model, c.vision);
+      if (!purposeAllowed(tags, task.kind) && !c.manual && !c.pinned) continue;
+      if (task.needsVision && !c.vision) continue;
+      return c;
+    }
+    return null;
+  };
+
   const ranked = candidates.map((candidate, index) => {
     const reasons: string[] = [];
     const stats = candidate.stats ?? {};
@@ -405,6 +444,13 @@ export function rankCandidates(
     const overBudget = !!decision?.overSoftCap;
     if (decision) reasons.push(decision.reason);
     if (overBudget && !candidate.manual && !candidate.pinned) eligible = false;
+    const newer = newerUsable(candidate);
+    if (newer && !candidate.manual && !candidate.pinned) {
+      eligible = false;
+      reasons.push('同系列舊版備援（最新版 ' + (newer.model || '') + ' 可用時不排）');
+    } else if (newer) {
+      reasons.push('同系列舊版，但使用者指定，照用');
+    }
     const cooldownUntil = stats.cooldownUntil ?? 0;
     const inCooldown = cooldownUntil > now;
     if (inCooldown) {
