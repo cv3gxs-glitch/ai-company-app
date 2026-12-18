@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Browser } from '@capacitor/browser';
 import { Preferences } from '@capacitor/preferences';
 import { isNative, LocalModel } from '../lib/native';
@@ -164,7 +164,7 @@ const CLOUDFLARE_MODELS = [
   '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
 ];
 
-export type SetTab = 'sub' | 'ai' | 'chat' | 'app' | 'github' | 'guide';
+export type SetTab = 'sub' | 'ai' | 'chat' | 'app' | 'ceo' | 'github' | 'guide';
 const SETTINGS_TAB_KEY = 'settings_tab_v1';
 
 /** 對談頁工具列每一顆按鈕的用途（跟 ChatPage 的順序一致；開發者專用的四顆不列） */
@@ -182,10 +182,67 @@ const TOOL_GUIDE: Array<{ icon: IconName; title: string; desc: string }> = [
   { icon: 'trash', title: 'guide_t11', desc: 'guide_d11' },
 ];
 
+const CEO_CARD_OPEN_KEY = 'settings_ceo_open_v1';
+
+/** CEO 分頁的摺疊卡片（v0.50.60）：標題列＋chevron，預設收起（第一張展開），
+ *  開合狀態記在 localStorage。內容收起時不渲染，狀態都在父層不會遺失。 */
+function SettingsCard({
+  title,
+  open,
+  onToggle,
+  children,
+}: {
+  title: string;
+  open: boolean;
+  onToggle: () => void;
+  children: ReactNode;
+}) {
+  return (
+    <div className="card">
+      <button
+        type="button"
+        className="settings-card-head"
+        aria-expanded={open}
+        onClick={onToggle}
+      >
+        <span className="settings-card-title">{title}</span>
+        <span className={'settings-card-chevron' + (open ? ' open' : '')} aria-hidden="true">
+          ▾
+        </span>
+      </button>
+      {open ? <div className="settings-card-body">{children}</div> : null}
+    </div>
+  );
+}
+
 export default function SettingsPage({ keys, onChange, settings, onSettings, ent, onEnt, initialTab, onTabApplied }: Props) {
   const locale = useLocale();
   /** 設定頁分六頁，記住上次看的那一頁 */
   const [tab, setTab] = useState<SetTab>('ai');
+  /** CEO 分頁每張卡的開合（記在 localStorage；第一次來只展開第一張） */
+  const [ceoOpen, setCeoOpen] = useState<Record<string, boolean>>(() => {
+    try {
+      const raw = localStorage.getItem(CEO_CARD_OPEN_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Record<string, boolean>;
+        if (parsed && typeof parsed === 'object') return parsed;
+      }
+    } catch {
+      /* 讀不到就用預設 */
+    }
+    return { ceo: true };
+  });
+  function toggleCeoCard(id: string) {
+    setCeoOpen((prev) => {
+      const next = { ...prev, [id]: !prev[id] };
+      try {
+        localStorage.setItem(CEO_CARD_OPEN_KEY, JSON.stringify(next));
+      } catch {
+        /* 存不下就算了 */
+      }
+      return next;
+    });
+  }
 
   useEffect(() => {
     if (initialTab) {
@@ -200,6 +257,7 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
         value === 'ai' ||
         value === 'chat' ||
         value === 'app' ||
+        value === 'ceo' ||
         value === 'github' ||
         value === 'guide'
       ) {
@@ -715,7 +773,7 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
   }
 
   return (
-    <div className="page">
+    <div className="page settings-page">
       <div className="card">
         <div className="row wrap">
           <button className={tab === 'sub' ? 'primary small' : 'ghost small'} onClick={() => pickTab('sub')}>
@@ -729,6 +787,9 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
           </button>
           <button className={tab === 'app' ? 'primary small' : 'ghost small'} onClick={() => pickTab('app')}>
             {t('set_tab_app')}
+          </button>
+          <button className={tab === 'ceo' ? 'primary small' : 'ghost small'} onClick={() => pickTab('ceo')}>
+            {t('set_tab_ceo')}
           </button>
           <button className={tab === 'github' ? 'primary small' : 'ghost small'} onClick={() => pickTab('github')}>
             {t('set_tab_github')}
@@ -751,8 +812,772 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
       {tab === 'github' ? (
         <>
           <GitHubSettingsCard />
-          <div className="card">
-            <h3>{t('cloud_title')}</h3>
+          <GoogleBackupCard />
+        </>
+      ) : null}
+
+      {tab === 'ceo' ? (
+      <>
+      <SettingsCard title={t('ceo_settings')} open={!!ceoOpen['ceo']} onToggle={() => toggleCeoCard('ceo')}>
+        <p className="muted">{t('ceo_settings_block_hint')}</p>
+        <div>
+          <div style={{ fontWeight: 600 }}>{t('ceo_coding_model')}</div>
+          <p className="muted" style={{ marginTop: 4 }}>{t('ceo_coding_model_hint')}</p>
+          <select
+            value={settings.ceoCodingModel || ''}
+            onChange={(e) => {
+              void patchSettings({ ceoCodingModel: e.target.value });
+              void resetCeoAutoCursor();
+            }}
+            style={{ marginTop: 6 }}
+          >
+            <option value="">{t('ceo_coding_model_auto')}</option>
+            {keys.map((k) => {
+              const ready = !!k.apiKey && !!k.baseUrl && !!k.model;
+              return (
+                <option key={k.id} value={'key:' + k.id} disabled={!ready}>
+                  {(k.label || k.model || k.provider) + ' · ' + (k.model || '未填模型') + (ready ? '' : '（' + t('ceo_coding_model_not_ready') + '）')}
+                </option>
+              );
+            })}
+          </select>
+          {keys.length === 0 ? <p className="muted" style={{ marginTop: 4 }}>{t('ceo_coding_model_no_keys')}</p> : null}
+        </div>
+        <div style={{ marginTop: 14 }}>
+          <div style={{ fontWeight: 600 }}>{t('model_memory_title')}</div>
+          <p className="muted" style={{ marginTop: 4 }}>{t('model_memory_hint')}</p>
+          {keys.filter((k) => !!k.apiKey && !!k.baseUrl && !!k.model).length === 0 ? (
+            <p className="muted" style={{ marginTop: 4 }}>{t('model_memory_empty')}</p>
+          ) : (
+            keys
+              .filter((k) => !!k.apiKey && !!k.baseUrl && !!k.model)
+              .map((k) => {
+                const mem = modelMems.find((m) => m.key === modelMemoryKey(k)) || null;
+                const memKey = modelMemoryKey(k);
+                const limitVal =
+                  memLimitDraft[k.id] ?? (mem?.maxRequestTokens ? String(mem.maxRequestTokens) : '');
+                return (
+                  <div
+                    key={k.id}
+                    style={{
+                      border: '1px solid var(--border)',
+                      borderRadius: 8,
+                      padding: 10,
+                      marginTop: 8,
+                    }}
+                  >
+                    <div style={{ fontWeight: 600 }}>{k.label || k.model}</div>
+                    <div className="muted" style={{ fontSize: 13, marginTop: 4, whiteSpace: 'pre-wrap' }}>
+                      {formatOneModelMemory(k, mem)}
+                    </div>
+                    <div className="row" style={{ marginTop: 8, gap: 6 }}>
+                      <input
+                        className="grow"
+                        inputMode="numeric"
+                        placeholder={t('model_memory_limit_ph')}
+                        value={limitVal}
+                        onChange={(e) => setMemLimitDraft((prev) => ({ ...prev, [k.id]: e.target.value }))}
+                        style={{ marginBottom: 0 }}
+                      />
+                      <button className="ghost small" onClick={() => void saveMemLimitFor(k)}>
+                        {t('model_memory_save_limit')}
+                      </button>
+                    </div>
+                    <div className="muted" style={{ fontSize: 13, marginTop: 2 }}>
+                      {t('model_memory_limit_note')}
+                    </div>
+                    {mem?.rules?.length ? (
+                      <div style={{ marginTop: 6 }}>
+                        {mem.rules.map((r, i) => (
+                          <div className="row" key={i} style={{ gap: 6, alignItems: 'flex-start' }}>
+                            {memRuleEdit && memRuleEdit.keyId === k.id && memRuleEdit.old === r ? (
+                              <>
+                                <input
+                                  className="grow"
+                                  value={memRuleEdit.text}
+                                  onChange={(e) => setMemRuleEdit((prev) => (prev ? { ...prev, text: e.target.value } : prev))}
+                                  style={{ marginBottom: 0 }}
+                                />
+                                <button className="primary small" onClick={() => void saveMemRuleEdit()}>
+                                  {t('ceo_save')}
+                                </button>
+                                <button className="ghost small" onClick={() => setMemRuleEdit(null)}>
+                                  {t('cancel')}
+                                </button>
+                              </>
+                            ) : (
+                              <>
+                                <div className="grow" style={{ fontSize: 15 }}>・{r}</div>
+                                <button
+                                  className="ghost small"
+                                  onClick={() => setMemRuleEdit({ keyId: k.id, old: r, text: r })}
+                                >
+                                  ✎
+                                </button>
+                                <button className="ghost small" onClick={() => void removeMemRuleFor(k, r)}>
+                                  ×
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    ) : null}
+                    <div className="row" style={{ marginTop: 6 }}>
+                      <input
+                        className="grow"
+                        placeholder={t('model_memory_rule_ph')}
+                        value={memRuleDraft[k.id] || ''}
+                        onChange={(e) => setMemRuleDraft((prev) => ({ ...prev, [k.id]: e.target.value }))}
+                      />
+                      <button className="ghost small" onClick={() => void addMemRuleFor(k)}>
+                        {t('model_memory_add')}
+                      </button>
+                    </div>
+                    {memConfirm === memKey ? (
+                      <div className="row" style={{ marginTop: 8, gap: 6, alignItems: 'center' }}>
+                        <span className="muted grow" style={{ fontSize: 13 }}>{t('model_memory_confirm_reset')}</span>
+                        <button className="danger small" onClick={() => void resetOneModelMem(k)}>
+                          {t('model_memory_reset_yes')}
+                        </button>
+                        <button className="ghost small" onClick={() => setMemConfirm('')}>
+                          {t('cancel')}
+                        </button>
+                      </div>
+                    ) : mem ? (
+                      <button
+                        className="ghost small"
+                        style={{ marginTop: 6 }}
+                        onClick={() => setMemConfirm(memKey)}
+                      >
+                        {t('model_memory_reset_one')}
+                      </button>
+                    ) : null}
+                  </div>
+                );
+              })
+          )}
+          {modelMems.length > 0 ? (
+            memConfirm === 'all' ? (
+              <div className="row" style={{ marginTop: 8, gap: 6, alignItems: 'center' }}>
+                <span className="muted grow" style={{ fontSize: 13 }}>{t('model_memory_confirm_reset_all')}</span>
+                <button className="danger small" onClick={() => void clearAllModelMems()}>
+                  {t('model_memory_reset_yes')}
+                </button>
+                <button className="ghost small" onClick={() => setMemConfirm('')}>
+                  {t('cancel')}
+                </button>
+              </div>
+            ) : (
+              <button className="ghost small" style={{ marginTop: 8 }} onClick={() => setMemConfirm('all')}>
+                {t('model_memory_reset')}
+              </button>
+            )
+          ) : null}
+        </div>
+      </SettingsCard>
+      <SettingsCard title={t('sched_title')} open={!!ceoOpen['sched']} onToggle={() => toggleCeoCard('sched')}>
+        <p className="muted">{t('sched_note')}</p>
+        {!hasNativeAlarms() ? (
+          <p className="muted" style={{ marginTop: 6, fontSize: 13 }}>{t('sched_no_native')}</p>
+        ) : schedPerm && (!schedPerm.exactAlarm || !schedPerm.notifications) ? (
+          <div style={{ marginTop: 6 }}>
+            <p className="muted" style={{ fontSize: 13 }}>{t('sched_perm_note')}</p>
+            {!schedPerm.exactAlarm ? (
+              <button className="ghost small" style={{ marginTop: 6 }} onClick={() => void openExactAlarmSettings()}>
+                {t('sched_open_exact')}
+              </button>
+            ) : null}
+          </div>
+        ) : null}
+        {(() => {
+          void schedVersion;
+          const list = listSchedules().filter((r) => !r.builtin);
+          if (!list.length) return <div className="muted" style={{ marginTop: 6 }}>{t('sched_empty')}</div>;
+          const hhmm = (h: number, m: number) =>
+            String(h).padStart(2, '0') + ':' + String(m).padStart(2, '0');
+          return (
+            <div style={{ marginTop: 6 }}>
+              {list.map((r) => {
+                const rec = r.recurrence;
+                const when =
+                  rec.type === 'once'
+                    ? t('sched_once') + ' ' + new Date(rec.at).toLocaleString()
+                    : rec.type === 'daily'
+                      ? t('sched_every_day', { time: hhmm(rec.hour, rec.minute) })
+                      : t('sched_every_week', { day: t('wd_' + rec.weekday), time: hhmm(rec.hour, rec.minute) });
+                return (
+                  <div key={r.id} className="row" style={{ alignItems: 'center', marginTop: 6, gap: 6 }}>
+                    <div className="grow" style={{ fontSize: 15 }}>
+                      <div>
+                        [{t(r.kind === 'task' ? 'sched_kind_task' : 'sched_kind_reminder')}] {r.title}
+                      </div>
+                      <div className="muted" style={{ fontSize: 13 }}>
+                        {when}
+                        {' · '}
+                        {r.enabled && r.nextFireAt
+                          ? t('sched_next', { time: new Date(r.nextFireAt).toLocaleString() })
+                          : t('sched_disabled')}
+                      </div>
+                    </div>
+                    <button
+                      className="danger small"
+                      onClick={() => {
+                        removeSchedule(r.id);
+                        setSchedVersion((v) => v + 1);
+                      }}
+                    >
+                      {t('sched_delete')}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          );
+        })()}
+      </SettingsCard>
+      <SettingsCard title={t('brief_title')} open={!!ceoOpen['brief']} onToggle={() => toggleCeoCard('brief')}>
+        <p className="muted">{t('brief_note')}</p>
+        {BRIEFING_KINDS.map((kind) => {
+          const cfg = briefCfgs[kind];
+          return (
+            <div key={kind} className="row time-row" style={{ marginTop: 8, gap: 8, alignItems: 'center' }}>
+              <div className="grow">{t('brief_enable_' + kind)}</div>
+              <input
+                type="time"
+                value={
+                  String(cfg.hour).padStart(2, '0') + ':' + String(cfg.minute).padStart(2, '0')
+                }
+                onChange={(e) => {
+                  const m = e.target.value.match(/^(\d{1,2}):(\d{2})$/);
+                  if (!m) return;
+                  const next = saveBriefingConfig(
+                    { ...cfg, hour: Number(m[1]), minute: Number(m[2]) },
+                    kind,
+                  );
+                  setBriefCfgs((prev) => ({ ...prev, [kind]: next }));
+                  setSchedVersion((v) => v + 1);
+                }}
+              />
+              <input
+                type="checkbox"
+                checked={cfg.enabled}
+                onChange={(e) => {
+                  const next = saveBriefingConfig({ ...cfg, enabled: e.target.checked }, kind);
+                  setBriefCfgs((prev) => ({ ...prev, [kind]: next }));
+                  setSchedVersion((v) => v + 1);
+                  if (next.enabled) {
+                    // 開簡報順便要通知與行事曆權限（不給也能跑，只是少了通知／行事曆段落）
+                    void requestSchedulePermissions();
+                    void requestCalendarPermission().then(setCalPerm);
+                  }
+                }}
+              />
+            </div>
+          );
+        })}
+        <p className="muted" style={{ marginTop: 8, fontSize: 13 }}>{t('cal_note')}</p>
+        {calPerm && !calPerm.supported ? (
+          <p className="muted" style={{ marginTop: 6, fontSize: 13 }}>{t('cal_unsupported')}</p>
+        ) : calPerm && calPerm.read && calPerm.write ? (
+          <p className="muted" style={{ marginTop: 6, fontSize: 13 }}>{t('cal_granted')}</p>
+        ) : calPerm ? (
+          <div style={{ marginTop: 6 }}>
+            <p className="muted" style={{ fontSize: 13 }}>{t('cal_denied')}</p>
+            <div className="row" style={{ marginTop: 6, gap: 6 }}>
+              <button
+                className="ghost small"
+                onClick={() => void requestCalendarPermission().then(setCalPerm)}
+              >
+                {t('cal_request')}
+              </button>
+              <button className="ghost small" onClick={() => void openCalendarAppSettings()}>
+                {t('cal_open_settings')}
+              </button>
+            </div>
+          </div>
+        ) : null}
+      </SettingsCard>
+      <SettingsCard title={t('nightly_title')} open={!!ceoOpen['nightly']} onToggle={() => toggleCeoCard('nightly')}>
+        <p className="muted">{t('nightly_note')}</p>
+        <div className="row time-row" style={{ marginTop: 8, gap: 8, alignItems: 'center' }}>
+          <div className="grow">{t('nightly_enable')}</div>
+          <input
+            type="time"
+            value={
+              String(nightlyCfg.hour).padStart(2, '0') +
+              ':' +
+              String(nightlyCfg.minute).padStart(2, '0')
+            }
+            onChange={(e) => {
+              const m = e.target.value.match(/^(\d{1,2}):(\d{2})$/);
+              if (!m) return;
+              setNightlyCfg(
+                saveNightlyConfig({ ...nightlyCfg, hour: Number(m[1]), minute: Number(m[2]) }),
+              );
+              setSchedVersion((v) => v + 1);
+            }}
+          />
+          <input
+            type="checkbox"
+            checked={nightlyCfg.enabled}
+            onChange={(e) => {
+              setNightlyCfg(saveNightlyConfig({ ...nightlyCfg, enabled: e.target.checked }));
+              setSchedVersion((v) => v + 1);
+              if (e.target.checked) void requestSchedulePermissions();
+            }}
+          />
+        </div>
+        <p className="muted" style={{ marginTop: 6, fontSize: 13 }}>
+          {nightlyCfg.lastRunAt
+            ? t('nightly_last', { time: new Date(nightlyCfg.lastRunAt).toLocaleString() })
+            : t('nightly_never')}
+        </p>
+        <div className="row" style={{ marginTop: 6, gap: 6 }}>
+          <button
+            className="ghost small"
+            disabled={nightlyBusy}
+            onClick={() => {
+              setNightlyBusy(true);
+              setNightlyMsg('');
+              void runNightlyConsolidation(Date.now(), false, true)
+                .then((report) => {
+                  setNightlyCfg(loadNightlyConfig());
+                  setNightlyMsg(report ? t('nightly_done') : t('nightly_skipped'));
+                  setMemVersion((v) => v + 1);
+                })
+                .catch(() => setNightlyMsg(t('nightly_fail')))
+                .finally(() => setNightlyBusy(false));
+            }}
+          >
+            {nightlyBusy ? t('nightly_running') : t('nightly_run_now')}
+          </button>
+        </div>
+        {nightlyMsg ? (
+          <p className="muted" style={{ marginTop: 6, fontSize: 13 }}>{nightlyMsg}</p>
+        ) : null}
+        {(() => {
+          void nightlyCfg.lastRunAt;
+          const report = loadNightlyReport();
+          if (!report) return null;
+          return (
+            <details style={{ marginTop: 8 }}>
+              <summary style={{ fontSize: 13 }}>
+                {t('nightly_report', { time: new Date(report.at).toLocaleString() })}
+              </summary>
+              <pre
+                style={{
+                  whiteSpace: 'pre-wrap',
+                  fontSize: 13,
+                  marginTop: 6,
+                  fontFamily: 'inherit',
+                }}
+              >
+                {report.text}
+              </pre>
+            </details>
+          );
+        })()}
+      </SettingsCard>
+      <SettingsCard title={t('mem_title')} open={!!ceoOpen['mem']} onToggle={() => toggleCeoCard('mem')}>
+        <p className="muted">{t('mem_note')}</p>
+        {(() => {
+          void memVersion;
+          const list = listMemoryEntries();
+          if (!list.length) return <div className="muted" style={{ marginTop: 6 }}>{t('mem_empty')}</div>;
+          return (
+            <div style={{ marginTop: 6 }}>
+              {list.slice(0, 60).map((e) => (
+                <div key={e.id} className="row" style={{ alignItems: 'center', marginTop: 6, gap: 6 }}>
+                  <div className="grow" style={{ fontSize: 15 }}>
+                    <div>
+                      [{t('mem_cat_' + e.category)}] {e.subject}：{e.text}
+                      {e.status === 'done' ? '（' + t('mem_done') + '）' : ''}
+                      {e.status === 'expired' ? '（' + t('mem_expired') + '）' : ''}
+                    </div>
+                    <div className="muted" style={{ fontSize: 13 }}>
+                      {new Date(e.updatedAt).toLocaleString()}
+                      {e.expiresAt ? ' · ' + new Date(e.expiresAt).toLocaleDateString() : ''}
+                    </div>
+                  </div>
+                  {e.category === 'commitments' && e.status === 'active' ? (
+                    <button
+                      className="ghost small"
+                      onClick={() => {
+                        completeCommitment(e.id);
+                        setMemVersion((v) => v + 1);
+                      }}
+                    >
+                      {t('mem_complete')}
+                    </button>
+                  ) : null}
+                  <button
+                    className="danger small"
+                    onClick={() => {
+                      removeMemoryEntry(e.id);
+                      setMemVersion((v) => v + 1);
+                    }}
+                  >
+                    {t('mem_delete')}
+                  </button>
+                </div>
+              ))}
+            </div>
+          );
+        })()}
+        <div className="row" style={{ marginTop: 8, gap: 6 }}>
+          {profileMemConfirm ? (
+            <>
+              <span className="muted" style={{ fontSize: 13 }}>{t('mem_confirm_clear')}</span>
+              <button
+                className="danger small"
+                onClick={() => {
+                  clearMemoryEntries();
+                  setProfileMemConfirm(false);
+                  setMemVersion((v) => v + 1);
+                }}
+              >
+                {t('mem_clear_yes')}
+              </button>
+              <button className="ghost small" onClick={() => setProfileMemConfirm(false)}>
+                {t('cancel')}
+              </button>
+            </>
+          ) : (
+            <button className="ghost small" onClick={() => setProfileMemConfirm(true)}>
+              {t('mem_clear')}
+            </button>
+          )}
+        </div>
+      </SettingsCard>
+      <SettingsCard title={t('skill_title')} open={!!ceoOpen['skill']} onToggle={() => toggleCeoCard('skill')}>
+        <p className="muted">{t('skill_note')}</p>
+        {(() => {
+          void skillVersion;
+          const list = listSkills();
+          if (!list.length) return <div className="muted" style={{ marginTop: 6 }}>{t('skill_empty')}</div>;
+          return (
+            <div style={{ marginTop: 6 }}>
+              {list.slice(0, 60).map((sk) => (
+                <div key={sk.id} className="row" style={{ alignItems: 'center', marginTop: 6, gap: 6 }}>
+                  <div className="grow" style={{ fontSize: 15 }}>
+                    <div>
+                      {sk.name}
+                      {sk.description ? '：' + sk.description : ''}
+                    </div>
+                    <div className="muted" style={{ fontSize: 13 }}>
+                      {t('skill_usage', { n: String(sk.usageCount), steps: String(sk.steps.length) })}
+                      {' · '}
+                      {sk.lastUsedAt
+                        ? t('skill_last_used', { d: new Date(sk.lastUsedAt).toLocaleString() })
+                        : t('skill_never_used')}
+                    </div>
+                  </div>
+                  <button
+                    className="danger small"
+                    onClick={() => {
+                      removeSkill(sk.id);
+                      setSkillVersion((v) => v + 1);
+                    }}
+                  >
+                    {t('skill_delete')}
+                  </button>
+                </div>
+              ))}
+            </div>
+          );
+        })()}
+        <div className="row" style={{ marginTop: 8, gap: 6 }}>
+          {skillClearConfirm ? (
+            <>
+              <span className="muted" style={{ fontSize: 13 }}>{t('skill_confirm_clear')}</span>
+              <button
+                className="danger small"
+                onClick={() => {
+                  clearSkills();
+                  setSkillClearConfirm(false);
+                  setSkillVersion((v) => v + 1);
+                }}
+              >
+                {t('skill_clear_yes')}
+              </button>
+              <button className="ghost small" onClick={() => setSkillClearConfirm(false)}>
+                {t('cancel')}
+              </button>
+            </>
+          ) : (
+            <button className="ghost small" onClick={() => setSkillClearConfirm(true)}>
+              {t('skill_clear')}
+            </button>
+          )}
+        </div>
+      </SettingsCard>
+      <SettingsCard title={t('goal_title')} open={!!ceoOpen['goal']} onToggle={() => toggleCeoCard('goal')}>
+        <p className="muted">{t('goal_note')}</p>
+        <div className="row" style={{ marginTop: 8, gap: 6 }}>
+          <input
+            className="grow"
+            value={goalDraft}
+            placeholder={t('goal_add_ph')}
+            onChange={(e) => setGoalDraft(e.target.value)}
+          />
+          <button
+            className="ghost small"
+            onClick={() => {
+              if (!goalDraft.trim()) return;
+              createGoal({ title: goalDraft.trim() });
+              setGoalDraft('');
+              setGoalVersion((v) => v + 1);
+            }}
+          >
+            {t('goal_add')}
+          </button>
+        </div>
+        {(() => {
+          void goalVersion;
+          const list = listGoals();
+          if (!list.length) return <div className="muted" style={{ marginTop: 6 }}>{t('goal_empty')}</div>;
+          const nextStatus: Record<GoalStatus, GoalStatus> = {
+            active: 'done',
+            done: 'active',
+            paused: 'active',
+          };
+          return (
+            <div style={{ marginTop: 6 }}>
+              {list.map((g) => {
+                const last = g.notes.length ? g.notes[g.notes.length - 1] : null;
+                return (
+                  <div key={g.id} className="row" style={{ alignItems: 'center', marginTop: 6, gap: 6 }}>
+                    <div className="grow" style={{ fontSize: 15 }}>
+                      <div>
+                        [{t('goal_status_' + g.status)}] {g.title}
+                      </div>
+                      <div className="muted" style={{ fontSize: 13 }}>
+                        {g.nextStep ? t('goal_next', { step: g.nextStep }) : ''}
+                        {g.nextStep && last ? ' · ' : ''}
+                        {last ? last.text : ''}
+                        {!g.nextStep && !last
+                          ? t('goal_updated', { time: new Date(g.updatedAt).toLocaleString() })
+                          : ''}
+                      </div>
+                    </div>
+                    {g.status === 'active' ? (
+                      <button
+                        className="ghost small"
+                        onClick={() => {
+                          updateGoal(g.id, { status: 'paused' });
+                          setGoalVersion((v) => v + 1);
+                        }}
+                      >
+                        {t('goal_pause')}
+                      </button>
+                    ) : null}
+                    <button
+                      className="ghost small"
+                      onClick={() => {
+                        updateGoal(g.id, { status: nextStatus[g.status] });
+                        setGoalVersion((v) => v + 1);
+                      }}
+                    >
+                      {t(g.status === 'active' ? 'goal_complete' : 'goal_reopen')}
+                    </button>
+                    <button
+                      className="danger small"
+                      onClick={() => {
+                        removeGoal(g.id);
+                        setGoalVersion((v) => v + 1);
+                      }}
+                    >
+                      {t('goal_delete')}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          );
+        })()}
+      </SettingsCard>
+      <SettingsCard title={t('notif_title')} open={!!ceoOpen['notif']} onToggle={() => toggleCeoCard('notif')}>
+        <p className="muted">{t('notif_note')}</p>
+        {notifStatus && !notifStatus.supported ? (
+          <p className="muted" style={{ marginTop: 6, fontSize: 13 }}>{t('notif_unsupported')}</p>
+        ) : (
+          <>
+            <p className="muted" style={{ marginTop: 6, fontSize: 13 }}>
+              {notifStatus?.accessGranted ? t('notif_granted') : t('notif_denied')}
+              {' · '}
+              {t('notif_count', { n: String(notifStatus?.count ?? notifRecent.length) })}
+            </p>
+            {!notifStatus?.accessGranted ? (
+              <button
+                className="ghost small"
+                style={{ marginTop: 6 }}
+                onClick={() => void openNotificationAccessSettings()}
+              >
+                {t('notif_open_settings')}
+              </button>
+            ) : null}
+            <div className="row" style={{ marginTop: 8 }}>
+              <div className="grow">{t('notif_enable')}</div>
+              <input
+                type="checkbox"
+                checked={notifCfg.enabled}
+                onChange={(e) => patchNotifCfg({ ...notifCfg, enabled: e.target.checked })}
+              />
+            </div>
+            <div style={{ marginTop: 10, fontSize: 15, fontWeight: 600 }}>{t('notif_rules_title')}</div>
+            <p className="muted" style={{ fontSize: 13 }}>{t('notif_rules_note')}</p>
+            <div className="row" style={{ marginTop: 6, gap: 6 }}>
+              <input
+                className="grow"
+                value={notifKeywordDraft}
+                placeholder={t('notif_keyword_ph')}
+                onChange={(e) => setNotifKeywordDraft(e.target.value)}
+              />
+              <button
+                className="ghost small"
+                onClick={() => {
+                  const v = notifKeywordDraft.trim();
+                  if (!v) return;
+                  patchNotifCfg({ ...notifCfg, keywords: [...notifCfg.keywords, v] });
+                  setNotifKeywordDraft('');
+                }}
+              >
+                {t('notif_add')}
+              </button>
+            </div>
+            <div className="row" style={{ marginTop: 6, gap: 6 }}>
+              <input
+                className="grow"
+                value={notifAppDraft}
+                placeholder={t('notif_app_ph')}
+                onChange={(e) => setNotifAppDraft(e.target.value)}
+              />
+              <button
+                className="ghost small"
+                onClick={() => {
+                  const v = notifAppDraft.trim();
+                  if (!v) return;
+                  patchNotifCfg({ ...notifCfg, apps: [...notifCfg.apps, v] });
+                  setNotifAppDraft('');
+                }}
+              >
+                {t('notif_add')}
+              </button>
+            </div>
+            {notifCfg.keywords.map((kw) => (
+              <div key={'kw-' + kw} className="row" style={{ alignItems: 'center', marginTop: 6, gap: 6 }}>
+                <div className="grow" style={{ fontSize: 15 }}>{kw}</div>
+                <button
+                  className="danger small"
+                  onClick={() =>
+                    patchNotifCfg({ ...notifCfg, keywords: notifCfg.keywords.filter((x) => x !== kw) })
+                  }
+                >
+                  {t('sched_delete')}
+                </button>
+              </div>
+            ))}
+            {notifCfg.apps.map((app) => (
+              <div key={'app-' + app} className="row" style={{ alignItems: 'center', marginTop: 6, gap: 6 }}>
+                <div className="grow" style={{ fontSize: 15 }}>{app}</div>
+                <button
+                  className="danger small"
+                  onClick={() =>
+                    patchNotifCfg({ ...notifCfg, apps: notifCfg.apps.filter((x) => x !== app) })
+                  }
+                >
+                  {t('sched_delete')}
+                </button>
+              </div>
+            ))}
+            <div style={{ marginTop: 10, fontSize: 15, fontWeight: 600 }}>{t('notif_recent')}</div>
+            {notifRecent.length ? (
+              notifRecent.map((it, i) => (
+                <div key={it.postedAt + '-' + i} style={{ marginTop: 6, fontSize: 13 }}>
+                  <div>
+                    [{new Date(it.postedAt).toLocaleString()}] {it.appName}：{it.title}
+                  </div>
+                  {it.text ? (
+                    <div className="muted" style={{ fontSize: 13 }}>{it.text}</div>
+                  ) : null}
+                </div>
+              ))
+            ) : (
+              <div className="muted" style={{ marginTop: 6, fontSize: 13 }}>{t('notif_empty')}</div>
+            )}
+            <div className="row" style={{ marginTop: 8, gap: 6 }}>
+              {notifClearConfirm ? (
+                <>
+                  <span className="muted" style={{ fontSize: 13 }}>{t('notif_confirm_clear')}</span>
+                  <button
+                    className="danger small"
+                    onClick={() => {
+                      void clearPhoneNotifications().then(() => {
+                        setNotifRecent([]);
+                        setNotifClearConfirm(false);
+                        void notificationStatus().then(setNotifStatus);
+                      });
+                    }}
+                  >
+                    {t('notif_clear_yes')}
+                  </button>
+                  <button className="ghost small" onClick={() => setNotifClearConfirm(false)}>
+                    {t('cancel')}
+                  </button>
+                </>
+              ) : (
+                <button className="ghost small" onClick={() => setNotifClearConfirm(true)}>
+                  {t('notif_clear')}
+                </button>
+              )}
+            </div>
+            <p className="muted" style={{ marginTop: 8, fontSize: 13 }}>{t('notif_privacy')}</p>
+          </>
+        )}
+      </SettingsCard>
+      <SettingsCard title={t('gmail_title')} open={!!ceoOpen['gmail']} onToggle={() => toggleCeoCard('gmail')}>
+        <p className="muted">{t('gmail_note')}</p>
+        {!isNative() ? (
+          <p className="muted" style={{ marginTop: 6, fontSize: 13 }}>{t('gmail_unsupported')}</p>
+        ) : (
+          <>
+            <div className="muted" style={{ marginTop: 8, fontSize: 13 }}>{t('gmail_email_label')}</div>
+            <input
+              style={{ width: '100%', marginTop: 4 }}
+              type="email"
+              autoComplete="off"
+              value={gmailEmail}
+              placeholder="you@gmail.com"
+              onChange={(e) => setGmailEmail(e.target.value)}
+            />
+            <div className="muted" style={{ marginTop: 8, fontSize: 13 }}>{t('gmail_password_label')}</div>
+            <input
+              style={{ width: '100%', marginTop: 4 }}
+              type="password"
+              autoComplete="off"
+              value={gmailPassword}
+              placeholder={t('gmail_password_ph')}
+              onChange={(e) => setGmailPassword(e.target.value)}
+            />
+            <div className="row" style={{ marginTop: 8, gap: 6 }}>
+              <button className="ghost small" onClick={() => void saveGmail()}>
+                {t('gmail_save')}
+              </button>
+              <button className="primary small" disabled={gmailBusy} onClick={() => void testGmail()}>
+                {gmailBusy ? t('gmail_testing') : t('gmail_test')}
+              </button>
+            </div>
+            {gmailMsg ? (
+              <p className="muted" style={{ marginTop: 6, fontSize: 13 }}>{gmailMsg}</p>
+            ) : null}
+            <p className="muted" style={{ marginTop: 8, fontSize: 13, whiteSpace: 'pre-line' }}>
+              {t('gmail_setup_steps')}
+            </p>
+          </>
+        )}
+      </SettingsCard>
+      <SettingsCard title={t('cloud_title')} open={!!ceoOpen['cloud']} onToggle={() => toggleCeoCard('cloud')}>
             <p className="muted">{t('cloud_note')}</p>
             <div className="muted" style={{ margin: '8px 0 6px', fontSize: 13 }}>{t('cloud_repo_label')}</div>
             <div className="row" style={{ gap: 6 }}>
@@ -821,12 +1646,11 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
             {cloudMsg ? (
               <div className="muted" style={{ marginTop: 8, fontSize: 13, whiteSpace: 'pre-line' }}>{cloudMsg}</div>
             ) : null}
-            <div className="muted" style={{ marginTop: 8, fontSize: 12, whiteSpace: 'pre-line' }}>
+            <div className="muted" style={{ marginTop: 8, fontSize: 13, whiteSpace: 'pre-line' }}>
               {t('cloud_setup_steps', { path: CLOUD_SCRIPT_WORKFLOW_PATH })}
             </div>
-          </div>
-          <div className="card">
-            <h3>{t('sync_title')}</h3>
+          </SettingsCard>
+      <SettingsCard title={t('sync_title')} open={!!ceoOpen['sync']} onToggle={() => toggleCeoCard('sync')}>
             <p className="muted">{t('sync_note')}</p>
             <div className="muted" style={{ margin: '8px 0 6px', fontSize: 13 }}>{t('sync_repo_label')}</div>
             <input
@@ -869,7 +1693,7 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
               autoCorrect="off"
               onChange={(e) => setSyncPassConfirm(e.target.value)}
             />
-            <p className="muted" style={{ marginTop: 6, fontSize: 12 }}>{t('sync_pass_session')}</p>
+            <p className="muted" style={{ marginTop: 6, fontSize: 13 }}>{t('sync_pass_session')}</p>
             <div className="row" style={{ marginTop: 8 }}>
               <div className="grow">{t('sync_auto')}</div>
               <input
@@ -878,7 +1702,7 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
                 onChange={(e) => persistSyncCfg({ autoUpload: e.target.checked })}
               />
             </div>
-            <p className="muted" style={{ marginTop: 4, fontSize: 12 }}>{t('sync_auto_note')}</p>
+            <p className="muted" style={{ marginTop: 4, fontSize: 13 }}>{t('sync_auto_note')}</p>
             <div className="row" style={{ marginTop: 8 }}>
               <div className="grow">{t('sync_include_keys')}</div>
               <input
@@ -888,7 +1712,7 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
               />
             </div>
             {syncCfg.includeKeys ? (
-              <p className="muted" style={{ marginTop: 4, fontSize: 12 }}>{t('sync_include_keys_warn')}</p>
+              <p className="muted" style={{ marginTop: 4, fontSize: 13 }}>{t('sync_include_keys_warn')}</p>
             ) : null}
             <div className="row wrap" style={{ marginTop: 10, gap: 6 }}>
               <button className="primary small" disabled={syncBusy} onClick={() => runSync('upload')}>
@@ -930,7 +1754,7 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
                 {t('sync_save_config')}
               </button>
             </div>
-            <div className="muted" style={{ marginTop: 8, fontSize: 12 }}>
+            <div className="muted" style={{ marginTop: 8, fontSize: 13 }}>
               {syncCfg.lastSyncAt
                 ? t('sync_last', {
                     time: new Date(syncCfg.lastSyncAt).toLocaleString(),
@@ -944,7 +1768,7 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
               if (!backup) return null;
               return (
                 <div className="row wrap" style={{ marginTop: 6, gap: 6 }}>
-                  <span className="muted grow" style={{ fontSize: 12 }}>
+                  <span className="muted grow" style={{ fontSize: 13 }}>
                     {t('sync_backup_info', { time: new Date(backup.at).toLocaleString() })}
                   </span>
                   <button
@@ -969,13 +1793,13 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
             {syncMsg ? (
               <div className="muted" style={{ marginTop: 8, fontSize: 13, whiteSpace: 'pre-line' }}>{syncMsg}</div>
             ) : null}
-            <div className="muted" style={{ marginTop: 8, fontSize: 12, whiteSpace: 'pre-line' }}>
+            <div className="muted" style={{ marginTop: 8, fontSize: 13, whiteSpace: 'pre-line' }}>
               {t('sync_setup_steps')}
             </div>
             <div className="row wrap" style={{ marginTop: 8, gap: 6 }}>
               {syncClearConfirm ? (
                 <>
-                  <span className="muted grow" style={{ fontSize: 12 }}>{t('sync_clear_confirm')}</span>
+                  <span className="muted grow" style={{ fontSize: 13 }}>{t('sync_clear_confirm')}</span>
                   <button
                     className="ghost small"
                     onClick={() => {
@@ -1003,9 +1827,129 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
                 </button>
               )}
             </div>
-          </div>
-          <GoogleBackupCard />
-        </>
+          </SettingsCard>
+      <SettingsCard title={t('diag_title')} open={!!ceoOpen['diag']} onToggle={() => toggleCeoCard('diag')}>
+        <p className="muted">{t('diag_note')}</p>
+        {(() => {
+          void diagVersion;
+          const entries = listDiag();
+          if (!entries.length) return <div className="muted" style={{ marginTop: 6 }}>{t('diag_empty')}</div>;
+          const summary = diagSummary();
+          const cats = Object.entries(summary).filter(([, n]) => n > 0);
+          const recent = entries.slice(-5).reverse();
+          return (
+            <>
+              <div className="muted" style={{ marginTop: 6 }}>
+                {t('diag_total', { n: String(entries.length) })}
+                {cats.length ? ' · ' + cats.map(([c, n]) => c + ' ' + n).join(' · ') : ''}
+              </div>
+              <div className="muted" style={{ whiteSpace: 'pre-line', marginTop: 6, fontSize: 13 }}>
+                {recent
+                  .map((e) => new Date(e.t).toLocaleString() + ' [' + e.category + '] ' + e.source + '：' + e.message.slice(0, 80))
+                  .join('\n')}
+              </div>
+            </>
+          );
+        })()}
+        {(() => {
+          void diagVersion;
+          const interrupted = listTaskRecords().filter((r) => r.state === 'interrupted');
+          if (!interrupted.length) return null;
+          const kindText: Record<string, string> = { ceo: 'CEO', chat: '對談', roundtable: '圓桌', build: '編譯' };
+          return (
+            <div className="muted" style={{ whiteSpace: 'pre-line', marginTop: 8, fontSize: 13 }}>
+              {'中斷的任務（' + interrupted.length + '）：\n' +
+                interrupted
+                  .slice(-5)
+                  .reverse()
+                  .map(
+                    (r) =>
+                      new Date(r.updatedAt).toLocaleString() +
+                      ' [' + (kindText[r.kind] || r.kind) + '] ' +
+                      (r.label || r.id).slice(0, 60),
+                  )
+                  .join('\n')}
+            </div>
+          );
+        })()}
+        {(() => {
+          void diagVersion;
+          const sum = artifactSummary();
+          if (!sum.total) return null;
+          const kindText: Record<string, string> = { image: '圖片', video: '影片', audio: '音訊', apk: 'APK', file: '檔案', text: '文字' };
+          const cats = Object.entries(sum.byKind).filter(([, n]) => (n || 0) > 0);
+          const recent = listArtifacts({ limit: 5 });
+          return (
+            <div className="muted" style={{ whiteSpace: 'pre-line', marginTop: 8, fontSize: 13 }}>
+              {'產物索引（' + sum.total + '）' +
+                (cats.length ? ' · ' + cats.map(([k, n]) => (kindText[k] || k) + ' ' + n).join(' · ') : '') +
+                '：\n' +
+                recent
+                  .map(
+                    (r) =>
+                      new Date(r.createdAt).toLocaleString() +
+                      ' [' + (kindText[r.kind] || r.kind) + '/' + r.source + '] ' +
+                      (r.label || r.id).slice(0, 60),
+                  )
+                  .join('\n')}
+            </div>
+          );
+        })()}
+        <div className="row" style={{ marginTop: 8, gap: 6 }}>
+          <button
+            className="ghost small"
+            onClick={() => {
+              void (async () => {
+                try {
+                  await copyText(exportDiagJson());
+                  setDiagManual('');
+                  setDiagMsg(t('diag_copied'));
+                } catch {
+                  setDiagMsg(t('diag_copy_manual'));
+                  setDiagManual(exportDiagJson());
+                }
+              })();
+            }}
+          >
+            {t('diag_copy')}
+          </button>
+          {diagConfirm ? (
+            <>
+              <span className="muted" style={{ fontSize: 13 }}>{t('diag_confirm_clear')}</span>
+              <button
+                className="danger small"
+                onClick={() => {
+                  clearDiag();
+                  setDiagConfirm(false);
+                  setDiagMsg('');
+                  setDiagManual('');
+                  setDiagVersion((v) => v + 1);
+                }}
+              >
+                {t('diag_clear_yes')}
+              </button>
+              <button className="ghost small" onClick={() => setDiagConfirm(false)}>
+                {t('cancel')}
+              </button>
+            </>
+          ) : (
+            <button className="ghost small" onClick={() => setDiagConfirm(true)}>
+              {t('diag_clear')}
+            </button>
+          )}
+        </div>
+        {diagMsg ? <div className="muted" style={{ marginTop: 6 }}>{diagMsg}</div> : null}
+        {diagManual ? (
+          <textarea
+            readOnly
+            value={diagManual}
+            rows={8}
+            style={{ width: '100%', marginTop: 6, fontSize: 12 }}
+            onFocus={(e) => e.currentTarget.select()}
+          />
+        ) : null}
+      </SettingsCard>
+      </>
       ) : null}
 
       {tab === 'guide' ? (
@@ -1065,7 +2009,7 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
                   {entry.model || t('no_model')} · {entry.apiKey ? t('key_filled') : t('key_empty')}
                 </div>
                 {isCodingOnlyKey(entry) ? (
-                  <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
+                  <div className="muted" style={{ fontSize: 13, marginTop: 2 }}>
                     {t('coding_only_note')}
                   </div>
                 ) : null}
@@ -1120,11 +2064,11 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
                         });
                       }}
                     />
-                    <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
+                    <div className="muted" style={{ fontSize: 13, marginTop: 4 }}>
                       {t('cloudflare_hint')}
                     </div>
                     {entry.baseUrl ? (
-                      <div className="muted" style={{ fontSize: 11.5, marginTop: 3, wordBreak: 'break-all' }}>
+                      <div className="muted" style={{ fontSize: 13, marginTop: 3, wordBreak: 'break-all' }}>
                         {entry.baseUrl}
                       </div>
                     ) : null}
@@ -1294,166 +2238,6 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
         <p className="muted" style={{ marginTop: 4 }}>
           {t('img_fallback_off')}
         </p>
-      </div>
-
-      <div className="card">
-        <h3>{t('ceo_settings')}</h3>
-        <p className="muted">{t('ceo_settings_block_hint')}</p>
-        <div>
-          <div style={{ fontWeight: 600 }}>{t('ceo_coding_model')}</div>
-          <p className="muted" style={{ marginTop: 4 }}>{t('ceo_coding_model_hint')}</p>
-          <select
-            value={settings.ceoCodingModel || ''}
-            onChange={(e) => {
-              void patchSettings({ ceoCodingModel: e.target.value });
-              void resetCeoAutoCursor();
-            }}
-            style={{ marginTop: 6 }}
-          >
-            <option value="">{t('ceo_coding_model_auto')}</option>
-            {keys.map((k) => {
-              const ready = !!k.apiKey && !!k.baseUrl && !!k.model;
-              return (
-                <option key={k.id} value={'key:' + k.id} disabled={!ready}>
-                  {(k.label || k.model || k.provider) + ' · ' + (k.model || '未填模型') + (ready ? '' : '（' + t('ceo_coding_model_not_ready') + '）')}
-                </option>
-              );
-            })}
-          </select>
-          {keys.length === 0 ? <p className="muted" style={{ marginTop: 4 }}>{t('ceo_coding_model_no_keys')}</p> : null}
-        </div>
-        <div style={{ marginTop: 14 }}>
-          <div style={{ fontWeight: 600 }}>{t('model_memory_title')}</div>
-          <p className="muted" style={{ marginTop: 4 }}>{t('model_memory_hint')}</p>
-          {keys.filter((k) => !!k.apiKey && !!k.baseUrl && !!k.model).length === 0 ? (
-            <p className="muted" style={{ marginTop: 4 }}>{t('model_memory_empty')}</p>
-          ) : (
-            keys
-              .filter((k) => !!k.apiKey && !!k.baseUrl && !!k.model)
-              .map((k) => {
-                const mem = modelMems.find((m) => m.key === modelMemoryKey(k)) || null;
-                const memKey = modelMemoryKey(k);
-                const limitVal =
-                  memLimitDraft[k.id] ?? (mem?.maxRequestTokens ? String(mem.maxRequestTokens) : '');
-                return (
-                  <div
-                    key={k.id}
-                    style={{
-                      border: '1px solid var(--border)',
-                      borderRadius: 8,
-                      padding: 10,
-                      marginTop: 8,
-                    }}
-                  >
-                    <div style={{ fontWeight: 600 }}>{k.label || k.model}</div>
-                    <div className="muted" style={{ fontSize: 12, marginTop: 4, whiteSpace: 'pre-wrap' }}>
-                      {formatOneModelMemory(k, mem)}
-                    </div>
-                    <div className="row" style={{ marginTop: 8, gap: 6 }}>
-                      <input
-                        className="grow"
-                        inputMode="numeric"
-                        placeholder={t('model_memory_limit_ph')}
-                        value={limitVal}
-                        onChange={(e) => setMemLimitDraft((prev) => ({ ...prev, [k.id]: e.target.value }))}
-                        style={{ marginBottom: 0 }}
-                      />
-                      <button className="ghost small" onClick={() => void saveMemLimitFor(k)}>
-                        {t('model_memory_save_limit')}
-                      </button>
-                    </div>
-                    <div className="muted" style={{ fontSize: 11.5, marginTop: 2 }}>
-                      {t('model_memory_limit_note')}
-                    </div>
-                    {mem?.rules?.length ? (
-                      <div style={{ marginTop: 6 }}>
-                        {mem.rules.map((r, i) => (
-                          <div className="row" key={i} style={{ gap: 6, alignItems: 'flex-start' }}>
-                            {memRuleEdit && memRuleEdit.keyId === k.id && memRuleEdit.old === r ? (
-                              <>
-                                <input
-                                  className="grow"
-                                  value={memRuleEdit.text}
-                                  onChange={(e) => setMemRuleEdit((prev) => (prev ? { ...prev, text: e.target.value } : prev))}
-                                  style={{ marginBottom: 0 }}
-                                />
-                                <button className="primary small" onClick={() => void saveMemRuleEdit()}>
-                                  {t('ceo_save')}
-                                </button>
-                                <button className="ghost small" onClick={() => setMemRuleEdit(null)}>
-                                  {t('cancel')}
-                                </button>
-                              </>
-                            ) : (
-                              <>
-                                <div className="grow" style={{ fontSize: 12 }}>・{r}</div>
-                                <button
-                                  className="ghost small"
-                                  onClick={() => setMemRuleEdit({ keyId: k.id, old: r, text: r })}
-                                >
-                                  ✎
-                                </button>
-                                <button className="ghost small" onClick={() => void removeMemRuleFor(k, r)}>
-                                  ×
-                                </button>
-                              </>
-                            )}
-                          </div>
-                        ))}
-                      </div>
-                    ) : null}
-                    <div className="row" style={{ marginTop: 6 }}>
-                      <input
-                        className="grow"
-                        placeholder={t('model_memory_rule_ph')}
-                        value={memRuleDraft[k.id] || ''}
-                        onChange={(e) => setMemRuleDraft((prev) => ({ ...prev, [k.id]: e.target.value }))}
-                      />
-                      <button className="ghost small" onClick={() => void addMemRuleFor(k)}>
-                        {t('model_memory_add')}
-                      </button>
-                    </div>
-                    {memConfirm === memKey ? (
-                      <div className="row" style={{ marginTop: 8, gap: 6, alignItems: 'center' }}>
-                        <span className="muted grow" style={{ fontSize: 12 }}>{t('model_memory_confirm_reset')}</span>
-                        <button className="danger small" onClick={() => void resetOneModelMem(k)}>
-                          {t('model_memory_reset_yes')}
-                        </button>
-                        <button className="ghost small" onClick={() => setMemConfirm('')}>
-                          {t('cancel')}
-                        </button>
-                      </div>
-                    ) : mem ? (
-                      <button
-                        className="ghost small"
-                        style={{ marginTop: 6 }}
-                        onClick={() => setMemConfirm(memKey)}
-                      >
-                        {t('model_memory_reset_one')}
-                      </button>
-                    ) : null}
-                  </div>
-                );
-              })
-          )}
-          {modelMems.length > 0 ? (
-            memConfirm === 'all' ? (
-              <div className="row" style={{ marginTop: 8, gap: 6, alignItems: 'center' }}>
-                <span className="muted grow" style={{ fontSize: 12 }}>{t('model_memory_confirm_reset_all')}</span>
-                <button className="danger small" onClick={() => void clearAllModelMems()}>
-                  {t('model_memory_reset_yes')}
-                </button>
-                <button className="ghost small" onClick={() => setMemConfirm('')}>
-                  {t('cancel')}
-                </button>
-              </div>
-            ) : (
-              <button className="ghost small" style={{ marginTop: 8 }} onClick={() => setMemConfirm('all')}>
-                {t('model_memory_reset')}
-              </button>
-            )
-          ) : null}
-        </div>
       </div>
 
       <div className="card">
@@ -1698,737 +2482,6 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
         >
           {t('perf_clear')}
         </button>
-      </div>
-      <div className="card">
-        <h3>{t('sched_title')}</h3>
-        <p className="muted">{t('sched_note')}</p>
-        {!hasNativeAlarms() ? (
-          <p className="muted" style={{ marginTop: 6, fontSize: 12 }}>{t('sched_no_native')}</p>
-        ) : schedPerm && (!schedPerm.exactAlarm || !schedPerm.notifications) ? (
-          <div style={{ marginTop: 6 }}>
-            <p className="muted" style={{ fontSize: 12 }}>{t('sched_perm_note')}</p>
-            {!schedPerm.exactAlarm ? (
-              <button className="ghost small" style={{ marginTop: 6 }} onClick={() => void openExactAlarmSettings()}>
-                {t('sched_open_exact')}
-              </button>
-            ) : null}
-          </div>
-        ) : null}
-        {(() => {
-          void schedVersion;
-          const list = listSchedules().filter((r) => !r.builtin);
-          if (!list.length) return <div className="muted" style={{ marginTop: 6 }}>{t('sched_empty')}</div>;
-          const hhmm = (h: number, m: number) =>
-            String(h).padStart(2, '0') + ':' + String(m).padStart(2, '0');
-          return (
-            <div style={{ marginTop: 6 }}>
-              {list.map((r) => {
-                const rec = r.recurrence;
-                const when =
-                  rec.type === 'once'
-                    ? t('sched_once') + ' ' + new Date(rec.at).toLocaleString()
-                    : rec.type === 'daily'
-                      ? t('sched_every_day', { time: hhmm(rec.hour, rec.minute) })
-                      : t('sched_every_week', { day: t('wd_' + rec.weekday), time: hhmm(rec.hour, rec.minute) });
-                return (
-                  <div key={r.id} className="row" style={{ alignItems: 'center', marginTop: 6, gap: 6 }}>
-                    <div className="grow" style={{ fontSize: 13 }}>
-                      <div>
-                        [{t(r.kind === 'task' ? 'sched_kind_task' : 'sched_kind_reminder')}] {r.title}
-                      </div>
-                      <div className="muted" style={{ fontSize: 12 }}>
-                        {when}
-                        {' · '}
-                        {r.enabled && r.nextFireAt
-                          ? t('sched_next', { time: new Date(r.nextFireAt).toLocaleString() })
-                          : t('sched_disabled')}
-                      </div>
-                    </div>
-                    <button
-                      className="danger small"
-                      onClick={() => {
-                        removeSchedule(r.id);
-                        setSchedVersion((v) => v + 1);
-                      }}
-                    >
-                      {t('sched_delete')}
-                    </button>
-                  </div>
-                );
-              })}
-            </div>
-          );
-        })()}
-      </div>
-      <div className="card">
-        <h3>{t('brief_title')}</h3>
-        <p className="muted">{t('brief_note')}</p>
-        {BRIEFING_KINDS.map((kind) => {
-          const cfg = briefCfgs[kind];
-          return (
-            <div key={kind} className="row" style={{ marginTop: 8, gap: 8, alignItems: 'center' }}>
-              <div className="grow">{t('brief_enable_' + kind)}</div>
-              <input
-                type="time"
-                value={
-                  String(cfg.hour).padStart(2, '0') + ':' + String(cfg.minute).padStart(2, '0')
-                }
-                onChange={(e) => {
-                  const m = e.target.value.match(/^(\d{1,2}):(\d{2})$/);
-                  if (!m) return;
-                  const next = saveBriefingConfig(
-                    { ...cfg, hour: Number(m[1]), minute: Number(m[2]) },
-                    kind,
-                  );
-                  setBriefCfgs((prev) => ({ ...prev, [kind]: next }));
-                  setSchedVersion((v) => v + 1);
-                }}
-              />
-              <input
-                type="checkbox"
-                checked={cfg.enabled}
-                onChange={(e) => {
-                  const next = saveBriefingConfig({ ...cfg, enabled: e.target.checked }, kind);
-                  setBriefCfgs((prev) => ({ ...prev, [kind]: next }));
-                  setSchedVersion((v) => v + 1);
-                  if (next.enabled) {
-                    // 開簡報順便要通知與行事曆權限（不給也能跑，只是少了通知／行事曆段落）
-                    void requestSchedulePermissions();
-                    void requestCalendarPermission().then(setCalPerm);
-                  }
-                }}
-              />
-            </div>
-          );
-        })}
-        <p className="muted" style={{ marginTop: 8, fontSize: 12 }}>{t('cal_note')}</p>
-        {calPerm && !calPerm.supported ? (
-          <p className="muted" style={{ marginTop: 6, fontSize: 12 }}>{t('cal_unsupported')}</p>
-        ) : calPerm && calPerm.read && calPerm.write ? (
-          <p className="muted" style={{ marginTop: 6, fontSize: 12 }}>{t('cal_granted')}</p>
-        ) : calPerm ? (
-          <div style={{ marginTop: 6 }}>
-            <p className="muted" style={{ fontSize: 12 }}>{t('cal_denied')}</p>
-            <div className="row" style={{ marginTop: 6, gap: 6 }}>
-              <button
-                className="ghost small"
-                onClick={() => void requestCalendarPermission().then(setCalPerm)}
-              >
-                {t('cal_request')}
-              </button>
-              <button className="ghost small" onClick={() => void openCalendarAppSettings()}>
-                {t('cal_open_settings')}
-              </button>
-            </div>
-          </div>
-        ) : null}
-      </div>
-      <div className="card">
-        <h3>{t('nightly_title')}</h3>
-        <p className="muted">{t('nightly_note')}</p>
-        <div className="row" style={{ marginTop: 8, gap: 8, alignItems: 'center' }}>
-          <div className="grow">{t('nightly_enable')}</div>
-          <input
-            type="time"
-            value={
-              String(nightlyCfg.hour).padStart(2, '0') +
-              ':' +
-              String(nightlyCfg.minute).padStart(2, '0')
-            }
-            onChange={(e) => {
-              const m = e.target.value.match(/^(\d{1,2}):(\d{2})$/);
-              if (!m) return;
-              setNightlyCfg(
-                saveNightlyConfig({ ...nightlyCfg, hour: Number(m[1]), minute: Number(m[2]) }),
-              );
-              setSchedVersion((v) => v + 1);
-            }}
-          />
-          <input
-            type="checkbox"
-            checked={nightlyCfg.enabled}
-            onChange={(e) => {
-              setNightlyCfg(saveNightlyConfig({ ...nightlyCfg, enabled: e.target.checked }));
-              setSchedVersion((v) => v + 1);
-              if (e.target.checked) void requestSchedulePermissions();
-            }}
-          />
-        </div>
-        <p className="muted" style={{ marginTop: 6, fontSize: 12 }}>
-          {nightlyCfg.lastRunAt
-            ? t('nightly_last', { time: new Date(nightlyCfg.lastRunAt).toLocaleString() })
-            : t('nightly_never')}
-        </p>
-        <div className="row" style={{ marginTop: 6, gap: 6 }}>
-          <button
-            className="ghost small"
-            disabled={nightlyBusy}
-            onClick={() => {
-              setNightlyBusy(true);
-              setNightlyMsg('');
-              void runNightlyConsolidation(Date.now(), false, true)
-                .then((report) => {
-                  setNightlyCfg(loadNightlyConfig());
-                  setNightlyMsg(report ? t('nightly_done') : t('nightly_skipped'));
-                  setMemVersion((v) => v + 1);
-                })
-                .catch(() => setNightlyMsg(t('nightly_fail')))
-                .finally(() => setNightlyBusy(false));
-            }}
-          >
-            {nightlyBusy ? t('nightly_running') : t('nightly_run_now')}
-          </button>
-        </div>
-        {nightlyMsg ? (
-          <p className="muted" style={{ marginTop: 6, fontSize: 12 }}>{nightlyMsg}</p>
-        ) : null}
-        {(() => {
-          void nightlyCfg.lastRunAt;
-          const report = loadNightlyReport();
-          if (!report) return null;
-          return (
-            <details style={{ marginTop: 8 }}>
-              <summary style={{ fontSize: 13 }}>
-                {t('nightly_report', { time: new Date(report.at).toLocaleString() })}
-              </summary>
-              <pre
-                style={{
-                  whiteSpace: 'pre-wrap',
-                  fontSize: 12,
-                  marginTop: 6,
-                  fontFamily: 'inherit',
-                }}
-              >
-                {report.text}
-              </pre>
-            </details>
-          );
-        })()}
-      </div>
-      <div className="card">
-        <h3>{t('goal_title')}</h3>
-        <p className="muted">{t('goal_note')}</p>
-        <div className="row" style={{ marginTop: 8, gap: 6 }}>
-          <input
-            className="grow"
-            value={goalDraft}
-            placeholder={t('goal_add_ph')}
-            onChange={(e) => setGoalDraft(e.target.value)}
-          />
-          <button
-            className="ghost small"
-            onClick={() => {
-              if (!goalDraft.trim()) return;
-              createGoal({ title: goalDraft.trim() });
-              setGoalDraft('');
-              setGoalVersion((v) => v + 1);
-            }}
-          >
-            {t('goal_add')}
-          </button>
-        </div>
-        {(() => {
-          void goalVersion;
-          const list = listGoals();
-          if (!list.length) return <div className="muted" style={{ marginTop: 6 }}>{t('goal_empty')}</div>;
-          const nextStatus: Record<GoalStatus, GoalStatus> = {
-            active: 'done',
-            done: 'active',
-            paused: 'active',
-          };
-          return (
-            <div style={{ marginTop: 6 }}>
-              {list.map((g) => {
-                const last = g.notes.length ? g.notes[g.notes.length - 1] : null;
-                return (
-                  <div key={g.id} className="row" style={{ alignItems: 'center', marginTop: 6, gap: 6 }}>
-                    <div className="grow" style={{ fontSize: 13 }}>
-                      <div>
-                        [{t('goal_status_' + g.status)}] {g.title}
-                      </div>
-                      <div className="muted" style={{ fontSize: 12 }}>
-                        {g.nextStep ? t('goal_next', { step: g.nextStep }) : ''}
-                        {g.nextStep && last ? ' · ' : ''}
-                        {last ? last.text : ''}
-                        {!g.nextStep && !last
-                          ? t('goal_updated', { time: new Date(g.updatedAt).toLocaleString() })
-                          : ''}
-                      </div>
-                    </div>
-                    {g.status === 'active' ? (
-                      <button
-                        className="ghost small"
-                        onClick={() => {
-                          updateGoal(g.id, { status: 'paused' });
-                          setGoalVersion((v) => v + 1);
-                        }}
-                      >
-                        {t('goal_pause')}
-                      </button>
-                    ) : null}
-                    <button
-                      className="ghost small"
-                      onClick={() => {
-                        updateGoal(g.id, { status: nextStatus[g.status] });
-                        setGoalVersion((v) => v + 1);
-                      }}
-                    >
-                      {t(g.status === 'active' ? 'goal_complete' : 'goal_reopen')}
-                    </button>
-                    <button
-                      className="danger small"
-                      onClick={() => {
-                        removeGoal(g.id);
-                        setGoalVersion((v) => v + 1);
-                      }}
-                    >
-                      {t('goal_delete')}
-                    </button>
-                  </div>
-                );
-              })}
-            </div>
-          );
-        })()}
-      </div>
-      <div className="card">
-        <h3>{t('mem_title')}</h3>
-        <p className="muted">{t('mem_note')}</p>
-        {(() => {
-          void memVersion;
-          const list = listMemoryEntries();
-          if (!list.length) return <div className="muted" style={{ marginTop: 6 }}>{t('mem_empty')}</div>;
-          return (
-            <div style={{ marginTop: 6 }}>
-              {list.slice(0, 60).map((e) => (
-                <div key={e.id} className="row" style={{ alignItems: 'center', marginTop: 6, gap: 6 }}>
-                  <div className="grow" style={{ fontSize: 13 }}>
-                    <div>
-                      [{t('mem_cat_' + e.category)}] {e.subject}：{e.text}
-                      {e.status === 'done' ? '（' + t('mem_done') + '）' : ''}
-                      {e.status === 'expired' ? '（' + t('mem_expired') + '）' : ''}
-                    </div>
-                    <div className="muted" style={{ fontSize: 12 }}>
-                      {new Date(e.updatedAt).toLocaleString()}
-                      {e.expiresAt ? ' · ' + new Date(e.expiresAt).toLocaleDateString() : ''}
-                    </div>
-                  </div>
-                  {e.category === 'commitments' && e.status === 'active' ? (
-                    <button
-                      className="ghost small"
-                      onClick={() => {
-                        completeCommitment(e.id);
-                        setMemVersion((v) => v + 1);
-                      }}
-                    >
-                      {t('mem_complete')}
-                    </button>
-                  ) : null}
-                  <button
-                    className="danger small"
-                    onClick={() => {
-                      removeMemoryEntry(e.id);
-                      setMemVersion((v) => v + 1);
-                    }}
-                  >
-                    {t('mem_delete')}
-                  </button>
-                </div>
-              ))}
-            </div>
-          );
-        })()}
-        <div className="row" style={{ marginTop: 8, gap: 6 }}>
-          {profileMemConfirm ? (
-            <>
-              <span className="muted" style={{ fontSize: 12 }}>{t('mem_confirm_clear')}</span>
-              <button
-                className="danger small"
-                onClick={() => {
-                  clearMemoryEntries();
-                  setProfileMemConfirm(false);
-                  setMemVersion((v) => v + 1);
-                }}
-              >
-                {t('mem_clear_yes')}
-              </button>
-              <button className="ghost small" onClick={() => setProfileMemConfirm(false)}>
-                {t('cancel')}
-              </button>
-            </>
-          ) : (
-            <button className="ghost small" onClick={() => setProfileMemConfirm(true)}>
-              {t('mem_clear')}
-            </button>
-          )}
-        </div>
-      </div>
-      <div className="card">
-        <h3>{t('skill_title')}</h3>
-        <p className="muted">{t('skill_note')}</p>
-        {(() => {
-          void skillVersion;
-          const list = listSkills();
-          if (!list.length) return <div className="muted" style={{ marginTop: 6 }}>{t('skill_empty')}</div>;
-          return (
-            <div style={{ marginTop: 6 }}>
-              {list.slice(0, 60).map((sk) => (
-                <div key={sk.id} className="row" style={{ alignItems: 'center', marginTop: 6, gap: 6 }}>
-                  <div className="grow" style={{ fontSize: 13 }}>
-                    <div>
-                      {sk.name}
-                      {sk.description ? '：' + sk.description : ''}
-                    </div>
-                    <div className="muted" style={{ fontSize: 12 }}>
-                      {t('skill_usage', { n: String(sk.usageCount), steps: String(sk.steps.length) })}
-                      {' · '}
-                      {sk.lastUsedAt
-                        ? t('skill_last_used', { d: new Date(sk.lastUsedAt).toLocaleString() })
-                        : t('skill_never_used')}
-                    </div>
-                  </div>
-                  <button
-                    className="danger small"
-                    onClick={() => {
-                      removeSkill(sk.id);
-                      setSkillVersion((v) => v + 1);
-                    }}
-                  >
-                    {t('skill_delete')}
-                  </button>
-                </div>
-              ))}
-            </div>
-          );
-        })()}
-        <div className="row" style={{ marginTop: 8, gap: 6 }}>
-          {skillClearConfirm ? (
-            <>
-              <span className="muted" style={{ fontSize: 12 }}>{t('skill_confirm_clear')}</span>
-              <button
-                className="danger small"
-                onClick={() => {
-                  clearSkills();
-                  setSkillClearConfirm(false);
-                  setSkillVersion((v) => v + 1);
-                }}
-              >
-                {t('skill_clear_yes')}
-              </button>
-              <button className="ghost small" onClick={() => setSkillClearConfirm(false)}>
-                {t('cancel')}
-              </button>
-            </>
-          ) : (
-            <button className="ghost small" onClick={() => setSkillClearConfirm(true)}>
-              {t('skill_clear')}
-            </button>
-          )}
-        </div>
-      </div>
-      <div className="card">
-        <h3>{t('notif_title')}</h3>
-        <p className="muted">{t('notif_note')}</p>
-        {notifStatus && !notifStatus.supported ? (
-          <p className="muted" style={{ marginTop: 6, fontSize: 12 }}>{t('notif_unsupported')}</p>
-        ) : (
-          <>
-            <p className="muted" style={{ marginTop: 6, fontSize: 12 }}>
-              {notifStatus?.accessGranted ? t('notif_granted') : t('notif_denied')}
-              {' · '}
-              {t('notif_count', { n: String(notifStatus?.count ?? notifRecent.length) })}
-            </p>
-            {!notifStatus?.accessGranted ? (
-              <button
-                className="ghost small"
-                style={{ marginTop: 6 }}
-                onClick={() => void openNotificationAccessSettings()}
-              >
-                {t('notif_open_settings')}
-              </button>
-            ) : null}
-            <div className="row" style={{ marginTop: 8 }}>
-              <div className="grow">{t('notif_enable')}</div>
-              <input
-                type="checkbox"
-                checked={notifCfg.enabled}
-                onChange={(e) => patchNotifCfg({ ...notifCfg, enabled: e.target.checked })}
-              />
-            </div>
-            <div className="muted" style={{ marginTop: 10, fontSize: 13 }}>{t('notif_rules_title')}</div>
-            <p className="muted" style={{ fontSize: 12 }}>{t('notif_rules_note')}</p>
-            <div className="row" style={{ marginTop: 6, gap: 6 }}>
-              <input
-                className="grow"
-                value={notifKeywordDraft}
-                placeholder={t('notif_keyword_ph')}
-                onChange={(e) => setNotifKeywordDraft(e.target.value)}
-              />
-              <button
-                className="ghost small"
-                onClick={() => {
-                  const v = notifKeywordDraft.trim();
-                  if (!v) return;
-                  patchNotifCfg({ ...notifCfg, keywords: [...notifCfg.keywords, v] });
-                  setNotifKeywordDraft('');
-                }}
-              >
-                {t('notif_add')}
-              </button>
-            </div>
-            <div className="row" style={{ marginTop: 6, gap: 6 }}>
-              <input
-                className="grow"
-                value={notifAppDraft}
-                placeholder={t('notif_app_ph')}
-                onChange={(e) => setNotifAppDraft(e.target.value)}
-              />
-              <button
-                className="ghost small"
-                onClick={() => {
-                  const v = notifAppDraft.trim();
-                  if (!v) return;
-                  patchNotifCfg({ ...notifCfg, apps: [...notifCfg.apps, v] });
-                  setNotifAppDraft('');
-                }}
-              >
-                {t('notif_add')}
-              </button>
-            </div>
-            {notifCfg.keywords.map((kw) => (
-              <div key={'kw-' + kw} className="row" style={{ alignItems: 'center', marginTop: 6, gap: 6 }}>
-                <div className="grow" style={{ fontSize: 13 }}>{kw}</div>
-                <button
-                  className="danger small"
-                  onClick={() =>
-                    patchNotifCfg({ ...notifCfg, keywords: notifCfg.keywords.filter((x) => x !== kw) })
-                  }
-                >
-                  {t('sched_delete')}
-                </button>
-              </div>
-            ))}
-            {notifCfg.apps.map((app) => (
-              <div key={'app-' + app} className="row" style={{ alignItems: 'center', marginTop: 6, gap: 6 }}>
-                <div className="grow" style={{ fontSize: 13 }}>{app}</div>
-                <button
-                  className="danger small"
-                  onClick={() =>
-                    patchNotifCfg({ ...notifCfg, apps: notifCfg.apps.filter((x) => x !== app) })
-                  }
-                >
-                  {t('sched_delete')}
-                </button>
-              </div>
-            ))}
-            <div className="muted" style={{ marginTop: 10, fontSize: 13 }}>{t('notif_recent')}</div>
-            {notifRecent.length ? (
-              notifRecent.map((it, i) => (
-                <div key={it.postedAt + '-' + i} style={{ marginTop: 6, fontSize: 13 }}>
-                  <div>
-                    [{new Date(it.postedAt).toLocaleString()}] {it.appName}：{it.title}
-                  </div>
-                  {it.text ? (
-                    <div className="muted" style={{ fontSize: 12 }}>{it.text}</div>
-                  ) : null}
-                </div>
-              ))
-            ) : (
-              <div className="muted" style={{ marginTop: 6, fontSize: 12 }}>{t('notif_empty')}</div>
-            )}
-            <div className="row" style={{ marginTop: 8, gap: 6 }}>
-              {notifClearConfirm ? (
-                <>
-                  <span className="muted" style={{ fontSize: 12 }}>{t('notif_confirm_clear')}</span>
-                  <button
-                    className="danger small"
-                    onClick={() => {
-                      void clearPhoneNotifications().then(() => {
-                        setNotifRecent([]);
-                        setNotifClearConfirm(false);
-                        void notificationStatus().then(setNotifStatus);
-                      });
-                    }}
-                  >
-                    {t('notif_clear_yes')}
-                  </button>
-                  <button className="ghost small" onClick={() => setNotifClearConfirm(false)}>
-                    {t('cancel')}
-                  </button>
-                </>
-              ) : (
-                <button className="ghost small" onClick={() => setNotifClearConfirm(true)}>
-                  {t('notif_clear')}
-                </button>
-              )}
-            </div>
-            <p className="muted" style={{ marginTop: 8, fontSize: 12 }}>{t('notif_privacy')}</p>
-          </>
-        )}
-      </div>
-      <div className="card">
-        <h3>{t('gmail_title')}</h3>
-        <p className="muted">{t('gmail_note')}</p>
-        {!isNative() ? (
-          <p className="muted" style={{ marginTop: 6, fontSize: 12 }}>{t('gmail_unsupported')}</p>
-        ) : (
-          <>
-            <div className="muted" style={{ marginTop: 8, fontSize: 12 }}>{t('gmail_email_label')}</div>
-            <input
-              style={{ width: '100%', marginTop: 4 }}
-              type="email"
-              autoComplete="off"
-              value={gmailEmail}
-              placeholder="you@gmail.com"
-              onChange={(e) => setGmailEmail(e.target.value)}
-            />
-            <div className="muted" style={{ marginTop: 8, fontSize: 12 }}>{t('gmail_password_label')}</div>
-            <input
-              style={{ width: '100%', marginTop: 4 }}
-              type="password"
-              autoComplete="off"
-              value={gmailPassword}
-              placeholder={t('gmail_password_ph')}
-              onChange={(e) => setGmailPassword(e.target.value)}
-            />
-            <div className="row" style={{ marginTop: 8, gap: 6 }}>
-              <button className="ghost small" onClick={() => void saveGmail()}>
-                {t('gmail_save')}
-              </button>
-              <button className="primary small" disabled={gmailBusy} onClick={() => void testGmail()}>
-                {gmailBusy ? t('gmail_testing') : t('gmail_test')}
-              </button>
-            </div>
-            {gmailMsg ? (
-              <p className="muted" style={{ marginTop: 6, fontSize: 12 }}>{gmailMsg}</p>
-            ) : null}
-            <p className="muted" style={{ marginTop: 8, fontSize: 12, whiteSpace: 'pre-line' }}>
-              {t('gmail_setup_steps')}
-            </p>
-          </>
-        )}
-      </div>
-      <div className="card">
-        <h3>{t('diag_title')}</h3>
-        <p className="muted">{t('diag_note')}</p>
-        {(() => {
-          void diagVersion;
-          const entries = listDiag();
-          if (!entries.length) return <div className="muted" style={{ marginTop: 6 }}>{t('diag_empty')}</div>;
-          const summary = diagSummary();
-          const cats = Object.entries(summary).filter(([, n]) => n > 0);
-          const recent = entries.slice(-5).reverse();
-          return (
-            <>
-              <div className="muted" style={{ marginTop: 6 }}>
-                {t('diag_total', { n: String(entries.length) })}
-                {cats.length ? ' · ' + cats.map(([c, n]) => c + ' ' + n).join(' · ') : ''}
-              </div>
-              <div className="muted" style={{ whiteSpace: 'pre-line', marginTop: 6, fontSize: 12 }}>
-                {recent
-                  .map((e) => new Date(e.t).toLocaleString() + ' [' + e.category + '] ' + e.source + '：' + e.message.slice(0, 80))
-                  .join('\n')}
-              </div>
-            </>
-          );
-        })()}
-        {(() => {
-          void diagVersion;
-          const interrupted = listTaskRecords().filter((r) => r.state === 'interrupted');
-          if (!interrupted.length) return null;
-          const kindText: Record<string, string> = { ceo: 'CEO', chat: '對談', roundtable: '圓桌', build: '編譯' };
-          return (
-            <div className="muted" style={{ whiteSpace: 'pre-line', marginTop: 8, fontSize: 12 }}>
-              {'中斷的任務（' + interrupted.length + '）：\n' +
-                interrupted
-                  .slice(-5)
-                  .reverse()
-                  .map(
-                    (r) =>
-                      new Date(r.updatedAt).toLocaleString() +
-                      ' [' + (kindText[r.kind] || r.kind) + '] ' +
-                      (r.label || r.id).slice(0, 60),
-                  )
-                  .join('\n')}
-            </div>
-          );
-        })()}
-        {(() => {
-          void diagVersion;
-          const sum = artifactSummary();
-          if (!sum.total) return null;
-          const kindText: Record<string, string> = { image: '圖片', video: '影片', audio: '音訊', apk: 'APK', file: '檔案', text: '文字' };
-          const cats = Object.entries(sum.byKind).filter(([, n]) => (n || 0) > 0);
-          const recent = listArtifacts({ limit: 5 });
-          return (
-            <div className="muted" style={{ whiteSpace: 'pre-line', marginTop: 8, fontSize: 12 }}>
-              {'產物索引（' + sum.total + '）' +
-                (cats.length ? ' · ' + cats.map(([k, n]) => (kindText[k] || k) + ' ' + n).join(' · ') : '') +
-                '：\n' +
-                recent
-                  .map(
-                    (r) =>
-                      new Date(r.createdAt).toLocaleString() +
-                      ' [' + (kindText[r.kind] || r.kind) + '/' + r.source + '] ' +
-                      (r.label || r.id).slice(0, 60),
-                  )
-                  .join('\n')}
-            </div>
-          );
-        })()}
-        <div className="row" style={{ marginTop: 8, gap: 6 }}>
-          <button
-            className="ghost small"
-            onClick={() => {
-              void (async () => {
-                try {
-                  await copyText(exportDiagJson());
-                  setDiagManual('');
-                  setDiagMsg(t('diag_copied'));
-                } catch {
-                  setDiagMsg(t('diag_copy_manual'));
-                  setDiagManual(exportDiagJson());
-                }
-              })();
-            }}
-          >
-            {t('diag_copy')}
-          </button>
-          {diagConfirm ? (
-            <>
-              <span className="muted" style={{ fontSize: 12 }}>{t('diag_confirm_clear')}</span>
-              <button
-                className="danger small"
-                onClick={() => {
-                  clearDiag();
-                  setDiagConfirm(false);
-                  setDiagMsg('');
-                  setDiagManual('');
-                  setDiagVersion((v) => v + 1);
-                }}
-              >
-                {t('diag_clear_yes')}
-              </button>
-              <button className="ghost small" onClick={() => setDiagConfirm(false)}>
-                {t('cancel')}
-              </button>
-            </>
-          ) : (
-            <button className="ghost small" onClick={() => setDiagConfirm(true)}>
-              {t('diag_clear')}
-            </button>
-          )}
-        </div>
-        {diagMsg ? <div className="muted" style={{ marginTop: 6 }}>{diagMsg}</div> : null}
-        {diagManual ? (
-          <textarea
-            readOnly
-            value={diagManual}
-            rows={8}
-            style={{ width: '100%', marginTop: 6, fontSize: 11 }}
-            onFocus={(e) => e.currentTarget.select()}
-          />
-        ) : null}
       </div>
       <div className="card">
         <h3>{t('app_version')}</h3>

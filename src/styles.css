@@ -136,6 +136,52 @@ label { font-size: 12px; color: var(--muted); display: block; margin-bottom: 4px
   flex: 0 0 auto; width: 26px; height: 26px; margin: 0;
 }
 .card button { min-height: 40px; max-width: 100%; white-space: normal; }
+/* 設定頁字級階層（v0.50.60）：卡片標題 16 semibold、說明 13 muted、
+   列標籤 15、輸入框 15（都乘 --fs 跟隨使用者字級設定） */
+.settings-page .card h3 { font-size: calc(16px * var(--fs)); font-weight: 600; line-height: 1.35; }
+.settings-page .card h4 { font-size: calc(15px * var(--fs)); font-weight: 600; line-height: 1.4; }
+.settings-page .muted { font-size: calc(13px * var(--fs)); line-height: 1.55; }
+.settings-page .row > .grow { font-size: calc(15px * var(--fs)); line-height: 1.45; }
+.settings-page input, .settings-page select, .settings-page textarea {
+  font-size: calc(15px * var(--fs)); min-height: 44px;
+}
+.settings-page input[type="checkbox"] { min-height: 0; }
+.settings-page button.small { font-size: 13px; padding: 8px 12px; }
+.settings-page .card .row { row-gap: 6px; }
+/* CEO 分頁摺疊卡片：標題列整列可點（>=44px），chevron 展開時翻轉 */
+.settings-card-head {
+  display: flex; align-items: center; gap: 8px; width: 100%;
+  min-height: 44px; padding: 2px 0; margin: 0;
+  background: transparent; border: 0; color: var(--fg);
+  font-family: inherit; text-align: left; cursor: pointer;
+}
+.settings-card-title {
+  flex: 1 1 auto; min-width: 0;
+  font-size: calc(16px * var(--fs)); font-weight: 600; line-height: 1.35;
+  overflow-wrap: break-word;
+}
+.settings-card-chevron {
+  flex: 0 0 auto; font-size: 14px; line-height: 1; color: var(--muted);
+  transition: transform .15s ease;
+}
+.settings-card-chevron.open { transform: rotate(180deg); }
+.settings-card-body { margin-top: 8px; }
+/* 時間列（簡報/夜間）與勾選列永遠同一行：標籤左、time 約 130px＋checkbox 右。
+   390px 寬：頁面+卡片內距共 48px，內容 342px；標籤 min-width:0 可在自己
+   欄位內換行，130+26+間距 16=172，標籤至少剩 170px，不會擠成一字一行，
+   checkbox 也永遠不會被擠到下一行變孤兒。 */
+.settings-page .card .row.time-row,
+.settings-page .card .row:has(> input[type="time"]),
+.settings-page .card .row:has(> input[type="checkbox"]) { flex-wrap: nowrap; }
+.settings-page .card .row.time-row > .grow,
+.settings-page .card .row:has(> input[type="checkbox"]) > .grow {
+  flex: 1 1 auto; min-width: 0;
+}
+.settings-page .row > input[type="time"] {
+  flex: 0 0 130px; width: 130px; max-width: 130px; min-width: 0;
+}
+.settings-page .card .row:has(> input[type="checkbox"]) { min-height: 44px; }
+.settings-page .row > input[type="checkbox"] { flex: 0 0 auto; width: 26px; height: 26px; }
 .card pre, .card .mono, .rec-title, .rec-sub { overflow-wrap: anywhere; }
 .err { color: var(--danger); font-size: 13px; white-space: pre-wrap; }
 .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }

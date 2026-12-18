@@ -251,6 +251,9 @@ export const CEO_TOOL_PROMPT = buildToolPrompt(VIDEO_GEN_ENABLED);
 export const CEO_ACTION_PROTOCOL = `要動手時，整則回覆只輸出一個 <ceo>…</ceo> 區塊，裡面是 JSON 陣列（一次可以排多個動作，照順序執行；不需要動作就跟一般聊天一樣直接回文字，不要加 <ceo>）：
 <ceo>[{"tool":"工具名稱","args":{...}}]</ceo>
 也可以只放一個物件：<ceo>{"tool":"...","args":{...}}</ceo>。
+一次排多個動作的範例（照順序執行，唯讀工具會並行；先看檔案、再搜尋、再更新計畫步驟）：
+<ceo>[{"tool":"list_files","args":{"path":"src"}},{"tool":"search_code","args":{"query":"TODO"}},{"tool":"plan_step","args":{"id":"1","status":"doing","note":"先看現況"}}]</ceo>
+不需要等上一步結果的動作就排在同一個陣列一次送出，不要一輪只做一個小動作。
 不要用 markdown code fence 包 <ceo>；JSON 字串裡的換行要寫成 \\n 跳脫，不要放沒跳脫的實際換行。
 寫檔案請寫完整檔案或明確的局部修改（edit_file），不要只寫片段或 diff。
 檔案路徑一律用 repo 根目錄的相對路徑（例如 app/src/main/java/... 或 src/...）。`;

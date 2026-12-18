@@ -7,13 +7,13 @@ import { unzipSync } from 'fflate';
 import { isCodingOnlyKey, keyVision, type AppSettings, type KeyEntry } from './store';
 import { modelStats, modelStatsKey, recordPerf } from './perf';
 import { rankCandidates } from './modelRouter';
-import { recordError } from './diagnostics';
+import { recordDiag, recordError } from './diagnostics';
 import { formatMemoryPrompt } from './memoryProfile';
 import { formatSkillsPrompt } from './skillStore';
 import { formatGoalsPrompt } from './goalStore';
 import { scheduleMemoryExtraction } from './memoryExtract';
 import { loadKeys, loadSettings } from './store';
-import { compileErrorDigest, extractErrorLog, fingerprintOf } from './buildLog';
+import { compileErrorDigest, extractErrorLog } from './buildLog';
 import { isAbortError, makeAbortError } from './appError';
 import {
   cancelTaskRecord,
@@ -162,6 +162,20 @@ import {
   planToText,
 } from './ceoPrompt';
 import { createStreamThrottle, type StreamThrottle } from './streamThrottle';
+import {
+  actionFingerprint,
+  askUserRejectedLine,
+  canAskUser,
+  classifyIntentByRules,
+  compileErrorFingerprint,
+  maybeToolFailureText,
+  nextRepeat,
+  repeatWarning,
+  toolFailureLine,
+  withToolFailureFeedback,
+  type CeoIntentMode,
+  type RepeatState,
+} from './ceoGuards';
 
 // 取消錯誤已一般化到 appError（強化階段 4）：共用 '__APP_ABORT__'，
 // 舊 '__CEO_ABORT__' 仍被 isAbortError 認得，CEO 行為不變。
@@ -288,7 +302,31 @@ function logTask(taskId: string, kind: string, text: string): void {
 }
 
 
-type CeoIntentMode = 'new_app' | 'edit_app' | 'assistant_plan' | 'assistant';
+/** 重複動作偵測（v0.50.60）：逐一餵入本輪動作指紋，連續 3 次相同回傳警告
+ *  （呼叫端注入下一輪訊息並強制換模型）；介入後重置計數，避免每輪都警告。 */
+function noteActionRepeat(
+  ctx: RunCtx,
+  actions: Array<{ tool: string; args?: Record<string, unknown> }>,
+): string | null {
+  let warning: string | null = null;
+  for (const a of actions) {
+    const fp = actionFingerprint(a.tool, a.args || {});
+    const { state, repeated } = nextRepeat(ctx.repeat, fp);
+    ctx.repeat = state;
+    if (repeated) {
+      warning = repeatWarning(a.tool, state.streak);
+      recordDiag({
+        category: 'tool',
+        source: 'ceo.repeat-action',
+        message: `連續 ${state.streak} 次相同參數呼叫 ${a.tool}，注入警告並強制換模型`,
+        meta: { tool: a.tool, streak: state.streak, fingerprint: fp },
+      });
+      logTask(ctx.task.id, 'retry', `重複動作偵測：連續 ${state.streak} 次相同參數呼叫 ${a.tool}，下一輪強制換模型`);
+      ctx.repeat = null;
+    }
+  }
+  return warning;
+}
 
 /** 用快速便宜的模型判斷這則訊息要交給哪一種流程；失敗或信心不足回 null 用關鍵字規則 */
 async function classifyCeoIntent(
@@ -299,7 +337,12 @@ async function classifyCeoIntent(
   mode: 'plan' | 'exec' = 'plan',
   context = '',
 ): Promise<{ mode: CeoIntentMode; confidence: number; reason: string } | null> {
-  if (!text.trim() || usableKeys(keys).length === 0) return null;
+  if (!text.trim()) return null;
+  // v0.50.60：關鍵字規則優先（承接短句/明確 repo/純聊天/明確 App…），
+  // 明顯案例不打輕量模型；只有模糊案例才往下呼叫分類器。
+  const rule = classifyIntentByRules(text, { savedRepo, mode, recentContext: context });
+  if (rule) return rule;
+  if (usableKeys(keys).length === 0) return null;
   const intentStartedAt = Date.now();
   const system =
     '你是任務分流器。依使用者最新的這則訊息，判斷它屬於哪一類，只回傳一個 JSON，不要有其他文字或 code fence：\n' +
@@ -1249,6 +1292,8 @@ interface RunCtx {
   tokensThisRun: number;
   /** 同一個錯誤第二次出現時，下一次呼叫先開啟思考試一次 */
   forceThinkOnce: boolean;
+  /** 重複動作偵測（v0.50.60）：上一個動作指紋與連續次數 */
+  repeat: RepeatState | null;
 }
 
 function makeTask(requirement: string, repo: string, kind: CeoTaskKind): CeoTask {
@@ -1622,6 +1667,7 @@ async function initRepoCtx(
     callsThisRun: 0,
     tokensThisRun: 0,
     forceThinkOnce: false,
+    repeat: null,
   };
   // 讓工具內的進度更新直接反映到這個任務
   ctx.toolCtx.stage = (s: string) => stageOf(ctx, s);
@@ -1696,6 +1742,7 @@ async function initAssistantCtx(
     callsThisRun: 0,
     tokensThisRun: 0,
     forceThinkOnce: false,
+    repeat: null,
   };
   ctx.toolCtx.stage = (s: string) => stageOf(ctx, s);
   return ctx;
@@ -2504,7 +2551,7 @@ async function waitForRunCompletion(ctx: RunCtx, run: GhRun, attemptNo: number):
       error: 'GitHub Actions 被帳號的付款／花費上限或免費分鐘數擋住，不是程式有錯。',
     };
   }
-  const fp = fingerprintOf(log);
+  const fp = compileErrorFingerprint(log); // v0.50.60：正規化錯誤文字指紋（去路徑/行號）
   // 先把這次失敗記到模型名下，下面換模型時才會照最新成功率排序
   await recordCompileOutcome(ctx, { success: false, run: current }, current.head_sha || ctx.headSha);
   const sameError = !!ctx.lastFingerprint && ctx.lastFingerprint === fp;
@@ -2513,6 +2560,14 @@ async function waitForRunCompletion(ctx: RunCtx, run: GhRun, attemptNo: number):
   const prevStreak = sameError ? ctx.task.sameErrorStreak || 1 : 0;
   const streak = sameError ? prevStreak + 1 : 1;
   ctx.lastFingerprint = fp;
+  if (sameError) {
+    recordDiag({
+      category: 'tool',
+      source: 'ceo.compile.repeat',
+      message: `同一編譯錯誤指紋連續出現 ${streak} 次，強制換修法${modelIsLocked ? '（指定模型不換模）' : '並換模型'}`,
+      meta: { streak, fingerprint: fp },
+    });
+  }
   patchCeoTask(ctx.task.id, { sameErrorStreak: streak });
   ctx.task = { ...ctx.task, sameErrorStreak: streak };
   if (streak >= 3) {
@@ -3396,10 +3451,21 @@ function createAgentToolHandlers(env: AgentToolEnv): Record<string, AgentToolHan
     ask_user: async (_name, args) => {
       const resultLines = env.resultLines;
       const q = String(args.question ?? '').trim();
-      if (q) {
-        addCeoMessage({ role: 'assistant', text: q, kind: 'text', taskId });
-        env.askedQuestion = q;
+      if (!q) {
+        resultLines.push(toolFailureLine('ask_user', '缺少 question'));
+        return;
       }
+      // v0.50.60：ask_user 每任務最多 2 次，超過改請模型合理假設並在總結註明
+      const asked = getCeoTask(taskId)?.askCount ?? ctx.task.askCount ?? 0;
+      if (!canAskUser(asked)) {
+        resultLines.push(askUserRejectedLine(asked));
+        logTask(taskId, 'retry', `ask_user 已達上限（${asked} 次），擋下並請模型合理假設繼續`);
+        return;
+      }
+      ctx.task = { ...ctx.task, askCount: asked + 1 };
+      patchCeoTask(taskId, { askCount: asked + 1 });
+      addCeoMessage({ role: 'assistant', text: q, kind: 'text', taskId });
+      env.askedQuestion = q;
       return;
     },
   };
@@ -3494,10 +3560,21 @@ function createPlanningToolHandlers(env: PlanningToolEnv): Record<string, Planni
     ask_user: async (_name, args) => {
       const resultLines = env.resultLines;
       const q = String(args.question ?? '').trim();
-      if (q) {
-        addCeoMessage({ role: 'assistant', text: q, kind: 'text', taskId });
-        env.askedQuestion = q;
+      if (!q) {
+        resultLines.push(toolFailureLine('ask_user', '缺少 question'));
+        return;
       }
+      // v0.50.60：ask_user 每任務最多 2 次，超過改請模型合理假設並在總結註明
+      const asked = getCeoTask(taskId)?.askCount ?? ctx.task.askCount ?? 0;
+      if (!canAskUser(asked)) {
+        resultLines.push(askUserRejectedLine(asked));
+        logTask(taskId, 'retry', `ask_user 已達上限（${asked} 次），擋下並請模型合理假設繼續`);
+        return;
+      }
+      ctx.task = { ...ctx.task, askCount: asked + 1 };
+      patchCeoTask(taskId, { askCount: asked + 1 });
+      addCeoMessage({ role: 'assistant', text: q, kind: 'text', taskId });
+      env.askedQuestion = q;
       return;
     },
   };
@@ -3627,7 +3704,7 @@ async function executePlanning(
             batch.map(async (b) => {
               try {
                 const tr = await runCeoTool(b.tool, b.args, ctx.toolCtx);
-                return b.tool + '：\n' + tr.text.slice(0, 12000);
+                return b.tool + '：\n' + maybeToolFailureText(b.tool, tr.text).slice(0, 12000);
               } catch (e) {
                 if (isAbort(e) || ctx.signal.aborted) throw abortError();
                 return b.tool + ' 失敗：' + (e instanceof Error ? e.message : String(e));
@@ -3647,6 +3724,7 @@ async function executePlanning(
 
     proposed = planningEnv.proposed;
     askedQuestion = planningEnv.askedQuestion;
+    const repeatWarn = noteActionRepeat(ctx, parsed.actions);
     ctx.messages.push({ role: 'assistant', content: res.text.slice(0, 20000) });
     if (proposed) return;
     if (askedQuestion) {
@@ -3661,11 +3739,18 @@ async function executePlanning(
       void notifyDone('CEO 有問題要問你', askedQuestion.slice(0, 160));
       return;
     }
+    if (repeatWarn) {
+      resultLines.push(repeatWarn);
+      if (!lockedChoiceKeyId(ctx.choice)) await advanceAutoModel(ctx, '重複動作偵測觸發，');
+    }
     resultLines.push('請繼續規劃：需要再看資料就用唯讀工具；準備好就呼叫 propose_plan 提出完整計畫。');
     if (parsed.prose && parsed.prose.trim()) {
       addCeoMessage({ role: 'assistant', text: parsed.prose.trim().slice(0, 500), kind: 'note', taskId });
     }
-    ctx.messages.push({ role: 'user', content: '【工具結果】\n' + resultLines.join('\n\n') });
+    ctx.messages.push({
+      role: 'user',
+      content: '【工具結果】\n' + withToolFailureFeedback(resultLines).join('\n\n'),
+    });
   }
 }
 
@@ -3893,7 +3978,7 @@ async function executeTask(
             continue;
           }
           postToolAttachments(r.tr, r.tr.text.split('\n')[0].slice(0, 120) || r.tool, taskId);
-          resultLines.push(r.tool + '：\n' + r.tr.text.slice(0, 20000));
+          resultLines.push(r.tool + '：\n' + maybeToolFailureText(r.tool, r.tr.text).slice(0, 20000));
           logTask(taskId, 'tool', r.tool + ' 完成：' + r.tr.text.replace(/\s+/g, ' ').slice(0, 120));
         }
         continue;
@@ -3903,7 +3988,7 @@ async function executeTask(
         logTask(taskId, 'tool', '使用工具 ' + name);
         const tr = await runCeoTool(name, args, ctx.toolCtx);
         postToolAttachments(tr, tr.text.split('\n')[0].slice(0, 120) || name, taskId);
-        resultLines.push(name + '：\n' + tr.text.slice(0, 20000));
+        resultLines.push(name + '：\n' + maybeToolFailureText(name, tr.text).slice(0, 20000));
         logTask(taskId, 'tool', name + ' 完成：' + tr.text.replace(/\s+/g, ' ').slice(0, 120));
       } catch (e) {
         if (isAbort(e) || ctx.signal.aborted) throw abortError();
@@ -3915,6 +4000,7 @@ async function executeTask(
     committedSha = agentEnv.committedSha;
     finishSummary = agentEnv.finishSummary;
     askedQuestion = agentEnv.askedQuestion;
+    const repeatWarn = noteActionRepeat(ctx, parsed.actions);
     ctx.messages.push({ role: 'assistant', content: res.text.slice(0, 20000) });
 
     if (askedQuestion) {
@@ -3967,11 +4053,20 @@ async function executeTask(
       return;
     }
 
+    if (repeatWarn) {
+      resultLines.push(repeatWarn);
+      // 強制換模型（指定模型時 advanceAutoModel 會自己略過）；已 commit 時
+      // 編譯流程會再決定換模，避免同一輪換兩次。
+      if (!committedSha) await advanceAutoModel(ctx, '重複動作偵測觸發，');
+    }
     resultLines.push('請繼續：需要動作就輸出 <ceo>…</ceo>；完成或要跟使用者說話就直接回文字。');
     if (parsed.prose && parsed.prose.trim()) {
       addCeoMessage({ role: 'assistant', text: parsed.prose.trim().slice(0, 500), kind: 'note', taskId });
     }
-    ctx.messages.push({ role: 'user', content: '【工具結果】\n' + resultLines.join('\n\n') });
+    ctx.messages.push({
+      role: 'user',
+      content: '【工具結果】\n' + withToolFailureFeedback(resultLines).join('\n\n'),
+    });
 
     if (committedSha) {
       let outcome: BuildOutcome;

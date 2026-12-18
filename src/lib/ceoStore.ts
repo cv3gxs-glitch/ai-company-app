@@ -145,6 +145,8 @@ export interface CeoTask {
   elapsedMs?: number;
   /** 執行中反問使用者：等你回答後接回同一輪 */
   pendingQuestion?: { question: string; askedAt: number } | null;
+  /** ask_user 已問次數（v0.50.60：每任務上限 2 次） */
+  askCount?: number;
   /** 最近一次交付前驗收摘要 */
   verification?: CeoVerification;
   // ---- 0.42.0 ----
