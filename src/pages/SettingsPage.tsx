@@ -1196,7 +1196,6 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
                   <div className="grow">{t('vision_capable')}</div>
                   <input
                     type="checkbox"
-                    style={{ width: 22, height: 22 }}
                     checked={keyVision(entry)}
                     onChange={(e) => void updateKey(entry.id, { vision: e.target.checked })}
                   />
@@ -1205,7 +1204,6 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
                   <div className="grow">{t('image_capable')}</div>
                   <input
                     type="checkbox"
-                    style={{ width: 22, height: 22 }}
                     checked={keyImage(entry)}
                     onChange={(e) => void updateKey(entry.id, { image: e.target.checked })}
                   />
@@ -1289,7 +1287,6 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
           <div className="grow">{t('img_fallback')}</div>
           <input
             type="checkbox"
-            style={{ width: 22, height: 22 }}
             checked={settings.imageLocalFallback}
             onChange={(e) => void patchSettings({ imageLocalFallback: e.target.checked })}
           />
@@ -1552,7 +1549,6 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
           <div className="grow">{t('autoweb')}</div>
           <input
             type="checkbox"
-            style={{ width: 22, height: 22 }}
             checked={settings.autoWeb}
             onChange={(e) => void patchSettings({ autoWeb: e.target.checked })}
           />
@@ -1561,7 +1557,6 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
           <div className="grow">{t('autoroute')}</div>
           <input
             type="checkbox"
-            style={{ width: 22, height: 22 }}
             checked={settings.autoRoute}
             onChange={(e) => void patchSettings({ autoRoute: e.target.checked })}
           />
@@ -1573,7 +1568,6 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
           <div className="grow">{t('prefer_local')}</div>
           <input
             type="checkbox"
-            style={{ width: 22, height: 22 }}
             checked={settings.preferLocal}
             onChange={(e) => void patchSettings({ preferLocal: e.target.checked })}
           />
@@ -1683,7 +1677,6 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
           </div>
           <input
             type="checkbox"
-            style={{ width: 22, height: 22 }}
             checked={settings.fastMode !== false}
             onChange={(e) => void patchSettings({ fastMode: e.target.checked })}
           />
@@ -1793,7 +1786,6 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
               />
               <input
                 type="checkbox"
-                style={{ width: 22, height: 22 }}
                 checked={cfg.enabled}
                 onChange={(e) => {
                   const next = saveBriefingConfig({ ...cfg, enabled: e.target.checked }, kind);
@@ -1854,7 +1846,6 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
           />
           <input
             type="checkbox"
-            style={{ width: 22, height: 22 }}
             checked={nightlyCfg.enabled}
             onChange={(e) => {
               setNightlyCfg(saveNightlyConfig({ ...nightlyCfg, enabled: e.target.checked }));
@@ -2160,7 +2151,6 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
               <div className="grow">{t('notif_enable')}</div>
               <input
                 type="checkbox"
-                style={{ width: 22, height: 22 }}
                 checked={notifCfg.enabled}
                 onChange={(e) => patchNotifCfg({ ...notifCfg, enabled: e.target.checked })}
               />

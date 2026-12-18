@@ -123,6 +123,20 @@ label { font-size: 12px; color: var(--muted); display: block; margin-bottom: 4px
 .row { display: flex; gap: 8px; align-items: center; }
 .row.wrap { flex-wrap: wrap; }
 .grow { flex: 1; min-width: 0; }
+/* 手機版面（360–430px）：設定/紀錄卡片內的 row 一律可換行，
+   輸入框不再 width:100% 擠壓標籤（曾造成中文標籤一字一行） */
+.card { overflow-wrap: break-word; }
+.card .row { flex-wrap: wrap; }
+.row > .grow { flex: 1 1 140px; min-width: 0; }
+.row > input, .row > select, .row > textarea {
+  flex: 1 1 150px; min-width: 0; width: auto;
+}
+.row > input[type="time"] { flex: 0 1 150px; }
+.row > input[type="checkbox"] {
+  flex: 0 0 auto; width: 26px; height: 26px; margin: 0;
+}
+.card button { min-height: 40px; max-width: 100%; white-space: normal; }
+.card pre, .card .mono, .rec-title, .rec-sub { overflow-wrap: anywhere; }
 .err { color: var(--danger); font-size: 13px; white-space: pre-wrap; }
 .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
 .empty { color: var(--muted); font-size: 13px; text-align: center; padding: 24px 12px; }
