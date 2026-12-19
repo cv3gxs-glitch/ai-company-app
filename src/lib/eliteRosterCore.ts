@@ -228,6 +228,43 @@ export function applyEliteRoster(
       }
     }
   }
+  // 4b) 每家保證名額（v0.50.103）：一家只要有已驗證的一般用途模型，
+  //     最好那顆必定是主力——Gemini flash 驗證通過卻因跨家去重/變體/
+  //     用途覆蓋被擠到備援、整家主力 0 的情況不再發生。
+  if (opts.gateOf) {
+    const groups = new Map<string, KeyEntry[]>();
+    for (const k of pool) {
+      const g = entryGroupKey(k);
+      const list = groups.get(g) || [];
+      list.push(k);
+      groups.set(g, list);
+    }
+    for (const list of groups.values()) {
+      const verifiedGeneral = list
+        .filter((k) => opts.gateOf!(k) === 'active')
+        .filter((k) => {
+          const tags = purposesForModel(k.provider, k.model, k.vision ?? visionForModel(k.provider, k.model) ?? undefined);
+          return tags.includes('general') || tags.includes('chat');
+        })
+        .sort((a, b) => scoreOf(b) - scoreOf(a));
+      if (!verifiedGeneral.length) continue;
+      if (verifiedGeneral.some((k) => activeIds.has(k.id))) continue;
+      const winner = verifiedGeneral[0];
+      activeIds.add(winner.id);
+      reserveReason.delete(winner.id);
+      // 名額滿了就擠掉同家最低分、非保護、非保證名額的主力
+      const activeHere = list.filter((k) => activeIds.has(k.id));
+      if (activeHere.length > MAX_ACTIVE_PER_PROVIDER) {
+        const evict = activeHere
+          .filter((k) => k.id !== winner.id && !isProtected(k, protectedIds))
+          .sort((a, b) => scoreOf(a) - scoreOf(b))[0];
+        if (evict) {
+          activeIds.delete(evict.id);
+          reserveReason.set(evict.id, '讓位給同家已驗證一般主力（保證名額）');
+        }
+      }
+    }
+  }
   // 5) 每家上限硬執行（v0.50.99）：保護條目（手動/釘選）也算在 6 顆內。
   //    超額先降未保護的最低分，再降保護的最低分，原因寫清楚。
   {

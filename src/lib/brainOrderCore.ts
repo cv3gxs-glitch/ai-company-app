@@ -16,6 +16,7 @@ import {
 } from './modelVerifyCore.ts';
 import type { KeyEntry } from './store.ts';
 import { eligibleGeneralKeys } from './modelEligibilityCore.ts';
+import { isWorkerModel } from './modelEligibilityCore.ts';
 
 /** 一般清單資格：走單一資格選擇器（v0.50.102 連動） */
 export function isBrainOrderEligible(
@@ -103,15 +104,20 @@ export function pruneBrainOrder(
 }
 
 export interface ProviderRosterCounts {
+  /** 主力：chat/general 一般模型（已驗證） */
   active: number;
+  /** 工人：專家能力模型 coding/vision/翻譯/light（已驗證） */
+  worker: number;
   reserve: number;
   paid: number;
 }
 
 /**
- * 供應商卡計數（與清單同一口徑）：主力＝已驗證主力（≤6 由菁英名單保證），
- * 付費隔離＝paidIsolated 或驗證紀錄為 paid（驗證發現、條目還沒標記也算），
- * 其餘（未驗證/備援/專家備援/不相容）都算備援，不灌水主力數字。
+ * 供應商卡計數（v0.50.103 使用者定義）：顯示「主力 n · 工人 n」。
+ * 主力＝chat/general 一般模型、工人＝專家能力模型，兩者都只算
+ * 已驗證可用（＋手動指定標示）。備援/付費隔離不再顯示——不能用的
+ * 已刪除＋墓碑，未驗證的是隱藏挑戰者佇列。大腦＝主力中工具呼叫
+ * 最強的子集（brainTierCore），不在此計數。
  */
 export function providerRosterCounts(
   group: KeyEntry[],
@@ -119,6 +125,7 @@ export function providerRosterCounts(
   now: number = Date.now(),
 ): ProviderRosterCounts {
   let active = 0;
+  let worker = 0;
   let reserve = 0;
   let paid = 0;
   for (const k of group) {
@@ -126,13 +133,14 @@ export function providerRosterCounts(
     if (k.paidIsolated || rec?.status === 'paid') {
       paid += 1;
     } else if (
-      k.roster === 'active' &&
-      verifyGateOf(rec, now) === 'active'
+      k.manualModel ||
+      (k.roster === 'active' && verifyGateOf(rec, now) === 'active')
     ) {
-      active += 1;
+      if (isWorkerModel(k)) worker += 1;
+      else active += 1;
     } else {
       reserve += 1;
     }
   }
-  return { active, reserve, paid };
+  return { active, worker, reserve, paid };
 }
