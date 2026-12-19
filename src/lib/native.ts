@@ -91,9 +91,8 @@ export interface RoundtableTask {
     symbol?: string;
     topicType?: string;
     specialist?: string;
-    roleNames?: string[];
-    chairModel?: string;
   };
+  /** 原生 meta 實際欄位（RoundtableEngine 寫入）：roleNames/chairModel 在 meta 不在 research */
   meta?: {
     calls?: number;
     swaps?: number;
@@ -101,7 +100,14 @@ export interface RoundtableTask {
     elapsedSec?: number;
     topicType?: string;
     specialist?: string;
+    roleNames?: string[];
+    chairModel?: string;
+    swapLog?: Array<{ at?: number; stage?: string; model?: string; error?: string }>;
+    verdictFallback?: string;
   };
+  preset?: string;
+  chairModelId?: string;
+  useLocal?: boolean;
   createdAt?: number;
   updatedAt?: number;
   finishedAt?: number;

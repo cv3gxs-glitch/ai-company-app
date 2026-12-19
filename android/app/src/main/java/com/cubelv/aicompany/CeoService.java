@@ -12,6 +12,7 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.net.Uri;
 import android.os.PowerManager;
 import android.webkit.WebView;
 
@@ -34,6 +35,7 @@ public class CeoService extends Service {
 
     private static volatile boolean running = false;
     private static volatile boolean stopRequested = false;
+    private static int generation = 0;
     private static volatile String title = "CEO 工作中";
     private static volatile String text = "";
     private static PowerManager.WakeLock wakeLock;
@@ -134,6 +136,8 @@ public class CeoService extends Service {
 
     public static synchronized void startOrUpdate(Context ctx, String t, String x) {
         stopRequested = false;
+        // 只在冷啟動換世代：update 時換會讓還沒送達的 onStartCommand 誤判過期
+        int gen = running ? generation : ++generation;
         if (t != null && !t.isEmpty()) title = t;
         if (x != null) text = x;
         ensureChannels(ctx);
@@ -149,6 +153,7 @@ public class CeoService extends Service {
         }
         try {
             Intent i = new Intent(ctx, CeoService.class);
+            i.putExtra("gen", gen);
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 ctx.startForegroundService(i);
             } else {
@@ -157,11 +162,13 @@ public class CeoService extends Service {
             running = true;
             startHeartbeat();
         } catch (Exception ignored) {
-            // 起不來不影響網頁層的任務
+            // 起不來不影響網頁層的任務；但 wakelock 不能白白持有
+            if (!running) releaseWakeLock();
         }
     }
 
     public static synchronized void stop(Context ctx, String notifyTitle, String notifyText) {
+        generation++;
         running = false;
         stopRequested = true;
         stopHeartbeat();
@@ -184,6 +191,7 @@ public class CeoService extends Service {
 
     private static PendingIntent openIntent(Context ctx, int req) {
         Intent open = new Intent(ctx, MainActivity.class);
+        open.setData(Uri.parse("aicompany://ceo/open/" + req));
         open.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
         int flags = PendingIntent.FLAG_UPDATE_CURRENT;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) flags |= PendingIntent.FLAG_IMMUTABLE;
@@ -194,6 +202,8 @@ public class CeoService extends Service {
         // 通知列停止按鈕（v0.50.84）：送 ACTION_STOP 給服務，服務轉呼叫網頁層停止任務
         Intent stopIntent = new Intent(ctx, CeoService.class);
         stopIntent.setAction(ACTION_STOP);
+        stopIntent.setData(Uri.parse("aicompany://ceo/stop/" + generation));
+        stopIntent.putExtra("gen", generation);
         int flags = PendingIntent.FLAG_UPDATE_CURRENT;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) flags |= PendingIntent.FLAG_IMMUTABLE;
         PendingIntent stopPi = PendingIntent.getService(ctx, 1, stopIntent, flags);
@@ -248,6 +258,9 @@ public class CeoService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null && ACTION_STOP.equals(intent.getAction())) {
+            synchronized (CeoService.class) {
+                if (intent.getIntExtra("gen", generation) != generation) return START_NOT_STICKY;
+            }
             // 通知列按停止：叫網頁層停任務，服務隨即收掉（任務狀態由網頁層登記）
             try {
                 WebView wv = webViewRef == null ? null : webViewRef.get();
@@ -267,12 +280,18 @@ public class CeoService extends Service {
             stopSelf();
             return START_NOT_STICKY;
         }
+        synchronized (CeoService.class) {
+            if (stopRequested || intent.getIntExtra("gen", generation) != generation) {
+                stopSelf();
+                return START_NOT_STICKY;
+            }
+        }
         return START_STICKY;
     }
 
     /** Android 15 dataSync 前景服務逾時（約 6 小時）：通知使用者並收掉，避免被系統強制停 */
     @Override
-    public void onTimeout(int startId) {
+    public void onTimeout(int startId, int fgsType) {
         stop(this, "CEO 任務背景逾時", "前景服務已達系統上限，任務已中斷；打開 App 可按「繼續」續跑。");
         stopSelf();
     }

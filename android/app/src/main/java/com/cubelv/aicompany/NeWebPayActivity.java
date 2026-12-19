@@ -1,6 +1,7 @@
 package com.cubelv.aicompany;
 
 import android.app.Activity;
+import android.net.Uri;
 import android.os.Bundle;
 import android.view.ViewGroup;
 import android.webkit.WebResourceRequest;
@@ -40,7 +41,7 @@ public class NeWebPayActivity extends Activity {
         web.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
-                if (request.getUrl().toString().startsWith(NeWebPay.RETURN_URL)) {
+                if (isReturnUrl(request.getUrl())) {
                     done();
                     return true;
                 }
@@ -49,7 +50,7 @@ public class NeWebPayActivity extends Activity {
 
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, String url) {
-                if (url != null && url.startsWith(NeWebPay.RETURN_URL)) {
+                if (url != null && isReturnUrl(Uri.parse(url))) {
                     done();
                     return true;
                 }
@@ -59,7 +60,7 @@ public class NeWebPayActivity extends Activity {
             @Override
             public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
                 // 藍新返回是 POST 表單，shouldOverrideUrlLoading 有時拿不到，這裡再攔一次
-                if (request.getUrl().toString().startsWith(NeWebPay.RETURN_URL)) {
+                if (isReturnUrl(request.getUrl())) {
                     runOnUiThread(new Runnable() {
                         @Override
                         public void run() {
@@ -76,7 +77,26 @@ public class NeWebPayActivity extends Activity {
         root.addView(web, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         setContentView(root);
+        // 旋轉/重建時還原狀態，不要重送付款表單（可能重複下單）
+        if (savedInstanceState != null && web.restoreState(savedInstanceState) != null) {
+            return;
+        }
         web.postUrl(gateway, form.getBytes(StandardCharsets.UTF_8));
+    }
+
+    /** 回跳網址精確比對 scheme/host/path（startsWith 會被 return.evil.com 之類騙過） */
+    private static boolean isReturnUrl(Uri uri) {
+        if (uri == null) return false;
+        Uri want = Uri.parse(NeWebPay.RETURN_URL);
+        return want.getScheme() != null && want.getScheme().equalsIgnoreCase(uri.getScheme())
+                && want.getHost() != null && want.getHost().equalsIgnoreCase(uri.getHost())
+                && want.getPath() != null && want.getPath().equals(uri.getPath());
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        if (web != null) web.saveState(outState);
     }
 
     private void done() {
@@ -94,6 +114,10 @@ public class NeWebPayActivity extends Activity {
     protected void onDestroy() {
         if (web != null) {
             web.stopLoading();
+            web.setWebViewClient(new WebViewClient());
+            if (web.getParent() instanceof ViewGroup) {
+                ((ViewGroup) web.getParent()).removeView(web);
+            }
             web.destroy();
             web = null;
         }

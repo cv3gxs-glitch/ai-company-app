@@ -11,9 +11,10 @@
         </intent>
     </queries>
 
+    <!-- allowBackup=false：雲端備份全關（金鑰不外流）；dataExtractionRules 只管裝置對裝置轉移的排除清單 -->
     <application
         android:allowBackup="false"
-        android:fullBackupContent="@xml/backup_rules"
+        android:usesCleartextTraffic="false"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:extractNativeLibs="true"
         android:largeHeap="true"
@@ -53,6 +54,7 @@
         <!-- 藍新信用卡付款頁（App 內開 WebView） -->
         <activity
             android:name=".NeWebPayActivity"
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|screenLayout|uiMode"
             android:exported="false"
             android:theme="@style/AppTheme.NoActionBarLaunch" />
 
@@ -129,6 +131,8 @@
     <!-- Permissions -->
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- ConnectivityManager 查網路型態（Wi-Fi/行動）要用，沒宣告會回 null/例外 -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- 側載更新：App 內下載新版 APK 後交給系統安裝（仍要使用者按一次「安裝」） -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <!-- 下載模型時顯示進度通知；Android 13 以後要使用者同意 -->

@@ -323,6 +323,8 @@ export default function RoundtablePage({ keys, pro, onNeedPro }: Props) {
         model?: string;
         capability?: number;
         successRate?: number | null;
+        reserve?: boolean;
+        quarantine?: boolean;
       }> = routedOrder(order.filter((k) => isRoutableKey(k) && !isCodingOnlyKey(k) && !isNonTextKey(k))).map((k) => ({
         id: k.id,
         label: k.label,
@@ -330,6 +332,8 @@ export default function RoundtablePage({ keys, pro, onNeedPro }: Props) {
         baseUrl: k.baseUrl,
         capability: capabilityPriorForModel(k.provider, k.model),
         successRate: modelStats(modelStatsKey(k.provider, k.model), k.label || k.model).successRate,
+        reserve: k.roster === 'reserve',
+        quarantine: !!k.quarantine || !!k.demoted,
         apiKey: k.apiKey,
         model: k.model,
       }));
@@ -347,7 +351,7 @@ export default function RoundtablePage({ keys, pro, onNeedPro }: Props) {
         return {
           id: m.id, provider: m.provider, capability: m.capability,
           successRate: m.successRate, avgLatencyMs: st?.avgLatencyMs ?? null,
-          local: m.provider === 'local',
+          local: m.provider === 'local', reserve: m.reserve, quarantine: m.quarantine,
         };
       });
       const assigned = assignRoles(lenses, hints);

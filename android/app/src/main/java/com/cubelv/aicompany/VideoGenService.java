@@ -9,6 +9,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
 import android.os.Build;
+import android.net.Uri;
 import android.os.IBinder;
 import android.os.PowerManager;
 
@@ -28,6 +29,8 @@ public class VideoGenService extends Service {
     static final String ACTION_CANCEL = "com.cubelv.aicompany.CANCEL_VIDEO_GEN";
 
     private static volatile boolean running = false;
+    private static int generation = 0;
+    private static boolean desired = false;
     private static volatile String title = "正在生影片";
     private static volatile String text = "準備中…";
     private static volatile int percent = -1;
@@ -38,8 +41,12 @@ public class VideoGenService extends Service {
         text = "準備中…";
         percent = -1;
         if (running) return;
+        desired = true;
+        int gen = ++generation;
+        acquireWake(ctx);
         try {
             Intent i = new Intent(ctx, VideoGenService.class);
+            i.putExtra("gen", gen);
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 ctx.startForegroundService(i);
             } else {
@@ -47,7 +54,8 @@ public class VideoGenService extends Service {
             }
             running = true;
         } catch (Exception ignored) {
-            // 起不來仍可在同一個程序跑，但會少了前景保護
+            // 起不來仍可在同一個程序跑；wakelock 已持有，stop() 放掉
+            desired = false;
         }
     }
 
@@ -63,6 +71,8 @@ public class VideoGenService extends Service {
     }
 
     public static synchronized void stop(Context ctx) {
+        generation++;
+        desired = false;
         running = false;
         try {
             NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
@@ -77,7 +87,7 @@ public class VideoGenService extends Service {
         return running;
     }
 
-    private static void acquireWake(Context ctx) {
+    private static synchronized void acquireWake(Context ctx) {
         if (wakeLock != null && wakeLock.isHeld()) return;
         try {
             PowerManager pm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
@@ -89,7 +99,7 @@ public class VideoGenService extends Service {
         }
     }
 
-    private static void releaseWake() {
+    private static synchronized void releaseWake() {
         try {
             if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
         } catch (Throwable ignored) {
@@ -99,6 +109,7 @@ public class VideoGenService extends Service {
 
     private static PendingIntent openIntent(Context ctx, int req) {
         Intent open = new Intent(ctx, MainActivity.class);
+        open.setData(Uri.parse("aicompany://video/open"));
         open.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
         int flags = PendingIntent.FLAG_UPDATE_CURRENT;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) flags |= PendingIntent.FLAG_IMMUTABLE;
@@ -109,6 +120,8 @@ public class VideoGenService extends Service {
         int flags = PendingIntent.FLAG_UPDATE_CURRENT;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) flags |= PendingIntent.FLAG_IMMUTABLE;
         Intent cancel = new Intent(ctx, VideoGenService.class).setAction(ACTION_CANCEL);
+        cancel.setData(Uri.parse("aicompany://video/cancel/" + generation));
+        cancel.putExtra("gen", generation);
         PendingIntent cancelPi = PendingIntent.getService(ctx, 1, cancel, flags);
         NotificationCompat.Builder b = new NotificationCompat.Builder(ctx, CHANNEL)
                 .setSmallIcon(android.R.drawable.ic_media_play)
@@ -148,7 +161,16 @@ public class VideoGenService extends Service {
         } else {
             startForeground(NOTI_ID, n);
         }
-        running = true;
+        synchronized (VideoGenService.class) {
+            if (!desired) {
+                running = false;
+                releaseWake();
+                stopForeground(STOP_FOREGROUND_REMOVE);
+                stopSelf();
+                return;
+            }
+            running = true;
+        }
         try {
             SdVideoEngine.logLine("-- service onCreate (fgType=" + fgType + ") --");
         } catch (Throwable ignored) {
@@ -156,8 +178,22 @@ public class VideoGenService extends Service {
     }
 
     @Override
+    @Override
+    public void onTimeout(int startId, int fgsType) {
+        try {
+            SdVideoEngine.cancel();
+        } catch (Throwable ignored) {
+        }
+        stop(this);
+        stopSelf();
+    }
+
+    @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null && ACTION_CANCEL.equals(intent.getAction())) {
+            synchronized (VideoGenService.class) {
+                if (intent.getIntExtra("gen", generation) != generation) return START_NOT_STICKY;
+            }
             try {
                 SdVideoEngine.cancel();
             } catch (Throwable ignored) {
@@ -168,6 +204,12 @@ public class VideoGenService extends Service {
         if (intent == null) {
             stopSelf();
             return START_NOT_STICKY;
+        }
+        synchronized (VideoGenService.class) {
+            if (!desired || intent.getIntExtra("gen", generation) != generation) {
+                stopSelf();
+                return START_NOT_STICKY;
+            }
         }
         return START_NOT_STICKY;
     }

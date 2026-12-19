@@ -1148,11 +1148,14 @@ async function runCeoToolInner(
       (k) => isRoutableKey(k) && !isCodingOnlyKey(k) && !isNonTextKey(k),
     );
     const withoutBudget = roundtableKeys.filter((k) => !tpmBudgetFor(k.provider, k.baseUrl));
-    const models = (withoutBudget.length >= 2 ? withoutBudget : roundtableKeys).map((k) => ({
-      id: k.id, label: k.label, provider: k.provider, baseUrl: k.baseUrl, apiKey: k.apiKey, model: k.model,
-      capability: capabilityPriorForModel(k.provider, k.model),
-      successRate: modelStats(modelStatsKey(k.provider, k.model), k.label || k.model).successRate,
-    }));
+    const models: Array<{ id: string; label: string; provider: string; baseUrl?: string; apiKey?: string; model: string; capability: number; successRate: number | null; reserve?: boolean; quarantine?: boolean }> =
+      (withoutBudget.length >= 2 ? withoutBudget : roundtableKeys).map((k) => ({
+        id: k.id, label: k.label, provider: k.provider, baseUrl: k.baseUrl, apiKey: k.apiKey, model: k.model,
+        capability: capabilityPriorForModel(k.provider, k.model),
+        successRate: modelStats(modelStatsKey(k.provider, k.model), k.label || k.model).successRate,
+        reserve: k.roster === 'reserve',
+        quarantine: !!k.quarantine || !!k.demoted,
+      }));
     if (models.length === 0) return { text: '沒有可用的雲端金鑰，圓桌開不起來。' };
     const mode = a.mode === 'full' ? 'full' : 'quick';
     let finmind = '';
@@ -1165,6 +1168,13 @@ async function runCeoToolInner(
     if (a.use_local) {
       const list = await localModels();
       useLocal = !!modelById(list, 'gemma4e2b')?.downloaded;
+      // use_local 不能只是旗標：模型清單要真的帶地端那一筆，原生才排得到落地席
+      if (useLocal) {
+        models.push({
+          id: 'local', label: '地端 Gemma', provider: 'local', model: 'gemma-4-E2B-it',
+          capability: 35, successRate: null,
+        });
+      }
     }
     ctx.stage('圓桌討論中…');
     let started: { id: string };
@@ -1173,6 +1183,7 @@ async function runCeoToolInner(
       const lenses = mode === 'full' ? presetLenses(cls.preset, cls.type) : quickLenses(cls.preset);
       const assigned = assignRoles(lenses, models.map((m) => ({
         id: m.id, provider: m.provider, capability: m.capability, successRate: m.successRate,
+        local: m.provider === 'local', reserve: m.reserve, quarantine: m.quarantine,
       })));
       started = await LocalModel.roundtableStart({
         topic,

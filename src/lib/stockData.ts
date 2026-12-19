@@ -3,22 +3,23 @@
 // 單一資料集失敗不擋其他，失敗清單寫進數據卡。
 import { loadFinmind } from './store';
 import {
-  buildStockCard, DATASET_LABELS, detectStock, parseSymbolArg,
+  buildStockCard, DATASET_LABELS, detectStock, detectStocks, parseSymbolArg,
   type Row, type StockDatasets, type StockRef,
 } from './stockDataCore';
 
 const CACHE_KEY = 'ai_company_stock_cache_v1';
 const TTL_MS = 4 * 60 * 60 * 1000;
 
-interface CacheEntry { at: number; card: string }
+interface CacheEntry { at: number; card: string; ttl?: number }
+const FAILED_TTL_MS = 10 * 60 * 1000; // 有資料集失敗：短快取，別把缺口凍結 4 小時
 function readCache(): Record<string, CacheEntry> {
   try { return JSON.parse(localStorage.getItem(CACHE_KEY) || '{}') as Record<string, CacheEntry>; }
   catch { return {}; }
 }
-function writeCache(symbol: string, card: string): void {
+function writeCache(symbol: string, card: string, ttl: number = TTL_MS): void {
   try {
     const all = readCache();
-    all[symbol] = { at: Date.now(), card };
+    all[symbol] = { at: Date.now(), card, ttl };
     const keys = Object.keys(all).sort((a, b) => all[b].at - all[a].at).slice(0, 20);
     const trimmed: Record<string, CacheEntry> = {};
     for (const k of keys) trimmed[k] = all[k];
@@ -68,8 +69,11 @@ async function resolveName(token: string, text: string, signal?: AbortSignal): P
     try { localStorage.setItem(key, JSON.stringify({ at: Date.now(), map })); } catch { /* ignore */ }
   }
   let best: StockRef | null = null;
+  const hasCtx = /股|投資|買進|賣出|法人|外資|營收|本益比|殖利率|行情|財報|籌碼|可以買|值得/.test(text);
   for (const [name, symbol] of Object.entries(map)) {
-    if (name.length >= 2 && text.includes(name) && (!best || name.length > best.name.length)) {
+    // 全表名稱很多是日常詞（食品、統一…）：2 字名稱必須有股票語境
+    if (name.length < 2 || (name.length === 2 && !hasCtx)) continue;
+    if (text.includes(name) && (!best || name.length > best.name.length)) {
       best = { symbol, name };
     }
   }
@@ -94,7 +98,7 @@ export async function fetchStockCard(input: string, signal?: AbortSignal): Promi
   if (!ref) return '找不到對應的台股代號。請給股票代號（例如 2330）或完整股票名稱。';
 
   const cached = readCache()[ref.symbol];
-  if (cached && Date.now() - cached.at < TTL_MS) return cached.card;
+  if (cached && Date.now() - cached.at < (cached.ttl ?? TTL_MS)) return cached.card;
 
   const data: StockDatasets = {};
   const failed: string[] = [];
@@ -108,18 +112,22 @@ export async function fetchStockCard(input: string, signal?: AbortSignal): Promi
     }
   }));
   const card = buildStockCard(ref, data, failed);
-  if (data.price) writeCache(ref.symbol, card);
+  // 空卡（沒股價）不快取；有失敗資料集只短快取，恢復後很快能重抓
+  if (data.price) writeCache(ref.symbol, card, failed.length ? FAILED_TTL_MS : TTL_MS);
   return card;
 }
 
 /** 聊天自動注入：偵測到台股才抓，抓不到回空字串不擋回答 */
 export async function stockCardForChat(text: string, signal?: AbortSignal): Promise<string> {
-  const ref = detectStock(text);
-  if (!ref) return '';
-  try {
-    const card = await fetchStockCard(ref.symbol, signal);
-    return card.startsWith('找不到') ? '' : card;
-  } catch {
-    return '';
-  }
+  const refs = detectStocks(text, 3);
+  if (!refs.length) return '';
+  const cards = await Promise.all(refs.map(async (ref) => {
+    try {
+      const card = await fetchStockCard(ref.name ? `${ref.name} ${ref.symbol}` : ref.symbol, signal);
+      return card.startsWith('找不到') ? '' : card;
+    } catch {
+      return '';
+    }
+  }));
+  return cards.filter(Boolean).join('\n\n');
 }

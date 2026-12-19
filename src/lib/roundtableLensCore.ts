@@ -124,7 +124,10 @@ export function specialistLens(type: TopicType): LensSpec | null {
 }
 
 /** 預設組席位（完整版四席）。auto 依題型：有專家席用專家，否則反方補滿四席。 */
+const KNOWN_TYPES: TopicType[] = ['investment', 'legal', 'marketing', 'product', 'tech', 'health', 'career', 'finance', 'general'];
+
 export function presetLenses(preset: Exclude<RoundtablePreset, 'auto'>, type: TopicType): LensSpec[] {
+  if (!KNOWN_TYPES.includes(type)) type = 'general';
   switch (preset) {
     case 'investment':
       return [SPECIALISTS.investment!, LENSES.risk, LENSES.action, LENSES.devil];
@@ -142,6 +145,7 @@ export function presetLenses(preset: Exclude<RoundtablePreset, 'auto'>, type: To
 
 /** 快速版兩席＋主席：依據＋（研究題反方／其他風險），主席負責落地結論。 */
 export function quickLenses(preset: Exclude<RoundtablePreset, 'auto'>): LensSpec[] {
+  if (!['decision', 'investment', 'productTech', 'research'].includes(preset)) preset = 'decision';
   return preset === 'research'
     ? [LENSES.evidence, LENSES.devil]
     : [LENSES.evidence, LENSES.risk];
@@ -197,6 +201,9 @@ export interface RoundtableModelHint {
   successRate?: number | null;
   avgLatencyMs?: number | null;
   local?: boolean;
+  /** 備援庫/隔離挑戰者：排序一律最後，只在沒別的可用時才上場 */
+  reserve?: boolean;
+  quarantine?: boolean;
 }
 
 export interface RoleAssignment {
@@ -210,15 +217,23 @@ export function assignRoles(
 ): { roles: RoleAssignment[]; chairModelId: string } {
   const cloud = models.filter((m) => !m.local);
   const pool = cloud.length ? cloud : models;
-  const byCapAll = [...pool].sort((a, b) => (b.capability ?? 55) - (a.capability ?? 55));
+  // reserve/quarantine 一律排最後（同級內才比能力），主席也不從它們裡挑（除非只剩它們）
+  const tier = (m: RoundtableModelHint) => (m.quarantine ? 2 : m.reserve ? 1 : 0);
+  const byCapAll = [...pool].sort((a, b) => tier(a) - tier(b) || (b.capability ?? 55) - (a.capability ?? 55));
   // 主席先保留：模型夠多時最強者不下場當與會者，避免自我偏好
   const reservedChair = pool.length > lenses.length ? byCapAll[0] : undefined;
   const byCap = reservedChair ? byCapAll.filter((m) => m.id !== reservedChair.id) : byCapAll;
   const used = new Set<string>();
+  const usedProviders = new Set<string>();
   const pick = (cands: RoundtableModelHint[]): RoundtableModelHint => {
+    // 優先：沒用過的模型＋沒用過的供應商；其次沒用過的模型；最後才重用
+    const freshDiff = cands.find((m) => !used.has(m.id) && (!m.provider || !usedProviders.has(m.provider)));
     const fresh = cands.find((m) => !used.has(m.id));
-    const chosen = fresh ?? cands[0] ?? models[0];
-    if (chosen) used.add(chosen.id);
+    const chosen = freshDiff ?? fresh ?? cands[0] ?? models[0];
+    if (chosen) {
+      used.add(chosen.id);
+      if (chosen.provider) usedProviders.add(chosen.provider);
+    }
     return chosen;
   };
   const roles: RoleAssignment[] = [];
@@ -227,6 +242,7 @@ export function assignRoles(
     let chosen: RoundtableModelHint;
     if (lens.id === 'evidence' || lens.id === 'checker') {
       const byFormat = [...byCap].sort((a, b) => {
+        if (tier(a) !== tier(b)) return tier(a) - tier(b);
         const sa = a.successRate ?? 0.5;
         const sb = b.successRate ?? 0.5;
         return sb - sa || (b.capability ?? 55) - (a.capability ?? 55);
@@ -241,9 +257,10 @@ export function assignRoles(
       if (local) {
         chosen = local;
         used.add(local.id);
+        if (local.provider) usedProviders.add(local.provider);
       } else {
         const bySpeed = [...byCap].sort(
-          (a, b) => (a.avgLatencyMs ?? 99999) - (b.avgLatencyMs ?? 99999),
+          (a, b) => tier(a) - tier(b) || (a.avgLatencyMs ?? 99999) - (b.avgLatencyMs ?? 99999),
         );
         chosen = pick(bySpeed);
       }
@@ -254,6 +271,33 @@ export function assignRoles(
   }
   const chair = reservedChair ?? byCapAll[0] ?? models[0];
   return { roles, chairModelId: chair?.id ?? '' };
+}
+
+/** 驗證角色規格（前端/CEO 傳入原生前）：去重、補齊、限 2~6 席；不合格回 null 讓呼叫端用預設組 */
+export function validateLenses(input: unknown): LensSpec[] | null {
+  if (!Array.isArray(input) || input.length < 2 || input.length > 6) return null;
+  const seen = new Set<string>();
+  const out: LensSpec[] = [];
+  for (const raw of input) {
+    if (!raw || typeof raw !== 'object') return null;
+    const r = raw as Record<string, unknown>;
+    const id = String(r.id ?? '').trim();
+    const name = String(r.name ?? '').trim();
+    if (!id || !name || seen.has(id)) return null;
+    seen.add(id);
+    const items = Array.isArray(r.items)
+      ? r.items.map((x) => String(x ?? '').trim()).filter(Boolean).slice(0, 4)
+      : [];
+    out.push({
+      id, name,
+      lens: String(r.lens ?? '').slice(0, 600),
+      items,
+      deliverable: String(r.deliverable ?? '').slice(0, 600),
+      challenge: String(r.challenge ?? '').slice(0, 600),
+      devil: !!r.devil,
+    });
+  }
+  return out;
 }
 
 /** 傳給原生的角色定義（JSON 友善） */

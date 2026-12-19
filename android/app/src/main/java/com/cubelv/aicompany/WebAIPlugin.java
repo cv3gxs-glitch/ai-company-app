@@ -26,6 +26,7 @@ import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.webkit.CookieManager;
+import android.webkit.WebStorage;
 import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
 import android.webkit.ValueCallback;
@@ -104,6 +105,112 @@ public class WebAIPlugin extends Plugin {
 
     private String shown = "chatgpt";
     private AskState askState;
+    /** ask 並發守衛：同一時間只准一場，免得 askState 被第二場覆蓋、結果串話 */
+    private final java.util.concurrent.atomic.AtomicBoolean askBusy =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    private static java.lang.ref.WeakReference<WebAIPlugin> instanceRef;
+
+    @Override
+    public void load() {
+        instanceRef = new java.lang.ref.WeakReference<>(this);
+    }
+
+    /** MainActivity 返回鍵：WebAI 容器開著時先處理（網頁後退→收容器），回 true 表示吃掉 */
+    public static boolean handleBack() {
+        WebAIPlugin p = instanceRef == null ? null : instanceRef.get();
+        if (p == null || p.container == null || p.container.getVisibility() != View.VISIBLE) return false;
+        if (p.askState != null) return true; // 送出中不讓返回打斷
+        WebView wv = p.views.get(p.shown);
+        if (wv != null && wv.canGoBack()) {
+            wv.goBack();
+            return true;
+        }
+        p.container.setVisibility(View.GONE);
+        CookieManager.getInstance().flush();
+        JSObject o = new JSObject();
+        o.put("closed", true);
+        p.notifyListeners("ui", o);
+        return true;
+    }
+
+    @Override
+    protected void handleOnPause() {
+        super.handleOnPause();
+        // 容器沒開時暫停網頁計時器省電；送出中不暫停（回答會被節流）
+        if (askState == null) {
+            for (WebView wv : views.values()) {
+                try { wv.onPause(); } catch (Throwable ignored) { }
+            }
+        }
+    }
+
+    @Override
+    protected void handleOnResume() {
+        super.handleOnResume();
+        for (WebView wv : views.values()) {
+            try { wv.onResume(); } catch (Throwable ignored) { }
+        }
+    }
+
+    @Override
+    protected void handleOnDestroy() {
+        try {
+            if (pendingFileCb != null) {
+                pendingFileCb.onReceiveValue(null);
+                pendingFileCb = null;
+            }
+            askState = null;
+            askBusy.set(false);
+            for (WebView wv : views.values()) {
+                try {
+                    wv.stopLoading();
+                    wv.removeJavascriptInterface("WebAINative");
+                    wv.setWebViewClient(new WebViewClient());
+                    wv.setWebChromeClient(new WebChromeClient());
+                    if (wv.getParent() instanceof ViewGroup) {
+                        ((ViewGroup) wv.getParent()).removeView(wv);
+                    }
+                    wv.destroy();
+                } catch (Throwable ignored) {
+                }
+            }
+            views.clear();
+            pageReady.clear();
+            if (container != null && container.getParent() instanceof ViewGroup) {
+                ((ViewGroup) container.getParent()).removeView(container);
+            }
+            container = null;
+            webHolder = null;
+            overlay = null;
+            if (instanceRef != null && instanceRef.get() == this) instanceRef = null;
+        } catch (Throwable ignored) {
+        }
+        super.handleOnDestroy();
+    }
+
+    /** 允許在 WebAI WebView 內導航的 host（站點本體＋登入流程）；其餘丟外部瀏覽器 */
+    private static boolean allowedHost(String site, String host) {
+        if (host == null) return false;
+        String h = host.toLowerCase(java.util.Locale.ROOT);
+        if ("gemini".equals(site)) {
+            return h.equals("gemini.google.com") || h.equals("accounts.google.com")
+                    || h.equals("myaccount.google.com") || h.endsWith(".google.com")
+                    || h.equals("accounts.youtube.com");
+        }
+        return h.equals("chatgpt.com") || h.endsWith(".chatgpt.com")
+                || h.equals("auth.openai.com") || h.endsWith(".openai.com")
+                || h.equals("accounts.google.com") || h.equals("appleid.apple.com")
+                || h.equals("login.microsoftonline.com") || h.equals("login.live.com")
+                || h.equals("challenges.cloudflare.com");
+    }
+
+    private static String hostOfUrl(String url) {
+        try {
+            return url == null ? null : Uri.parse(url).getHost();
+        } catch (Exception e) {
+            return null;
+        }
+    }
 
     /** 下載過程中發生的事，給「檢查」畫面看：按了沒、走哪條路、存成功還是失敗 */
     private final List<String> dlLog = new ArrayList<>();
@@ -380,8 +487,10 @@ public class WebAIPlugin extends Plugin {
         s.setBuiltInZoomControls(false);
         s.setDisplayZoomControls(false);
         s.setMediaPlaybackRequiresUserGesture(false);
+        s.setSupportMultipleWindows(false);
+        s.setJavaScriptCanOpenWindowsAutomatically(false);
         s.setUserAgentString(UA);
-        s.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
+        s.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
         s.setCacheMode(WebSettings.LOAD_DEFAULT);
 
         CookieManager cm = CookieManager.getInstance();
@@ -394,7 +503,17 @@ public class WebAIPlugin extends Plugin {
         wv.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
-                return false;
+                String url = request.getUrl() == null ? "" : request.getUrl().toString();
+                if (url.startsWith("about:") || url.startsWith("data:") || url.startsWith("blob:")) return false;
+                if (url.startsWith("https://") && allowedHost(site, hostOfUrl(url))) return false;
+                // 白名單外（或 http）：不讓它在帶 JS 介面的 WebView 裡跑，丟外部瀏覽器
+                try {
+                    Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+                    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    view.getContext().startActivity(i);
+                } catch (Exception ignored) {
+                }
+                return true;
             }
 
             @Override
@@ -410,19 +529,43 @@ public class WebAIPlugin extends Plugin {
             public void save(String dataUrl, String name) {
                 final String d = dataUrl;
                 final String n = name;
+                // JS 介面任何 origin 都叫得到：先回 UI thread 核對目前主框架 host 在白名單內，
+                // 大小/副檔名檢查後才在背景 thread 解碼存檔（不要卡 UI、不要無上限吃記憶體）
                 ui.post(() -> {
                     try {
+                        WebView cur = views.get(site);
+                        if (cur == null || !allowedHost(site, hostOfUrl(cur.getUrl()))) {
+                            dlog("網頁內存檔被擋：origin 不在白名單");
+                            return;
+                        }
                         if (d == null || !d.startsWith("data:")) return;
+                        if (d.length() > 28_000_000) { // 約 21MB 上限
+                            toast("檔案太大，沒有存下來");
+                            return;
+                        }
                         int comma = d.indexOf(',');
                         if (comma < 0) return;
                         String mime = "image/jpeg";
                         int semi = d.indexOf(';');
                         if (semi > 5 && semi < comma) mime = d.substring(5, semi);
-                        byte[] bytes = Base64.decode(d.substring(comma + 1), Base64.DEFAULT);
-                        String fn = safeName(n, mime);
-                        saveDownload(bytes, fn, mime);
-                        dlog("網頁內存檔：" + fn + " " + bytes.length + " bytes");
-                        toast("已存到手機的「下載」資料夾：" + fn);
+                        if (!allowedSaveMime(mime)) {
+                            dlog("網頁內存檔被擋：mime " + mime);
+                            return;
+                        }
+                        final String mimeF = mime;
+                        final String b64 = d.substring(comma + 1);
+                        new Thread(() -> {
+                            try {
+                                byte[] bytes = Base64.decode(b64, Base64.DEFAULT);
+                                if (bytes.length > 21 * 1024 * 1024) return;
+                                String fn = safeName(n, mimeF);
+                                saveDownload(bytes, fn, mimeF);
+                                dlog("網頁內存檔：" + fn + " " + bytes.length + " bytes");
+                                ui.post(() -> toast("已存到手機的「下載」資料夾：" + fn));
+                            } catch (Exception ignored) {
+                                /* 存不下來就算了 */
+                            }
+                        }, "webai-save").start();
                     } catch (Exception ignored) {
                         /* 存不下來就算了 */
                     }
@@ -651,6 +794,17 @@ public class WebAIPlugin extends Plugin {
             CookieManager cm = CookieManager.getInstance();
             cm.removeAllCookies(null);
             cm.flush();
+            // DOM storage 盡量只清這兩站的 origin（WebStorage 支援 deleteOrigin）
+            try {
+                WebStorage ws = WebStorage.getInstance();
+                for (String origin : new String[]{
+                        "https://chatgpt.com", "https://auth.openai.com",
+                        "https://gemini.google.com", "https://accounts.google.com"}) {
+                    ws.deleteOrigin(origin);
+                }
+            } catch (Throwable ignored) {
+            }
+            pinnedConv.clear();
             for (String s : SITES) {
                 WebView wv = views.get(s);
                 if (wv != null) {
@@ -952,10 +1106,25 @@ public class WebAIPlugin extends Plugin {
                 + "return 'ok';}catch(e){return 'err';}})()";
     }
 
+    private static boolean allowedSaveMime(String mime) {
+        if (mime == null) return false;
+        String m = mime.toLowerCase(java.util.Locale.ROOT);
+        return m.startsWith("image/") || m.startsWith("video/") || m.startsWith("audio/")
+                || m.equals("application/pdf") || m.startsWith("text/");
+    }
+
     private String safeName(String n, String mime) {
         String base = (n == null || n.trim().isEmpty()) ? "ai-download" : n.trim();
         base = base.replaceAll("[\\\\/:*?\"<>|]", "_");
-        if (base.contains(".")) return base;
+        // 副檔名白名單：網頁給的 .apk/.html/.js 等一律換成依 mime 的安全副檔名
+        int dot = base.lastIndexOf('.');
+        if (dot > 0) {
+            String ext = base.substring(dot + 1).toLowerCase(java.util.Locale.ROOT);
+            java.util.Set<String> ok = new java.util.HashSet<>(Arrays.asList(
+                    "jpg", "jpeg", "png", "webp", "gif", "mp4", "mov", "mp3", "wav", "m4a", "pdf", "txt", "md"));
+            if (ok.contains(ext)) return base;
+            base = base.substring(0, dot);
+        }
         String ext = ".jpg";
         if ("image/png".equals(mime)) ext = ".png";
         else if ("image/webp".equals(mime)) ext = ".webp";
@@ -1061,6 +1230,10 @@ public class WebAIPlugin extends Plugin {
             call.reject("沒有內容");
             return;
         }
+        if (!askBusy.compareAndSet(false, true)) {
+            call.reject("上一場還在送出中，等它完成再送");
+            return;
+        }
         final List<String> targets = new ArrayList<>();
         if (forceSingle) {
             // 生圖、附檔這類「網站自己的功能」一律只作用在目前這一家
@@ -1075,6 +1248,14 @@ public class WebAIPlugin extends Plugin {
         getActivity().runOnUiThread(() -> {
             ensureContainer();
             askState = new AskState(rid, targets.size());
+            // 看門狗：任何一站沒走到 markFinished，4 分鐘後也要釋放，別把 ask 鎖死
+            ui.postDelayed(() -> {
+                if (askState != null && rid.equals(askState.rid)) {
+                    askState = null;
+                    askBusy.set(false);
+                    hideStage();
+                }
+            }, 240000L);
             for (String s : SITES) {
                 TextView row = ovRows.get(s);
                 if (row != null) {
@@ -2633,10 +2814,14 @@ public class WebAIPlugin extends Plugin {
     }
 
     private void markFinished(String site) {
-        if (askState == null) return;
+        if (askState == null) {
+            askBusy.set(false);
+            return;
+        }
         askState.finished.add(site);
         if (askState.finished.size() < askState.total) return;
         askState = null;
+        askBusy.set(false);
         ui.postDelayed(() -> {
             if (overlay != null) overlay.setVisibility(View.GONE);
             if (container != null) container.setVisibility(View.GONE);

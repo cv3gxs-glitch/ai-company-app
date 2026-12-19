@@ -1,5 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- 只開放真的要分享的兩個目錄：更新 APK（external-files/updates 或 cache/updates）
+     與 WebAI 附件（cache/attach）。舊版 external-path "." 等於整個外部儲存都能被分享。 -->
 <paths xmlns:android="http://schemas.android.com/apk/res/android">
-    <external-path name="my_images" path="." />
-    <cache-path name="my_cache_images" path="." />
+    <external-files-path name="updates" path="updates/" />
+    <cache-path name="cache_updates" path="updates/" />
+    <cache-path name="attach" path="attach/" />
 </paths>

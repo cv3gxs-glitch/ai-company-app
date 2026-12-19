@@ -65,7 +65,14 @@ public class MainActivity extends BridgeActivity {
      * 原生層出錯時把堆疊寫進檔案，下一次打開 App 在地端模型頁看得到，
      * 不用接電腦抓 log 也能知道「開始聽」是掛在哪一步。
      */
+    private static boolean crashLoggerInstalled = false;
+
     private void installCrashLogger() {
+        // Activity 重建會重跑 onCreate：只裝一次，免得 handler 一層包一層重複寫 log
+        synchronized (MainActivity.class) {
+            if (crashLoggerInstalled) return;
+            crashLoggerInstalled = true;
+        }
         final Thread.UncaughtExceptionHandler prev = Thread.getDefaultUncaughtExceptionHandler();
         Thread.setDefaultUncaughtExceptionHandler(new Thread.UncaughtExceptionHandler() {
             @Override
@@ -95,6 +102,12 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     public void onBackPressed() {
+        // 原生容器（WebAI/CEO 瀏覽器）開著時先給它處理，不要直接問網頁層/離開
+        try {
+            if (WebAIPlugin.handleBack()) return;
+            if (CeoBrowserPlugin.handleBack()) return;
+        } catch (Throwable ignored) {
+        }
         try {
             if (getBridge() != null && getBridge().getWebView() != null) {
                 getBridge().getWebView().evaluateJavascript(

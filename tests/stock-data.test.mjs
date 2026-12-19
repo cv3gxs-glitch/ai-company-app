@@ -1,7 +1,7 @@
 // 股票數據卡（v0.50.78）runtime tests
 // 跑法：node --experimental-transform-types tests/stock-data.test.mjs
 import assert from 'node:assert/strict';
-import { buildStockCard, detectStock, parseSymbolArg } from '../src/lib/stockDataCore.ts';
+import { buildStockCard, detectStock, detectStocks, parseSymbolArg } from '../src/lib/stockDataCore.ts';
 
 let passed = 0;
 function check(name, fn) { fn(); passed += 1; console.log('ok -', name); }
@@ -76,7 +76,7 @@ check('估值/融資融券/營收/EPS/持股', () => {
   assert.ok(card.includes('融資餘額 30,000 張'));
   assert.ok(card.includes('融券餘額 2,000 張'));
   assert.ok(card.includes('YoY +'));
-  assert.ok(card.includes('近四季合計約 46.00 元'));
+  assert.ok(card.includes('近 4 季合計約 46.00 元'));
   assert.ok(card.includes('毛利率 55.0%'));
   assert.ok(card.includes('外資持股（2026-12-17）：71.50%'));
 });
@@ -86,4 +86,35 @@ check('失敗清單明示', () => {
   assert.ok(empty.includes('不要編造數字'));
 });
 
+
+check('食品/統一日常用語不誤判', () => {
+  assert.equal(detectStock('今天想吃食品街的東西'), null);
+  assert.equal(detectStock('統一發票中獎了嗎'), null);
+  assert.equal(detectStock('統一超商買咖啡'), null);
+  assert.equal(detectStock('長榮航空機票多少錢'), null);
+  assert.equal(detectStock('統一企業股票可以買嗎').symbol, '1216');
+  assert.equal(detectStock('統一股票分析').symbol, '1216');
+});
+check('多檔偵測', () => {
+  const refs = detectStocks('台積電跟鴻海還有 0050 哪個好，股票比較');
+  assert.deepEqual(refs.map((r) => r.symbol), ['2330', '2317', '0050']);
+});
+check('卡片標題帶名稱代號', () => {
+  assert.ok(card.startsWith('【台積電（2330） 數據卡】'));
+});
+check('PER<=0 顯示 n/a、標籤實際 N', () => {
+  const c = buildStockCard({ symbol: '9999', name: '' }, {
+    price: [{ date: '2026-12-17', close: 10, Trading_Volume: 1000 }],
+    per: [{ date: '2026-12-17', PER: -5, PBR: 0, dividend_yield: 0 }],
+    financials: [
+      { date: '2026-09-30', type: 'EPS', value: -1 },
+      { date: '2026-09-30', type: 'Revenue', value: 100 },
+      { date: '2026-06-30', type: 'GrossProfit', value: 90 },
+    ],
+  });
+  assert.ok(c.includes('本益比 n/a'));
+  assert.ok(c.includes('資料不足'));
+  assert.ok(!c.includes('毛利率')); // 不同季不對齊就不算
+  assert.ok(c.includes('近 1 季合計'));
+});
 console.log(passed + ' passed');

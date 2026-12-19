@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import {
   assignRoles, classifyTopic, planningCritiquePrompt, PLANNING_ANGLES,
-  presetLenses, quickLenses, rolePayload,
+  presetLenses, quickLenses, rolePayload, validateLenses,
 } from '../src/lib/roundtableLensCore.ts';
 
 let passed = 0;
@@ -98,4 +98,48 @@ check('規劃圓桌三角度分工不重疊', () => {
   assert.equal(new Set(prompts).size, 3);
 });
 
+
+check('reserve/quarantine 排最後、主席不挑它們', () => {
+  const ms = [
+    { id: 'res', provider: 'a', capability: 99, reserve: true },
+    { id: 'quar', provider: 'b', capability: 98, quarantine: true },
+    { id: 'm1', provider: 'c', capability: 80 },
+    { id: 'm2', provider: 'd', capability: 75 },
+    { id: 'm3', provider: 'e', capability: 70 },
+    { id: 'm4', provider: 'f', capability: 65 },
+    { id: 'm5', provider: 'g', capability: 60 },
+  ];
+  const { roles, chairModelId } = assignRoles(presetLenses('decision', 'general'), ms);
+  assert.equal(chairModelId, 'm1');
+  assert.ok(!roles.some((r) => r.modelId === 'res' || r.modelId === 'quar'));
+});
+check('供應商排除：四席盡量不同供應商', () => {
+  const ms = [
+    { id: 'a1', provider: 'same', capability: 90, successRate: 0.99 },
+    { id: 'a2', provider: 'same', capability: 89, successRate: 0.98 },
+    { id: 'b1', provider: 'other', capability: 80, successRate: 0.9 },
+    { id: 'c1', provider: 'third', capability: 78, successRate: 0.9 },
+    { id: 'd1', provider: 'fourth', capability: 76, successRate: 0.9 },
+    { id: 'e1', provider: 'fifth', capability: 74, successRate: 0.9 },
+  ];
+  const { roles } = assignRoles(presetLenses('decision', 'general'), ms);
+  const providers = roles.map((r) => ms.find((m) => m.id === r.modelId)?.provider);
+  assert.equal(new Set(providers).size, providers.length);
+});
+check('preset/roles 驗證與 fallback', () => {
+  assert.equal(presetLenses('bogus', 'bogus').length, 4);
+  assert.equal(quickLenses('bogus').length, 2);
+  assert.equal(validateLenses(null), null);
+  assert.equal(validateLenses([{ id: 'x', name: '甲' }]), null);
+  assert.equal(validateLenses([
+    { id: 'x', name: '甲', items: ['a'] },
+    { id: 'x', name: '乙', items: ['b'] },
+  ]), null);
+  const ok = validateLenses([
+    { id: 'x', name: '甲', items: ['a', ''] },
+    { id: 'y', name: '乙', items: ['b'], devil: true },
+  ]);
+  assert.equal(ok.length, 2);
+  assert.deepEqual(ok[0].items, ['a']);
+});
 console.log(`\n${passed} passed`);

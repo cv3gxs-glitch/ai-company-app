@@ -1,6 +1,7 @@
 package com.cubelv.aicompany;
 
 import android.app.Notification;
+import android.content.ComponentName;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.os.Bundle;
@@ -17,6 +18,18 @@ import android.service.notification.StatusBarNotification;
 public class AppNotificationListenerService extends NotificationListenerService {
 
     @Override
+    public void onListenerDisconnected() {
+        super.onListenerDisconnected();
+        // 系統偶爾會斷開監聽（更新/省電）：主動要求重新綁定，不要等使用者重開設定
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= 24) {
+                requestRebind(new ComponentName(this, AppNotificationListenerService.class));
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    @Override
     public void onNotificationPosted(StatusBarNotification sbn) {
         try {
             if (sbn == null) return;
@@ -28,6 +41,8 @@ public class AppNotificationListenerService extends NotificationListenerService 
             // 常駐／前景服務通知（音樂播放、下載進度…）不是訊息，跳過
             if ((n.flags & Notification.FLAG_ONGOING_EVENT) != 0) return;
             if ((n.flags & Notification.FLAG_FOREGROUND_SERVICE) != 0) return;
+            // 群組摘要只是彙總，內容會跟子通知重複存
+            if ((n.flags & Notification.FLAG_GROUP_SUMMARY) != 0) return;
             Bundle extras = n.extras;
             if (extras == null) return;
             CharSequence titleCs = extras.getCharSequence(Notification.EXTRA_TITLE);
@@ -37,6 +52,28 @@ public class AppNotificationListenerService extends NotificationListenerService 
             }
             String title = titleCs == null ? "" : titleCs.toString();
             String text = textCs == null ? "" : textCs.toString();
+            // MessagingStyle（聊天 App）：EXTRA_TEXT 常是空的，訊息在 EXTRA_MESSAGES
+            if (text.trim().isEmpty()) {
+                text = messagingText(extras);
+            }
+            // InboxStyle（郵件彙總）：逐行在 EXTRA_TEXT_LINES
+            if (text.trim().isEmpty()) {
+                CharSequence[] lines = extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES);
+                if (lines != null && lines.length > 0) {
+                    StringBuilder sb = new StringBuilder();
+                    for (CharSequence line : lines) {
+                        if (line == null) continue;
+                        if (sb.length() > 0) sb.append("\n");
+                        sb.append(line);
+                        if (sb.length() > 500) break;
+                    }
+                    text = sb.toString();
+                }
+            }
+            if (title.trim().isEmpty()) {
+                CharSequence conv = extras.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE);
+                if (conv != null) title = conv.toString();
+            }
             if (title.trim().isEmpty() && text.trim().isEmpty()) return;
             String appName = appLabel(pkg);
             boolean alert = NotificationStore.addItem(this, pkg, appName, title, text, sbn.getPostTime(), sbn.getKey());
@@ -47,6 +84,29 @@ public class AppNotificationListenerService extends NotificationListenerService 
             }
         } catch (Exception ignored) {
             // 監聽服務絕不能崩潰拖垮系統通知
+        }
+    }
+
+    /** 從 MessagingStyle 的 EXTRA_MESSAGES 取最後幾則（寄件者：內容） */
+    private static String messagingText(Bundle extras) {
+        try {
+            android.os.Parcelable[] msgs = extras.getParcelableArray(Notification.EXTRA_MESSAGES);
+            if (msgs == null || msgs.length == 0) return "";
+            StringBuilder sb = new StringBuilder();
+            int from = Math.max(0, msgs.length - 3);
+            for (int i = from; i < msgs.length; i++) {
+                if (!(msgs[i] instanceof Bundle)) continue;
+                Bundle b = (Bundle) msgs[i];
+                CharSequence t = b.getCharSequence("text");
+                if (t == null || t.length() == 0) continue;
+                CharSequence sender = b.getCharSequence("sender");
+                if (sb.length() > 0) sb.append("\n");
+                if (sender != null && sender.length() > 0) sb.append(sender).append("：");
+                sb.append(t);
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            return "";
         }
     }
 

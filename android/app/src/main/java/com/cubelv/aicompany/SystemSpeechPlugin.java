@@ -49,6 +49,11 @@ public class SystemSpeechPlugin extends Plugin {
         final String lang = call.getString("lang", "zh-TW");
         if (getContext().checkSelfPermission(Manifest.permission.RECORD_AUDIO)
                 != PackageManager.PERMISSION_GRANTED) {
+            // 舊的 pending 先 reject，不要被覆蓋後永遠不 resolve
+            if (pendingCall != null) {
+                pendingCall.reject("已被新的語音辨識請求取代");
+                pendingCall = null;
+            }
             pendingCall = call;
             pendingLang = lang;
             ActivityCompat.requestPermissions(getActivity(),
@@ -197,6 +202,10 @@ public class SystemSpeechPlugin extends Plugin {
 
     @PluginMethod
     public void cancel(PluginCall call) {
+        if (pendingCall != null) {
+            pendingCall.reject("語音辨識已取消");
+            pendingCall = null;
+        }
         final android.app.Activity activity = getActivity();
         if (activity != null) {
             activity.runOnUiThread(new Runnable() {
@@ -222,6 +231,10 @@ public class SystemSpeechPlugin extends Plugin {
 
     @Override
     protected void handleOnDestroy() {
+        if (pendingCall != null) {
+            pendingCall.reject("語音辨識已關閉");
+            pendingCall = null;
+        }
         destroyRecognizer();
         super.handleOnDestroy();
     }

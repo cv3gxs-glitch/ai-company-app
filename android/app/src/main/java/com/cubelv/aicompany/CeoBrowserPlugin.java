@@ -68,11 +68,51 @@ public class CeoBrowserPlugin extends Plugin {
         instanceRef = new WeakReference<>(this);
     }
 
+    /** MainActivity 返回鍵：CEO 瀏覽器顯示中先收起來交回 CEO */
+    public static boolean handleBack() {
+        CeoBrowserPlugin p = instanceRef == null ? null : instanceRef.get();
+        if (p == null || p.container == null || p.container.getVisibility() != View.VISIBLE) return false;
+        p.hideInternal(true);
+        return true;
+    }
+
+    @Override
+    protected void handleOnPause() {
+        super.handleOnPause();
+        // 沒顯示給使用者時暫停計時器；顯示中（使用者操作驗證）不暫停
+        if (webView != null && (container == null || container.getVisibility() != View.VISIBLE)) {
+            try { webView.onPause(); } catch (Throwable ignored) { }
+        }
+    }
+
+    @Override
+    protected void handleOnResume() {
+        super.handleOnResume();
+        if (webView != null) {
+            try { webView.onResume(); } catch (Throwable ignored) { }
+        }
+    }
+
     @Override
     protected void handleOnDestroy() {
         try {
+            // pending 呼叫一定要 resolve，免得 JS 端 Promise 永遠掛著
+            finishPendingOpen("瀏覽器已關閉", true);
+            if (pendingOpenTimeout != null) {
+                mainHandler.removeCallbacks(pendingOpenTimeout);
+                pendingOpenTimeout = null;
+            }
+            if (fileCallback != null) {
+                fileCallback.onReceiveValue(null);
+                fileCallback = null;
+            }
             if (webView != null) {
                 webView.stopLoading();
+                webView.setWebViewClient(new WebViewClient());
+                webView.setWebChromeClient(new WebChromeClient());
+                if (webView.getParent() instanceof ViewGroup) {
+                    ((ViewGroup) webView.getParent()).removeView(webView);
+                }
                 webView.destroy();
                 webView = null;
             }
@@ -80,6 +120,8 @@ public class CeoBrowserPlugin extends Plugin {
                 ((ViewGroup) container.getParent()).removeView(container);
             }
             container = null;
+            urlLabel = null;
+            if (instanceRef != null && instanceRef.get() == this) instanceRef = null;
         } catch (Throwable ignored) {
         }
         super.handleOnDestroy();
@@ -207,12 +249,21 @@ public class CeoBrowserPlugin extends Plugin {
             public boolean onCreateWindow(WebView view, boolean isDialog, boolean isUserGesture,
                                           android.os.Message resultMsg) {
                 // target=_blank 的連結改在同一個 WebView 開，session 才接得上
-                WebView temp = new WebView(view.getContext());
+                final WebView temp = new WebView(view.getContext());
                 temp.setWebViewClient(new WebViewClient() {
                     @Override
                     public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest request) {
                         String url = request.getUrl() == null ? "" : request.getUrl().toString();
                         if (isAllowedUrl(url) && webView != null) webView.loadUrl(url);
+                        // 暫存 popup 用完就銷毀，別留著吃記憶體/計時器
+                        mainHandler.post(() -> {
+                            try {
+                                temp.stopLoading();
+                                temp.setWebViewClient(new WebViewClient());
+                                temp.destroy();
+                            } catch (Throwable ignored) {
+                            }
+                        });
                         return true;
                     }
                 });
@@ -279,7 +330,8 @@ public class CeoBrowserPlugin extends Plugin {
     private boolean isAllowedUrl(String url) {
         if (url == null) return false;
         String u = url.trim().toLowerCase();
-        return u.startsWith("http://") || u.startsWith("https://") || u.equals("about:blank");
+        // cleartext 已在 Manifest 明確關閉：只准 https（http 會被系統擋，提前說清楚）
+        return u.startsWith("https://") || u.equals("about:blank");
     }
 
     private void updateUrlLabel(String url) {
@@ -321,7 +373,7 @@ public class CeoBrowserPlugin extends Plugin {
     public void open(PluginCall call) {
         String url = call.getString("url", "");
         if (url == null || !isAllowedUrl(url) || url.equals("about:blank")) {
-            call.reject("只允許 http/https 網址");
+            call.reject("只允許 https 網址");
             return;
         }
         int timeoutMs = call.getInt("timeoutMs", 30000);

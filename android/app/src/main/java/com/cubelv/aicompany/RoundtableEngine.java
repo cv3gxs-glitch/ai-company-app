@@ -62,8 +62,21 @@ public class RoundtableEngine {
     private final RoundtableStore store;
     private final Set<String> cancelled = Collections.synchronizedSet(new HashSet<String>());
     private final Map<String, Long> cooldown = Collections.synchronizedMap(new HashMap<String, Long>());
-    private volatile boolean busy = false;
-    private final ThreadLocal<String> lastModel = new ThreadLocal<>();
+    /** run/rewrite/translate 共用同一把原子守衛，免得重寫/翻譯跟討論同時改同一份任務檔 */
+    private final java.util.concurrent.atomic.AtomicBoolean busy =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    /** 每顆模型一把 semaphore：平行席位綁到同一顆時序列化，不要同時打爆免費額度 */
+    private final Map<String, java.util.concurrent.Semaphore> modelSems =
+            Collections.synchronizedMap(new HashMap<String, java.util.concurrent.Semaphore>());
+
+    private static class AskResult {
+        final String text;
+        final String model;
+        AskResult(String text, String model) {
+            this.text = text;
+            this.model = model;
+        }
+    }
     private LocalLlm localLlm;
 
     private RoundtableEngine(Context ctx) {
@@ -74,7 +87,7 @@ public class RoundtableEngine {
     /* ============================================================ 任務建立 */
 
     public boolean isBusy() {
-        return busy;
+        return busy.get();
     }
 
     public String create(String topic, String mode, boolean web, boolean useLocal,
@@ -95,7 +108,9 @@ public class RoundtableEngine {
         t.put("finmind", finmind == null ? "" : finmind);
         t.put("models", models == null ? new JSONArray() : models);
         t.put("maxRounds", Math.max(1, Math.min(2, maxRounds)));
-        t.put("preset", preset == null ? "auto" : preset);
+        t.put("preset", preset != null && (preset.equals("auto") || preset.equals("decision")
+                || preset.equals("investment") || preset.equals("productTech")
+                || preset.equals("research")) ? preset : "auto");
         if (roles != null) t.put("roles", roles);
         t.put("chairModelId", chairModelId == null ? "" : chairModelId);
         t.put("state", "queued");
@@ -114,11 +129,10 @@ public class RoundtableEngine {
 
     public void run(final String id) {
         // 同時只跑一場；重複呼叫（服務重啟、雙擊）直接忽略，不要動到正在跑的那場
-        if (busy) return;
-        busy = true;
+        if (!busy.compareAndSet(false, true)) return;
         debateRound = 0;
         cooldown.clear();
-        lastModel.set("");
+        modelSems.clear();
         new Thread(new Runnable() {
             @Override
             public void run() {
@@ -126,8 +140,11 @@ public class RoundtableEngine {
                     execute(id);
                 } catch (Throwable e) {
                     Log.e(TAG, "roundtable crashed", e);
+                    // execute 任何出口都要收服務，不要留殭屍前景通知
+                    RoundtableService.finish(app, "圓桌討論失敗");
                 } finally {
-                    busy = false;
+                    cancelled.remove(id);
+                    busy.set(false);
                     if (localLlm != null) {
                         try {
                             localLlm.close();
@@ -156,8 +173,10 @@ public class RoundtableEngine {
             String st = row.optString("state", "");
             if (terminal(st)) continue;
             String id = row.optString("id", "");
-            boolean live = (busy || RoundtableService.isRunning())
+            boolean live = (busy.get() || RoundtableService.isRunning())
                     && id.equals(RoundtableService.currentTaskId());
+            if (!live && "queued".equals(st)
+                    && System.currentTimeMillis() - row.optLong("createdAt", 0) < 90000L) continue;
             if (live) continue;
             // App 在討論途中被關掉：這場不會再跑了，標成中斷，不要一直卡在「進行中」
             try {
@@ -180,9 +199,7 @@ public class RoundtableEngine {
         JSONObject t = store.load(id);
         String st = t.optString("state", "");
         if (!terminal(st)) {
-            boolean live = (busy || RoundtableService.isRunning())
-                    && id.equals(RoundtableService.currentTaskId());
-            if (!live) {
+            if (!liveOrGrace(t, id)) {
                 t.put("state", "failed");
                 t.put("step", "中斷");
                 t.put("error", "App 在討論途中被關掉，這場沒有跑完。可以重新開始一次。");
@@ -191,6 +208,14 @@ public class RoundtableEngine {
             }
         }
         return t;
+    }
+
+    /** queued 寬限：剛建立、服務還沒起來的前 90 秒不要誤標失敗 */
+    private boolean liveOrGrace(JSONObject t, String id) {
+        if ((busy.get() || RoundtableService.isRunning())
+                && id.equals(RoundtableService.currentTaskId())) return true;
+        return "queued".equals(t.optString("state", ""))
+                && System.currentTimeMillis() - t.optLong("createdAt", 0) < 90000L;
     }
 
     private static boolean terminal(String st) {
@@ -205,8 +230,17 @@ public class RoundtableEngine {
     /* ============================================================ 主流程 */
 
     private void execute(String id) throws Exception {
-        JSONObject t = store.load(id);
-        if ("done".equals(t.optString("state"))) return;
+        JSONObject t;
+        try {
+            t = store.load(id);
+        } catch (Throwable e) {
+            RoundtableService.finish(app, "圓桌討論失敗：讀不到任務");
+            throw e instanceof Exception ? (Exception) e : new Exception(e);
+        }
+        if ("done".equals(t.optString("state"))) {
+            RoundtableService.finish(app, "圓桌討論完成");
+            return;
+        }
         try {
             t.put("state", "research");
             t.put("startedAt", System.currentTimeMillis());
@@ -284,6 +318,11 @@ public class RoundtableEngine {
             t.put("step", "失敗");
             String msg = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
             t.put("error", msg);
+            try {
+                meta(t).put("lastErrorClass",
+                        e instanceof Exception ? classifyError((Exception) e) : "other");
+            } catch (Exception ignored) {
+            }
             t.put("finishedAt", System.currentTimeMillis());
             try {
                 save(t);
@@ -327,8 +366,11 @@ public class RoundtableEngine {
         r.topicType = topicType(topic);
         r.specialist = specialistFor(r.topicType);
 
+        checkCancel(t.optString("id"));
         String symbol = findSymbol(topic);
-        if (symbol.isEmpty()) {
+        if (symbol.isEmpty()) symbol = commonSymbolFor(topic);
+        // 全表名稱比對只在投資題/有股票語境時跑：一般題不要誤抓行情、也省一次全表下載
+        if (symbol.isEmpty() && ("investment".equals(r.topicType) || hasStockContext(topic))) {
             try {
                 symbol = RoundtableData.nameToId(fm, topic);
             } catch (Exception ignored) {
@@ -337,6 +379,7 @@ public class RoundtableEngine {
         r.symbol = symbol;
 
         // 1) 網路：先 DuckDuckGo，不足再用 Google 新聞
+        checkCancel(t.optString("id"));
         if (web) {
             step(t, "網路搜尋：" + cut(topic, 20), 7);
             List<RoundtableData.Item> items = new ArrayList<>();
@@ -366,11 +409,12 @@ public class RoundtableEngine {
         }
 
         // 2) 台股：FinMind 優先，失敗或沒金鑰就 Yahoo
+        checkCancel(t.optString("id"));
         if (!symbol.isEmpty()) {
             step(t, "抓行情與籌碼：" + symbol, 12);
             boolean ok = false;
             try {
-                finmindPack(r, fm, symbol);
+                finmindPack(t, r, fm, symbol);
                 ok = true;
             } catch (Exception e) {
                 addFact(r, "資料", "FinMind 這次抓不到（" + cut(e.getMessage(), 60) + "），改用 Yahoo 免費行情。",
@@ -387,6 +431,7 @@ public class RoundtableEngine {
         }
 
         // 3) 資訊卡
+        checkCancel(t.optString("id"));
         step(t, "整理共同資訊卡", 18);
         StringBuilder factText = new StringBuilder();
         for (int i = 0; i < r.facts.length(); i++) {
@@ -404,7 +449,7 @@ public class RoundtableEngine {
         String user = "題目：" + topic + "\n\n資料：\n" + factText;
         String card = null;
         try {
-            card = ask(t, sys, user, "research");
+            card = ask(t, sys, user, "research").text;
         } catch (Exception ignored) {
         }
         StringBuilder plainFacts = new StringBuilder();
@@ -419,6 +464,11 @@ public class RoundtableEngine {
                     + (r.facts.length() == 0 ? "這次沒有抓到任何外部資料，結論只能當初步看法。" : "沒有抓到完整的一手資料，數字請以原始來源為準。");
         }
         r.card = stripSources(card);
+        if (!symbol.isEmpty()) {
+            String nm = commonNameFor(symbol);
+            String title = "【" + (nm.isEmpty() ? symbol : nm + "（" + symbol + "）") + " 資料卡】\n";
+            if (!r.card.startsWith("【")) r.card = title + r.card;
+        }
         // 完整版（含來源與編號）只餵給各角色與主席核對，畫面不顯示
         r.text = r.card + "\n\n資料清單：\n" + factText;
         return r;
@@ -435,10 +485,56 @@ public class RoundtableEngine {
     }
 
     /** FinMind 數據包（v0.50.78）：7 個資料集、程式計算、部分失敗明示缺口不吞掉。 */
-    private void finmindPack(Research r, String token, String symbol) throws Exception {
-        List<String> failed = new ArrayList<>();
+    /** 7 個 FinMind 資料集平行抓（4 線），取消時不等全部跑完 */
+    private Map<String, JSONArray> finmindFetchAll(String token, String symbol, String taskId)
+            throws Exception {
+        final String[][] plan = {
+                {"TaiwanStockPrice", "400"}, {"TaiwanStockInstitutionalInvestorsBuySell", "45"},
+                {"TaiwanStockPER", "30"}, {"TaiwanStockMarginPurchaseShortSale", "45"},
+                {"TaiwanStockMonthRevenue", "800"}, {"TaiwanStockFinancialStatements", "800"},
+                {"TaiwanStockShareholding", "45"},
+        };
+        ExecutorService pool = Executors.newFixedThreadPool(4);
+        try {
+            Map<String, Future<JSONArray>> futs = new LinkedHashMap<>();
+            for (String[] row : plan) {
+                final String ds = row[0];
+                final int days = Integer.parseInt(row[1]);
+                futs.put(ds, pool.submit(new Callable<JSONArray>() {
+                    @Override
+                    public JSONArray call() throws Exception {
+                        return RoundtableData.finmind(token, ds, symbol, startDaysAgo(days));
+                    }
+                }));
+            }
+            Map<String, JSONArray> out = new HashMap<>();
+            for (Map.Entry<String, Future<JSONArray>> e : futs.entrySet()) {
+                checkCancel(taskId);
+                try {
+                    out.put(e.getKey(), e.getValue().get());
+                } catch (Exception ex) {
+                    if (ex.getCause() instanceof Cancelled) throw (Cancelled) ex.getCause();
+                    out.put(e.getKey(), null);
+                }
+            }
+            checkCancel(taskId);
+            return out;
+        } finally {
+            pool.shutdownNow();
+        }
+    }
 
-        JSONArray price = RoundtableData.finmind(token, "TaiwanStockPrice", symbol, startDaysAgo(400));
+    private static JSONArray ds(Map<String, JSONArray> all, String name) throws Exception {
+        JSONArray a = all.get(name);
+        if (a == null) throw new Exception("fetch failed");
+        return a;
+    }
+
+    private void finmindPack(JSONObject t, Research r, String token, String symbol) throws Exception {
+        List<String> failed = new ArrayList<>();
+        Map<String, JSONArray> all = finmindFetchAll(token, symbol, t.optString("id"));
+
+        JSONArray price = ds(all, "TaiwanStockPrice");
         if (price.length() == 0) throw new Exception("FinMind 沒有股價資料");
         List<Double> closes = new ArrayList<>();
         List<Double> vols = new ArrayList<>();
@@ -461,17 +557,21 @@ public class RoundtableEngine {
             lo = Math.min(lo, closes.get(i));
         }
         int pos = hi > lo ? (int) Math.round((last - lo) / (hi - lo) * 100) : 0;
+        java.util.function.IntFunction<String> ma = n -> closes.size() >= n
+                ? "MA" + n + " " + fmt2(avg(closes, n))
+                : "MA" + closes.size() + "（資料不足 " + n + " 日） " + fmt2(avg(closes, n));
+        String rangeLabel = closes.size() - fromYr >= 250 ? "近一年區間"
+                : "近 " + (closes.size() - fromYr) + " 個交易日區間（資料不足一年）";
         addFact(r, "FM1", symbol + " 收盤 " + fmt2(last) + "（" + lastDate + "），單日 " + chg.apply(1)
                         + "、5 日 " + chg.apply(5) + "、20 日 " + chg.apply(20) + "、60 日 " + chg.apply(60)
-                        + "；MA5 " + fmt2(avg(closes, 5)) + "、MA20 " + fmt2(avg(closes, 20))
-                        + "、MA60 " + fmt2(avg(closes, 60)) + "；近一年區間 " + fmt2(lo) + "～" + fmt2(hi)
-                        + "，位於區間 " + pos + "% 處；5 日均量 " + fmt0(avg(vols, 5) / 1000)
-                        + " 張、20 日均量 " + fmt0(avg(vols, 20) / 1000) + " 張。",
+                        + "；" + ma.apply(5) + "、" + ma.apply(20)
+                        + "、" + ma.apply(60) + "；" + rangeLabel + " " + fmt2(lo) + "～" + fmt2(hi)
+                        + "，位於區間 " + pos + "% 處；" + Math.min(5, vols.size()) + " 日均量 " + fmt0(avg(vols, 5) / 1000)
+                        + " 張、" + Math.min(20, vols.size()) + " 日均量 " + fmt0(avg(vols, 20) / 1000) + " 張。",
                 "FinMind", lastDate);
 
         try {
-            JSONArray inst = RoundtableData.finmind(token, "TaiwanStockInstitutionalInvestorsBuySell",
-                    symbol, startDaysAgo(45));
+            JSONArray inst = ds(all, "TaiwanStockInstitutionalInvestorsBuySell");
             if (inst.length() == 0) throw new Exception("empty");
             // 以日期分組算近 N 個交易日（舊版以列數算，一天三列會把天數算錯）
             java.util.TreeSet<String> dates = new java.util.TreeSet<>();
@@ -496,31 +596,38 @@ public class RoundtableEngine {
                 }
                 return sum / 1000;
             };
-            addFact(r, "FM2", "三大法人買賣超（至 " + dateList.get(dateList.size() - 1) + "，張）：外資 5 日 "
-                            + fmt0(sumNet.apply("foreign", 5)) + "、20 日 " + fmt0(sumNet.apply("foreign", 20))
-                            + "；投信 5 日 " + fmt0(sumNet.apply("trust", 5)) + "、20 日 "
-                            + fmt0(sumNet.apply("trust", 20)) + "；自營商 5 日 " + fmt0(sumNet.apply("dealer", 5))
-                            + "、20 日 " + fmt0(sumNet.apply("dealer", 20)) + "。",
+            int d5 = Math.min(5, dateList.size());
+            int d20 = Math.min(20, dateList.size());
+            addFact(r, "FM2", "三大法人買賣超（至 " + dateList.get(dateList.size() - 1) + "，張）"
+                            + (dateList.size() < 20 ? "（資料只有 " + dateList.size() + " 個交易日）" : "")
+                            + "：外資 " + d5 + " 日 "
+                            + fmt0(sumNet.apply("foreign", 5)) + "、" + d20 + " 日 " + fmt0(sumNet.apply("foreign", 20))
+                            + "；投信 " + d5 + " 日 " + fmt0(sumNet.apply("trust", 5)) + "、" + d20 + " 日 "
+                            + fmt0(sumNet.apply("trust", 20)) + "；自營商 " + d5 + " 日 " + fmt0(sumNet.apply("dealer", 5))
+                            + "、" + d20 + " 日 " + fmt0(sumNet.apply("dealer", 20)) + "。",
                     "FinMind", dateList.get(dateList.size() - 1));
         } catch (Exception e) {
             failed.add("三大法人");
         }
 
         try {
-            JSONArray per = RoundtableData.finmind(token, "TaiwanStockPER", symbol, startDaysAgo(30));
+            JSONArray per = ds(all, "TaiwanStockPER");
             if (per.length() == 0) throw new Exception("empty");
             JSONObject row = per.optJSONObject(per.length() - 1);
-            addFact(r, "FM3", "估值（" + row.optString("date") + "）：本益比 " + fmt2(row.optDouble("PER", 0))
-                            + "、股價淨值比 " + fmt2(row.optDouble("PBR", 0)) + "、殖利率 "
-                            + fmt2(row.optDouble("dividend_yield", 0)) + "%。",
+            double perV = row.optDouble("PER", 0);
+            double pbrV = row.optDouble("PBR", 0);
+            double yldV = row.optDouble("dividend_yield", 0);
+            addFact(r, "FM3", "估值（" + row.optString("date") + "）：本益比 "
+                            + (perV > 0 ? fmt2(perV) : "n/a（EPS 非正）")
+                            + "、股價淨值比 " + (pbrV > 0 ? fmt2(pbrV) : "n/a") + "、殖利率 "
+                            + (yldV >= 0 ? fmt2(yldV) + "%" : "n/a") + "。",
                     "FinMind", row.optString("date"));
         } catch (Exception e) {
             failed.add("估值");
         }
 
         try {
-            JSONArray margin = RoundtableData.finmind(token, "TaiwanStockMarginPurchaseShortSale",
-                    symbol, startDaysAgo(45));
+            JSONArray margin = ds(all, "TaiwanStockMarginPurchaseShortSale");
             if (margin.length() == 0) throw new Exception("empty");
             JSONObject lastRow = margin.optJSONObject(margin.length() - 1);
             JSONObject prev = margin.optJSONObject(Math.max(0, margin.length() - 21));
@@ -528,17 +635,18 @@ public class RoundtableEngine {
             double prevBal = prev.optDouble("MarginPurchaseTodayBalance", 0) / 1000;
             double sh = lastRow.optDouble("ShortSaleTodayBalance", 0) / 1000;
             double prevSh = prev.optDouble("ShortSaleTodayBalance", 0) / 1000;
+            int back = Math.min(20, margin.length() - 1);
             addFact(r, "FM4", "融資融券（" + lastRow.optString("date") + "）：融資餘額 " + fmt0(bal)
-                            + " 張（20 交易日前 " + fmt0(prevBal) + " 張，" + (bal >= prevBal ? "增" : "減")
+                            + " 張（" + back + " 交易日前 " + fmt0(prevBal) + " 張，" + (bal >= prevBal ? "增" : "減")
                             + " " + fmt0(Math.abs(bal - prevBal)) + " 張）；融券餘額 " + fmt0(sh)
-                            + " 張（20 交易日前 " + fmt0(prevSh) + " 張）。",
+                            + " 張（" + back + " 交易日前 " + fmt0(prevSh) + " 張）。",
                     "FinMind", lastRow.optString("date"));
         } catch (Exception e) {
             failed.add("融資融券");
         }
 
         try {
-            JSONArray rev = RoundtableData.finmind(token, "TaiwanStockMonthRevenue", symbol, startDaysAgo(800));
+            JSONArray rev = ds(all, "TaiwanStockMonthRevenue");
             if (rev.length() == 0) throw new Exception("empty");
             List<JSONObject> rows = new ArrayList<>();
             for (int i = 0; i < rev.length(); i++) {
@@ -567,26 +675,41 @@ public class RoundtableEngine {
             }
             addFact(r, "FM5", "月營收（" + lastRow.optInt("revenue_year") + "/" + lastRow.optInt("revenue_month")
                             + "）：" + fmt2(rv / 1e8) + " 億元，MoM " + mom + "、YoY " + yoy
-                            + "；近 12 個月累計 " + fmt2(cum / 1e8) + " 億元。",
+                            + "；近 " + Math.min(12, rows.size()) + " 個月累計 " + fmt2(cum / 1e8) + " 億元。",
                     "FinMind", lastRow.optString("date"));
         } catch (Exception e) {
             failed.add("月營收");
         }
 
         try {
-            JSONArray fin = RoundtableData.finmind(token, "TaiwanStockFinancialStatements",
-                    symbol, startDaysAgo(800));
+            JSONArray fin = ds(all, "TaiwanStockFinancialStatements");
             if (fin.length() == 0) throw new Exception("empty");
             List<JSONObject> eps = new ArrayList<>();
-            JSONObject revQ = null, gp = null, oi = null;
+            Map<String, JSONObject> revByDate = new HashMap<>();
+            Map<String, JSONObject> gpByDate = new HashMap<>();
+            Map<String, JSONObject> oiByDate = new HashMap<>();
             for (int i = 0; i < fin.length(); i++) {
                 JSONObject row = fin.optJSONObject(i);
                 if (row == null) continue;
                 String type = row.optString("type", "");
+                String d = row.optString("date", "");
                 if (type.equals("EPS")) eps.add(row);
-                else if (type.equals("Revenue")) revQ = row;
-                else if (type.equals("GrossProfit")) gp = row;
-                else if (type.equals("OperatingIncome")) oi = row;
+                else if (type.equals("Revenue")) revByDate.put(d, row);
+                else if (type.equals("GrossProfit")) gpByDate.put(d, row);
+                else if (type.equals("OperatingIncome")) oiByDate.put(d, row);
+            }
+            // 毛利率/營益率必須同季對齊：取 Revenue/GrossProfit 共同的最新日期
+            JSONObject revQ = null, gp = null, oi = null;
+            List<String> finDates = new ArrayList<>(revByDate.keySet());
+            Collections.sort(finDates);
+            for (int i = finDates.size() - 1; i >= 0; i--) {
+                String d = finDates.get(i);
+                if (gpByDate.containsKey(d)) {
+                    revQ = revByDate.get(d);
+                    gp = gpByDate.get(d);
+                    oi = oiByDate.get(d);
+                    break;
+                }
             }
             if (eps.isEmpty()) throw new Exception("empty");
             eps.sort((a, b) -> a.optString("date").compareTo(b.optString("date")));
@@ -599,7 +722,7 @@ public class RoundtableEngine {
             }
             JSONObject lastEps = eps.get(eps.size() - 1);
             StringBuilder text = new StringBuilder("EPS（單季，至 " + lastEps.optString("date") + "）：最近一季 "
-                    + fmt2(lastEps.optDouble("value", 0)) + " 元，近四季合計約 " + fmt2(ttm)
+                    + fmt2(lastEps.optDouble("value", 0)) + " 元，近 " + Math.min(4, eps.size()) + " 季合計約 " + fmt2(ttm)
                     + " 元（各季 " + each + "）。");
             if (revQ != null && gp != null && revQ.optDouble("value", 0) > 0) {
                 text.append("最新一季毛利率 ")
@@ -616,14 +739,14 @@ public class RoundtableEngine {
         }
 
         try {
-            JSONArray sh = RoundtableData.finmind(token, "TaiwanStockShareholding", symbol, startDaysAgo(45));
+            JSONArray sh = ds(all, "TaiwanStockShareholding");
             if (sh.length() == 0) throw new Exception("empty");
             JSONObject lastRow = sh.optJSONObject(sh.length() - 1);
             JSONObject prev = sh.optJSONObject(Math.max(0, sh.length() - 21));
             double ratio = lastRow.optDouble("ForeignInvestmentSharesRatio", 0);
             if (ratio <= 0) throw new Exception("empty");
             addFact(r, "FM7", "外資持股（" + lastRow.optString("date") + "）：" + fmt2(ratio)
-                            + "%（約 20 交易日前 " + fmt2(prev.optDouble("ForeignInvestmentSharesRatio", 0)) + "%）。",
+                            + "%（約 " + Math.min(20, sh.length() - 1) + " 交易日前 " + fmt2(prev.optDouble("ForeignInvestmentSharesRatio", 0)) + "%）。",
                     "FinMind", lastRow.optString("date"));
         } catch (Exception e) {
             failed.add("外資持股");
@@ -731,18 +854,31 @@ public class RoundtableEngine {
         List<Role> list = new ArrayList<>();
         JSONArray given = t.optJSONArray("roles");
         if (given != null && given.length() > 0) {
-            // 前端 roundtableLensCore 的規格（單一來源），含綁定模型
-            for (int i = 0; i < given.length(); i++) {
+            // 前端 roundtableLensCore 的規格（單一來源），含綁定模型；先驗證再用
+            Set<String> seenIds = new HashSet<>();
+            for (int i = 0; i < given.length() && list.size() < 6; i++) {
                 JSONObject r = given.optJSONObject(i);
                 if (r == null) continue;
+                String rid = r.optString("id", "").trim();
+                String rname = r.optString("name", "").trim();
+                if (rid.isEmpty() || rname.isEmpty() || !seenIds.add(rid)) continue;
                 JSONArray items = r.optJSONArray("items");
-                String[] arr = new String[items == null ? 0 : items.length()];
-                for (int j = 0; j < arr.length; j++) arr[j] = items.optString(j, "");
-                list.add(new Role(r.optString("id", ""), r.optString("name", "與會者"),
-                        r.optString("lens", ""), arr, r.optString("deliverable", ""),
-                        r.optString("challenge", ""), r.optBoolean("devil", false),
+                List<String> cleanItems = new ArrayList<>();
+                if (items != null) {
+                    for (int j = 0; j < items.length() && cleanItems.size() < 4; j++) {
+                        String it = items.optString(j, "").trim();
+                        if (!it.isEmpty()) cleanItems.add(it);
+                    }
+                }
+                list.add(new Role(rid, rname,
+                        cut(r.optString("lens", ""), 600),
+                        cleanItems.toArray(new String[0]),
+                        cut(r.optString("deliverable", ""), 600),
+                        cut(r.optString("challenge", ""), 600),
+                        r.optBoolean("devil", false),
                         r.optString("modelId", "")));
             }
+            if (list.size() < 2) list.clear(); // 不合格就走下面預設組
         }
         if (list.isEmpty()) {
             // 後備（舊任務／沒傳規格）：完整版永遠四席，一般題第四席是反方
@@ -857,31 +993,40 @@ public class RoundtableEngine {
     /* ============================================================ 各階段 */
 
     /** 一輪並行跑所有席位（盲評不變：同輪互看不到），結果照席位順序入檔。 */
-    private List<String> runParallel(final JSONObject t, final List<Role> roles,
+    private List<AskResult> runParallel(final JSONObject t, final List<Role> roles,
                                      final List<String> systems, final List<String> users,
                                      final String stage) throws Exception {
         int threads = Math.max(1, Math.min(4, roles.size()));
         ExecutorService pool = Executors.newFixedThreadPool(threads);
         try {
-            List<Future<String>> futures = new ArrayList<>();
+            List<Future<AskResult>> futures = new ArrayList<>();
             for (int i = 0; i < roles.size(); i++) {
                 final int idx = i;
-                futures.add(pool.submit(new Callable<String>() {
+                futures.add(pool.submit(new Callable<AskResult>() {
                     @Override
-                    public String call() throws Exception {
+                    public AskResult call() throws Exception {
                         return askLens(t, roles.get(idx), systems.get(idx), users.get(idx), stage);
                     }
                 }));
             }
-            List<String> out = new ArrayList<>();
-            for (Future<String> f : futures) {
+            List<AskResult> out = new ArrayList<>();
+            int failed = 0;
+            Exception lastFail = null;
+            for (int i = 0; i < futures.size(); i++) {
                 try {
-                    out.add(f.get());
+                    out.add(futures.get(i).get());
                 } catch (Exception e) {
                     Throwable cause = e.getCause() == null ? e : e.getCause();
                     if (cause instanceof Cancelled) throw (Cancelled) cause;
-                    throw cause instanceof Exception ? (Exception) cause : new Exception(cause);
+                    // 單席失敗降級：這一席明示缺席，其餘照常，不要整場陪葬
+                    failed++;
+                    lastFail = cause instanceof Exception ? (Exception) cause : new Exception(cause);
+                    out.add(new AskResult("1. 核心觀點：（這一席的模型這次失敗，缺席）\n"
+                            + "2. 信心程度：低（沒有產出，裁決時請忽略這一席）", ""));
                 }
+            }
+            if (failed >= roles.size()) {
+                throw lastFail == null ? new Exception("所有席位都失敗了") : lastFail;
             }
             return out;
         } finally {
@@ -899,8 +1044,8 @@ public class RoundtableEngine {
             users.add("題目：" + topic + "\n\n共同資訊卡：\n" + card
                     + "\n\n其他與會者這一輪看不到你的發言，請完整寫出你的判斷。");
         }
-        List<String> texts = runParallel(t, roles, systems, users, "independent");
-        for (int i = 0; i < roles.size(); i++) addTurn(t, "independent", roles.get(i).name, texts.get(i));
+        List<AskResult> texts = runParallel(t, roles, systems, users, "independent");
+        for (int i = 0; i < roles.size(); i++) addTurn(t, "independent", roles.get(i).name, texts.get(i).text, texts.get(i).model);
     }
 
     private int debateRound = 0;
@@ -934,8 +1079,8 @@ public class RoundtableEngine {
                     + "\n\n其他人的核心觀點：\n" + others
                     + "\n請至少指名回應兩個人的具體句子：同意哪一點、反對哪一點、憑什麼。");
         }
-        List<String> texts = runParallel(t, roles, systems, users, "debate");
-        for (int i = 0; i < roles.size(); i++) addTurn(t, "debate", roles.get(i).name, texts.get(i));
+        List<AskResult> texts = runParallel(t, roles, systems, users, "debate");
+        for (int i = 0; i < roles.size(); i++) addTurn(t, "debate", roles.get(i).name, texts.get(i).text, texts.get(i).model);
     }
 
     /**
@@ -971,11 +1116,11 @@ public class RoundtableEngine {
                     + "\n請回答：你有沒有改變結論？改變了就寫改了什麼、為什麼；沒改就寫為什麼這些質疑不成立。"
                     + "\n最後一行寫「結論變化：有」或「結論變化：無」，照實寫。");
         }
-        List<String> texts = runParallel(t, roles, systems, users, "reevaluate");
+        List<AskResult> texts = runParallel(t, roles, systems, users, "reevaluate");
         boolean changed = false;
         for (int i = 0; i < roles.size(); i++) {
-            String text = texts.get(i);
-            addTurn(t, "reevaluate", roles.get(i).name, text);
+            String text = texts.get(i).text;
+            addTurn(t, "reevaluate", roles.get(i).name, text, texts.get(i).model);
             boolean marked = text.contains("結論變化：有") || text.contains("結論變化:有");
             String oldCore = before.get(roles.get(i).name);
             String newCore = coreOf(text);
@@ -1073,9 +1218,9 @@ public class RoundtableEngine {
                 checkCancel(t.optString("id"));
                 String fix = attempt == 1 ? "" : "\n\n上一版不合格：" + problem
                         + "。請補齊八段並寫長：每一段至少 120 字，全文至少 800 字。";
-                String ae = askStrong(t, sysAE, base + fix, "verdict", 2600);
+                String ae = askStrong(t, sysAE, base + fix, "verdict", 2600).text;
                 String fh = askStrong(t, sysFH, base + fix
-                        + "\n\n前面已寫好的段落（不要重複，只要接著寫 F、G、H）：\n" + cut(ae, 1600), "verdict", 1800);
+                        + "\n\n前面已寫好的段落（不要重複，只要接著寫 F、G、H）：\n" + cut(ae, 1600), "verdict", 1800).text;
                 String out = joinReport(ae, fh);
                 problem = reportProblem(out);
                 if (problem.isEmpty()) return out;
@@ -1194,17 +1339,43 @@ public class RoundtableEngine {
         Collections.sort(cloud, new java.util.Comparator<JSONObject>() {
             @Override
             public int compare(JSONObject a, JSONObject b) {
+                int tier = Integer.compare(modelTier(a), modelTier(b));
+                if (tier != 0) return tier;
                 return Double.compare(b.optDouble("capability", 55), a.optDouble("capability", 55));
             }
         });
         List<JSONObject> out = new ArrayList<>();
-        if (first != null) out.add(first);
-        out.addAll(cloud);
+        // 指定模型若是 reserve/quarantine 且有別的可用，不要讓它當第一順位/主席
+        if (first != null && (modelTier(first) == 0 || cloud.isEmpty()
+                || modelTier(cloud.get(0)) > 0)) {
+            out.add(first);
+            out.addAll(cloud);
+        } else {
+            out.addAll(cloud);
+            if (first != null) out.add(first);
+        }
         out.addAll(local);
         return out;
     }
 
-    private String askStrong(JSONObject t, String sys, String user, String stage, int maxTokens) throws Exception {
+    private static int modelTier(JSONObject m) {
+        if (m.optBoolean("quarantine", false)) return 2;
+        if (m.optBoolean("reserve", false)) return 1;
+        return 0;
+    }
+
+    /** 錯誤分類（診斷用）：rate_limit/auth/network/timeout/empty/other */
+    private static String classifyError(Exception e) {
+        String m = (e.getMessage() == null ? "" : e.getMessage()).toLowerCase(Locale.ROOT);
+        if (m.contains("429") || m.contains("rate") || m.contains("quota") || m.contains("tpm")) return "rate_limit";
+        if (m.contains("401") || m.contains("403") || m.contains("unauthorized") || m.contains("api key")) return "auth";
+        if (m.contains("timeout") || m.contains("timed out")) return "timeout";
+        if (m.contains("空") || m.contains("empty")) return "empty";
+        if (m.contains("http") || m.contains("connect") || m.contains("network")) return "network";
+        return "other";
+    }
+
+    private AskResult askStrong(JSONObject t, String sys, String user, String stage, int maxTokens) throws Exception {
         // 主席＝前端指定的綜合最強模型（chairModelId），不是清單第一顆（最快的）
         List<JSONObject> ordered = orderedModels(t, t.optString("chairModelId", ""));
         if (ordered.isEmpty()) throw new Exception("沒有可用的模型，先到設定填金鑰");
@@ -1219,7 +1390,11 @@ public class RoundtableEngine {
                 Long cool = cooldown.get(key);
                 if (cool != null && cool > System.currentTimeMillis()) continue;
                 String label = m.optString("label", m.optString("model", "模型"));
+                java.util.concurrent.Semaphore sem = modelSem(key);
+                boolean acquired = false;
                 try {
+                    acquired = sem.tryAcquire(90, java.util.concurrent.TimeUnit.SECONDS);
+                    if (!acquired) throw new Exception(label + " 忙碌中（同模型序列化等待逾時）");
                     String out;
                     if ("local".equals(m.optString("provider"))) {
                         out = localChat(sys, user);
@@ -1228,20 +1403,21 @@ public class RoundtableEngine {
                         out = httpChat(m, sys, user, maxTokens);
                     }
                     if (out == null || out.trim().isEmpty()) throw new Exception("空回覆");
-                    lastModel.set(label);
                     synchronized (t) {
                         JSONObject meta = meta(t);
                         meta.put("calls", meta.optInt("calls") + 1);
                         meta.put("chairModel", label);
                     }
                     save(t);
-                    return normalize(out);
+                    return new AskResult(normalize(out), label);
                 } catch (Cancelled c) {
                     throw c;
                 } catch (Exception e) {
                     last = e;
                     cooldown.put(key, System.currentTimeMillis() + 60000);
                     logSwap(t, stage, label, e);
+                } finally {
+                    if (acquired) sem.release();
                 }
             }
             long soonest = Long.MAX_VALUE;
@@ -1267,7 +1443,9 @@ public class RoundtableEngine {
             row.put("stage", stage);
             row.put("model", label);
             row.put("error", cut(e.getMessage(), 120));
+            row.put("errorClass", classifyError(e));
             log.put(row);
+            while (log.length() > 50) log.remove(0);
             meta.put("swapLog", log);
           }
         } catch (Exception ignored) {
@@ -1276,19 +1454,30 @@ public class RoundtableEngine {
 
     /** 只重寫主席裁決：各角色發言不動，適合裁決太短或失敗時重跑 */
     public JSONObject rewriteVerdict(String id) throws Exception {
-        if (busy) throw new Exception("討論還在進行中，結束後再重寫裁決");
-        JSONObject t = store.load(id);
-        if (t == null) throw new Exception("找不到這場討論");
-        if (!terminal(t.optString("state", ""))) throw new Exception("這場還沒跑完，等它結束再重寫");
-        JSONObject research = t.optJSONObject("research");
-        String card = research == null ? "" : research.optString("card", research.optString("text", ""));
-        String evidence = t.optString("evidence", "");
-        String report = verdict(t, card, evidence);
-        t.put("verdict", report);
-        t.put("finishedAt", System.currentTimeMillis());
-        save(t);
-        emit(t);
-        return t;
+        if (!busy.compareAndSet(false, true)) {
+            throw new Exception("討論還在進行中，結束後再重寫裁決");
+        }
+        try {
+            JSONObject t = store.load(id);
+            if (t == null) throw new Exception("找不到這場討論");
+            if (!terminal(t.optString("state", ""))) throw new Exception("這場還沒跑完，等它結束再重寫");
+            JSONObject research = t.optJSONObject("research");
+            // 用完整版 research.text（含來源清單），不是畫面用的乾淨 card
+            String card = research == null ? ""
+                    : research.optString("text", research.optString("card", ""));
+            String evidence = t.optString("evidence", "");
+            String report = verdict(t, card, evidence);
+            synchronized (t) {
+                t.put("verdict", report);
+                t.put("finishedAt", System.currentTimeMillis());
+                t.remove("translations"); // 舊翻譯對應舊裁決，清掉重翻
+            }
+            save(t);
+            emit(t);
+            return t;
+        } finally {
+            busy.set(false);
+        }
     }
 
     private String fallbackReport(JSONObject t, Map<String, String> finalView, String why) throws Exception {
@@ -1368,9 +1557,16 @@ public class RoundtableEngine {
                 cardText.append(f.optString("text")).append("\n");
             }
         }
-        if (research != null) cardText.append(research.optString("text", ""));
-        String card = cardText.toString();
-        Pattern numPat = Pattern.compile("\\d+(\\.\\d+)?\\s*(%|％|億|萬|元|倍)");
+        // 只驗 facts 原始資料：research.text/card 是模型整理過的，拿它驗等於自己驗自己
+        Set<Double> factNums = new HashSet<>();
+        Matcher fm = Pattern.compile("-?\\d[\\d,]*(\\.\\d+)?").matcher(cardText.toString());
+        while (fm.find()) {
+            try {
+                factNums.add(Math.round(Double.parseDouble(fm.group(0).replace(",", "")) * 100.0) / 100.0);
+            } catch (Exception ignored) {
+            }
+        }
+        Pattern numPat = Pattern.compile("(-?\\d[\\d,]*(\\.\\d+)?)\\s*(%|％|億|萬|千|元|倍|張)?");
         for (Map.Entry<String, String> e : finals.entrySet()) {
             Matcher m = p.matcher(e.getValue());
             Set<String> fake = new HashSet<>();
@@ -1382,8 +1578,28 @@ public class RoundtableEngine {
             Matcher nm = numPat.matcher(e.getValue());
             Set<String> unverified = new HashSet<>();
             while (nm.find()) {
-                String num = nm.group(0).replaceAll("\\s", "");
-                if (!card.replaceAll("\\s", "").contains(num)) unverified.add(num);
+                String unit = nm.group(3) == null ? "" : nm.group(3);
+                if (unit.isEmpty()) continue;
+                double v;
+                try {
+                    v = Double.parseDouble(nm.group(1).replace(",", ""));
+                } catch (Exception ex) {
+                    continue;
+                }
+                // 單位正規化：1.5億=15000萬=150000000；容許四捨五入誤差 1%
+                double[] cands = {v, v * 1e8, v * 1e4, v * 1e3, v / 1e4, v / 1e8};
+                boolean ok = false;
+                for (double c : cands) {
+                    for (double fn : factNums) {
+                        if (fn == 0) continue;
+                        if (Math.abs(c - fn) <= Math.max(0.51, Math.abs(fn) * 0.01)) {
+                            ok = true;
+                            break;
+                        }
+                    }
+                    if (ok) break;
+                }
+                if (!ok) unverified.add(nm.group(0).replaceAll("\\s", ""));
             }
             if (!unverified.isEmpty()) {
                 sb.append("- ⚠ ").append(e.getKey()).append(" 的數字在資料卡上找不到：")
@@ -1395,17 +1611,17 @@ public class RoundtableEngine {
 
     /* ============================================================ 模型呼叫（綁角色＋失敗換人） */
 
-    private String ask(JSONObject t, String sys, String user, String stage) throws Exception {
+    private AskResult ask(JSONObject t, String sys, String user, String stage) throws Exception {
         return ask(t, sys, user, stage, 1100);
     }
 
     /** 無綁定呼叫（研究卡、翻譯）：雲端能力序，地端最後，不再輪替漂移。 */
-    private String ask(JSONObject t, String sys, String user, String stage, int maxTokens) throws Exception {
+    private AskResult ask(JSONObject t, String sys, String user, String stage, int maxTokens) throws Exception {
         return askOrdered(t, orderedModels(t, ""), sys, user, stage, maxTokens);
     }
 
     /** 綁角色呼叫：綁定模型優先，失敗冷卻後才換人（換人有紀錄）。 */
-    private String askBound(JSONObject t, Role role, String sys, String user, String stage) throws Exception {
+    private AskResult askBound(JSONObject t, Role role, String sys, String user, String stage) throws Exception {
         List<JSONObject> ordered = orderedModels(t, role.modelId);
         // 地端只准落地席（或快速版）；其他席位把地端移到最後備援
         boolean localAllowed = "action".equals(role.id) || "quick".equals(t.optString("mode", "full"));
@@ -1422,18 +1638,40 @@ public class RoundtableEngine {
         return askOrdered(t, ordered, sys, user, stage, 1100);
     }
 
-    private String askOrdered(JSONObject t, List<JSONObject> ordered, String sys, String user,
+    private java.util.concurrent.Semaphore modelSem(String key) {
+        synchronized (modelSems) {
+            java.util.concurrent.Semaphore sem = modelSems.get(key);
+            if (sem == null) {
+                sem = new java.util.concurrent.Semaphore(1);
+                modelSems.put(key, sem);
+            }
+            return sem;
+        }
+    }
+
+    private AskResult askOrdered(JSONObject t, List<JSONObject> ordered, String sys, String user,
                               String stage, int maxTokens) throws Exception {
         if (ordered.isEmpty()) throw new Exception("沒有可用的模型，先到設定填金鑰");
         Exception last = null;
-        for (int pass = 0; pass < 2; pass++) {
+        long deadline = System.currentTimeMillis() + 120000;
+        while (true) {
+            boolean anyTried = false;
+            long soonest = Long.MAX_VALUE;
             for (JSONObject m : ordered) {
                 checkCancel(t.optString("id"));
                 String key = m.optString("id", "");
                 Long cool = cooldown.get(key);
-                if (cool != null && cool > System.currentTimeMillis()) continue;
+                if (cool != null && cool > System.currentTimeMillis()) {
+                    soonest = Math.min(soonest, cool);
+                    continue;
+                }
+                anyTried = true;
                 String label = m.optString("label", m.optString("model", "模型"));
+                java.util.concurrent.Semaphore sem = modelSem(key);
+                boolean acquired = false;
                 try {
+                    acquired = sem.tryAcquire(90, java.util.concurrent.TimeUnit.SECONDS);
+                    if (!acquired) throw new Exception(label + " 忙碌中（同模型序列化等待逾時）");
                     String out;
                     if ("local".equals(m.optString("provider"))) {
                         out = localChat(sys, user);
@@ -1442,23 +1680,40 @@ public class RoundtableEngine {
                         out = httpChat(m, sys, user, maxTokens);
                     }
                     if (out == null || out.trim().isEmpty()) throw new Exception("空回覆");
-                    lastModel.set(label);
                     synchronized (t) {
                         JSONObject meta = meta(t);
                         meta.put("calls", meta.optInt("calls") + 1);
                     }
                     save(t);
-                    return normalize(out);
+                    return new AskResult(normalize(out), label);
                 } catch (Cancelled c) {
                     throw c;
                 } catch (Exception e) {
                     last = e;
                     cooldown.put(key, System.currentTimeMillis() + 60000);
+                    soonest = Math.min(soonest, System.currentTimeMillis() + 60000);
                     logSwap(t, stage, label, e);
+                } finally {
+                    if (acquired) sem.release();
                 }
             }
+            // 全部都在冷卻（或剛全失敗）：等到最早恢復再試，不要整席直接失敗
+            if (System.currentTimeMillis() >= deadline) break;
+            long wait = soonest == Long.MAX_VALUE ? 5000
+                    : Math.max(1000, soonest - System.currentTimeMillis() + 500);
+            // auth 類錯誤等再久也不會好，直接失敗換席降級
+            if (anyTried && last != null && "auth".equals(classifyError(last))) break;
+            if (!anyTried || last != null) {
+                long until = System.currentTimeMillis() + Math.min(wait, 65000);
+                while (System.currentTimeMillis() < until) {
+                    checkCancel(t.optString("id"));
+                    Thread.sleep(Math.min(1000, Math.max(1, until - System.currentTimeMillis())));
+                }
+                continue;
+            }
+            break;
         }
-        throw last == null ? new Exception("所有模型都失敗了") : last;
+        throw last == null ? new Exception("所有模型都在冷卻，這一席沒能完成") : last;
     }
 
     private String httpChat(JSONObject m, String sys, String user) throws Exception {
@@ -1512,22 +1767,23 @@ public class RoundtableEngine {
 
     /* ============================================================ 透鏡格式守門 */
 
-    private String askLens(JSONObject t, Role role, String sys, String user, String stage) throws Exception {
-        String out = askBound(t, role, sys, user, stage);
-        if (looksLikeEcho(out)) {
-            out = askBound(t, role, sys, user + "\n\n（上一次你把指令複述出來了，請直接寫你的分析。）", stage);
+    private AskResult askLens(JSONObject t, Role role, String sys, String user, String stage) throws Exception {
+        AskResult res = askBound(t, role, sys, user, stage);
+        if (looksLikeEcho(res.text)) {
+            res = askBound(t, role, sys, user + "\n\n（上一次你把指令複述出來了，請直接寫你的分析。）", stage);
         }
-        List<String> missing = missingItems(out, role.requiredItems());
+        List<String> missing = missingItems(res.text, role.requiredItems());
         if (missing.size() >= 2) {
-            String again = askBound(t, role, sys, user + "\n\n上一次缺了：" + join(missing)
+            AskResult again = askBound(t, role, sys, user + "\n\n上一次缺了：" + join(missing)
                     + "。請重寫，指定項目都要有，每項最多三句。", stage);
-            if (!looksLikeEcho(again) && missingItems(again, role.requiredItems()).size() < missing.size()) {
-                out = again;
+            if (!looksLikeEcho(again.text) && missingItems(again.text, role.requiredItems()).size() < missing.size()) {
+                res = again;
             }
         }
-        List<String> still = missingItems(out, role.requiredItems());
+        List<String> still = missingItems(res.text, role.requiredItems());
+        String out = res.text;
         if (still.size() >= 2) out = out + "\n（格式不全：缺 " + join(still) + "）";
-        return out;
+        return new AskResult(out, res.model);
     }
 
     private static List<String> missingItems(String text, List<String> required) {
@@ -1592,9 +1848,11 @@ public class RoundtableEngine {
     /* ============================================================ 存檔與進度 */
 
     private void step(JSONObject t, String text, int pct) throws Exception {
-        t.put("step", text);
-        t.put("progress", pct);
-        t.put("state", currentState(t));
+        synchronized (t) {
+            t.put("step", text);
+            t.put("progress", pct);
+            t.put("state", currentState(t));
+        }
         save(t);
         emit(t);
         RoundtableService.update(app, text, pct);
@@ -1605,7 +1863,7 @@ public class RoundtableEngine {
         return s;
     }
 
-    private void addTurn(JSONObject t, String stage, String role, String text) throws Exception {
+    private void addTurn(JSONObject t, String stage, String role, String text, String model) throws Exception {
       synchronized (t) {
         JSONArray turns = t.optJSONArray("turns");
         if (turns == null) turns = new JSONArray();
@@ -1613,7 +1871,7 @@ public class RoundtableEngine {
         row.put("stage", stage);
         row.put("role", role);
         row.put("text", text);
-        row.put("model", lastModel.get() == null ? "" : lastModel.get());
+        row.put("model", model == null ? "" : model);
         row.put("at", System.currentTimeMillis());
         turns.put(row);
         t.put("turns", turns);
@@ -1643,7 +1901,10 @@ public class RoundtableEngine {
 
     private void emit(JSONObject t) {
         try {
-            LocalModelPlugin.emitRoundtable(t);
+            // 單一鎖：平行席位改 meta 時，emit 的序列化不能讀到一半
+            synchronized (t) {
+                LocalModelPlugin.emitRoundtable(t);
+            }
         } catch (Throwable ignored) {
         }
     }
@@ -1657,15 +1918,50 @@ public class RoundtableEngine {
 
     /* ============================================================ 雜項 */
 
+    private static final Pattern STOCK_CTX = Pattern.compile(
+            "股|投資|買進|賣出|法人|外資|投信|融資|營收|本益比|殖利率|EPS|eps|行情|漲|跌|停損|停利|進場|出場|加碼|減碼|持有|配息|除息|財報|籌碼|技術面|基本面|目標價|可以買|值得|ETF");
+
+    private static boolean hasStockContext(String topic) {
+        return topic != null && STOCK_CTX.matcher(topic).find();
+    }
+
+    /** 與 TS detectStock 同規則：代號/ETF 都要股票語境，年份排除 */
     private static String findSymbol(String topic) {
-        Matcher m = Pattern.compile("(?<!\\d)([1-9]\\d{3})(?!\\d)").matcher(topic);
+        if (!hasStockContext(topic)) return "";
+        Matcher m = Pattern.compile("(?<!\\d)(00\\d{2,4}|[1-9]\\d{3})(?!\\d)").matcher(topic);
         while (m.find()) {
-            int v = Integer.parseInt(m.group(1));
-            // 排除年份與常見非股票數字
-            if (v >= 1900 && v <= 2099) continue;
-            return m.group(1);
+            String v = m.group(1);
+            if (v.length() == 4 && !v.startsWith("00")) {
+                int n = Integer.parseInt(v);
+                if (n >= 1900 && n <= 2099) continue;
+            }
+            return v;
         }
         return "";
+    }
+
+    private static final String[][] COMMON_NAMES = {
+            {"台積電", "2330"}, {"鴻海", "2317"}, {"聯發科", "2454"}, {"台達電", "2308"},
+            {"中華電", "2412"}, {"富邦金", "2881"}, {"國泰金", "2882"}, {"中信金", "2891"},
+            {"聯電", "2303"}, {"廣達", "2382"}, {"緯創", "3231"}, {"大立光", "3008"},
+            {"長榮航", "2618"}, {"中華航空", "2610"}, {"統一企業", "1216"}, {"統一超", "2912"},
+    };
+
+    private static String commonNameFor(String symbol) {
+        for (String[] pair : COMMON_NAMES) if (pair[1].equals(symbol)) return pair[0];
+        return "";
+    }
+
+    private static String commonSymbolFor(String topic) {
+        String best = "";
+        int bestLen = 0;
+        for (String[] pair : COMMON_NAMES) {
+            if (topic.contains(pair[0]) && pair[0].length() > bestLen) {
+                best = pair[1];
+                bestLen = pair[0].length();
+            }
+        }
+        return best;
     }
 
     private static String cut(String s, int n) {
@@ -1792,9 +2088,12 @@ public class RoundtableEngine {
             out.put("viewLang", base);
             return out;
         }
-        if (busy) throw new Exception("討論還在進行中，結束後再切換語言");
         JSONObject tr = all.optJSONObject(lang);
         if (tr == null) {
+            if (!busy.compareAndSet(false, true)) {
+                throw new Exception("討論還在進行中，結束後再切換語言");
+            }
+            try {
             tr = new JSONObject();
             String name = langName(lang);
             String verdict = t.optString("verdict", "");
@@ -1812,9 +2111,14 @@ public class RoundtableEngine {
                 tt.put(x == null ? "" : translateChunk(t, x.optString("text", ""), name));
             }
             tr.put("turns", tt);
-            all.put(lang, tr);
-            t.put("translations", all);
+            synchronized (t) {
+                all.put(lang, tr);
+                t.put("translations", all);
+            }
             store.save(t);
+            } finally {
+                busy.set(false);
+            }
         }
         out.put("translations", all);
         out.put("translation", tr);
@@ -1826,7 +2130,7 @@ public class RoundtableEngine {
         if (text == null || text.trim().isEmpty()) return "";
         String sys = "你是專業翻譯。把使用者給的內容翻成" + target
                 + "。保留原意、數字、專有名詞，以及 [網1]、[FM1] 這種來源編號；只輸出譯文，不要任何說明。";
-        return ask(t, sys, text, "translate", 1800);
+        return ask(t, sys, text, "translate", 1800).text;
     }
 
     /** 長段落依空行切開逐段翻，避免超過單次輸出上限。 */

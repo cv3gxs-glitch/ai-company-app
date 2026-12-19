@@ -8,8 +8,8 @@ android {
         applicationId "com.cubelv.aicompany"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 195
-        versionName "0.50.89"
+        versionCode 196
+        versionName "0.50.90"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         // 手機只裝 arm64 版：本機生影片的引擎與模型本來就排除 32 位元裝置
         ndk {
@@ -26,11 +26,17 @@ android {
     def signingEnvNames = ['ANDROID_KEYSTORE_PASSWORD', 'ANDROID_KEY_ALIAS', 'ANDROID_KEY_PASSWORD']
     def missingSigningEnv = signingEnvNames.findAll { !System.getenv(it) }
     def keystorePath = System.getenv('ANDROID_KEYSTORE_PATH') ?: '../../keystore/ai-company.p12'
-    if (!missingSigningEnv.isEmpty()) {
+    // 只在真的要打包（assemble/bundle/install/package）時才檢查簽章：
+    // lint/test/dependencies 等任務不該因為沒金鑰就跑不動。
+    def taskNames = gradle.startParameter.taskNames.collect { it.toLowerCase() }
+    def needsSigning = taskNames.isEmpty() || taskNames.any {
+        it.contains('assemble') || it.contains('bundle') || it.contains('install') || it.contains('package')
+    }
+    if (needsSigning && !missingSigningEnv.isEmpty()) {
         throw new GradleException('缺少簽章環境變數：' + missingSigningEnv.join(', ') +
             '（CI 請在 GitHub Secrets 設定 ANDROID_KEYSTORE_BASE64 / ANDROID_KEYSTORE_PASSWORD / ANDROID_KEY_ALIAS / ANDROID_KEY_PASSWORD）')
     }
-    if (!file(keystorePath).exists()) {
+    if (needsSigning && !file(keystorePath).exists()) {
         throw new GradleException('找不到簽章金鑰檔：' + keystorePath +
             '（請確認 ANDROID_KEYSTORE_BASE64 已正確解碼到該路徑）')
     }

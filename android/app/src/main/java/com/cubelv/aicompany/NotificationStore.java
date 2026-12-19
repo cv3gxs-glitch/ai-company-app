@@ -107,6 +107,8 @@ public final class NotificationStore {
                                                String title, String text, long postedAt,
                                                String sbnKey) {
         try {
+            long nowMs = System.currentTimeMillis();
+            if (postedAt > nowMs + 5L * 60 * 1000) postedAt = nowMs; // 未來時間夾回現在
             String maskedTitle = truncate(maskSensitive(title == null ? "" : title.trim()), 120);
             String maskedText = truncate(maskSensitive(text == null ? "" : text.trim()), 500);
             if (maskedTitle.isEmpty() && maskedText.isEmpty()) return false;
@@ -147,7 +149,8 @@ public final class NotificationStore {
             }
             prefs(ctx).edit().putString(KEY_ITEMS, next.toString()).commit();
             if (!matchesImportantRule(ctx, pkg, appName, maskedTitle, maskedText)) return false;
-            return claimAlert(ctx, pkg, maskedTitle, maskedText, postedAt);
+            // 節流用「現在」不是通知的 postTime：舊通知重播/時鐘偏移不能繞過或卡死節流
+            return claimAlert(ctx, pkg, maskedTitle, maskedText, System.currentTimeMillis());
         } catch (Exception e) {
             return false;
         }
@@ -220,6 +223,7 @@ public final class NotificationStore {
                 nm.createNotificationChannel(ch);
             }
             Intent open = new Intent(ctx, MainActivity.class);
+            open.setData(android.net.Uri.parse("aicompany://important/open"));
             open.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
             int flags = PendingIntent.FLAG_UPDATE_CURRENT
                     | (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? PendingIntent.FLAG_IMMUTABLE : 0);

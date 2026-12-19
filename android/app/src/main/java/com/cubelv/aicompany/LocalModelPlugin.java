@@ -2222,21 +2222,63 @@ public class LocalModelPlugin extends Plugin {
      * 下載新版 APK，下載完直接開系統安裝畫面。
      * 側載的 App 不能無聲安裝，最後一定要使用者按一次「安裝」。
      */
+    private static final java.util.concurrent.atomic.AtomicBoolean apkDownloading =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    private static final long MAX_APK_BYTES = 1024L * 1024 * 1024;
+
+    private static String sha256Of(File f) {
+        try (FileInputStream in = new FileInputStream(f)) {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] buf = new byte[64 * 1024];
+            int n;
+            while ((n = in.read(buf)) > 0) md.update(buf, 0, n);
+            StringBuilder sb = new StringBuilder();
+            for (byte b : md.digest()) sb.append(String.format("%02x", b & 0xff));
+            return sb.toString();
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
     @PluginMethod
     public void downloadApk(final PluginCall call) {
         final String url = call.getString("url", "");
         final String token = call.getString("token", "");
+        final String expectSha = call.getString("sha256", "");
+        final long expectSize = call.getLong("size", 0L);
         if (url == null || !url.startsWith("https://")) {
             call.reject("安裝檔網址不對");
             return;
         }
+        if (!apkDownloading.compareAndSet(false, true)) {
+            JSObject busy = new JSObject();
+            busy.put("ok", false);
+            busy.put("error", "已經有安裝檔在下載中");
+            call.resolve(busy);
+            return;
+        }
+        try {
+            downloadApkInner(call, url, token, expectSha, expectSize);
+        } catch (Throwable e) {
+            apkDownloading.set(false);
+            call.reject("下載失敗：" + e.getMessage());
+        }
+    }
+
+    private void downloadApkInner(final PluginCall call, final String url, final String token,
+                                  final String expectSha, final long expectSize) {
         final Context ctx = getContext();
         // 上次已經下載好、只是還沒給安裝權限：同一載點直接沿用，不用重新下載
         final String pendingPath = prefs().getString("pending_apk_path", "");
         final String pendingUrl = prefs().getString("pending_apk_url", "");
         if (pendingPath != null && !pendingPath.isEmpty() && url.equals(pendingUrl)) {
             final File apk = new File(pendingPath);
-            if (apk.exists() && apk.length() > 0) {
+            String storedSha = prefs().getString("pending_apk_sha256", "");
+            boolean hashOk = apk.exists() && apk.length() > 0
+                    && (storedSha == null || storedSha.isEmpty() || storedSha.equals(sha256Of(apk)))
+                    && (expectSha == null || expectSha.isEmpty()
+                        || expectSha.equalsIgnoreCase(sha256Of(apk)));
+            if (hashOk && (expectSize <= 0 || apk.length() == expectSize)) {
                 if (Build.VERSION.SDK_INT >= 26 && !ctx.getPackageManager().canRequestPackageInstalls()) {
                     JSObject ret = new JSObject();
                     ret.put("ok", false);
@@ -2250,8 +2292,10 @@ public class LocalModelPlugin extends Plugin {
                         ctx.startActivity(i);
                     } catch (Exception ignored) {
                     }
+                    apkDownloading.set(false);
                     return;
                 }
+                apkDownloading.set(false);
                 runOnUiThreadSafe(() -> installApk(ctx, apk, call));
                 return;
             }
@@ -2269,6 +2313,10 @@ public class LocalModelPlugin extends Plugin {
                 int code = conn.getResponseCode();
                 if (code < 200 || code >= 300) throw new Exception("HTTP " + code);
                 long total = conn.getContentLengthLong();
+                if (total > MAX_APK_BYTES) throw new Exception("安裝檔異常過大，已停止下載");
+                if (expectSize > 0 && total > 0 && total != expectSize) {
+                    throw new Exception("安裝檔大小不符（預期 " + expectSize + "，實際 " + total + "）");
+                }
                 InputStream in = conn.getInputStream();
                 FileOutputStream fos = new FileOutputStream(out);
                 byte[] buf = new byte[64 * 1024];
@@ -2276,8 +2324,9 @@ public class LocalModelPlugin extends Plugin {
                 int n;
                 long lastAt = 0;
                 while ((n = in.read(buf)) > 0) {
-                    fos.write(buf, 0, n);
                     got += n;
+                    if (got > MAX_APK_BYTES) throw new Exception("安裝檔異常過大，已停止下載");
+                    fos.write(buf, 0, n);
                     long now = System.currentTimeMillis();
                     if (now - lastAt >= 250) {
                         lastAt = now;
@@ -2291,11 +2340,18 @@ public class LocalModelPlugin extends Plugin {
                 fos.flush();
                 fos.close();
                 in.close();
+                if (total > 0 && got != total) throw new Exception("下載不完整（" + got + "/" + total + "）");
+                if (expectSize > 0 && got != expectSize) throw new Exception("安裝檔大小不符");
+                String sha = sha256Of(out);
+                if (expectSha != null && !expectSha.isEmpty() && !expectSha.equalsIgnoreCase(sha)) {
+                    throw new Exception("安裝檔雜湊不符，已刪除，請重新下載");
+                }
                 final File apk = out;
                 // 沒有「安裝未知來源」權限時，安裝檔先留在手機裡，使用者去設定允許後回來直接安裝
                 if (Build.VERSION.SDK_INT >= 26 && !ctx.getPackageManager().canRequestPackageInstalls()) {
                     prefs().edit().putString("pending_apk_path", apk.getAbsolutePath())
-                            .putString("pending_apk_url", url).apply();
+                            .putString("pending_apk_url", url)
+                            .putString("pending_apk_sha256", sha).apply();
                     JSObject ret = new JSObject();
                     ret.put("ok", false);
                     ret.put("needPermission", true);
@@ -2320,6 +2376,7 @@ public class LocalModelPlugin extends Plugin {
                 call.resolve(ret);
             } finally {
                 if (conn != null) conn.disconnect();
+                apkDownloading.set(false);
             }
         }).start();
     }
@@ -2337,6 +2394,15 @@ public class LocalModelPlugin extends Plugin {
             return;
         }
         final File apk = new File(path);
+        String storedSha = prefs().getString("pending_apk_sha256", "");
+        if (apk.exists() && storedSha != null && !storedSha.isEmpty()
+                && !storedSha.equals(sha256Of(apk))) {
+            JSObject ret = new JSObject();
+            ret.put("ok", false);
+            ret.put("error", "安裝檔雜湊不符，請重新下載");
+            call.resolve(ret);
+            return;
+        }
         if (!apk.exists() || apk.length() <= 0) {
             JSObject ret = new JSObject();
             ret.put("ok", false);
@@ -4163,6 +4229,12 @@ public class LocalModelPlugin extends Plugin {
         }
     }
 
+    @Override
+    protected void handleOnDestroy() {
+        if (instance == this) instance = null;
+        super.handleOnDestroy();
+    }
+
     /** 圓桌引擎每完成一步會叫這支，把最新狀態推給還開著的前端。 */
     static void emitRoundtable(JSONObject task) {
         LocalModelPlugin p = instance;
@@ -4422,7 +4494,7 @@ public class LocalModelPlugin extends Plugin {
                     cal.add(java.util.Calendar.DAY_OF_YEAR, -14);
                     String start = new java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.TAIWAN)
                             .format(cal.getTime());
-                    JSONArray data = RoundtableData.finmind(token.trim(), "TaiwanStockPrice", "2330", start);
+                    JSONArray data = RoundtableData.finmind(token.trim(), "TaiwanStockPrice", "2330", start, true);
                     JSObject ret = new JSObject();
                     ret.put("ok", true);
                     ret.put("rows", data.length());

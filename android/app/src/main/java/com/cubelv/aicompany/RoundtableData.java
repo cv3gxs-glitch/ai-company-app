@@ -129,12 +129,20 @@ public final class RoundtableData {
     /** FinMind v4 資料集；token 可選（沒填額度較低但能抓）；status 不是 200 就丟錯。 */
     public static JSONArray finmind(String token, String dataset, String dataId, String startDate)
             throws Exception {
+        return finmind(token, dataset, dataId, startDate, false);
+    }
+
+    /** bypassCache=true 給 finmindTest 用：測 token 不能吃快取假裝成功 */
+    public static JSONArray finmind(String token, String dataset, String dataId, String startDate,
+                                    boolean bypassCache) throws Exception {
         String cacheKey = dataset + "|" + dataId + "|" + startDate;
         long ttl = "TaiwanStockInfo".equals(dataset) ? 7L * 86400000L : 4L * 3600000L;
-        synchronized (FM_CACHE) {
-            Object[] hit = FM_CACHE.get(cacheKey);
-            if (hit != null && System.currentTimeMillis() - (Long) hit[0] < ttl) {
-                return (JSONArray) hit[1];
+        if (!bypassCache) {
+            synchronized (FM_CACHE) {
+                Object[] hit = FM_CACHE.get(cacheKey);
+                if (hit != null && System.currentTimeMillis() - (Long) hit[0] < ttl) {
+                    return (JSONArray) hit[1];
+                }
             }
         }
         String url = "https://api.finmindtrade.com/api/v4/data?dataset=" + enc(dataset)
@@ -148,6 +156,8 @@ public final class RoundtableData {
         }
         JSONArray data = o.optJSONArray("data");
         if (data == null) data = new JSONArray();
+        // 空結果不快取（可能是暫時抓不到，凍結 4 小時會一直缺資料）
+        if (data.length() == 0) return data;
         synchronized (FM_CACHE) {
             FM_CACHE.put(cacheKey, new Object[]{System.currentTimeMillis(), data});
             while (FM_CACHE.size() > 40) {
@@ -167,7 +177,9 @@ public final class RoundtableData {
             if (row == null) continue;
             String name = row.optString("stock_name", "");
             String id = row.optString("stock_id", "");
-            if (name.isEmpty() || id.isEmpty()) continue;
+            if (name.isEmpty() || id.isEmpty() || name.length() < 2) continue;
+            // 日常詞名稱（食品、統一…）不在全表比對裡命中，避免一般題誤抓行情
+            if (name.equals("食品") || name.equals("統一") || name.equals("大盤")) continue;
             if (topic.contains(name) && name.length() > bestLen) {
                 best = id;
                 bestLen = name.length();

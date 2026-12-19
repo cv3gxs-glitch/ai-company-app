@@ -431,9 +431,16 @@ public class GmailPlugin extends Plugin {
         }
     }
 
-    /** 遞迴收集 text/plain（優先）與 text/html，附件只記檔名不下載內容 */
     private void collectText(Part part, StringBuilder plain, StringBuilder html,
                              List<String> attachments) throws Exception {
+        collectText(part, plain, html, attachments, 0, new int[]{0});
+    }
+
+    /** 遞迴收集 text/plain（優先）與 text/html，附件只記檔名；深度/份數/字數都有上限，防惡意郵件爆記憶體 */
+    private void collectText(Part part, StringBuilder plain, StringBuilder html,
+                             List<String> attachments, int depth, int[] partCount) throws Exception {
+        if (depth > 10 || ++partCount[0] > 100) return;
+        if (plain.length() > 65536 && html.length() > 65536) return;
         String disposition = part.getDisposition();
         if (Part.ATTACHMENT.equalsIgnoreCase(disposition)) {
             String name = part.getFileName();
@@ -442,23 +449,29 @@ public class GmailPlugin extends Plugin {
                     name = MimeUtility.decodeText(name);
                 } catch (Exception ignored) {
                 }
-                attachments.add(name);
+                if (attachments.size() < 50) attachments.add(name);
             }
             return;
         }
         if (part.isMimeType("text/plain")) {
             Object content = part.getContent();
-            if (content instanceof String) plain.append((String) content).append("\n");
+            if (content instanceof String && plain.length() <= 65536) {
+                String c = (String) content;
+                plain.append(c, 0, Math.min(c.length(), 65536)).append("\n");
+            }
         } else if (part.isMimeType("text/html")) {
             Object content = part.getContent();
-            if (content instanceof String) html.append((String) content).append("\n");
+            if (content instanceof String && html.length() <= 65536) {
+                String c = (String) content;
+                html.append(c, 0, Math.min(c.length(), 65536)).append("\n");
+            }
         } else if (part.isMimeType("multipart/*")) {
             Object content = part.getContent();
             if (content instanceof Multipart) {
                 Multipart mp = (Multipart) content;
                 for (int i = 0; i < mp.getCount(); i++) {
                     BodyPart bp = mp.getBodyPart(i);
-                    collectText(bp, plain, html, attachments);
+                    collectText(bp, plain, html, attachments, depth + 1, partCount);
                 }
             }
         }

@@ -9,7 +9,9 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
 import android.os.Build;
+import android.net.Uri;
 import android.os.IBinder;
+import android.os.PowerManager;
 
 import androidx.core.app.NotificationCompat;
 
@@ -20,10 +22,34 @@ import androidx.core.app.NotificationCompat;
 public class RoundtableService extends Service {
 
     private static final String CHANNEL = "roundtable";
+    private static final String DONE_CHANNEL = "roundtable_done";
     private static final int NOTI_ID = 47210;
     private static final int DONE_ID = 47211;
 
     private static volatile boolean running = false;
+    private static int generation = 0;
+    private static boolean desired = false;
+    private static PowerManager.WakeLock wakeLock;
+
+    private static synchronized void acquireWake(Context ctx) {
+        try {
+            if (wakeLock != null && wakeLock.isHeld()) return;
+            PowerManager pm = (PowerManager) ctx.getApplicationContext().getSystemService(Context.POWER_SERVICE);
+            if (pm == null) return;
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "aicompany:roundtable");
+            wakeLock.setReferenceCounted(false);
+            wakeLock.acquire(6 * 60 * 60 * 1000L);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static synchronized void releaseWake() {
+        try {
+            if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
+        } catch (Exception ignored) {
+        }
+        wakeLock = null;
+    }
     private static volatile String taskId = "";
     private static volatile String title = "圓桌討論進行中";
     private static volatile String text = "準備中…";
@@ -37,9 +63,13 @@ public class RoundtableService extends Service {
         if (title.length() > 40) title = title.substring(0, 40) + "…";
         text = "準備中…";
         percent = -1;
+        desired = true;
+        int gen = ++generation;
+        acquireWake(ctx);
         try {
             Intent i = new Intent(ctx, RoundtableService.class);
             i.putExtra("taskId", id);
+            i.putExtra("gen", gen);
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 ctx.startForegroundService(i);
             } else {
@@ -47,7 +77,9 @@ public class RoundtableService extends Service {
             }
             running = true;
         } catch (Exception ignored) {
-            // 起不來就直接在行程內跑，至少 App 還在前景時能完成
+            // 起不來就直接在行程內跑；wakelock 留著，finish() 放掉
+            desired = false;
+            running = true;
             RoundtableEngine.get(ctx).run(id);
         }
     }
@@ -65,11 +97,15 @@ public class RoundtableService extends Service {
 
     /** 跑完（成功或失敗）都叫這支：關掉進行中的通知，再跳一則結果通知。 */
     public static synchronized void finish(Context ctx, String resultText) {
+        generation++;
+        desired = false;
+        releaseWake();
+        ensureChannels(ctx);
         try {
             NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
             if (nm != null) {
                 nm.cancel(NOTI_ID);
-                NotificationCompat.Builder b = new NotificationCompat.Builder(ctx, CHANNEL)
+                NotificationCompat.Builder b = new NotificationCompat.Builder(ctx, DONE_CHANNEL)
                         .setSmallIcon(android.R.drawable.stat_notify_chat)
                         .setContentTitle(resultText == null ? "圓桌討論完成" : resultText)
                         .setContentText("點開看完整結論")
@@ -99,6 +135,7 @@ public class RoundtableService extends Service {
         Intent open = new Intent(ctx, MainActivity.class);
         open.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
         open.putExtra("roundtable", taskId);
+        open.setData(Uri.parse("aicompany://roundtable/open/" + Uri.encode(taskId)));
         int flags = PendingIntent.FLAG_UPDATE_CURRENT;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) flags |= PendingIntent.FLAG_IMMUTABLE;
         return PendingIntent.getActivity(ctx, 0, open, flags);
@@ -120,13 +157,21 @@ public class RoundtableService extends Service {
     }
 
     private void ensureChannel() {
+        ensureChannels(this);
+    }
+
+    private static void ensureChannels(Context ctx) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
-        NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+        NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
         if (nm == null) return;
-        NotificationChannel ch = new NotificationChannel(CHANNEL, "圓桌討論", NotificationManager.IMPORTANCE_LOW);
-        ch.setDescription("多 AI 圓桌討論的進度與結果");
-        ch.setShowBadge(true);
+        NotificationChannel ch = new NotificationChannel(CHANNEL, "圓桌討論進行中", NotificationManager.IMPORTANCE_LOW);
+        ch.setDescription("多 AI 圓桌討論的進度");
+        ch.setShowBadge(false);
         nm.createNotificationChannel(ch);
+        // 結果通知要跳出來：獨立 DEFAULT channel（舊 LOW channel 重要度改不掉）
+        NotificationChannel done = new NotificationChannel(DONE_CHANNEL, "圓桌討論結果", NotificationManager.IMPORTANCE_DEFAULT);
+        done.setDescription("圓桌討論完成或失敗的通知");
+        nm.createNotificationChannel(done);
     }
 
     @Override
@@ -139,12 +184,36 @@ public class RoundtableService extends Service {
         } else {
             startForeground(NOTI_ID, n);
         }
-        running = true;
+        acquireWake(this);
+        synchronized (RoundtableService.class) {
+            if (!desired) {
+                running = false;
+                releaseWake();
+                stopForeground(STOP_FOREGROUND_REMOVE);
+                stopSelf();
+                return;
+            }
+            running = true;
+        }
+    }
+
+    @Override
+    public void onTimeout(int startId, int fgsType) {
+        String id = taskId;
+        if (id != null && !id.isEmpty()) RoundtableEngine.get(this).cancel(id);
+        finish(this, "圓桌討論背景逾時");
+        stopSelf();
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         String id = intent == null ? "" : intent.getStringExtra("taskId");
+        synchronized (RoundtableService.class) {
+            if (!desired || (intent != null && intent.getIntExtra("gen", generation) != generation)) {
+                stopSelf();
+                return START_NOT_STICKY;
+            }
+        }
         if (id != null && !id.isEmpty()) {
             RoundtableEngine.get(this).run(id);
         }
@@ -154,6 +223,7 @@ public class RoundtableService extends Service {
     @Override
     public void onDestroy() {
         running = false;
+        releaseWake();
         super.onDestroy();
     }
 

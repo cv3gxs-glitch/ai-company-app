@@ -104,6 +104,13 @@ public class CalendarPlugin extends Plugin {
         }
         long fromMs = call.getLong("fromMs", 0L);
         long toMs = call.getLong("toMs", 0L);
+        if (fromMs <= 0 || toMs <= fromMs || toMs - fromMs > 366L * 86400000L) {
+            ret.put("ok", false);
+            ret.put("error", "invalid_range");
+            ret.put("events", new JSArray());
+            call.resolve(ret);
+            return;
+        }
         int limit = call.getInt("limit", 100);
         if (limit <= 0) limit = 100;
         if (limit > 500) limit = 500;
@@ -115,7 +122,8 @@ public class CalendarPlugin extends Plugin {
             ContentUris.appendId(builder, toMs);
             String[] projection = new String[]{
                     "event_id", "title", "begin", "end", "allDay",
-                    "eventLocation", "description", "calendar_displayName", "rrule"
+                    "eventLocation", "description", "calendar_displayName", "rrule",
+                    "eventStatus", "visible"
             };
             try {
                 cursor = getContext().getContentResolver().query(
@@ -139,7 +147,12 @@ public class CalendarPlugin extends Plugin {
                 int iDesc = cursor.getColumnIndex("description");
                 int iCal = cursor.getColumnIndex("calendar_displayName");
                 int iRrule = cursor.getColumnIndex("rrule");
+                int iStatus = cursor.getColumnIndex("eventStatus");
+                int iVisible = cursor.getColumnIndex("visible");
                 while (cursor.moveToNext() && events.length() < limit) {
+                    // 已取消（STATUS_CANCELED=2）與隱藏行事曆的事件不要回給 CEO
+                    if (iStatus >= 0 && !cursor.isNull(iStatus) && cursor.getInt(iStatus) == 2) continue;
+                    if (iVisible >= 0 && !cursor.isNull(iVisible) && cursor.getInt(iVisible) == 0) continue;
                     JSObject ev = new JSObject();
                     ev.put("id", iId >= 0 ? String.valueOf(cursor.getLong(iId)) : "");
                     if (iId >= 0) ev.put("eventId", String.valueOf(cursor.getLong(iId)));
@@ -255,6 +268,27 @@ public class CalendarPlugin extends Plugin {
             if (timezone == null || timezone.isEmpty()) {
                 timezone = allDay ? "UTC" : java.util.TimeZone.getDefault().getID();
             }
+            // 驗證：標題/時間/時區/rrule 不合法就明說，不要寫進半套事件
+            if (title == null || title.trim().isEmpty() || beginMs <= 0 || endMs <= beginMs
+                    || endMs - beginMs > 366L * 86400000L) {
+                ret.put("ok", false);
+                ret.put("error", "invalid_event");
+                call.resolve(ret);
+                return;
+            }
+            if (!java.util.Arrays.asList(java.util.TimeZone.getAvailableIDs()).contains(timezone)) {
+                ret.put("ok", false);
+                ret.put("error", "invalid_timezone");
+                call.resolve(ret);
+                return;
+            }
+            if (rrule != null && !rrule.isEmpty()
+                    && !rrule.matches("(?i)FREQ=(DAILY|WEEKLY|MONTHLY|YEARLY|HOURLY|MINUTELY)(;[A-Z]+=[A-Za-z0-9,\-+]+)*")) {
+                ret.put("ok", false);
+                ret.put("error", "invalid_rrule");
+                call.resolve(ret);
+                return;
+            }
             ContentValues values = new ContentValues();
             values.put("calendar_id", Long.parseLong(cal[0]));
             values.put("title", title == null ? "" : title);
@@ -269,7 +303,7 @@ public class CalendarPlugin extends Plugin {
                 // 重複事件必須給 DURATION 而不是 DTEND（Calendar Provider 規定）
                 long seconds = Math.max(60L, (endMs - beginMs) / 1000L);
                 values.put("rrule", rrule);
-                values.put("duration", "P" + seconds + "S");
+                values.put("duration", "PT" + seconds + "S"); // RFC2445：秒要在 T 之後，P..S 是錯的
             } else {
                 values.put("dtend", endMs);
             }
