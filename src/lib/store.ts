@@ -371,8 +371,6 @@ export interface AppSettings extends WebToolSettings {
   ceoCodingModel: string;
   /** 規劃圓桌（v0.50.62，預設開）：全新 App／大型修改在 propose_plan 前先讓 2–3 顆模型批評盲點 */
   ceoPlanningRoundtable: boolean;
-  /** 跨模型驗證（v0.50.81，預設開）：重要產出（報告／計畫／長答覆／hard）由不同供應商模型照 checklist 驗證，取代 finish 自檢；一般任務維持輕量自檢 */
-  ceoVerifierEnabled: boolean;
   /** CEO 瀏覽器（v0.50.65，預設開）：browse_web 工具操作背景 WebView；關掉後 CEO 只能用 web_search/web_fetch */
   ceoBrowserEnabled: boolean;
   /** 網頁版 AI 調用（v0.50.87，預設開）：CEO 評估速度/品質後可用 ask_web_ai 問網頁版 ChatGPT/Gemini */
@@ -402,7 +400,6 @@ export const DEFAULT_SETTINGS: AppSettings = {
   brainPinnedIds: [],
   ceoCodingModel: '',
   ceoPlanningRoundtable: true,
-  ceoVerifierEnabled: true,
   ceoBrowserEnabled: true,
   ceoWebAiEnabled: true,
   imageLocalFallback: true,

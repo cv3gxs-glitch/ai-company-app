@@ -655,8 +655,6 @@ export const zhHant: Record<string, string> = {
   ceo_brain_hint: "長任務的舊輪次會自動壓成結構化摘要（決策／已嘗試／產物／卡點／計畫狀態）取代截斷；任務會依難度分級，困難任務完成前會多一輪反思檢查。",
   ceo_roundtable_title: "規劃圓桌",
   ceo_roundtable_hint: "預設開啟：做全新 App 或大型修改時，提出計畫前先讓 2–3 顆不同模型批評盲點與風險，批評會餵進規劃。一般小修改不跑，失敗會照常規劃。",
-  ceo_verifier_title: "跨模型驗證",
-  ceo_verifier_hint: "預設開啟：重要產出（報告、計畫、長答覆、困難任務）完成前，先交給與作者不同供應商的模型照清單檢查（完整性、無依據宣稱、數字日期、一致性、格式），有實質問題就退回修正（最多 2 次，與完成自檢共用計數，不重複檢查）。一般任務維持輕量自檢，簡單任務跳過；驗證模型不可用時照常交付並註明。",
   ceo_browser_title: "CEO 瀏覽器",
   ceo_browser_toggle: "允許 CEO 操作瀏覽器",
   ceo_browser_hint: "預設開啟：CEO 可以用 browse_web 開網頁、點按鈕、填表單（登入狀態保留在 App 裡）。密碼與付款欄位 CEO 不能填，遇到驗證或登入牆會把畫面打開交給你處理。關閉後 CEO 只能查公開網頁。",

@@ -30,13 +30,6 @@ export interface CeoMsg {
   /** note：系統進度提示、error：錯誤訊息 */
   kind?: 'text' | 'note' | 'error';
   taskId?: string;
-  /** 跨模型驗證徽章（v0.50.81）：finish／計畫訊息的驗證狀態，文字尾端也附同一份徽章 */
-  verification?: {
-    status: 'pass' | 'issues-accepted' | 'unavailable';
-    verifierLabel?: string;
-    differentProvider?: boolean;
-    notes: string[];
-  };
   /** 自動存檔的報告產物（v0.50.86）：聊天裡畫報告卡（開啟／下載／分享） */
   report?: {
     title: string;

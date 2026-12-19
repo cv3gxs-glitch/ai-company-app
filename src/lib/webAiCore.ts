@@ -8,7 +8,6 @@ export type WebAiSite = 'chatgpt' | 'gemini';
 export type WebAiTrigger =
   | 'explicit' // 使用者明確要求問網頁版
   | 'api_down' // API 模型全部失敗/額度用完
-  | 'verifier_unresolved' // 跨模型驗證退回仍未解
   | 'second_opinion' // 難題/規劃要第二意見
   | 'quality' // CEO 評估品質收益值得等
   | 'auto';
@@ -83,7 +82,6 @@ export interface WebAiDecisionInput {
   /** API 模型健康：0–1，低=常失敗/冷卻中/額度緊 */
   apiHealth: number;
   /** 驗證者與產出有實質分歧 */
-  verifierDisagreement?: boolean;
   preference: RoutingPref;
   stats: WebAiStats;
   site: WebAiSite | 'auto';
@@ -104,7 +102,7 @@ export interface WebAiDecision {
   reasons: string[];
 }
 
-const HARD_TRIGGERS: WebAiTrigger[] = ['explicit', 'api_down', 'verifier_unresolved'];
+const HARD_TRIGGERS: WebAiTrigger[] = ['explicit', 'api_down'];
 
 export function decideWebAi(input: WebAiDecisionInput): WebAiDecision {
   const reasons: string[] = [];
@@ -141,7 +139,6 @@ export function decideWebAi(input: WebAiDecisionInput): WebAiDecision {
   else { score += 15; reasons.push('一般難度'); }
   if (input.promptChars >= 4000) { score += 20; reasons.push('長推理/長產出'); }
   else if (input.promptChars >= 1500) { score += 10; reasons.push('中長推理'); }
-  if (input.verifierDisagreement) { score += 25; reasons.push('驗證者有實質分歧'); }
   if (input.trigger === 'second_opinion') { score += 15; reasons.push('需要第二意見'); }
   const health = Math.max(0, Math.min(1, input.apiHealth));
   if (health < 0.4) { score += 25; reasons.push('API 模型健康差/額度緊'); }

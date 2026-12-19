@@ -70,7 +70,6 @@ reason: string;
 trigger: WebAiTrigger;
 difficulty: Difficulty;
 apiHealth: number;
-verifierDisagreement?: boolean;
 preference: RoutingPref;
 enabled: boolean;
 taskId?: string;
@@ -85,7 +84,6 @@ trigger: opts.trigger,
 difficulty: opts.difficulty,
 promptChars: opts.prompt.length,
 apiHealth: opts.apiHealth,
-verifierDisagreement: opts.verifierDisagreement,
 preference: opts.preference,
 stats,
 site: opts.site,

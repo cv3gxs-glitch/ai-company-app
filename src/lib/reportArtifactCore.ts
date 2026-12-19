@@ -120,46 +120,10 @@ return `${i + 1}. ${label}${s.url}${date}`;
 }
 
 /** 給驗證模型的來源證據區塊：讓它知道研究階段真的查過什麼，避免誤判無依據 */
-export function formatSourcesForVerifier(sources: ResearchSource[]): string {
-if (!sources.length) return '';
-return (
-'\u3010研究階段取得的來源（證據）\u3011\n' +
-sources
-.slice(0, 30)
-.map((s, i) => `[S${i + 1}] ${s.title? s.title + ' — ': ''}${s.url}${s.date? '（' + s.date + '）': ''}`)
-.join('\n')
-);
-}
-
-export interface UnsupportedMark {
-detail: string;
-evidence?: string;
-}
-
 /**
 * 驗證退回達上限仍有無依據宣稱時：就地標記，不靜默交付。
 * evidence 片段能在原文找到就前置 ⚠；找不到的彙整成文末警告段。
 */
-export function markUnsupportedClaims(output: string, issues: UnsupportedMark[]): string {
-let text = output || '';
-const unlocated: UnsupportedMark[] = [];
-for (const issue of issues || []) {
-const frag = (issue.evidence || '').trim().replace(/^[「『"']|[」』"']$/g, '');
-if (frag.length >= 6 && text.includes(frag) &&!text.includes('⚠\u3010\u672a\u7d93\u8b49\u5be6\u3011' + frag)) {
-text = text.replace(frag, '⚠\u3010\u672a\u7d93\u8b49\u5be6\u3011' + frag);
-} else {
-unlocated.push(issue);
-}
-}
-if (unlocated.length) {
-text =
-text.trimEnd() +
-'\n\n> ⚠ **以下宣稱未經證實**（跨模型驗證指出缺乏來源依據，修正後仍無法補上來源，請勿直接引用）：\n' +
-unlocated.map((i) => '> - ' + i.detail).join('\n');
-}
-return text;
-}
-
 /** 報告檔名：標題清洗＋日期＋雜湊，避免同名覆蓋 */
 export function reportFileName(title: string, markdown: string, at = new Date()): string {
 const safe = (title || 'CEO報告')

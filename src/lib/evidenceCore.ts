@@ -1,8 +1,7 @@
 // 工具硬證據登記（v0.50.104）：FinMind 數據卡、圓桌 FM 事實、編譯成功、
 // 檔案存在這類「程式取得、非模型宣稱」的結果，本身就是證明，不需要 URL。
-// 驗證者與來源附錄共用這份登記：卡上數字＝有依據，卡上沒有的仍是無依據。
+// 程式檢查與來源附錄共用這份登記：卡上數字＝有依據，卡外數字標註未經證實。
 // 純函式，Node 測試可直接 import（tests/evidence.test.mjs）。
-import type { VerifierIssue} from './verifierCore.ts';
 
 export type EvidenceKind = 'finmind' | 'roundtable-fact' | 'compile' | 'file' | 'tool';
 
@@ -138,21 +137,6 @@ for (const e of evidence) for (const n of e.numbers) set.add(n);
 return set;
 }
 
-/** 給驗證模型的硬證據區塊：明說這是證明、不需要 URL、卡外數字仍無依據 */
-export function formatEvidenceForVerifier(evidence: ToolEvidence[]): string {
-if (!evidence.length) return '';
-const lines = evidence.slice(0, 24).map(
-(e) => `[${e.id}] ${e.source}${e.dataset? '・' + e.dataset: ''}${e.date? '（' + e.date + '）': ''}：${e.detail}`,
-);
-return (
-'\u3010工具硬證據（程式取得的證明，不需要 URL）\u3011\n' +
-'以下是工具實際抓到／執行出的結果（FinMind 數據卡、圓桌 FM 事實、編譯成功、檔案存檔），本身就是證明：\n' +
-lines.join('\n') +
-'\n產出裡與上面證據相同的數字／事實視為有依據，不要因為沒有 URL、沒有官方說明連結就判無依據；' +
-'附錄列「FinMind＋資料集＋日期」即為合格來源。證據裡沒有的數字仍然是無依據，要指出來。'
-);
-}
-
 /**
 * 來源附錄用的證據條目：FinMind 依資料集彙整一條（資料集＋日期），
 * 編譯／檔案證據各一條。回傳不含編號的行文字（編號由附錄組裝時加）。
@@ -183,7 +167,7 @@ return lines;
 // 程式過濾驗證誤判（截圖三種誤判的硬規則，不靠驗證模型自覺）
 // ---------------------------------------------------------------------------
 const INDICATORS: Array<[RegExp, string]> = [
-[/收盤|股價|現價|價格/, 'price'],
+[/收盤|股價(?!淨)|現價|價格/, 'price'],
 [/MA\s?5\b|5\s?日均線/, 'ma5'],
 [/MA\s?20\b|20\s?日均線|月線/, 'ma20'],
 [/MA\s?60\b|60\s?日均線|季線/, 'ma60'],
@@ -199,52 +183,47 @@ const INDICATORS: Array<[RegExp, string]> = [
 [/毛利率/, 'gross'],
 ];
 
-function indicatorsIn(text: string): string[] {
-const found: string[] = [];
-for (const [re, key] of INDICATORS) if (re.test(text) &&!found.includes(key)) found.push(key);
-return found;
+export interface ProgrammaticCheck {
+offCardNumbers: string[];
+conflicts: Array<{ indicator: string; values: string[] }>;
+badTimeRanges: string[];
 }
 
 /**
-* 過濾掉程式能證明是誤判的驗證問題：
-* 1) unsupported/numbers：問題裡提到的數字全部都在硬證據上 → 有依據
-* （含「FinMind 沒給 URL／官方說明」這種要求；卡上數字不因缺連結變無依據）。
-* 只要有一個數字不在證據上就保留，卡外數字仍要被抓。
-* 2) consistency：拿不同指標互比（股價 85.20 vs MA20 79.79 vs MA60 97.14）
-* 不是矛盾——不同指標本來就不同值。只有同一指標出現兩個衝突值才算。
+* 程式檢查（v0.50.107，取代跨模型驗證）：不呼叫任何模型。
+* 1) 產出數字 vs 工具證據卡：卡外數字列出標註（不退回重寫）。
+* 2) 同一指標兩個衝突值（股價 vs MA20 不同指標不算）。
+* 3) 時間區間結束早於開始。
 */
-export function filterFalseVerifierIssues(
-issues: VerifierIssue[],
-evidence: ToolEvidence[],
-): { kept: VerifierIssue[]; dropped: VerifierIssue[]} {
-const kept: VerifierIssue[] = [];
-const dropped: VerifierIssue[] = [];
+export function programmaticCheck(output: string, evidence: ToolEvidence[]): ProgrammaticCheck {
+const body = String(output || '').split(/##\s*資料來源/)[0];
 const numSet = evidenceNumberSet(evidence);
-for (const issue of issues) {
-const text = issue.detail + ' ' + (issue.evidence || '');
-if ((issue.category === 'unsupported_claims' || issue.category === 'numbers_dates') && numSet.size) {
-const nums = numbersIn(text).filter((n) =>!/^\d{1,2}$/.test(n));
-const demandsUrlForFinmind = /FinMind/i.test(text) && /(URL|連結|官方|來源)/.test(text);
-if ((nums.length > 0 && nums.every((n) => numSet.has(n))) || (demandsUrlForFinmind && nums.every((n) => numSet.has(n)))) {
-dropped.push(issue);
-continue;
-}
-}
-if (issue.category === 'consistency') {
-const inds = indicatorsIn(text);
-// 同一指標被提到兩次以上且帶不同數字 → 可能是真衝突，保留
-const sameMetricConflict = INDICATORS.some(([re]) => {
+const hasCard = evidence.some((e) => e.kind === 'finmind' || e.kind === 'roundtable-fact');
+const offCardNumbers = hasCard && numSet.size
+? numbersIn(body).filter((n) => !/^\d{1,2}$/.test(n) && !numSet.has(n)).slice(0, 8)
+: [];
+const conflicts: ProgrammaticCheck['conflicts'] = [];
+for (const [re, key] of INDICATORS) {
 const vals = new Set<string>();
 const pairRe = new RegExp('(?:' + re.source + ')[^\\d-]{0,6}(-?\\d[\\d,]*(?:\\.\\d+)?)', 'gi');
-for (const mm of text.matchAll(pairRe)) vals.add(normalizeNumber(mm[1]));
-return vals.size >= 2;
-});
-if (inds.length >= 2 &&!sameMetricConflict) {
-dropped.push(issue);
-continue;
+for (const mm of body.matchAll(pairRe)) vals.add(normalizeNumber(mm[1]));
+if (vals.size >= 2) conflicts.push({ indicator: key, values: [...vals] });
 }
+const badTimeRanges: string[] = [];
+for (const mm of body.matchAll(/(\d{1,2}):(\d{2})\s*[-~～—]\s*(\d{1,2}):(\d{2})/g)) {
+const a = Number(mm[1]) * 60 + Number(mm[2]);
+const b = Number(mm[3]) * 60 + Number(mm[4]);
+if (b < a) badTimeRanges.push(mm[0]);
 }
-kept.push(issue);
+return { offCardNumbers, conflicts, badTimeRanges };
 }
-return { kept, dropped};
+
+/** 程式檢查結果附註；全過回傳原文，不加徽章、不退回。 */
+export function applyProgrammaticCheck(output: string, evidence: ToolEvidence[]): string {
+const c = programmaticCheck(output, evidence);
+const notes: string[] = [];
+if (c.offCardNumbers.length) notes.push('⚠ 以下數字不在工具數據卡（FinMind 等）上，未經證實，請自行核對：' + c.offCardNumbers.join('、'));
+for (const x of c.conflicts) notes.push('⚠ 同一指標前後不一致（' + x.indicator + '：' + x.values.join(' / ') + '），請核對。');
+if (c.badTimeRanges.length) notes.push('⚠ 時間區間結束早於開始：' + c.badTimeRanges.join('、'));
+return notes.length ? output + '\n\n' + notes.join('\n') : output;
 }

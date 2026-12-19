@@ -655,8 +655,6 @@ export const vi: Record<string, string> = {
   ceo_brain_hint: "Các vòng cũ của tác vụ dài được nén thành bản tóm tắt có cấu trúc (quyết định/phương pháp đã thử/sản phẩm/điểm nghẽn/trạng thái kế hoạch) thay vì bị cắt bỏ. Tác vụ được phân cấp độ khó, tác vụ khó sẽ có một vòng kiểm tra phản tư trước khi hoàn thành.",
   ceo_roundtable_title: "Hội thảo trước khi lập kế hoạch",
   ceo_roundtable_hint: "Bật theo mặc định: với ứng dụng hoàn toàn mới hoặc chỉnh sửa lớn, 2–3 mô hình khác nhau sẽ phê bình điểm mù và rủi ro trước khi đề xuất kế hoạch, và phê bình được đưa vào kế hoạch. Chỉnh sửa nhỏ sẽ bỏ qua; thất bại sẽ quay lại lập kế hoạch bình thường.",
-  ceo_verifier_title: "Kiểm chứng chéo mô hình",
-  ceo_verifier_hint: "Bật mặc định: trước khi giao các sản phẩm quan trọng (báo cáo, kế hoạch, câu trả lời dài, nhiệm vụ khó), một mô hình từ nhà cung cấp khác với tác giả sẽ kiểm tra theo danh sách (tính đầy đủ, tuyên bố không có căn cứ, số liệu/ngày tháng, tính nhất quán, định dạng). Vấn đề thực chất sẽ bị trả lại để sửa (tối đa 2 lần, dùng chung bộ đếm với tự kiểm tra khi hoàn thành, không kiểm tra hai lần). Nhiệm vụ thường giữ tự kiểm tra nhẹ, nhiệm vụ đơn giản bỏ qua; nếu không có mô hình kiểm chứng, vẫn giao kèm ghi chú.",
   ceo_browser_title: "Trình duyệt CEO",
   ceo_browser_toggle: "Cho phép CEO thao tác trình duyệt",
   ceo_browser_hint: "Bật theo mặc định: CEO có thể dùng browse_web để mở trang, bấm nút và điền biểu mẫu (trạng thái đăng nhập được giữ trong ứng dụng). CEO không thể điền mật khẩu hoặc thanh toán; gặp xác minh hoặc tường đăng nhập sẽ mở trình duyệt cho bạn xử lý. Tắt đi thì CEO chỉ đọc được trang công khai.",

@@ -14,7 +14,7 @@ const base = {
 };
 
 check('硬觸發必問（速度模式也問）', () => {
-  for (const trigger of ['explicit', 'api_down', 'verifier_unresolved']) {
+  for (const trigger of ['explicit', 'api_down']) {
     const d = decideWebAi({ ...base, trigger, difficulty: 'simple', preference: 'speed' });
     assert.equal(d.invoke, true, trigger);
   }
@@ -34,12 +34,12 @@ check('品質偏好門檻低、速度偏好幾乎不問', () => {
   assert.equal(decideWebAi({ ...normal, preference: 'quality' }).invoke, false); // 25<30
   assert.equal(decideWebAi({ ...normal, preference: 'quality', trigger: 'second_opinion' }).invoke, true); // +15=40>=30
   assert.equal(decideWebAi({ ...base, preference: 'speed' }).invoke, false); // 50<85
-  assert.equal(decideWebAi({ ...base, preference: 'speed', apiHealth: 0.2, verifierDisagreement: true }).invoke, true); // 40+10+25+25=100
+  assert.equal(decideWebAi({ ...base, preference: 'speed', apiHealth: 0.2 }).invoke, false); // 40+10+25=75<85
 });
 
-check('API 健康差/驗證分歧加分', () => {
-  const d = decideWebAi({ ...base, difficulty: 'normal', promptChars: 500, apiHealth: 0.3, verifierDisagreement: true });
-  assert.equal(d.invoke, true); // 15+25+25=65>=50
+check('API 健康差加分', () => {
+  const d = decideWebAi({ ...base, difficulty: 'normal', promptChars: 500, apiHealth: 0.3, trigger: 'second_opinion' });
+  assert.equal(d.invoke, true); // 15+25+15=55>=50
 });
 
 check('每任務上限 2 次、關閉設定不問', () => {

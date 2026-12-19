@@ -655,8 +655,6 @@ export const id: Record<string, string> = {
   ceo_brain_hint: "Putaran lama tugas panjang dikompresi menjadi ringkasan terstruktur (keputusan/metode yang dicoba/artefak/hambatan/status rencana) alih-alih dipotong. Tugas dikelompokkan menurut kesulitan, dan tugas sulit mendapat pemeriksaan refleksi sebelum selesai.",
   ceo_roundtable_title: "Meja bundar perencanaan",
   ceo_roundtable_hint: "Aktif secara bawaan: untuk aplikasi baru atau edit besar, 2–3 model berbeda mengkritik titik buta dan risiko sebelum rencana diajukan, dan kritik itu dimasukkan ke perencanaan. Edit kecil dilewati; kegagalan kembali ke perencanaan normal.",
-  ceo_verifier_title: "Verifikasi lintas model",
-  ceo_verifier_hint: "Aktif secara default: sebelum keluaran penting (laporan, rencana, jawaban panjang, tugas sulit) diserahkan, model dari penyedia berbeda dari penulis memeriksanya dengan daftar periksa (kelengkapan, klaim tanpa dasar, angka/tanggal, konsistensi, format). Masalah nyata dikembalikan untuk diperbaiki (maks 2 kali, berbagi penghitung dengan pemeriksaan mandiri akhir, tanpa pemeriksaan ganda). Tugas biasa tetap pemeriksaan mandiri ringan, tugas sederhana dilewati; jika tidak ada model verifikator, tetap diserahkan dengan catatan.",
   ceo_browser_title: "Browser CEO",
   ceo_browser_toggle: "Izinkan CEO mengoperasikan browser",
   ceo_browser_hint: "Aktif secara bawaan: CEO dapat memakai browse_web untuk membuka halaman, menekan tombol, dan mengisi formulir (status login tersimpan di aplikasi). CEO tidak dapat mengisi kata sandi atau pembayaran; captcha dan dinding login akan membuka browser untuk Anda tangani. Jika dimatikan, CEO hanya dapat membaca halaman publik.",

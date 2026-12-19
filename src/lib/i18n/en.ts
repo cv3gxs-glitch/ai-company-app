@@ -655,8 +655,6 @@ export const en: Record<string, string> = {
   ceo_brain_hint: "Old rounds of long tasks are compressed into a structured summary (decisions / tried methods / artifacts / blockers / plan state) instead of being truncated. Tasks are tiered by difficulty, and hard tasks get a reflection check before finishing.",
   ceo_roundtable_title: "Planning roundtable",
   ceo_roundtable_hint: "On by default: for a brand-new app or a large edit, 2–3 different models critique blind spots and risks before the plan is proposed, and the critique feeds into planning. Small edits skip it; failures fall back to normal planning.",
-  ceo_verifier_title: "Cross-model verification",
-  ceo_verifier_hint: "On by default: before important outputs (reports, plans, long answers, hard tasks) are delivered, a model from a different provider than the author checks them against a checklist (completeness, unsupported claims, numbers/dates, consistency, format). Real issues bounce back for fixes (max 2, shared with the finish self-check, no double checking). Normal tasks keep the light self-check, simple ones skip it; if no verifier is available, delivery proceeds with a note.",
   ceo_browser_title: "CEO browser",
   ceo_browser_toggle: "Let the CEO operate the browser",
   ceo_browser_hint: "On by default: the CEO can use browse_web to open pages, click buttons and fill forms (login state is kept in the app). The CEO cannot fill password or payment fields; captchas and login walls open the browser for you to handle. When off, the CEO can only read public pages.",
