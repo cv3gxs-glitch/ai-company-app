@@ -2,8 +2,9 @@
 // roundtable/pickCloudKey 各自組 RouteCandidate，欄位缺漏不一致（有的沒
 // vision/health/tpm/baseUrl、id 用 provider:model 撞號）。統一走這裡：
 // id 一律 k.id，vision/purposes/reserve/paid/quarantine/health/stats 齊全。
-import { isCodingOnlyKey, isNonTextKey, keyPurposes, keyVision, type KeyEntry } from './store';
-import { isRoutableKey } from './paidModelCore';
+import { isCodingOnlyKey, keyPurposes, keyVision, type KeyEntry } from './store';
+import { eligibleTextKeys } from './modelEligibilityCore';
+import { loadVerifyStore } from './modelVerifyCore';
 import { modelStats, modelStatsKey } from './perf';
 import { healthRecordFor } from './failureLearningCore';
 import { verifyGateOf, verifyRecordFor, verifyStatusOf } from './modelVerifyCore';
@@ -85,9 +86,9 @@ export interface RankKeysOptions extends RankOptions {
 
 /** 可自動路由的金鑰（付費隔離/非文字/寫程式專用先擋，單一規則） */
 export function routableTextKeys(keys: KeyEntry[], allowCodingOnly = false): KeyEntry[] {
-  return keys.filter(
-    (k) => isRoutableKey(k) && !isNonTextKey(k) && (allowCodingOnly || !isCodingOnlyKey(k)),
-  );
+  // 單一資格集合（v0.50.102）：與所有清單同一判定
+  const eligible = eligibleTextKeys(keys, loadVerifyStore().byKey, { tier: 'routable' });
+  return allowCodingOnly ? eligible : eligible.filter((k) => !isCodingOnlyKey(k));
 }
 
 export function rankKeys(

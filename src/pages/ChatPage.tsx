@@ -28,6 +28,8 @@ import { brainChain, pickBrain } from '../lib/brains';
 import { estimatePromptTokens } from '../lib/modelRouter';
 import { eligibleKeys } from '../lib/routeCandidate';
 import { isRoutableKey } from '../lib/paidModelCore';
+import { eligibleGeneralKeys, modelDisplayLabel } from '../lib/modelEligibilityCore';
+import { loadVerifyStore } from '../lib/modelVerifyCore';
 import { isNonTextKey } from '../lib/store';
 import { route, type ToolName } from '../lib/router';
 import { isNative, LocalModel, nativeDiagnose, type LlmStateEvent, type LlmStatus } from '../lib/native';
@@ -1756,9 +1758,10 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
                 {t('local_gemma')}
                 {localStat.ready ? '' : t('not_downloaded')}
               </option>
-              {keys.filter((k) => !isCodingOnlyKey(k)).map((k) => (
+              {/* 聊天選單走單一資格集合（v0.50.102）：只列已驗證免費一般主力 */}
+              {eligibleGeneralKeys(keys, loadVerifyStore().byKey, { tier: 'active' }).map((k) => (
                 <option key={k.id} value={k.id}>
-                  {k.label} · {k.model || t('no_model')}
+                  {modelDisplayLabel(k)}
                 </option>
               ))}
             </select>

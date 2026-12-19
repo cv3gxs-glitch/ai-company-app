@@ -159,7 +159,7 @@ export const PROVIDER_PURPOSE_TAGS: Record<string, ModelPurposeTag[]> = {
 };
 
 /** 非文字模型：生圖／語音／embedding／rerank 等，完全不進文字路由 */
-const NON_TEXT_MODEL = /(embedding|embed-|rerank|whisper|tts|text-to-speech|dall-e|imagen|flux|sdxl|stable-diffusion|midjourney|moderation|guard|safety|transcri)/i;
+const NON_TEXT_MODEL = /(embedding|embed|rerank|colbert|whisper|tts|text-to-speech|dall-e|imagen|flux|sdxl|stable-diffusion|midjourney|moderation|guard|safety|transcri)/i;
 /** 寫程式專用模型（不分 provider，自訂/OpenRouter 填了也一樣鎖） */
 const CODING_ONLY_MODEL = /(north-mini-code|codellama|starcoder|deepseek-coder|qwen[\w.-]*coder|coder[\w.-]*instruct|codex)/i;
 /** 看圖專用模型 */

@@ -15,20 +15,15 @@ import {
   type VerifyRecord,
 } from './modelVerifyCore.ts';
 import type { KeyEntry } from './store.ts';
+import { eligibleGeneralKeys } from './modelEligibilityCore.ts';
 
-/** 一般清單資格：已驗證免費＋主力＋chat/general 用途＋非付費隔離 */
+/** 一般清單資格：走單一資格選擇器（v0.50.102 連動） */
 export function isBrainOrderEligible(
   k: KeyEntry,
   byKey: Record<string, VerifyRecord>,
   now: number = Date.now(),
 ): boolean {
-  if (!k.model?.trim() || k.paidIsolated) return false;
-  if (k.roster !== 'active') return false;
-  const tags = purposesForModel(k.provider, k.model, k.vision);
-  // 專家（翻譯/aya/OCR 只剩 light、vision 只剩 vision、coding 只剩 coding、
-  // 非文字/不相容空標籤）都沒有 chat/general，自然被排除
-  if (!tags.includes('chat') && !tags.includes('general')) return false;
-  return verifyGateOf(byKey[verifyKeyOf(k.provider, k.model)], now) === 'active';
+  return eligibleGeneralKeys([k], byKey, { tier: 'active', now }).length > 0;
 }
 
 export interface BrainOrderPruneResult {

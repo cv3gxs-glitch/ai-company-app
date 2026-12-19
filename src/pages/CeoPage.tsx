@@ -18,7 +18,9 @@ import { copyText, saveImage, shareAudio } from '../lib/save';
 import { downloadReportFile, shareReportFile } from '../lib/reportStore';
 import { displaySrc, toDataUrl } from '../lib/mediaStore';
 import { pushBackHandler } from '../lib/backHandler';
-import { isCodingOnlyKey, type AppSettings, type KeyEntry } from '../lib/store';
+import type { AppSettings, KeyEntry } from '../lib/store';
+import { eligibleGeneralKeys } from '../lib/modelEligibilityCore';
+import { loadVerifyStore } from '../lib/modelVerifyCore';
 import {
   approveCeoPlan,
   cancelCeoTask,
@@ -1045,7 +1047,7 @@ export default function CeoPage({ keys, settings }: Props) {
   }
 
   const waitingTask = curTasks.find((x) => x.status === 'waiting' && !!x.plan);
-  const usableKeyList = keys.filter((k) => !!k.apiKey && !!k.baseUrl && !!k.model && !isCodingOnlyKey(k));
+  const usableKeyList = eligibleGeneralKeys(keys, loadVerifyStore().byKey, { tier: 'active' }); // 單一資格集合（v0.50.102）
   const modelLabel =
     state.modelChoice === ''
       ? t('auto')

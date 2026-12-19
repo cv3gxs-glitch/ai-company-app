@@ -143,6 +143,7 @@ import { loadModelSyncState, syncModels, type ModelSyncState } from '../lib/mode
 import { protectedIdsFor } from '../lib/paidModelCore';
 import { loadVerifyStore, runModelVerification, summarizeVerify, verifyRecordFor } from '../lib/modelVerify';
 import { pruneBrainOrder, providerRosterCounts } from '../lib/brainOrderCore';
+import { eligibleGeneralKeys, eligibleKeysForPurpose, modelDisplayLabel } from '../lib/modelEligibilityCore';
 import { verifyGateOf, verifyKeyOf } from '../lib/modelVerifyCore';
 import { recordDiag } from '../lib/diagnostics';
 import {
@@ -2299,6 +2300,9 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
           {syncState.removed.length ? ' · ' + t('model_sync_removed', { n: syncState.removed.length }) : ''}
           {syncState.promoted.length ? ' · ' + t('model_sync_promoted', { n: syncState.promoted.length }) : ''}
           {syncState.errors.length ? ' · ' + t('model_sync_errors', { n: syncState.errors.length }) : ''}
+          {syncState.skippedCounts && Object.values(syncState.skippedCounts).reduce((a, b) => a + b, 0) > 0
+            ? ' · ' + t('model_sync_skipped', { n: Object.values(syncState.skippedCounts).reduce((a, b) => a + b, 0) })
+            : ''}
         </div>
         <div className="row wrap" style={{ marginTop: 8, gap: 6 }}>
           <button className="primary small" disabled={modelSyncBusy} onClick={() => void runModelSync()}>
@@ -2315,7 +2319,12 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
         {(() => {
           void healthVersion;
           const store = loadHealthStore();
-          const records = listHealthRecords();
+          // 探測清單 UI 同源（v0.50.102）：只顯示單一資格集合一般主力的健康紀錄，
+          // 專家/已移除模型的舊紀錄不再列出
+          const eligibleHealth = new Set(
+            eligibleGeneralKeys(keys, loadVerifyStore().byKey, { tier: 'active' }).map((k) => k.provider + ':' + k.model),
+          );
+          const records = listHealthRecords().filter((r) => eligibleHealth.has(r.provider + ':' + r.model));
           return (
             <>
               <div className="muted" style={{ marginTop: 6, fontSize: 13 }}>
@@ -2348,7 +2357,7 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
         <p className="muted" style={{ marginTop: 10 }}>{t('model_verify_note')}</p>
         {(() => {
           void verifyVersion;
-          const active = keys.filter((k) => !k.paidIsolated && k.roster !== 'reserve' && k.apiKey && k.model);
+          const active = eligibleGeneralKeys(keys, loadVerifyStore().byKey, { tier: 'routable' }); // 驗證彙總同源
           const sum = summarizeVerify(active, loadVerifyStore().byKey);
           return (
             <div className="muted" style={{ marginTop: 6, fontSize: 13 }}>
@@ -2577,15 +2586,13 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
             style={{ marginTop: 6 }}
           >
             <option value="">{t('ceo_coding_model_auto')}</option>
-            {keys.map((k) => {
-              const ready = !!k.apiKey && !!k.baseUrl && !!k.model;
-              return (
-                <option key={k.id} value={'key:' + k.id} disabled={!ready || !!k.paidIsolated}>
-                  {(k.label || k.model || k.provider) + ' · ' + (k.model || '未填模型') +
-                    (k.paidIsolated ? '（' + t('model_paid_badge') + '）' : ready ? '' : '（' + t('ceo_coding_model_not_ready') + '）')}
-                </option>
-              );
-            })}
+            {/* 寫程式選單走單一資格集合（v0.50.102）：只列已驗證免費的 coding 用途主力，
+                翻譯/aya/vision 不再混進來；名稱去重不重複顯示 */}
+            {eligibleKeysForPurpose(keys, 'coding', loadVerifyStore().byKey, { tier: 'active' }).map((k) => (
+              <option key={k.id} value={'key:' + k.id}>
+                {modelDisplayLabel(k)}
+              </option>
+            ))}
           </select>
           {keys.length === 0 ? <p className="muted" style={{ marginTop: 4 }}>{t('ceo_coding_model_no_keys')}</p> : null}
         </div>
@@ -3162,9 +3169,9 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
         <label>{t('img_key_pick')}</label>
         <select value={settings.imageKeyId} onChange={(e) => void patchSettings({ imageKeyId: e.target.value })}>
           <option value="">{t('img_key_auto')}</option>
-          {keys.filter((k) => !isCodingOnlyKey(k)).map((k) => (
+          {eligibleKeysForPurpose(keys, 'vision', loadVerifyStore().byKey, { tier: 'routable' }).map((k) => (
             <option key={k.id} value={k.id}>
-              {k.label} · {k.model}
+              {modelDisplayLabel(k)}
             </option>
           ))}
         </select>

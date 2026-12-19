@@ -9,8 +9,9 @@
 
 import { listDiag, recordDiag } from './diagnostics';
 import { perfMarksSnapshot } from './perf';
-import { isNonTextKey, type KeyEntry } from './store';
-import { isRoutableKey } from './paidModelCore';
+import type { KeyEntry } from './store';
+import { eligibleGeneralKeys } from './modelEligibilityCore';
+import { loadVerifyStore } from './modelVerifyCore';
 import {
   applyProbeOutcome,
   combineProbeScore,
@@ -132,7 +133,8 @@ async function runCapabilityProbesInner(
   const limit = Math.max(0, opts.limit ?? PROBE_MAX_PER_RUN);
   const protectedIds = opts.protectedIds ?? new Set<string>();
   const store = loadHealthStore();
-  const usable = keys.filter((k) => isRoutableKey(k) && !isNonTextKey(k) && k.roster !== 'reserve'); // 只探 eligible 主力
+  // 健康探測只探單一資格集合的一般主力（v0.50.102：專家不再被探，截圖的翻譯/aya/vision/coding 退出探測清單）
+  const usable = eligibleGeneralKeys(keys, loadVerifyStore().byKey, { tier: 'active', now });
   // 同 provider+model 只探一次（多把金鑰共用同一份健康紀錄）
   const byModel = new Map<string, KeyEntry>();
   for (const k of usable) {

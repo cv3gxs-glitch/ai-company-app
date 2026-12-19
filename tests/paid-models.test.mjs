@@ -31,6 +31,9 @@ check('付費錯誤判定', () => {
   assert.equal(isPaymentErrorText('餘額不足'), true);
   assert.equal(isPaymentErrorText('rate limit exceeded', 429), false);
   assert.equal(isPaymentErrorText('quota exceeded', 429), false);
+  // 429 + insufficient_quota 是限流冷卻，不是付費牆（Groq 誤隔離實例）
+  assert.equal(isPaymentErrorText('429 insufficient_quota: rate limit', 429), false);
+  assert.equal(isPaymentErrorText('HTTP 429 insufficient_quota'), false);
 });
 check('歷史清理判定', () => {
   assert.equal(shouldIsolateFromHistory({ successCount: 0, failureCount: 2, lastError: 'insufficient credit' }), true);
@@ -39,30 +42,28 @@ check('歷史清理判定', () => {
 });
 
 const src = { id: 'k1', label: 'OpenRouter', provider: 'openrouter', model: 'a/b:free', baseUrl: 'https://openrouter.ai/api/v1', apiKey: 't', createdAt: 1 };
-check('merge：付費新模型隔離不試用、免費才加入試用', () => {
+check('merge：付費新模型不加進清單（進口閘門 v0.50.102）、免費才加入試用', () => {
   const r = mergeDiscovered([src], src, [
     { id: 'a/b:free', free: true },
     { id: 'c/paid-model', free: false },
     { id: 'd/free-model:free', free: true },
   ], 1000);
-  const paid = r.keys.find((k) => k.model === 'c/paid-model');
-  assert.equal(paid.paidIsolated, true);
-  assert.equal(paid.quarantine, undefined);
-  assert.deepEqual(r.paidIsolated, ['c/paid-model']);
+  assert.equal(r.keys.find((k) => k.model === 'c/paid-model'), undefined);
+  assert.deepEqual(r.skipped.map((x) => x.model + ':' + x.reason), ['c/paid-model:paid']);
   const free = r.keys.find((k) => k.model === 'd/free-model:free');
   assert.equal(free.quarantine, true);
   assert.equal(free.paidIsolated, undefined);
 });
-check('merge：既有付費條目隔離、手動付費也隔離不試用（v0.50.88）', () => {
+check('merge：既有自動付費條目移除、手動付費保留隔離警告（v0.50.102）', () => {
   const existing = { ...src, id: 'k2', model: 'c/paid-model', autoManaged: true };
   const manual = { ...src, id: 'k3', model: 'e/paid2', manualModel: true };
   const r = mergeDiscovered([src, existing, manual], src, [
     { id: 'a/b:free', free: true }, { id: 'c/paid-model', free: false }, { id: 'e/paid2', free: false },
   ], 1000);
-  assert.equal(r.keys.find((k) => k.id === 'k2').paidIsolated, true);
+  assert.equal(r.keys.find((k) => k.id === 'k2'), undefined);
   const m = r.keys.find((k) => k.id === 'k3');
   assert.equal(m.paidIsolated, true);
-  assert.equal(m.paidWarning, undefined);
+  assert.equal(m.paidWarning, true);
 });
 check('router：付費隔離不自動路由', () => {
   const ranked = rankCandidates([

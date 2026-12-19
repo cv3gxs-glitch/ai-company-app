@@ -55,6 +55,11 @@ export function classifyDiscoveredModel(
 /** 執行期付費錯誤：402 / 餘額不足 / 需付費方案等。命中就永久隔離，不重試。 */
 export function isPaymentErrorText(text: string, status?: number): boolean {
   if (status === 402) return true;
+  // 429 是限流/額度冷卻，不是付費牆（v0.50.102：Groq gpt-oss-120b 曾被
+  // 429 的 insufficient_quota 文字誤判付費隔離）。只有 402/帳單訊號算付費。
+  if (status === 429) return false;
+  const head = (text || '').slice(0, 120);
+  if (/\b429\b|rate[ _-]?limit|too many requests/i.test(head) && !/\b402\b/.test(head)) return false;
   const t = (text || '').toLowerCase();
   // 只認強訊號：免費額度用完（quota/rate limit）不是付費牆，不可誤隔離
   return /insufficient[ _-]?(balance|credit|funds)|insufficient_quota|payment required|billing (required|not enabled|account)|requires? (a )?(paid|premium) (plan|tier|subscription)|not available on (the )?free|free tier (does not|doesn't) (include|support)|餘額不足|需付費方案|付費方案|請先儲值|帳戶餘額不足/.test(

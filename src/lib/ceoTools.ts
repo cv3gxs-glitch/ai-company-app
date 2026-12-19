@@ -4,7 +4,7 @@
 import { isNative, LocalModel } from './native';
 import { sleep, stripDataUrl } from './util';
 import { chat } from './llm';
-import { isCodingOnlyKey, isNonTextKey, keyImage, keyPurposes, keyVision, loadFinmind, type AppSettings, type KeyEntry } from './store';
+import { isCodingOnlyKey, keyImage, keyPurposes, keyVision, loadFinmind, type AppSettings, type KeyEntry } from './store';
 import { capabilityPriorForModel, tpmBudgetFor } from './modelRouter';
 import { eligibleKeys, routableTextKeys } from './routeCandidate';
 import { assignRoles, classifyTopic, presetLenses, quickLenses, rolePayload } from './roundtableLensCore';
@@ -42,6 +42,8 @@ import { toolReadEmail, toolSearchEmail, toolSendEmail } from './gmail';
 import { runBrowseWeb } from './ceoBrowser';
 import { runSpawnParallel } from './parallel';
 import { isRoutableKey } from './paidModelCore';
+import { eligibleGeneralKeys, eligibleKeysForPurpose } from './modelEligibilityCore';
+import { loadVerifyStore } from './modelVerifyCore';
 import {
   addModelRule,
   findKeyForMemory,
@@ -564,7 +566,7 @@ async function runCeoToolInner(
     const list = await localModels();
     const lines: string[] = [];
     lines.push('手機環境：' + (isNative() ? '是' : '否（網頁）') + '，連網：' + (onLine() ? '是' : '否'));
-    const usable = ctx.keys.filter((k) => k.apiKey && k.baseUrl && k.model && !k.paidIsolated);
+    const usable = eligibleGeneralKeys(ctx.keys, loadVerifyStore().byKey, { tier: 'routable' }); // 單一資格集合
     lines.push('雲端金鑰（' + usable.length + '）：' + (usable.map((k) => k.label + '（' + k.model + '·用途:' + (keyPurposes(k).join('/') || '非文字') + (keyVision(k) ? '·看圖' : '') + (keyImage(k) ? '·生圖' : '') + '）').join('、') || '沒有'));
     if (isNative()) {
       lines.push('地端模型：' + (list.map((m) => m.name + (m.downloaded ? '（已下載）' : '（未下載）')).join('、') || '查不到'));
@@ -587,7 +589,7 @@ async function runCeoToolInner(
   }
   if (name === 'model_memory') {
     const action = String(a.action || (a.rule ? 'rule' : 'list')).trim().toLowerCase();
-    const usable = ctx.keys.filter((k) => k.apiKey && k.baseUrl && k.model && !k.paidIsolated);
+    const usable = eligibleGeneralKeys(ctx.keys, loadVerifyStore().byKey, { tier: 'routable' });
     if (action === 'list' || action === 'show') {
       const memories = await listModelMemories();
       return { text: formatModelMemoryPrompt(usable, memories) };
@@ -732,9 +734,7 @@ async function runCeoToolInner(
       ? String(a.difficulty)
       : 'normal';
     // API 健康估計：可用主力模型數、冷卻比例、近期成功率
-    const usable = ctx.keys.filter(
-      (k) => k.apiKey && !k.paidIsolated && !isNonTextKey(k) && !isCodingOnlyKey(k) && k.roster !== 'reserve',
-    );
+    const usable = eligibleGeneralKeys(ctx.keys, loadVerifyStore().byKey, { tier: 'active' }); // API 健康只看已驗證主力
     let apiHealth = 0.85;
     if (!usable.length) apiHealth = 0;
     else {
@@ -1121,9 +1121,7 @@ async function runCeoToolInner(
     if (!topic) return { text: '缺少討論題目。' };
     // 圓桌是一般討論：寫程式專用／非文字模型不進；Groq 有 8000 TPM 預算，
     // 多輪圓桌很容易爆，有其他模型時先不用它（只剩它時照用）
-    const roundtableKeys = ctx.keys.filter(
-      (k) => isRoutableKey(k) && !isCodingOnlyKey(k) && !isNonTextKey(k),
-    );
+    const roundtableKeys = eligibleKeysForPurpose(ctx.keys, 'roundtable', loadVerifyStore().byKey, { tier: 'routable' });
     const withoutBudget = roundtableKeys.filter((k) => !tpmBudgetFor(k.provider, k.baseUrl));
     const models: Array<{ id: string; label: string; provider: string; baseUrl?: string; apiKey?: string; model: string; capability: number; successRate: number | null; reserve?: boolean; quarantine?: boolean }> =
       (withoutBudget.length >= 2 ? withoutBudget : roundtableKeys).map((k) => ({

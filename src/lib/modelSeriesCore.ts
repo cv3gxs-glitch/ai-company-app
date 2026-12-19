@@ -8,7 +8,7 @@ export type ModelModality = 'text' | 'image' | 'video' | 'audio' | 'embedding' |
 export function modalityForModel(model?: string): ModelModality {
   const m = (model || '').toLowerCase();
   if (!m) return 'text';
-  if (/embedding|embed-|rerank/.test(m)) return 'embedding';
+  if (/embedding|embed|rerank|colbert|(^|[-_/])bge[-_]|(^|[-_/])e5[-_]/.test(m)) return 'embedding'; // embedqa/nv-embed 也算（v0.50.102 截圖漏判）
   if (/(^|[-_/])(video|veo|sora|wan|kling|runway|pika|luma|seedance|hailuo|vidu)([-_/0-9]|$)|text-to-video|image-to-video/.test(m)) return 'video';
   if (/whisper|tts|text-to-speech|speech|audio|voice|music|suno|udio/.test(m)) return 'audio';
   if (/(^|[-_/])image([-_/0-9]|$)|dall-e|imagen|flux|sdxl|stable-diffusion|midjourney|seedream|nano-banana|gpt-image|text-to-image/.test(m)) return 'image';

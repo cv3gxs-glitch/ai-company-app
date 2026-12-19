@@ -23,6 +23,7 @@ import {
 } from './modelSyncCore';
 import { entryGroupKey } from './keyDedupeCore';
 import { loadVerifyStore, verifyGateOf, verifyKeyOf } from './modelVerifyCore';
+import { pruneIneligibleEntries } from './modelEligibilityCore';
 
 export {
   discoveredScore,
@@ -46,6 +47,8 @@ export interface ModelSyncState {
   promoted: string[];
   paidIsolated: string[];
   errors: string[];
+  /** v0.50.102 進口閘門略過計數（原因→顆數，不加進清單） */
+  skippedCounts?: Record<string, number>;
 }
 
 const STATE_KEY = 'ai-company-model-sync-v1';
@@ -65,12 +68,13 @@ export function loadModelSyncState(): ModelSyncState {
         paidIsolated: Array.isArray(p.paidIsolated) ? p.paidIsolated : [],
         promoted: Array.isArray(p.promoted) ? p.promoted : [],
         errors: Array.isArray(p.errors) ? p.errors : [],
+        skippedCounts: p.skippedCounts && typeof p.skippedCounts === 'object' ? p.skippedCounts : {},
       };
     }
   } catch {
     if (raw) backupCorruptValue(STATE_KEY, raw);
   }
-  return { lastSyncAt: 0, added: [], removed: [], demoted: [], promoted: [], paidIsolated: [], errors: [] };
+  return { lastSyncAt: 0, added: [], removed: [], demoted: [], promoted: [], paidIsolated: [], errors: [], skippedCounts: {} };
 }
 
 function saveModelSyncState(s: ModelSyncState): void {
@@ -150,12 +154,14 @@ async function syncModelsInner(keys: KeyEntry[], opts: SyncOptions = {}): Promis
   const prev = loadModelSyncState();
   if (!opts.force && prev.lastSyncAt && now - prev.lastSyncAt < MODEL_SYNC_THROTTLE_MS) {
     // 節流期間不抓清單，但菁英名單重分類照跑（冪等，啟動即精簡）
-    const rostered = applyEliteRoster(applyVerifyPaid(keys), opts.protectedIds ?? new Set(), await rosterStats(keys), rosterGateOpts());
+    const prunedKeys = pruneIneligibleEntries(keys, opts.protectedIds ?? new Set()).keys;
+    const rostered = applyEliteRoster(applyVerifyPaid(prunedKeys), opts.protectedIds ?? new Set(), await rosterStats(prunedKeys), rosterGateOpts());
     return { ...prev, keys: rostered.keys, changed: JSON.stringify(rostered.keys) !== JSON.stringify(keys), skipped: true };
   }
   const fetchFn = opts.fetchFn ?? fetch;
   const protectedIds = opts.protectedIds ?? new Set<string>();
-  let next = dedupeKeyEntries(keys, protectedIds).keys;
+  let next = pruneIneligibleEntries(dedupeKeyEntries(keys, protectedIds).keys, protectedIds).keys;
+  const skippedCounts: Record<string, number> = {};
   const added: string[] = [];
   const removed: string[] = [];
   const demoted: string[] = [];
@@ -226,6 +232,7 @@ async function syncModelsInner(keys: KeyEntry[], opts: SyncOptions = {}): Promis
       removed.push(...merged.removed.map((m) => canon + ':' + m));
       demoted.push(...merged.demoted.map((m) => canon + ':' + m));
       paidIsolated.push(...merged.paidIsolated.map((m) => canon + ':' + m));
+      for (const sk of merged.skipped) skippedCounts[sk.reason] = (skippedCounts[sk.reason] ?? 0) + 1;
       syncSucceeded += 1;
     } catch (e) {
       errors.push(source.provider + '：' + (e instanceof Error ? e.message : String(e)).slice(0, 80));
@@ -238,7 +245,16 @@ async function syncModelsInner(keys: KeyEntry[], opts: SyncOptions = {}): Promis
     const mems0 = await listModelMemories();
     const byKey0 = new Map(mems0.map((m) => [m.key, m]));
     next = next.map((k) => {
-      if (k.paidIsolated || !k.model) return k;
+      if (!k.model) return k;
+      // 成功過＝實證免費可用，解除誤隔離（v0.50.102：429 限流曾誤判付費，
+      // Groq gpt-oss-120b 健康分 100 卻被隔離就是這類）
+      if (k.paidIsolated) {
+        const memOk = byKey0.get(modelMemoryKey(k));
+        if (memOk && memOk.successCount > 0) {
+          return { ...k, paidIsolated: undefined, paidReason: undefined, paidWarning: undefined, quarantine: false };
+        }
+        return k;
+      }
       const mem = byKey0.get(modelMemoryKey(k));
       if (!mem || !shouldIsolateFromHistory(mem)) return k;
       // 手動/釘選也一樣隔離（v0.50.88），不試用
@@ -307,7 +323,7 @@ async function syncModelsInner(keys: KeyEntry[], opts: SyncOptions = {}): Promis
   const allFailed = sources.size > 0 && syncSucceeded === 0;
   const state: ModelSyncState = {
     lastSyncAt: allFailed ? prev.lastSyncAt : now,
-    added, removed, demoted, promoted, paidIsolated, errors,
+    added, removed, demoted, promoted, paidIsolated, errors, skippedCounts,
   };
   saveModelSyncState(state);
   if (added.length || removed.length || demoted.length || promoted.length || paidIsolated.length || errors.length) {
@@ -315,7 +331,7 @@ async function syncModelsInner(keys: KeyEntry[], opts: SyncOptions = {}): Promis
       category: 'tool',
       source: 'model-sync',
       message:
-        `模型自動迭代：新增 ${added.length}、移除 ${removed.length}、降權 ${demoted.length}、付費隔離 ${paidIsolated.length}、` +
+        `模型自動迭代：新增 ${added.length}、移除 ${removed.length}、降權 ${demoted.length}、付費隔離 ${paidIsolated.length}、略過 ${Object.values(skippedCounts).reduce((a, b) => a + b, 0)}（${Object.entries(skippedCounts).map(([r, n]) => r + ' ' + n).join('、') || '無'}）、` +
         `晉升 ${promoted.length}、失敗 ${errors.length}；菁英名單主力 ${roster.active}、備援 ${roster.reserve}、付費隔離 ${roster.paid}` +
         (added.length ? '；新模型 ' + added.slice(0, 6).join('、') : '') +
         (removed.length ? '；移除 ' + removed.slice(0, 6).join('、') : ''),
