@@ -4,19 +4,15 @@ import {
   barWidthPct,
   chartFromKv,
   chartFromTable,
-  hashText,
   kvFromListItems,
   kvFromParagraph,
   kvToText,
-  reportInfoOf,
   splitCellLinks,
   tableColumnWidths,
-  stripInline,
   tableToMarkdown,
   type BarChart,
   type KvPair,
 } from '../lib/artifactCardCore';
-import { registerArtifact, type ArtifactSource } from '../lib/artifactBus';
 import { t, useLocale } from '../lib/i18n';
 
 /**
@@ -537,9 +533,6 @@ function TableCard({ block }: { block: Extract<Block, { t: 'table' }> }) {
         <BarChartView chart={chart} />
       ) : (
         <>
-          {scrollable ? (
-            <div className="md-table-hint">{t('table_swipe_hint')}</div>
-          ) : null}
           <div className={'md-table' + (scrollable ? ' scrollable' : '')}>
             <table style={{ minWidth: widths.reduce((a, b) => a + b, 0) }}>
               <colgroup>
@@ -686,44 +679,13 @@ function SectionBlock({
   );
 }
 
-/** 同一 session 已登記的報告雜湊，避免歷史訊息重複渲染時反覆寫索引 */
-const registeredReports = new Set<string>();
-
-function MarkdownImpl({
-  text,
-  artifactSource,
-}: {
-  text: string;
-  /** 給了才把報告型訊息登記 ArtifactBus（串流中不要給，定稿訊息才給） */
-  artifactSource?: ArtifactSource;
-}) {
+function MarkdownImpl({ text }: { text: string }) {
   // 換語言時卡片按鈕文字要跟著換（memo 只看 text，這裡訂閱 locale）
   useLocale();
   // 沒有格式的純文字（網站抓回來的、地端小模型寫的）先整理成段落與清單
   const blocks = useMemo(() => parse(beautifyPlain(text)), [text]);
-
-  useEffect(() => {
-    if (!artifactSource) return;
-    const info = reportInfoOf(text);
-    if (!info.isReport) return;
-    const locator = 'report:' + artifactSource + ':' + hashText(text);
-    if (registeredReports.has(locator)) return;
-    // 防抖：訊息還在被改寫（串流收尾、驗證徽章補上）時等它穩定再登記一次
-    const timer = window.setTimeout(() => {
-      registeredReports.add(locator);
-      registerArtifact({
-        kind: 'text',
-        source: artifactSource,
-        tool: 'artifact-card',
-        label: info.title || stripInline(text).slice(0, 80),
-        locatorType: 'storage-ref',
-        locator,
-        sizeBytes: text.length,
-        mime: 'text/markdown',
-      });
-    }, 2500);
-    return () => window.clearTimeout(timer);
-  }, [text, artifactSource]);
+  // 產物登記（v0.50.109）：Markdown 渲染不再登記片段卡片（章節標題會變成
+  // 產物紀錄裡的碎片）；完整報告由 reportStore 的 report-autosave 登記一次。
 
   // 標題（#／##）+ 後續區塊組成可收合章節；單一區塊的章節照原樣畫，避免多一層殼
   const nodes: ReactNode[] = [];

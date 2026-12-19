@@ -4,6 +4,7 @@
 // 只有已驗證（或近期真實使用成功）的模型進主力路由與大腦；
 // 未驗證先放備援，驗證通過自動回主力。純分類函式＋本機儲存。
 import { isPaymentErrorText } from './paidModelCore.ts';
+import { classifyModelFailure } from './modelSimCore.ts';
 
 export type VerifyStatus =
   | 'verified' // 實測免費可用
@@ -26,6 +27,11 @@ export interface VerifyRecord {
   latencyMs: number | null;
   detail: string;
   source: 'probe' | 'real';
+  /** CEO 模擬測試（v0.50.109）：pass 才有大腦/主力資格；skipped=專家工人不測 */
+  simStatus?: 'pass' | 'fail' | 'skipped';
+  simDetail?: string;
+  simAt?: number;
+  simLatencyMs?: number | null;
 }
 
 export const VERIFY_INTERVAL_MS = 7 * 86_400_000; // 每週重驗
@@ -67,23 +73,8 @@ export function classifyVerifyError(
   if (isPaymentErrorText(msg, code || undefined)) {
     return { status: 'paid', detail: '實測回付費牆（402/餘額/付費方案），付費隔離不試用' };
   }
-  if (code === 401 || code === 403 || /invalid api key|unauthorized|authentication|金鑰.*(錯誤|無效)/i.test(msg)) {
-    return { status: 'auth', detail: '金鑰錯誤（401/403），不進主力，修好金鑰後重驗' };
-  }
-  if (
-    /system ?one|systemone|請使用\s*\/v1\/|use\s+\/v1\/|not supported|unsupported (model|endpoint)|does not support|model not found|no such model|unknown model|invalid model/i.test(msg) ||
-    code === 404 ||
-    code === 422
-  ) {
-    return { status: 'incompatible', detail: '端點不相容（要求別的路徑或模型不存在），排除文字路由' };
-  }
-  if (code === 400) {
-    return { status: 'incompatible', detail: '實測回 400（請求格式/端點不相容），排除文字路由' };
-  }
-  if (code === 408 || /逾時|timeout|timed out|沒有進展|aborted/i.test(msg)) {
-    return { status: 'timeout', detail: '實測逾時，降備援' };
-  }
-  return { status: 'error', detail: '實測失敗（限流/伺服器/空回覆），先放備援之後重驗' };
+  const c = classifyModelFailure(msg, code || undefined);
+  return { status: c.status, detail: '實測失敗：' + c.reasonZh };
 }
 
 export type VerifyGate = 'active' | 'reserve' | 'blocked';
@@ -99,6 +90,9 @@ export function verifyGateOf(
   if (!record) return 'reserve';
   switch (record.status) {
     case 'verified':
+      // CEO 模擬不過（v0.50.109）：基本能聊但 CEO 任務用不了，不進主力/大腦，
+      // 先當工人/備援（聊天與 fallback 仍可路由），模擬重驗通過自動回主力。
+      if (record.simStatus === 'fail') return 'reserve';
       return now - record.verifiedAt <= VERIFY_FRESH_MS ? 'active' : 'reserve';
     case 'paid':
     case 'incompatible':
@@ -114,10 +108,18 @@ export function verifyStatusOf(record: VerifyRecord | undefined): VerifyStatus {
 }
 
 /** 該不該（重新）驗證：沒驗過、驗證滿一週、失敗滿一天（避免一直打壞模型） */
-export function verifyDue(record: VerifyRecord | undefined, now: number, force = false): boolean {
+export function verifyDue(record: VerifyRecord | undefined, now: number, force = false, needSim = false): boolean {
   if (force) return true;
   if (!record) return true;
-  if (record.status === 'verified') return now - record.verifiedAt >= VERIFY_INTERVAL_MS;
+  if (record.status === 'verified') {
+    if (now - record.verifiedAt >= VERIFY_INTERVAL_MS) return true;
+    // 主力候選還沒過 CEO 模擬（v0.50.109）：到期重測，模擬失敗一天後再試
+    // （429 冷卻），沒測過立刻測，讓大腦資格有依據而不是猜。
+    if (needSim && record.simStatus !== 'pass') {
+      return !record.simAt || now - record.simAt >= 86_400_000;
+    }
+    return false;
+  }
   if (record.status === 'paid' || record.status === 'incompatible') return false; // 已定案，不再打
   return now - record.lastAttemptAt >= 86_400_000;
 }
@@ -206,6 +208,9 @@ export function recordVerifyOutcome(
     detail: string;
     source: 'probe' | 'real';
     now?: number;
+    simStatus?: 'pass' | 'fail' | 'skipped';
+    simDetail?: string;
+    simLatencyMs?: number | null;
   },
 ): VerifyRecord {
   const now = outcome.now ?? Date.now();
@@ -222,6 +227,10 @@ export function recordVerifyOutcome(
     latencyMs: outcome.latencyMs ?? prev?.latencyMs ?? null,
     detail: outcome.detail,
     source: outcome.source,
+    simStatus: outcome.simStatus ?? prev?.simStatus,
+    simDetail: outcome.simDetail ?? prev?.simDetail,
+    simAt: outcome.simStatus ? now : prev?.simAt,
+    simLatencyMs: outcome.simLatencyMs ?? prev?.simLatencyMs ?? null,
   };
   store.byKey[key] = rec;
   saveVerifyStore(store);

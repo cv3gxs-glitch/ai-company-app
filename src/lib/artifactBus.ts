@@ -9,6 +9,9 @@
 import { recordDiag, redactSecrets } from './diagnostics';
 import { makeId as makeUtilId } from './util';
 import { backupCorruptValue } from './storageCore';
+import { cleanArtifactRecords, isFragmentArtifact } from './artifactCleanupCore';
+
+export { cleanArtifactRecords, isFragmentArtifact } from './artifactCleanupCore';
 
 export type ArtifactKind = 'image' | 'video' | 'audio' | 'apk' | 'file' | 'text';
 export type ArtifactSource = 'ceo' | 'chat' | 'roundtable' | 'build' | 'tool';
@@ -125,6 +128,19 @@ function save(records: ArtifactRecord[]): boolean {
   }
 }
 
+
+/** 開啟產物紀錄時自動清理舊碎片（v0.50.109），回傳移除筆數 */
+export function cleanupArtifacts(): number {
+  try {
+    const before = load();
+    const after = cleanArtifactRecords(before);
+    if (after.length !== before.length) save(after);
+    return before.length - after.length;
+  } catch {
+    return 0;
+  }
+}
+
 export interface ArtifactInput {
   kind: ArtifactKind;
   source: ArtifactSource;
@@ -156,9 +172,16 @@ export function registerArtifact(input: ArtifactInput): RegisterResult {
     if (!KINDS.includes(input.kind)) return { ok: false, reason: 'kind 不合法' };
     if (!SOURCES.includes(input.source)) return { ok: false, reason: 'source 不合法' };
     if (!LOCATOR_TYPES.includes(input.locatorType)) return { ok: false, reason: 'locatorType 不合法' };
+    if (isFragmentArtifact(input)) {
+      return { ok: false, reason: '片段產物不登記（只留完整報告/圖片/影片/檔案/APK）' };
+    }
     const records = load();
     const existing = records.find((r) => r.locatorType === input.locatorType && r.locator === locator) ||
-      (input.contentHash ? records.find((r) => r.contentHash === input.contentHash && r.kind === input.kind) : undefined);
+      (input.contentHash ? records.find((r) => r.contentHash === input.contentHash && r.kind === input.kind) : undefined) ||
+      // 同一份報告（同任務同標題）只登記一次（v0.50.109 去重）
+      (input.tool === 'report-autosave'
+        ? records.find((r) => r.tool === 'report-autosave' && r.taskId === input.taskId && r.label === clean(input.label, MAX_LABEL))
+        : undefined);
     if (existing) return { ok: true, record: existing, deduped: true };
     const rec: ArtifactRecord = {
       id: makeUtilId('artb_'),
@@ -200,6 +223,7 @@ export interface ArtifactQuery {
 /** 查詢產物（新到舊）。 */
 export function listArtifacts(query: ArtifactQuery = {}): ArtifactRecord[] {
   try {
+    cleanupArtifacts(); // 開啟就清舊碎片（v0.50.109）
     let out = load();
     if (query.kind) out = out.filter((r) => r.kind === query.kind);
     if (query.source) out = out.filter((r) => r.source === query.source);
@@ -221,6 +245,7 @@ export function artifactSummary(): { total: number; byKind: Partial<Record<Artif
   const byKind: Partial<Record<ArtifactKind, number>> = {};
   let total = 0;
   try {
+    cleanupArtifacts();
     for (const r of load()) {
       total += 1;
       byKind[r.kind] = (byKind[r.kind] || 0) + 1;

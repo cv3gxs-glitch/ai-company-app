@@ -407,7 +407,7 @@ export default function RecordsPage() {
               {artifactKindLabel(a.kind)}
               {' · '}
               {artifactSourceLabel(a.source)}
-              {a.tool ? ' · ' + a.tool : ''}
+              {a.tool === 'report-autosave' ? ' · 報告' : ''}
               {fmtSize(a.sizeBytes) ? ' · ' + fmtSize(a.sizeBytes) : ''}
             </div>
           </div>

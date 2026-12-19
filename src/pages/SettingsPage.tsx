@@ -32,7 +32,6 @@ import { classifyWithMemories, type BrainTierReasonCode } from '../lib/brainTier
 import { entryGroupKey, canonicalProviderId } from '../lib/keyDedupeCore';
 import { classifyDiscoveredModel, freeEvidenceLabel, freeEvidenceOf } from '../lib/paidModelCore';
 import { copyText } from '../lib/save';
-import { testKey } from '../lib/llm';
 import { LOCALES, setLocale, t, useLocale, type Locale } from '../lib/i18n';
 import GitHubSettingsCard from '../components/GitHubSettingsCard';
 import {
@@ -135,7 +134,7 @@ type SyncConfig,
 import { loadKeys } from '../lib/store';
 import { loadModelSyncState, syncModels, type ModelSyncState } from '../lib/modelSync';
 import { protectedIdsFor } from '../lib/paidModelCore';
-import { loadVerifyStore, runModelVerification, summarizeVerify, verifyRecordFor } from '../lib/modelVerify';
+import { loadVerifyStore, runModelVerification, runRealisticModelTest, summarizeVerify, verifyRecordFor } from '../lib/modelVerify';
 import { pruneBrainOrder, providerRosterCounts } from '../lib/brainOrderCore';
 import { eligibleGeneralKeys, eligibleKeysForPurpose, isWorkerModel, modelDisplayLabel } from '../lib/modelEligibilityCore';
 import { AdvancedSection, CEO_CARD_OPEN_KEY, CLOUDFLARE_MODELS, PROVIDERS, SETTINGS_TAB_KEY, SettingsCard, type SetTab } from './settingsShared';
@@ -975,6 +974,7 @@ const brainReasonText = (code: BrainTierReasonCode): string => {
     case 'history': return t('brain_reason_history');
     case 'capability': return t('brain_reason_capability');
     case 'unverified': return t('brain_reason_unverified');
+    case 'sim': return t('brain_reason_sim');
     case 'reserve': return t('brain_reason_reserve');
     case 'older-series': return t('brain_reason_older');
     case 'duplicate': return t('brain_reason_duplicate');
@@ -1000,8 +1000,9 @@ async function runTest(entry: KeyEntry) {
   setTesting(entry.id);
   setTestResult((r) => ({ ...r, [entry.id]: t('testing') }));
   try {
-    const reply = await testKey(entry);
-    setTestResult((r) => ({ ...r, [entry.id]: t('test_ok', { r: reply }) }));
+    // 真實情境兩段測試（v0.50.109）：基本＋CEO 模擬分開顯示原因
+    const reply = await runRealisticModelTest(entry);
+    setTestResult((r) => ({ ...r, [entry.id]: reply }));
   } catch (e) {
     setTestResult((r) => ({
       ...r,

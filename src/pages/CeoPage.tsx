@@ -1815,7 +1815,7 @@ export default function CeoPage({ keys, settings }: Props) {
                 </div>
               ) : null}
               <div className="msg-text md">
-                <Markdown text={m.text} artifactSource="ceo" />
+                <Markdown text={m.text} />
               </div>
               {m.report ? (
                 <div className="art-card report-card">
@@ -1872,7 +1872,7 @@ export default function CeoPage({ keys, settings }: Props) {
                   ) : null}
                   {reportOpenId === m.id ? (
                     <div className="msg-text md" style={{ marginTop: 8 }}>
-                      <Markdown text={m.text} artifactSource="ceo" />
+                      <Markdown text={m.text} />
                     </div>
                   ) : null}
                 </div>

@@ -32,7 +32,8 @@ export type BrainTierReasonCode =
   | 'unverified' // 尚未實測驗證免費可用（v0.50.98）
   | 'reserve' // 備援庫（非菁英主力，v0.50.100 單一真相）
   | 'older-series' // 同系列/同家族已有更新世代
-  | 'duplicate'; // 同一基礎模型跨供應商已保留最佳 2 家
+  | 'duplicate' // 同一基礎模型跨供應商已保留最佳 2 家
+  | 'sim'; // CEO 模擬測試未通過（v0.50.109，基本能聊但 CEO 任務用不了）
 
 export interface BrainTierInput {
   id: string;
@@ -54,6 +55,9 @@ export interface BrainTierInput {
   verifyGate?: 'active' | 'reserve' | 'blocked';
   /** 菁英名單狀態（v0.50.100）：reserve 不當大腦；undefined=尚未計算，視同主力避免死鎖 */
   roster?: 'active' | 'reserve';
+  /** CEO 模擬測試（v0.50.109）：有給且不是 pass 就不當大腦；undefined=呼叫端未提供 */
+  simStatus?: 'pass' | 'fail' | 'skipped' | 'none';
+  simDetail?: string;
 }
 
 export interface BrainTierVerdict {
@@ -185,6 +189,15 @@ export function classifyBrainTier(input: BrainTierInput): BrainTierVerdict {
         : '尚未實測驗證免費可用，先當工人（設定頁「立即驗證全部模型」）',
     };
   }
+  // CEO 模擬（v0.50.109）：小請求過不算數，長提示＋工具格式模擬過了才當大腦
+  if (input.simStatus && input.simStatus !== 'pass') {
+    return {
+      ...base, tier: 'worker', reason: 'sim',
+      detail: input.simStatus === 'fail'
+        ? 'CEO 模擬測試未通過（' + (input.simDetail || '長提示/工具格式失敗') + '），先當工人'
+        : '尚未通過 CEO 模擬測試（設定頁「立即驗證全部模型」會測），先當工人',
+    };
+  }
   if (input.healthDemoted || (typeof input.healthScore === 'number' && input.healthScore < BRAIN_HEALTH_FLOOR)) {
     return {
       ...base,
@@ -224,6 +237,8 @@ export interface BrainTierEvidence {
   failureCount?: number;
   verifyStatus?: VerifyStatus;
   verifyGate?: 'active' | 'reserve' | 'blocked';
+  simStatus?: 'pass' | 'fail' | 'skipped' | 'none';
+  simDetail?: string;
   /** 菁英名單狀態（v0.50.100）：reserve 不當大腦；undefined=尚未計算，視同主力避免死鎖 */
   roster?: 'active' | 'reserve';
 }
@@ -355,6 +370,8 @@ export function classifyWithMemories<K extends { id: string; provider?: string; 
       return {
         verifyStatus: verify?.status ?? 'unverified',
         verifyGate: verifyGateOf(verify),
+        simStatus: verify?.simStatus ?? 'none',
+        simDetail: verify?.simDetail,
         healthScore: health?.score ?? null,
         healthDemoted: !!health?.demoted,
         successCount: mem?.successCount ?? 0,

@@ -7,6 +7,8 @@ import type { KeyEntry } from './store';
 import { challengerScore, eligibleTextKeys } from './modelEligibilityCore';
 import { freeEvidenceOf } from './paidModelCore';
 import { addTombstones } from './modelTombstoneCore';
+import { purposesForModel } from './modelRouter';
+import { buildCeoSimPrompt, classifyModelFailure, judgeCeoSimReply } from './modelSimCore';
 import { recordDiag } from './diagnostics';
 import {
   classifyVerifyError,
@@ -73,6 +75,112 @@ export function runModelVerification(
   return run;
 }
 
+
+/** 主力候選（要跑 CEO 模擬）：一般用途＋菁英主力/手動。挑戰者先只測基本，
+ *  升上主力後下一輪驗證補模擬，控制額度成本（v0.50.109）。 */
+function isSimCandidate(entry: KeyEntry, manual = false): boolean {
+  if (!purposesForModel(entry.provider, entry.model, entry.vision).includes('general')) return false;
+  return manual || entry.roster === 'active' || !!entry.manualModel;
+}
+
+type ChatFn = typeof import('./llm').chat;
+
+interface SimOutcome {
+  ok: boolean;
+  latencyMs: number;
+  detail: string;
+  /** 模擬撞到付費/404：整顆定案（刪除＋墓碑） */
+  fatalStatus?: 'paid' | 'incompatible';
+}
+
+/** CEO 模擬：長提示＋工具清單/規則＋串流＋工具格式回覆（v0.50.109） */
+async function runCeoSim(chat: ChatFn, entry: KeyEntry): Promise<SimOutcome> {
+  const { systemPrompt, userPrompt } = buildCeoSimPrompt();
+  const startedAt = Date.now();
+  let streamed = '';
+  try {
+    const r = await chat(entry, [{ role: 'user', content: userPrompt }], {
+      systemPrompt,
+      temperature: 0,
+      maxTokens: 1024,
+      taskKind: 'probe',
+      skipStats: true,
+      inactivityMs: 45_000,
+      signal: AbortSignal.timeout(60_000),
+      onDelta: (text) => { streamed = text; },
+    });
+    const latencyMs = Date.now() - startedAt;
+    const verdict = judgeCeoSimReply(r.text || streamed);
+    return { ok: verdict.ok, latencyMs, detail: verdict.detail };
+  } catch (e) {
+    const latencyMs = Date.now() - startedAt;
+    const msg = e instanceof Error ? e.message : String(e);
+    const c = classifyModelFailure(msg, (e as { status?: number })?.status);
+    return {
+      ok: false,
+      latencyMs,
+      detail: c.reasonZh,
+      fatalStatus: c.status === 'paid' || c.status === 'incompatible' ? c.status : undefined,
+    };
+  }
+}
+
+const sec = (ms: number) => (ms / 1000).toFixed(1) + ' 秒';
+
+/**
+ * 手動測試按鈕（v0.50.109 真實情境）：基本＋CEO 模擬兩段分開顯示，
+ * 失敗給錯誤碼＋中文原因。無免費證據（推定付費）不探測。
+ */
+export async function runRealisticModelTest(entry: KeyEntry): Promise<string> {
+  if (freeEvidenceOf(entry.provider, entry.model) === 'none') {
+    return '推定付費（無免費證據），依全免費規則不探測、不試用';
+  }
+  const { chat } = await import('./llm');
+  const startedAt = Date.now();
+  try {
+    const r = await chat(entry, [{ role: 'user', content: '回一個字：好' }], {
+      temperature: 0, maxTokens: 64, taskKind: 'probe', skipStats: true,
+      signal: AbortSignal.timeout(VERIFY_PROBE_TIMEOUT_MS),
+    });
+    if (!r.text || !r.text.trim()) {
+      recordVerifyOutcome(entry.provider, entry.model, {
+        status: 'error', latencyMs: Date.now() - startedAt,
+        detail: '基本測試回空內容（思考把輸出額度用完）', source: 'probe',
+      });
+      return '基本 ✗ 回空內容（思考把輸出額度用完）';
+    }
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    const c = classifyModelFailure(msg, (e as { status?: number })?.status);
+    recordVerifyOutcome(entry.provider, entry.model, {
+      status: c.status, latencyMs: Date.now() - startedAt,
+      detail: '基本測試失敗：' + c.reasonZh, source: 'probe',
+    });
+    return '基本 ✗ ' + c.reasonZh;
+  }
+  const basicMs = Date.now() - startedAt;
+  if (!isSimCandidate(entry, true)) {
+    recordVerifyOutcome(entry.provider, entry.model, {
+      status: 'verified', latencyMs: basicMs, detail: '實測可用＋免費證據（專家工人）',
+      source: 'probe', simStatus: 'skipped', simDetail: '專家工人不跑 CEO 模擬',
+    });
+    return `基本 ✓ ${sec(basicMs)}／CEO 模擬：專家工人不測`;
+  }
+  const sim = await runCeoSim(chat, entry);
+  recordVerifyOutcome(entry.provider, entry.model, {
+    status: sim.fatalStatus ?? 'verified',
+    latencyMs: basicMs,
+    detail: sim.ok ? '實測可用＋免費證據＋CEO 模擬通過' : '基本可用但 CEO 模擬未通過：' + sim.detail,
+    source: 'probe',
+    simStatus: sim.ok ? 'pass' : 'fail',
+    simDetail: sim.detail,
+    simLatencyMs: sim.latencyMs,
+  });
+  return sim.ok
+    ? `基本 ✓ ${sec(basicMs)}／CEO 模擬 ✓ ${sec(sim.latencyMs)}（${sim.detail}）`
+    : `基本 ✓ ${sec(basicMs)}／CEO 模擬 ✗ ${sim.detail}（不當大腦/主力）`;
+}
+
 async function runInner(keys: KeyEntry[], opts: VerifyOptions): Promise<VerifyRunResult> {
   const now = opts.now ?? Date.now();
   const store = loadVerifyStore();
@@ -109,7 +217,7 @@ async function runInner(keys: KeyEntry[], opts: VerifyOptions): Promise<VerifyRu
   let targets = active.filter((k) => {
     if (freeEvidenceOf(k.provider, k.model) === 'none') return false; // Gate1 不過不探測
     if (isIncompatibleModelName(k.model)) return false; // 名稱已判定不相容，不打
-    return verifyDue(store.byKey[verifyKeyOf(k.provider, k.model)], now, !!opts.force);
+    return verifyDue(store.byKey[verifyKeyOf(k.provider, k.model)], now, !!opts.force, isSimCandidate(k));
   });
   // 驗證優先序（v0.50.103，Gemini 死鎖修復）：整家還沒有已驗證主力者
   // 最優先（新版 flash 先測），未驗證者先於到期重驗者，不再照清單
@@ -169,11 +277,33 @@ async function runInner(keys: KeyEntry[], opts: VerifyOptions): Promise<VerifyRu
           });
           paidIds.add(verifyKeyOf(entry.provider, entry.model));
           line = { provider: entry.provider, model: entry.model, label: entry.label, status: 'paid', latencyMs, detail: '無免費證據，不列入' };
+        } else if (isSimCandidate(entry)) {
+          // 第二段 CEO 模擬（v0.50.109）：基本過不算數，長提示＋工具格式
+          // 過了才有大腦/主力資格；不過先當工人，404/付費整顆定案刪除。
+          const sim = await runCeoSim(chat, entry);
+          const status = sim.fatalStatus ?? 'verified';
+          recordVerifyOutcome(entry.provider, entry.model, {
+            status, latencyMs,
+            detail: sim.ok ? '實測可用＋免費證據＋CEO 模擬通過' : '基本可用但 CEO 模擬未通過：' + sim.detail,
+            source: 'probe',
+            simStatus: sim.ok ? 'pass' : 'fail',
+            simDetail: sim.detail,
+            simLatencyMs: sim.latencyMs,
+          });
+          if (status === 'paid') paidIds.add(verifyKeyOf(entry.provider, entry.model));
+          line = {
+            provider: entry.provider, model: entry.model, label: entry.label, status, latencyMs,
+            detail: sim.ok
+              ? `基本 ✓ ${sec(latencyMs)}／CEO 模擬 ✓ ${sec(sim.latencyMs)}`
+              : `基本 ✓ ${sec(latencyMs)}／CEO 模擬 ✗ ${sim.detail}`,
+          };
         } else {
+          const specialist = !purposesForModel(entry.provider, entry.model, entry.vision).includes('general');
           recordVerifyOutcome(entry.provider, entry.model, {
             status: 'verified', latencyMs, detail: '實測可用＋免費證據', source: 'probe',
+            ...(specialist ? { simStatus: 'skipped' as const, simDetail: '專家工人不跑 CEO 模擬' } : {}),
           });
-          line = { provider: entry.provider, model: entry.model, label: entry.label, status: 'verified', latencyMs, detail: '實測可用＋免費證據' };
+          line = { provider: entry.provider, model: entry.model, label: entry.label, status: 'verified', latencyMs, detail: specialist ? '基本 ✓（專家工人，不跑 CEO 模擬）' : '基本 ✓（挑戰者，升主力後補 CEO 模擬）' };
         }
       } catch (e) {
         const latencyMs = Date.now() - startedAt;

@@ -23,6 +23,7 @@ import { formatGoalsPrompt } from './goalStore';
 import { scheduleMemoryExtraction } from './memoryExtract';
 import { loadKeys, loadSettings, saveKeys } from './store';
 import { isPaymentErrorText, isRoutableKey, paidIsolatedMessage, routableKeys } from './paidModelCore';
+import { classifyModelFailure } from './modelSimCore';
 import {
   appendReadFailureAction,
   artifactEntryViolation,
@@ -1692,7 +1693,7 @@ async function callModelInner(
             continue;
           }
           pushErr(label + '：沒有回傳內容（模型可能把 token 花在思考）');
-          opts.onAttemptFailure?.(`「${label}」沒有回傳內容，改試下一顆模型`);
+          opts.onAttemptFailure?.(`「${label}」回空內容（思考把輸出額度用完），改試下一顆模型`);
           break;
         } catch (e) {
           recordError('ceo.model', e);
@@ -1756,7 +1757,7 @@ async function callModelInner(
             await recordModelFailure(key, 'auth', { message: msg });
             await markKeyCooldown(keyId, 60 * 60 * 1000);
             deadKeys.add(keyId);
-            opts.onAttemptFailure?.(`「${label}」金鑰或權限有問題，暫停使用 60 分鐘：${msg.slice(0, 160)}`);
+            opts.onAttemptFailure?.(`「${label}」金鑰錯誤或無權限（${status || 401}），暫停使用 60 分鐘：${msg.slice(0, 160)}`);
             break;
           }
           if (isRateLimitText(msg) || status === 429) {
@@ -1765,7 +1766,7 @@ async function callModelInner(
             const coolMs = retryAfter > 0 ? Math.min(Math.max(retryAfter, 3000), 60 * 60 * 1000) : 15 * 60 * 1000;
             await markKeyCooldown(keyId, coolMs);
             deadKeys.add(keyId);
-            opts.onAttemptFailure?.(`「${label}」被限流或額度用完，暫停使用 ${Math.round(coolMs / 1000)} 秒${retryAfter > 0 ? '（照 retry-after）' : ''}：${msg.slice(0, 160)}`);
+            opts.onAttemptFailure?.(`「${label}」429 額度用完或限流，暫停使用 ${Math.round(coolMs / 1000)} 秒${retryAfter > 0 ? '（照 retry-after）' : ''}：${msg.slice(0, 160)}`);
             break;
           }
           if (/context length|context_length|too large|exceeds.{0,20}context|prompt is too long|請求.{0,4}過長/i.test(msg)) {
@@ -1783,7 +1784,7 @@ async function callModelInner(
             continue;
           }
           await recordModelFailure(key, 'other', { message: msg });
-          opts.onAttemptFailure?.(`「${label}」失敗，改試下一顆模型：${msg.slice(0, 160)}`);
+          opts.onAttemptFailure?.(`「${label}」失敗（${classifyModelFailure(msg, status).reasonZh}），改試下一顆模型：${msg.slice(0, 160)}`);
           break;
         }
       }
