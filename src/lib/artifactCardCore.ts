@@ -215,3 +215,48 @@ export const ARTIFACT_FORMAT_PROMPT =
   '比較多個選項、列數據／價格／規格／進度時，用 markdown 表格（第一欄是項目名稱、數字欄只放數字加單位，方便畫圖）；' +
   '單一事物的重點屬性用「- 鍵：值」清單；長報告用 ## 標題分章節。' +
   '一般聊天、短答覆、程式碼不要硬湊表格，照自然文字回答。';
+
+/**
+ * 表格欄寬（px）：手機寬度塞不下就左右滑，不再把欄位擠扁（v0.50.108）。
+ * 第一欄固定 96（sticky 對照用）；連結欄 112；數字欄窄；長文字欄 170–200。
+ */
+export function tableColumnWidths(head: string[], rows: string[][]): number[] {
+  return head.map((h, j) => {
+    if (j === 0) return 96;
+    const headText = stripInline(h);
+    if (/連結|網址|官網|官方|url|link/i.test(headText)) return 112;
+    const cells = rows.slice(0, 30).map((r) => stripInline(r[j] ?? ''));
+    const numeric = cells.filter((c) => c && parseNumberCell(c) !== null).length;
+    if (cells.length > 0 && numeric / cells.length >= 0.6) return 92;
+    const avg = cells.length
+      ? cells.reduce((s, c) => s + Math.min(c.length, 80), 0) / cells.length
+      : headText.length;
+    if (avg > 28) return 200;
+    if (avg > 14) return 172;
+    if (avg > 7) return 140;
+    return 112;
+  });
+}
+
+export interface CellPart {
+  text: string;
+  href?: string;
+}
+
+/** 儲存格裡的裸網址拆出來，渲染成「連結」按鈕，不顯示整串 URL 擠爆欄寬 */
+export function splitCellLinks(cell: string): CellPart[] {
+  const parts: CellPart[] = [];
+  const re = /https?:\/\/[^\s（）()】\]」』>]+/g;
+  let last = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(cell)) !== null) {
+    const before = cell.slice(last, m.index).replace(/[（(]\s*$/, '');
+    if (before.trim()) parts.push({ text: before });
+    parts.push({ text: '', href: m[0].replace(/[，。；：、,.!?]+$/, '') });
+    last = m.index + m[0].length;
+    if (cell[last] === '）' || cell[last] === ')') last += 1;
+  }
+  const rest = cell.slice(last);
+  if (rest.trim() || parts.length === 0) parts.push({ text: rest });
+  return parts;
+}

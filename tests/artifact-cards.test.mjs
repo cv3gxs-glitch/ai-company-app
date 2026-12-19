@@ -12,7 +12,9 @@ import {
   kvToText,
   parseNumberCell,
   reportInfoOf,
+  splitCellLinks,
   stripInline,
+  tableColumnWidths,
   tableToMarkdown,
 } from '../src/lib/artifactCardCore.ts';
 
@@ -127,3 +129,25 @@ check('stripInline 去標記留文字', () => {
 });
 
 console.log(`\n${passed} passed`);
+
+check('表格欄寬：首欄96、長文字寬、數字窄、連結欄', () => {
+  const w = tableColumnWidths(
+    ['景點', '特色', '交通方式', '官方連結', '票價'],
+    [['湖口老街', '約 300 公尺紅磚羅馬巴洛克街屋，含三元宮與天主堂，可吃在地小吃', '距離台鐵湖口車站較遠，可搭公路客運或幸福巴士前往', 'https://example.com/a', '100']],
+  );
+  assert.equal(w[0], 96);
+  assert.ok(w[1] >= 172 && w[2] >= 172);
+  assert.equal(w[3], 112);
+  assert.equal(w[4], 92);
+  assert.ok(w.reduce((a, b) => a + b, 0) > 340);
+});
+
+check('儲存格裸網址拆成連結、不顯示整串', () => {
+  const parts = splitCellLinks('https://example.com/x?sno=0（新竹網：https://example.com/y）');
+  assert.deepEqual(parts.filter((p) => p.href).map((p) => p.href), [
+    'https://example.com/x?sno=0',
+    'https://example.com/y',
+  ]);
+  assert.ok(parts.some((p) => p.text.includes('新竹網')));
+  assert.deepEqual(splitCellLinks('免費入場'), [{ text: '免費入場' }]);
+});

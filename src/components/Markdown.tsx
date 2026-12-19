@@ -9,6 +9,8 @@ import {
   kvFromParagraph,
   kvToText,
   reportInfoOf,
+  splitCellLinks,
+  tableColumnWidths,
   stripInline,
   tableToMarkdown,
   type BarChart,
@@ -479,11 +481,33 @@ function BarChartView({ chart }: { chart: BarChart }) {
 const TABLE_SHOW_ROWS = 8;
 const TABLE_MAX_ROWS = 200;
 
+/** 儲存格：裸網址變「官方連結／連結」按鈕，其餘照 inline 渲染 */
+function tableCell(cell: string, head: string): ReactNode[] {
+  const official = /官方|官網/.test(head);
+  return splitCellLinks(cell).flatMap((part, i) =>
+    part.href
+      ? [
+          <a
+            key={'u' + i}
+            className="md-cell-link"
+            href={part.href}
+            target="_blank"
+            rel="noreferrer noopener"
+          >
+            {official ? t('card_official_link') : t('card_link')}
+          </a>,
+        ]
+      : inline(part.text),
+  );
+}
+
 function TableCard({ block }: { block: Extract<Block, { t: 'table' }> }) {
   const chart = useMemo(() => chartFromTable(block.head, block.rows), [block]);
   const [view, setView] = useState<'table' | 'chart'>('table');
   const [open, setOpen] = useState(false);
   const long = block.rows.length > TABLE_SHOW_ROWS;
+  const widths = useMemo(() => tableColumnWidths(block.head, block.rows), [block]);
+  const scrollable = widths.reduce((a, b) => a + b, 0) > 340;
   const shownRows = (open ? block.rows : block.rows.slice(0, TABLE_SHOW_ROWS)).slice(
     0,
     TABLE_MAX_ROWS,
@@ -513,8 +537,16 @@ function TableCard({ block }: { block: Extract<Block, { t: 'table' }> }) {
         <BarChartView chart={chart} />
       ) : (
         <>
-          <div className="md-table">
-            <table>
+          {scrollable ? (
+            <div className="md-table-hint">{t('table_swipe_hint')}</div>
+          ) : null}
+          <div className={'md-table' + (scrollable ? ' scrollable' : '')}>
+            <table style={{ minWidth: widths.reduce((a, b) => a + b, 0) }}>
+              <colgroup>
+                {widths.map((w, j) => (
+                  <col key={j} style={{ width: w }} />
+                ))}
+              </colgroup>
               <thead>
                 <tr>
                   {block.head.map((c, j) => (
@@ -529,7 +561,7 @@ function TableCard({ block }: { block: Extract<Block, { t: 'table' }> }) {
                   <tr key={r}>
                     {row.map((c, j) => (
                       <td key={j} style={{ textAlign: block.align[j] ?? 'left' }}>
-                        {inline(c)}
+                        {tableCell(c, block.head[j] ?? '')}
                       </td>
                     ))}
                   </tr>
