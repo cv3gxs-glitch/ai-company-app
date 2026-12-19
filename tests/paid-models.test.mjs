@@ -53,7 +53,7 @@ check('merge：付費新模型隔離不試用、免費才加入試用', () => {
   assert.equal(free.quarantine, true);
   assert.equal(free.paidIsolated, undefined);
 });
-check('merge：既有付費條目隔離、手動只警告', () => {
+check('merge：既有付費條目隔離、手動付費也隔離不試用（v0.50.88）', () => {
   const existing = { ...src, id: 'k2', model: 'c/paid-model', autoManaged: true };
   const manual = { ...src, id: 'k3', model: 'e/paid2', manualModel: true };
   const r = mergeDiscovered([src, existing, manual], src, [
@@ -61,8 +61,8 @@ check('merge：既有付費條目隔離、手動只警告', () => {
   ], 1000);
   assert.equal(r.keys.find((k) => k.id === 'k2').paidIsolated, true);
   const m = r.keys.find((k) => k.id === 'k3');
-  assert.equal(m.paidIsolated, undefined);
-  assert.equal(m.paidWarning, true);
+  assert.equal(m.paidIsolated, true);
+  assert.equal(m.paidWarning, undefined);
 });
 check('router：付費隔離不自動路由', () => {
   const ranked = rankCandidates([

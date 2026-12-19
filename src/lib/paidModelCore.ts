@@ -74,3 +74,57 @@ export function shouldIsolateFromHistory(input: {
   if (input.failureCount <= 0) return false;
   return isPaymentErrorText(input.lastError || '');
 }
+
+// ---------------------------------------------------------------------------
+// 單一可路由規則（v0.50.88）：paidIsolated 永遠不自動使用，任何入口都一樣
+// （平行子代理、偵察員、聊天/翻譯、生圖 fallback、驗證、規劃、探測、圓桌）。
+// 所有挑選金鑰的地方都必須先過 isRoutableKey / routableKeys；
+// llm.chat / generateImageWithKey 另有最後防線（除非 explicit manual allow）。
+// ---------------------------------------------------------------------------
+
+export interface RoutableKeyLike {
+  apiKey?: string;
+  baseUrl?: string;
+  model?: string;
+  paidIsolated?: boolean;
+  label?: string;
+  provider?: string;
+  paidReason?: string;
+}
+
+/** 唯一自動路由判定：金鑰/端點/模型齊全且未被付費隔離。 */
+export function isRoutableKey(k: RoutableKeyLike | null | undefined): boolean {
+  return !!k && !!k.apiKey && !!k.baseUrl && !!k.model && !k.paidIsolated;
+}
+
+export function routableKeys<T extends RoutableKeyLike>(keys: T[]): T[] {
+  return keys.filter(isRoutableKey);
+}
+
+/** 手動指定/鎖定到付費隔離模型時的誠實訊息：不試用、不偷換別顆。 */
+export function paidIsolatedMessage(k: RoutableKeyLike): string {
+  const who = k.label || k.model || k.provider || '這個模型';
+  const reason = k.paidReason ? '（' + k.paidReason + '）' : '';
+  return (
+    '「' + who + '」是非免費模型，已付費隔離' + reason +
+    '，依規則不試用、不自動使用。請改選免費模型或「自動」，' +
+    '或到設定頁確認這顆模型的免費狀態後再手動解除隔離。'
+  );
+}
+
+/**
+ * 受保護條目（v0.50.88）：只有使用者手動填的模型（manualModel）與
+ * CEO 寫程式指定（ceoCodingModel 釘選）受保護；brainOrder 整串不再
+ * 視為保護（舊行為會讓菁英名單與付費隔離失效）。保護只擋移除/降權/
+ * 備援化，付費隔離照常適用（手動付費一樣隔離、不試用）。
+ */
+export function protectedIdsFor(
+  keys: Array<{ id: string; manualModel?: boolean }>,
+  ceoCodingModel?: string,
+): Set<string> {
+  const out = new Set<string>();
+  for (const k of keys) if (k.manualModel) out.add(k.id);
+  const coding = (ceoCodingModel || '').trim();
+  if (coding.startsWith('key:') && coding.length > 4) out.add(coding.slice(4));
+  return out;
+}

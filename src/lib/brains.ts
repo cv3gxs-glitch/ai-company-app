@@ -1,4 +1,5 @@
-import { isCodingOnlyKey, keyPurposes, keyVision, type AppSettings, type KeyEntry } from './store';
+import { isCodingOnlyKey, isNonTextKey, keyPurposes, keyVision, type AppSettings, type KeyEntry } from './store';
+import { isRoutableKey, paidIsolatedMessage } from './paidModelCore';
 import { modelStats, modelStatsKey } from './perf';
 import { capabilityPriorForModel, rankCandidates } from './modelRouter';
 import { healthRecordFor } from './failureLearningCore';
@@ -34,13 +35,19 @@ interface OrderedBrainItem {
 }
 
 function usable(k: KeyEntry): boolean {
-  return !!k.apiKey && !!k.baseUrl && !!k.model;
+  return isRoutableKey(k);
+}
+
+function inCooldown(k: KeyEntry): boolean {
+  const until = modelStats(modelStatsKey(k.provider, k.model), k.label || k.model).cooldownUntil;
+  return !!until && until > Date.now();
 }
 
 /** 照設定的大腦優先順序排：地端 'local' 也參與排序，不再固定塞在最後。 */
 function orderedBrainItems(keys: KeyEntry[], settings: AppSettings, estimatedPromptTokens?: number): OrderedBrainItem[] {
   const order = settings.brainOrder ?? [];
-  const available = keys.filter((k) => usable(k) && !k.paidIsolated && !isCodingOnlyKey(k));
+  // 手動排序也照樣跳過付費隔離與非文字模型（v0.50.88 單一可路由規則）
+  const available = keys.filter((k) => usable(k) && !isCodingOnlyKey(k) && !isNonTextKey(k));
   // 使用者沒手動排優先順序：交給統一 ModelRouter 依路由偏好評分
   // （速度／均衡／品質；手動排序存在時完全照手動順序，偏好不覆蓋）
   if (order.length === 0) {
@@ -53,6 +60,7 @@ function orderedBrainItems(keys: KeyEntry[], settings: AppSettings, estimatedPro
         vision: keyVision(k),
         purposes: keyPurposes(k),
         reserve: k.roster === 'reserve',
+        paidIsolated: !!k.paidIsolated,
         quarantine: !!k.quarantine || !!k.demoted || !!healthRecordFor(k.provider, k.model)?.demoted,
         healthScore: healthRecordFor(k.provider, k.model)?.score ?? null,
         capabilityScore: capabilityPriorForModel(k.provider, k.model),
@@ -96,7 +104,11 @@ function orderedBrainItems(keys: KeyEntry[], settings: AppSettings, estimatedPro
     }
   }
   if (!localAdded) out.push({ id: 'local', kind: 'local' });
-  return out;
+  // 冷卻中的雲端大腦排到最後（手動排序也跳過冷卻，v0.50.88）：
+  // 前面有能用的就先用能用的，全部冷卻時仍保留在清單尾端當最後手段
+  const ready = out.filter((it) => it.kind === 'local' || !it.key || !inCooldown(it.key));
+  const cooled = out.filter((it) => it.kind === 'cloud' && it.key && inCooldown(it.key));
+  return [...ready, ...cooled];
 }
 
 /**
@@ -111,6 +123,10 @@ export function pickBrain(opts: PickOptions): PickResult {
   }
   if (manual.startsWith('key:')) {
     const key = keys.find((k) => k.id === manual.slice(4));
+    // 手動指定到付費隔離模型：不試用、不偷換別顆，誠實說明（v0.50.88）
+    if (key && key.paidIsolated) {
+      return { brain: null, reason: paidIsolatedMessage(key) };
+    }
     // 使用者手動指定覆蓋用途標籤：就算指定寫程式專用模型也照用
     if (key && usable(key)) {
       if (needsImage && !keyVision(key) && settings.imageLocalFallback) {

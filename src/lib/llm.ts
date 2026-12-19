@@ -1,4 +1,5 @@
 import type { KeyEntry } from './store';
+import { paidIsolatedMessage } from './paidModelCore';
 import { modelStatsKey, recordModelLatency, recordModelOutcome, recordPerf } from './perf';
 import { recordError } from './diagnostics';
 import {
@@ -57,6 +58,9 @@ export interface ChatOptions {
   taskKind?: string;
   /** 能力探測（v0.50.79）：不進延遲／成功率／效能統計，探測不看速度也不污染路由量測 */
   skipStats?: boolean;
+  /** 明確手動允許付費隔離模型（v0.50.88 最後防線）：只有使用者本人明確
+   *  要求的路徑才能帶；自動路由/探測/試用一律不帶，帶了 paidIsolated 直接丟錯 */
+  allowPaidManual?: boolean;
 }
 
 type LlmError = Error & {
@@ -613,6 +617,8 @@ export async function chat(
   messages: ChatMessage[],
   opts: ChatOptions = {},
 ): Promise<ChatResult> {
+  // 最後防線（v0.50.88）：付費隔離模型永遠不自動使用，任何入口漏挑都在這裡擋下
+  if (entry.paidIsolated && !opts.allowPaidManual) throw new Error(paidIsolatedMessage(entry));
   const perfStart = typeof performance !== 'undefined' ? performance.now() : Date.now();
   const startedAt = Date.now();
   let succeeded = false;
@@ -677,8 +683,8 @@ export async function chat(
   }
 }
 
-export async function testKey(entry: KeyEntry): Promise<string> {
-  const r = await chat(entry, [{ role: 'user', content: '回一個字：好' }]);
+export async function testKey(entry: KeyEntry, opts: { allowPaidManual?: boolean } = {}): Promise<string> {
+  const r = await chat(entry, [{ role: 'user', content: '回一個字：好' }], opts);
   return r.text.trim().slice(0, 40);
 }
 
@@ -695,7 +701,9 @@ export async function generateImageWithKey(
   entry: KeyEntry,
   prompt: string,
   size = '1024x1024',
+  opts: { allowPaidManual?: boolean } = {},
 ): Promise<ImageGenResult> {
+  if (entry.paidIsolated && !opts.allowPaidManual) throw new Error(paidIsolatedMessage(entry));
   if (!entry.apiKey) throw new Error(entry.label + ' 還沒填金鑰');
   const guard = withInactivity(undefined, 120000);
   let res: Response;

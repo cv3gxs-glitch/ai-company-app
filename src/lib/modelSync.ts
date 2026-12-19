@@ -83,7 +83,7 @@ function saveModelSyncState(s: ModelSyncState): void {
 
 export interface SyncOptions {
   force?: boolean;
-  /** 受保護條目 id（brainOrder/ceoCodingModel 等） */
+  /** 受保護條目 id（manualModel＋ceoCodingModel 釘選，見 protectedIdsFor） */
   protectedIds?: Set<string>;
   fetchFn?: typeof fetch;
   now?: number;
@@ -178,9 +178,9 @@ export async function syncModels(keys: KeyEntry[], opts: SyncOptions = {}): Prom
       if (k.paidIsolated || !k.model) return k;
       const mem = byKey0.get(modelMemoryKey(k));
       if (!mem || !shouldIsolateFromHistory(mem)) return k;
-      if (k.manualModel || protectedIds.has(k.id)) return { ...k, paidWarning: true, paidReason: '曾回付費錯誤' };
+      // 手動/釘選也一樣隔離（v0.50.88），不試用
       paidIsolated.push(k.provider + ':' + k.model);
-      return { ...k, paidIsolated: true, paidReason: '曾回付費錯誤且從未成功', quarantine: false };
+      return { ...k, paidIsolated: true, paidReason: '曾回付費錯誤且從未成功', paidWarning: undefined, quarantine: false };
     });
   } catch { /* 記憶讀不到就不清理 */ }
 

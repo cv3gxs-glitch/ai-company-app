@@ -11,6 +11,7 @@ import { runCloudScript } from './cloudScript';
 import { cancelTaskRecord, failTaskRecord, startTaskRecord, succeedTaskRecord } from './taskMachine';
 import { recordDiag } from './diagnostics';
 import { makeAbortError } from './appError';
+import { isRoutableKey } from './paidModelCore';
 import {
   assignParallelModels,
   formatParallelResults,
@@ -48,7 +49,7 @@ const SUBAGENT_SYSTEM =
 /** 依 ModelRouter 排名＋供應商去重，把可用金鑰分配給模型子任務 */
 function assignKeys(ctx: ParallelCtx, modelSubs: ParallelSubtask[]): Array<KeyEntry | null> {
   const usable = ctx.keys.filter(
-    (k) => k.apiKey && k.baseUrl && k.model && !isCodingOnlyKey(k) && !isNonTextKey(k),
+    (k) => isRoutableKey(k) && !isCodingOnlyKey(k) && !isNonTextKey(k),
   );
   if (!usable.length) return modelSubs.map(() => null);
   const brainOrder = ctx.settings.brainOrder ?? [];
@@ -63,6 +64,7 @@ function assignKeys(ctx: ParallelCtx, modelSubs: ParallelSubtask[]): Array<KeyEn
       vision: keyVision(k),
       priority: brainOrder.includes(k.id) ? brainOrder.indexOf(k.id) : brainOrder.length + i,
       reserve: k.roster === 'reserve',
+      paidIsolated: !!k.paidIsolated,
         quarantine: !!k.quarantine,
       demoted: !!k.demoted,
       capabilityScore: capabilityPriorForModel(k.provider, k.model),

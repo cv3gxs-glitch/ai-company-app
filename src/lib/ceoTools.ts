@@ -38,6 +38,7 @@ import {
 import { toolReadEmail, toolSearchEmail, toolSendEmail } from './gmail';
 import { runBrowseWeb } from './ceoBrowser';
 import { runSpawnParallel } from './parallel';
+import { isRoutableKey } from './paidModelCore';
 import {
   addModelRule,
   findKeyForMemory,
@@ -232,7 +233,7 @@ async function requireLocalModel(id: string, label: string): Promise<void> {
 }
 
 function pickCloudKey(keys: KeyEntry[], modelHint: string): KeyEntry | null {
-  const usable = keys.filter((k) => k.apiKey && k.baseUrl && k.model && !k.paidIsolated && !isCodingOnlyKey(k) && !isNonTextKey(k));
+  const usable = keys.filter((k) => isRoutableKey(k) && !isCodingOnlyKey(k) && !isNonTextKey(k));
   if (!usable.length) return null;
   const hint = modelHint.trim().toLowerCase();
   if (hint && hint !== 'auto') {
@@ -853,8 +854,8 @@ async function runCeoToolInner(
     if (!prompt) return { text: '缺少 prompt。' };
     const forceLocal = name === 'generate_image_local' || a.local === true;
     const imageKey =
-      ctx.keys.find((k) => k.id === ctx.settings.imageKeyId && k.apiKey && keyImage(k) && !isCodingOnlyKey(k)) ||
-      ctx.keys.find((k) => k.apiKey && keyImage(k) && !isCodingOnlyKey(k)) ||
+      ctx.keys.find((k) => k.id === ctx.settings.imageKeyId && isRoutableKey(k) && keyImage(k) && !isCodingOnlyKey(k)) ||
+      ctx.keys.find((k) => isRoutableKey(k) && keyImage(k) && !isCodingOnlyKey(k)) ||
       null;
     const tryLocal = async (): Promise<CeoToolResult | null> => {
       if (!isNative()) return null;
@@ -1144,7 +1145,7 @@ async function runCeoToolInner(
     // 圓桌是一般討論：寫程式專用／非文字模型不進；Groq 有 8000 TPM 預算，
     // 多輪圓桌很容易爆，有其他模型時先不用它（只剩它時照用）
     const roundtableKeys = ctx.keys.filter(
-      (k) => k.apiKey && k.baseUrl && k.model && !k.paidIsolated && !isCodingOnlyKey(k) && !isNonTextKey(k),
+      (k) => isRoutableKey(k) && !isCodingOnlyKey(k) && !isNonTextKey(k),
     );
     const withoutBudget = roundtableKeys.filter((k) => !tpmBudgetFor(k.provider, k.baseUrl));
     const models = (withoutBudget.length >= 2 ? withoutBudget : roundtableKeys).map((k) => ({

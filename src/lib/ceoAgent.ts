@@ -14,7 +14,17 @@ import { formatSkillsPrompt } from './skillStore';
 import { formatGoalsPrompt } from './goalStore';
 import { scheduleMemoryExtraction } from './memoryExtract';
 import { loadKeys, loadSettings, saveKeys } from './store';
-import { isPaymentErrorText } from './paidModelCore';
+import { isPaymentErrorText, isRoutableKey, paidIsolatedMessage, routableKeys } from './paidModelCore';
+import {
+  appendReadFailureAction,
+  artifactEntryViolation,
+  artifactSizeViolation,
+  commitConflicts,
+  deleteStagedDecision,
+  knownBuildWorkflow,
+  matchBuildRun,
+  validateCheckpointIdentity,
+} from './ceoSafetyCore';
 import { compileErrorDigest, extractErrorLog } from './buildLog';
 import { isAbortError, makeAbortError } from './appError';
 import {
@@ -46,8 +56,8 @@ import {
 import { isNative, LocalModel } from './native';
 import {
   GhConflictError,
+  GhHttpError,
   cancelWorkflowRun,
-  dispatchWorkflow,
   dispatchWorkflowInputs,
   ensureRepo,
   ensureInitialCommit,
@@ -365,6 +375,9 @@ export function stopCeo(): void {
   currentAbort?.abort();
 }
 
+/** 使用者明確取消（不是暫停）的任務：結束時清掉 checkpoint，不留暫存 */
+let cancelRequestedTaskId = '';
+
 function logTask(taskId: string, kind: string, text: string): void {
   try {
     // TaskMachine：同步目前步驟（只在 running 時、內部節流，不影響流程）
@@ -589,6 +602,7 @@ async function runCrossModelVerification(
           vision: keyVision(k),
           purposes: keyPurposes(k),
           reserve: k.roster === 'reserve',
+          paidIsolated: !!k.paidIsolated,
         quarantine: !!k.quarantine || !!k.demoted || !!health?.demoted,
           healthScore: health?.score ?? null,
           priority: order.indexOf(k.id) < 0 ? 1000 + i : order.indexOf(k.id),
@@ -1089,8 +1103,8 @@ async function classifyCeoIntent(
 // ---------------------------------------------------------------------------
 
 function usableKeys(keys: KeyEntry[]): KeyEntry[] {
-  // v0.50.83 付費隔離模型不進自動路由；使用者手動指定（locked）走 orderedCandidates 特例
-  return keys.filter((k) => !!k.apiKey && !!k.baseUrl && !!k.model && !k.paidIsolated);
+  // 單一可路由規則（v0.50.88）：付費隔離永遠不自動使用，手動指定也不例外
+  return routableKeys(keys);
 }
 
 /** CEO 只用雲端模型：地端選項與已刪除／未填好的金鑰一律回到自動模式 */
@@ -1180,6 +1194,7 @@ function autoOrderedKeys(
         vision: keyVision(k),
         purposes: keyPurposes(k),
         reserve: k.roster === 'reserve',
+        paidIsolated: !!k.paidIsolated,
         quarantine: !!k.quarantine || !!k.demoted,
         priority: idx(k),
         pinned: !!prefId && k.id === prefId,
@@ -1251,9 +1266,9 @@ async function isolatePaidKey(key: KeyEntry, reason: string): Promise<void> {
     const all = await loadKeys();
     let changed = false;
     const next = all.map((k) => {
-      if (k.id !== key.id || k.paidIsolated || k.manualModel) return k;
+      if (k.id !== key.id || k.paidIsolated) return k;
       changed = true;
-      return { ...k, paidIsolated: true, paidReason: reason, quarantine: false };
+      return { ...k, paidIsolated: true, paidReason: reason, paidWarning: undefined, quarantine: false };
     });
     if (changed) await saveKeys(next);
   } catch { /* 持久化失敗不擋任務；本次已用 deadKeys 排除 */ }
@@ -1273,9 +1288,11 @@ function orderedCandidates(
   const usable = usableKeys(keys);
   const lockedId = lockedChoiceKeyId(choice);
   if (lockedId) {
-    // 使用者手動指定就只用那一顆：覆蓋用途標籤與 TPM 預算，不排序、不輪替
-    const only = keys.find((k) => k.id === lockedId && !!k.apiKey && !!k.baseUrl && !!k.model);
+    // 使用者手動指定就只用那一顆：覆蓋用途標籤與 TPM 預算，不排序、不輪替。
+    // 但付費隔離不試用（v0.50.88）：指定到付費模型回空清單，由 callModel 誠實說明。
+    const only = keys.find((k) => k.id === lockedId && isRoutableKey(k));
     if (only) return [only];
+    if (keys.some((k) => k.id === lockedId && k.paidIsolated)) return [];
   }
   let list = autoOrderedKeys(keys, settings, purpose, memories, budgetOpts);
   if (offset > 0 && list.length > 1) {
@@ -1293,6 +1310,7 @@ function orderedCandidates(
       vision: keyVision(k),
       purposes: keyPurposes(k),
       reserve: k.roster === 'reserve',
+      paidIsolated: !!k.paidIsolated,
         quarantine: !!k.quarantine || !!k.demoted,
       priority: i,
       stats: { cooldownUntil: cooldowns[k.id] || null },
@@ -1356,7 +1374,14 @@ async function initTaskModelOffset(
       return 0;
     }
     {
-      logTask(taskId, 'model', '指定的模型金鑰尚未填好（API Key、端點或模型名稱缺漏）');
+      const named = keys.find((x) => x.id === lockedId);
+      logTask(
+        taskId,
+        'model',
+        named?.paidIsolated
+          ? paidIsolatedMessage(named)
+          : '指定的模型金鑰尚未填好（API Key、端點或模型名稱缺漏）',
+      );
     }
   }
   let memories: Record<string, ModelMemory> = {};
@@ -1531,6 +1556,7 @@ async function callModel(
   if (candidates.length === 0) {
     if (lockedId) {
       const named = opts.keys.find((k) => k.id === lockedId);
+      if (named?.paidIsolated) throw new Error(paidIsolatedMessage(named));
       throw new Error(
         `你指定的模型「${named ? keyLabelOf(named) : lockedId}」金鑰尚未填好（API Key、端點、模型名稱都要有），` +
           '請到「設定」補齊或到 CEO 模型選單改選其他模型。',
@@ -1677,7 +1703,7 @@ async function callModel(
         }
         if (isPaymentErrorText(msg, errStatusOf(e))) {
           await recordModelFailure(key, 'auth', { message: msg });
-          if (!lockedId) await isolatePaidKey(key, '執行期回付費錯誤');
+          await isolatePaidKey(key, '執行期回付費錯誤');
           throw new Error(`${who} 是付費模型（${msg.slice(0, 160)}），已直接隔離、不再試用。請改用「自動」讓免費模型接手。`);
         }
         if (isRateLimitText(msg) || errStatusOf(e) === 429) {
@@ -2026,7 +2052,13 @@ interface RunCtx {
   repoInfo: GhRepo | null;
   tree: GhTreeEntry[];
   treePaths: Set<string>;
+  /** 開始工作時遠端 base 就有的檔案（delete 判定用，不隨暫存變動） */
+  basePaths: Set<string>;
+  /** base 每個檔案的 blob sha（commit 遠端衝突逐檔比對用） */
+  baseShas: Record<string, string>;
   headSha: string;
+  /** 暫存修改所基於的遠端 commit（checkpoint 身分） */
+  baseHeadSha: string;
   stagedWrites: Record<string, StagedFile>;
   stagedDeletes: Set<string>;
   filesTouched: Set<string>;
@@ -2377,7 +2409,16 @@ async function initRepoCtx(
   }
 
   const treePaths = new Set<string>();
-  for (const e of tree) if (e.type === 'blob') treePaths.add(e.path);
+  const basePaths = new Set<string>();
+  const baseShas: Record<string, string> = {};
+  for (const e of tree) {
+    if (e.type === 'blob') {
+      treePaths.add(e.path);
+      basePaths.add(e.path);
+      if (e.sha) baseShas[e.path] = e.sha;
+    }
+  }
+  let baseHeadSha = headSha;
 
   const stagedWrites: Record<string, StagedFile> = {};
   const stagedDeletes = new Set<string>();
@@ -2417,7 +2458,33 @@ async function initRepoCtx(
   let restoredSelfCheck = false;
   try {
     const cp = await loadCeoCheckpoint(task.id);
-    if (cp) {
+    const identity = cp ? validateCheckpointIdentity(cp, owner + '/' + repo) : null;
+    if (cp && identity && !identity.ok) {
+      // 身分對不上（串到別的 repo/內容損壞）：丟棄，絕不把別人的暫存套上來
+      logTask(task.id, 'file', '上次暫存修改身分驗證失敗（' + (identity.reason || '') + '），已丟棄不套用');
+      await clearCeoCheckpoint(task.id);
+    } else if (cp) {
+      if (cp.baseHeadSha && headSha && cp.baseHeadSha !== headSha) {
+        // 遠端在中斷期間被改過：暫存照接回，但 commit 時逐檔衝突檢查把關；
+        // base 改用 checkpoint 當時的樹，才能比出遠端動了哪些檔
+        logTask(task.id, 'file', '遠端在中斷期間有新 commit，暫存修改照接回；commit 前會逐檔檢查衝突');
+        baseHeadSha = cp.baseHeadSha;
+        try {
+          const baseTree = await getRepoTree(token, owner, repo, cp.baseHeadSha);
+          for (const k of Object.keys(baseShas)) delete baseShas[k];
+          basePaths.clear();
+          for (const e of baseTree) {
+            if (e.type === 'blob') {
+              basePaths.add(e.path);
+              if (e.sha) baseShas[e.path] = e.sha;
+            }
+          }
+        } catch {
+          /* base 樹讀不到就用目前樹，commit 衝突檢查仍以 head 變化為準 */
+        }
+      } else if (cp.baseHeadSha) {
+        baseHeadSha = cp.baseHeadSha;
+      }
       for (const [p, content] of Object.entries(cp.stagedWrites || {})) {
         stagedWrites[p] = { content };
         treePaths.add(p);
@@ -2457,7 +2524,10 @@ async function initRepoCtx(
     repoInfo,
     tree,
     treePaths,
+    basePaths,
+    baseShas,
     headSha,
+    baseHeadSha,
     stagedWrites,
     stagedDeletes,
     filesTouched,
@@ -2554,7 +2624,10 @@ async function initAssistantCtx(
     repoInfo: null,
     tree: [],
     treePaths: new Set(),
+    basePaths: new Set(),
+    baseShas: {},
     headSha: '',
+    baseHeadSha: '',
     stagedWrites: {},
     stagedDeletes: new Set(),
     filesTouched: new Set(),
@@ -2721,6 +2794,9 @@ function persistCheckpoint(ctx: RunCtx): void {
     stagedDeletes: Array.from(ctx.stagedDeletes),
     filesTouched: Array.from(ctx.filesTouched),
     selfChecked: ctx.selfCheckDone,
+    repo: ctx.owner && ctx.repo ? ctx.owner + '/' + ctx.repo : undefined,
+    baseHeadSha: ctx.baseHeadSha || undefined,
+    stagedSnapshot: true,
   });
 }
 
@@ -2746,6 +2822,9 @@ async function savePauseCheckpoint(
     stagedDeletes: Array.from(ctx.stagedDeletes),
     filesTouched: Array.from(ctx.filesTouched),
     selfChecked: ctx.selfCheckDone,
+    repo: ctx.owner && ctx.repo ? ctx.owner + '/' + ctx.repo : undefined,
+    baseHeadSha: ctx.baseHeadSha || undefined,
+    stagedSnapshot: true,
     messages: recent,
     mode: ctx.mode,
     state: {
@@ -3028,15 +3107,49 @@ async function commitStaged(ctx: RunCtx, message: string): Promise<{ ok: boolean
       const seeded = await ensureInitialCommit(ctx.token, ctx.owner, ctx.repo, ctx.branch);
       if (seeded) logTask(ctx.task.id, 'repo', `空 repo 已補上初始 commit（${ctx.owner}/${ctx.repo}）`);
     }
-    // 推送前先對齊 GitHub 遠端最新 commit：若期間被別的管道改過，改用最新樹當基礎，避免覆蓋或衝突
+    // 推送前檢查遠端 head 是否在工作期間被改過（v0.50.88）：
+    // 逐檔比對暫存路徑的 base/remote blob sha，動到同一檔就中止並回報，
+    // 絕不直接採用遠端 head 當基礎把別人的改動蓋掉；沒重疊才安全接上新 head。
     try {
       const remoteHead = await getBranchHead(ctx.token, ctx.owner, ctx.repo, ctx.branch);
-      if (remoteHead && remoteHead !== ctx.headSha) {
-        logTask(ctx.task.id, 'repo', `偵測到遠端最新 commit ${remoteHead.slice(0, 7)}，改用最新版本作為推送基礎`);
+      if (remoteHead && ctx.baseHeadSha && remoteHead !== ctx.baseHeadSha) {
+        const remoteTree = await getRepoTree(ctx.token, ctx.owner, ctx.repo, remoteHead);
+        const remoteShas: Record<string, string> = {};
+        for (const e of remoteTree) if (e.type === 'blob' && e.sha) remoteShas[e.path] = e.sha;
+        const stagedPaths = [...new Set([...Object.keys(writes), ...deletes])];
+        const conflicts = commitConflicts(stagedPaths, ctx.baseShas, remoteShas);
+        if (conflicts.length) {
+          logTask(ctx.task.id, 'repo', '遠端衝突，commit 中止：' + conflicts.join('、'));
+          return {
+            ok: false,
+            text:
+              'commit 中止：遠端在你工作期間被更新（' + remoteHead.slice(0, 7) + '），' +
+              '而且動到了你也要改的檔案：' + conflicts.join('、') + '。' +
+              '暫存修改都還留著，沒有推上去。請先 read_file 讀這些檔案的最新內容，' +
+              '把你的修改重新套到最新版上（edit_file），再 self_check 後 commit。',
+          };
+        }
+        logTask(ctx.task.id, 'repo', `遠端有新 commit ${remoteHead.slice(0, 7)}，與暫存檔案無重疊，接上最新版本推送`);
         ctx.headSha = remoteHead;
+        ctx.baseHeadSha = remoteHead;
+        ctx.tree = remoteTree;
+        ctx.baseShas = remoteShas;
+        ctx.basePaths = new Set(Object.keys(remoteShas));
+        ctx.treePaths = new Set([
+          ...Object.keys(remoteShas).filter((path) => !ctx.stagedDeletes.has(path)),
+          ...Object.keys(ctx.stagedWrites),
+        ]);
+      } else if (remoteHead && !ctx.baseHeadSha) {
+        ctx.headSha = remoteHead;
+        ctx.baseHeadSha = remoteHead;
       }
-    } catch {
-      /* 讀不到就照原本流程，pushChanges 仍會再檢查一次 */
+    } catch (e) {
+      // 衝突檢查本身失敗（讀不到遠端）就中止，不要盲推
+      return {
+        ok: false,
+        text: 'commit 中止：推送前讀不到遠端最新狀態，無法確認沒有衝突（' +
+          (e instanceof Error ? e.message : String(e)) + '）。暫存修改都還留著，稍後再 commit。',
+      };
     }
     const r = await pushChanges(
       ctx.token,
@@ -3049,6 +3162,12 @@ async function commitStaged(ctx: RunCtx, message: string): Promise<{ ok: boolean
       ctx.headSha || undefined,
     );
     ctx.headSha = r.commit;
+    ctx.baseHeadSha = r.commit;
+    for (const path of Object.keys(writes)) ctx.basePaths.add(path);
+    for (const path of deletes) {
+      ctx.basePaths.delete(path);
+      delete ctx.baseShas[path];
+    }
     const changed = [...new Set([...Object.keys(writes), ...deletes])];
     for (const p of Object.keys(writes)) ctx.filesTouched.add(p);
     for (const p of deletes) ctx.filesTouched.add(p);
@@ -3149,32 +3268,48 @@ async function findRunForCommit(
   commitSha: string,
   pushedAt: number,
 ): Promise<GhRun | null> {
-  const match = (runs: GhRun[]): GhRun | null => {
-    const bySha = runs.find((r) => r.head_sha === commitSha);
-    if (bySha) return bySha;
-    const fresh = runs.find(
-      (r) =>
-        (r.head_branch === ctx.branch || !r.head_branch) &&
-        new Date(r.created_at).getTime() >= pushedAt - 15000,
-    );
-    return fresh || null;
-  };
-  let run = match(await listRuns(ctx.token, ctx.owner, ctx.repo, ctx.branch, 10));
+  void pushedAt;
+  // 已知 build workflow 的路徑集合（tree＋暫存中的 workflow 檔）
+  const workflowPaths = [
+    ...new Set([
+      ...workflowFilesIn(ctx.tree),
+      ...Array.from(ctx.treePaths).filter((path) => /^\.github\/workflows\/[^/]+\.ya?ml$/i.test(path)),
+      ...Object.keys(ctx.stagedWrites).filter((path) => /^\.github\/workflows\/[^/]+\.ya?ml$/i.test(path)),
+    ]),
+  ];
+  const buildPath = knownBuildWorkflow(workflowPaths);
+  const match = (runs: GhRun[]): GhRun | null =>
+    matchBuildRun(runs, { branch: ctx.branch, headSha: commitSha, workflowPaths });
+  let run = match(await listRuns(ctx.token, ctx.owner, ctx.repo, ctx.branch, 20));
   if (run) return run;
   for (let i = 0; i < 3; i++) {
     await sleep(5000, ctx.signal);
-    run = match(await listRuns(ctx.token, ctx.owner, ctx.repo, ctx.branch, 10));
+    run = match(await listRuns(ctx.token, ctx.owner, ctx.repo, ctx.branch, 20));
     if (run) return run;
   }
-  const workflows = Array.from(ctx.treePaths)
-    .filter((p) => /^\.github\/workflows\/[^/]+\.(ya?ml)$/i.test(p))
-    .concat(workflowFilesIn(ctx.tree).filter((p) => !ctx.treePaths.has(p)));
-  for (const wf of Array.from(new Set(workflows))) {
-    await dispatchWorkflow(ctx.token, ctx.owner, ctx.repo, wf, ctx.branch).catch(() => false);
+  // push 沒觸發編譯：只手動觸發已知 build workflow 一支（v0.50.88），
+  // 不再把 repo 裡所有 workflow 全部 dispatch；失敗要回報原因。
+  if (!buildPath) {
+    logTask(
+      ctx.task.id,
+      'error',
+      '找不到已知的 build workflow（.github/workflows/build.yml 或唯一一支 workflow），沒有自動觸發任何 workflow',
+    );
+    return null;
   }
+  const dispatched = await dispatchWorkflowInputs(ctx.token, ctx.owner, ctx.repo, buildPath, ctx.branch);
+  if (!dispatched.ok) {
+    logTask(
+      ctx.task.id,
+      'error',
+      `手動觸發 build workflow ${buildPath} 失敗：${dispatched.error || '未知錯誤'}（workflow 要宣告 workflow_dispatch，token 要有 Actions/Workflows 寫入權限）`,
+    );
+    return null;
+  }
+  logTask(ctx.task.id, 'repo', `push 未觸發編譯，已手動觸發 ${buildPath}`);
   for (let i = 0; i < 18; i++) {
     await sleep(5000, ctx.signal);
-    run = match(await listRuns(ctx.token, ctx.owner, ctx.repo, ctx.branch, 10));
+    run = match(await listRuns(ctx.token, ctx.owner, ctx.repo, ctx.branch, 20));
     if (run) return run;
   }
   return null;
@@ -3919,8 +4054,40 @@ function createAgentToolHandlers(env: AgentToolEnv): Record<string, AgentToolHan
           resultLines.push('view_artifact：產物「' + art.name + '」已過期，無法下載。');
           return;
         }
+        // 大小上限（v0.50.88）：產物 bytes／檔案數／單檔／解壓總量都查，防 zip bomb
+        const sizeViolation = artifactSizeViolation(art.size_in_bytes || 0);
+        if (sizeViolation) {
+          resultLines.push('view_artifact：' + sizeViolation + '。');
+          return;
+        }
         const zip = await getArtifactZip(ctx.token, ctx.owner, ctx.repo, art.id);
-        const files = unzipSync(zip);
+        const zipViolation = artifactSizeViolation(0, zip.length);
+        if (zipViolation) {
+          resultLines.push('view_artifact：' + zipViolation + '。');
+          return;
+        }
+        const seen = { entries: 0, totalBytes: 0 };
+        let entryViolation: string | null = null;
+        const files = unzipSync(zip, {
+          filter: (file) => {
+            if (file.name.endsWith('/')) return false;
+            const violation = artifactEntryViolation(
+              { name: file.name, originalSize: file.originalSize },
+              seen,
+            );
+            if (violation) {
+              if (!entryViolation) entryViolation = violation;
+              return false; // 超限的檔不解壓，記憶體有界
+            }
+            seen.entries += 1;
+            seen.totalBytes += file.originalSize;
+            return true;
+          },
+        });
+        if (entryViolation) {
+          resultLines.push('view_artifact：' + entryViolation + '。');
+          return;
+        }
         const allNames = Object.keys(files).filter((n) => !n.endsWith('/'));
         const pat = String(args.path ?? '').trim().toLowerCase();
         const wanted = pat ? allNames.filter((n) => n.toLowerCase().includes(pat)) : allNames;
@@ -4072,10 +4239,21 @@ function createAgentToolHandlers(env: AgentToolEnv): Record<string, AgentToolHan
         }
         let current = '';
         if (ctx.stagedWrites[path]) current = ctx.stagedWrites[path].content;
-        else if (ctx.treePaths.has(path)) {
+        else if (ctx.treePaths.has(path) || ctx.basePaths.has(path)) {
           try {
             current = await getRepoFile(ctx.token, ctx.owner, ctx.repo, path, ctx.branch);
-          } catch {
+          } catch (e) {
+            // 讀不到既有檔就中止（v0.50.88）：只有 404 才是新檔；
+            // 其他錯誤當空檔追加會把原檔覆蓋掉，絕不能這樣做
+            const status = e instanceof GhHttpError ? e.status : undefined;
+            if (appendReadFailureAction(status) === 'abort') {
+              resultLines.push(
+                'append_file ' + path + ' 中止：讀取既有檔案失敗（' +
+                  (e instanceof Error ? e.message : String(e)) +
+                  '），為避免覆蓋原檔沒有追加。請先 read_file 確認檔案狀態後再試。',
+              );
+              return;
+            }
             current = '';
           }
         }
@@ -4140,14 +4318,23 @@ function createAgentToolHandlers(env: AgentToolEnv): Record<string, AgentToolHan
       if (fileGuard(name)) return;
       try {
         const path = normalizePath(String(args.path ?? ''));
-        if (ctx.stagedWrites[path]) {
+        const decision = deleteStagedDecision({
+          hasStagedWrite: !!ctx.stagedWrites[path],
+          inBase: ctx.basePaths.has(path),
+          inTree: ctx.treePaths.has(path),
+        });
+        if (decision === 'missing') {
+          resultLines.push('delete_file ' + path + '：檔案不存在');
+        } else if (decision === 'remove-staged') {
           delete ctx.stagedWrites[path];
           ctx.treePaths.delete(path);
           ctx.modelDirty = true;
           ctx.selfCheckDone = false;
           persistCheckpoint(ctx);
           resultLines.push('delete_file ' + path + '：已移除暫存的新檔案（還沒推上 GitHub）');
-        } else if (ctx.treePaths.has(path)) {
+        } else {
+          // base 既有檔（就算有暫存編輯）要真的排入刪除，commit 時刪掉 GitHub 上的檔
+          delete ctx.stagedWrites[path];
           ctx.treePaths.delete(path);
           ctx.stagedDeletes.add(path);
           ctx.filesTouched.add(path);
@@ -4155,8 +4342,6 @@ function createAgentToolHandlers(env: AgentToolEnv): Record<string, AgentToolHan
           ctx.selfCheckDone = false;
           persistCheckpoint(ctx);
           resultLines.push('delete_file ' + path + '：已排入刪除');
-        } else {
-          resultLines.push('delete_file ' + path + '：檔案不存在');
         }
         logTask(taskId, 'file', `刪除 ${path}`);
       } catch (e) {
@@ -5273,6 +5458,14 @@ async function beginRun(taskId: string, stage: string): Promise<AbortSignal> {
 
 function finishRun(): void {
   const finishedTaskId = currentRunTaskId;
+  // 完成或明確取消就清 checkpoint（v0.50.88）；暫停/失敗保留供續跑
+  if (finishedTaskId) {
+    const doneTask = getCeoTask(finishedTaskId);
+    if (doneTask?.status === 'success' || cancelRequestedTaskId === finishedTaskId) {
+      void clearCeoCheckpoint(finishedTaskId);
+    }
+    if (cancelRequestedTaskId === finishedTaskId) cancelRequestedTaskId = '';
+  }
   // TaskMachine 收尾：依任務最終狀態登記（handleTaskError 已登記終態時不重複轉移）
   if (currentRunTaskId) {
     const rec = getTaskRecord(currentRunTaskId);
@@ -5886,9 +6079,11 @@ export async function cancelCeoTask(taskId: string): Promise<void> {
   const task = getCeoTask(taskId);
   if (!task) return;
   if (getCeoState().busy && getCeoState().activeTaskId === taskId) {
+    cancelRequestedTaskId = taskId;
     stopCeo();
     return;
   }
+  await clearCeoCheckpoint(taskId);
   // TaskMachine：取消與失敗分開登記（沒有紀錄的舊任務先建立）
   const existingRec = getTaskRecord(taskId);
   if (!existingRec)
@@ -6351,6 +6546,7 @@ async function revertCeoToStableLocked(taskId: string, input: CeoRunInput): Prom
     return;
   }
   const targetSha = mem.stableSha;
+  await clearCeoCheckpoint(taskId);
   patchCeoTask(taskId, { status: 'running', phase: '還原到上次穩定版…', error: undefined });
   logTask(taskId, 'revert', '開始還原到上次穩定版 ' + targetSha.slice(0, 7));
   let revertCtx: RunCtx | null = null;

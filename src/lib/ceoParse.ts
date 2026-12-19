@@ -2,7 +2,7 @@
 // 使用者訊息的 repo／意圖關鍵字判斷、模型 <ceo> 工具指令解析、串流可見文字過濾。
 // 全部是純函式（唯一外部相依是 toolRegistry 的工具名單），方便單獨測試。
 
-import { TOOL_NAMES } from './toolRegistry';
+import { TOOL_NAMES } from './toolRegistry.ts';
 
 export function cleanIncoming(text: string): string {
   return text.replace(/\s+/g, ' ').trim().slice(0, 40) || '新任務';
@@ -88,6 +88,8 @@ export interface ParsedResponse {
   actions: CeoAction[];
   prose: string;
   invalid?: string;
+  /** ask_user/finish 之後被截斷的終端工具名（後面的動作未執行） */
+  truncatedAfterTerminal?: string;
 }
 
 // 工具名單一來源：toolRegistry（強化階段 3），不要在這裡手寫清單
@@ -132,15 +134,69 @@ export function tryJsonParseLoose(raw: string): { ok: true; data: unknown } | { 
   }
 }
 
+/** ask_user / finish 是終端動作：後面的動作一律不執行（v0.50.88） */
+export const TERMINAL_TOOLS = new Set(['ask_user', 'finish']);
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return !!v && typeof v === 'object' && !Array.isArray(v);
+}
+
+/**
+ * 解析一塊工具 JSON（嚴格，v0.50.88）：每一項必須是 plain object、
+ * 有 tool 名、args（若有）必須是 plain object（字串 args 要能 parse 成
+ * plain object）。任一項不合格整塊 invalid，不默默丟掉或補 {} 硬跑。
+ */
+function parseActionBlock(jsonText: string): { actions: CeoAction[] } | { invalid: string } {
+  const parsedJson = tryJsonParseLoose(jsonText);
+  if (!parsedJson.ok) return { invalid: parsedJson.error };
+  const data = parsedJson.data;
+  const rawList: unknown[] = Array.isArray(data) ? data : [data];
+  const flat: unknown[] = [];
+  for (const item of rawList) {
+    if (isPlainObject(item) && 'calls' in item) {
+      if (!Array.isArray(item.calls)) return { invalid: 'calls 必須是陣列' };
+      flat.push(...item.calls);
+    } else {
+      flat.push(item);
+    }
+  }
+  const actions: CeoAction[] = [];
+  for (const item of flat) {
+    if (!isPlainObject(item)) return { invalid: '工具指令每一項必須是物件' };
+    const tool = normalizeToolName(String(item.tool ?? item.name ?? ''));
+    if (!tool) return { invalid: '工具指令缺少 tool 名稱' };
+    let args: unknown = item.args ?? item.arguments ?? {};
+    if (typeof args === 'string') {
+      try {
+        args = JSON.parse(args);
+      } catch {
+        return { invalid: tool + ' 的 args 字串不是有效 JSON' };
+      }
+    }
+    if (!isPlainObject(args)) return { invalid: tool + ' 的 args 必須是物件' };
+    actions.push({ tool, args });
+  }
+  if (actions.length === 0) return { invalid: '區塊裡沒有可用的 tool 呼叫' };
+  return { actions };
+}
+
 export function parseCeoResponse(raw: string): ParsedResponse {
   const text = raw.trim();
+  // 多個 <ceo> 區塊全部解析（v0.50.88）：以前只讀第一塊，後面的被默默丟掉
+  const blocks = [...text.matchAll(/<ceo>([\s\S]*?)<\/ceo>/gi)].map((m) => m[1].trim());
+  if (blocks.length > 0) {
+    const prose = stripCeoTagText(text);
+    const actions: CeoAction[] = [];
+    for (const block of blocks) {
+      const parsed = parseActionBlock(block);
+      if ('invalid' in parsed) return { actions: [], prose, invalid: parsed.invalid };
+      actions.push(...parsed.actions);
+    }
+    return finishParse(actions, prose);
+  }
   let jsonText = '';
   let prose = text;
-  const tag = /<ceo>([\s\S]*?)<\/ceo>/i.exec(text);
-  if (tag) {
-    jsonText = tag[1].trim();
-    prose = (text.slice(0, tag.index) + text.slice(tag.index + tag[0].length)).trim();
-  } else if (/<ceo>/i.test(text)) {
+  if (/<ceo>/i.test(text)) {
     // 模型漏了結尾 </ceo>：從 <ceo> 之後一路抓到結尾，仍試著解析工具指令
     const open = text.search(/<ceo>/i);
     prose = text.slice(0, open).trim();
@@ -165,50 +221,22 @@ export function parseCeoResponse(raw: string): ParsedResponse {
     }
     return { actions: [], prose };
   }
-  const parsedJson = tryJsonParseLoose(jsonText);
-  if (!parsedJson.ok) {
-    return { actions: [], prose: stripCeoTagText(prose), invalid: parsedJson.error };
-  }
-  try {
-    const data = parsedJson.data;
-    const rawList: unknown[] = Array.isArray(data) ? data : [data];
-    const flat: unknown[] = [];
-    for (const item of rawList) {
-      if (item && typeof item === 'object' && Array.isArray((item as { calls?: unknown[] }).calls)) {
-        flat.push(...((item as { calls: unknown[] }).calls || []));
-      } else {
-        flat.push(item);
-      }
-    }
-    const actions: CeoAction[] = [];
-    for (const item of flat) {
-      if (!item || typeof item !== 'object') continue;
-      const rec = item as Record<string, unknown>;
-      const tool = normalizeToolName(String(rec.tool ?? rec.name ?? ''));
-      let args: unknown = rec.args ?? rec.arguments ?? {};
-      if (typeof args === 'string') {
-        try {
-          args = JSON.parse(args);
-        } catch {
-          args = {};
-        }
-      }
-      if (tool) {
-        actions.push({
-          tool,
-          args: args && typeof args === 'object' ? (args as Record<string, unknown>) : {},
-        });
-      }
-    }
-    if (actions.length === 0) return { actions: [], prose: stripCeoTagText(prose), invalid: '區塊裡沒有可用的 tool 呼叫' };
-    return { actions, prose: stripCeoTagText(prose) };
-  } catch (e) {
+  const parsed = parseActionBlock(jsonText);
+  if ('invalid' in parsed) return { actions: [], prose: stripCeoTagText(prose), invalid: parsed.invalid };
+  return finishParse(parsed.actions, stripCeoTagText(prose));
+}
+
+/** 終端動作截斷：ask_user/finish 之後的動作不執行 */
+function finishParse(actions: CeoAction[], prose: string): ParsedResponse {
+  const terminalIdx = actions.findIndex((a) => TERMINAL_TOOLS.has(a.tool));
+  if (terminalIdx >= 0 && terminalIdx < actions.length - 1) {
     return {
-      actions: [],
-      prose: stripCeoTagText(prose),
-      invalid: e instanceof Error ? e.message : 'JSON 解析失敗',
+      actions: actions.slice(0, terminalIdx + 1),
+      prose,
+      truncatedAfterTerminal: actions[terminalIdx].tool,
     };
   }
+  return { actions, prose };
 }
 
 /** 串流時只顯示給使用者看的文字：藏起模型寫給系統的 <ceo> 工具指令 */

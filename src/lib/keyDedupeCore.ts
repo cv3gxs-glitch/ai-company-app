@@ -100,8 +100,8 @@ export function dedupeKeyEntries<T extends DedupeEntry>(
       autoManaged: winner.manualModel || loser.manualModel ? undefined : winner.autoManaged && loser.autoManaged ? true : winner.autoManaged,
       quarantine: winner.manualModel || loser.manualModel ? false : winner.quarantine && loser.quarantine ? true : winner.quarantine,
       demoted: winner.demoted && loser.demoted ? true : winner.demoted,
-      // 付費隔離：任一邊隔離就隔離（手動條目只警告不隔離）
-      paidIsolated: winner.manualModel || loser.manualModel ? undefined : winner.paidIsolated || loser.paidIsolated || undefined,
+      // 付費隔離：任一邊隔離就隔離，手動合併也不解除（v0.50.88）
+      paidIsolated: winner.paidIsolated || loser.paidIsolated || undefined,
       paidReason: winner.paidReason || loser.paidReason,
       paidWarning: winner.paidWarning || loser.paidWarning || undefined,
       vision: winner.vision || loser.vision,

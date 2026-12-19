@@ -6,6 +6,7 @@ import { isNative, LocalModel } from './native';
 import { enrichHits, generateImage, webSearch, type SearchHit } from './web';
 import { t, translateTarget } from './i18n';
 import { withEngineLock } from './engineMutex';
+import { isRoutableKey } from './paidModelCore';
 
 export interface ToolSpec {
   type: 'function';
@@ -50,9 +51,10 @@ function stripDataUrl(s: string): string {
 }
 
 function imageKeyOf(ctx: ToolCtx): KeyEntry | null {
+  // 生圖 fallback 也照單一可路由規則：付費隔離永遠不用（指定到付費的就跳過找免費的）
   return (
-    ctx.keys.find((k) => k.id === ctx.settings.imageKeyId && !isCodingOnlyKey(k)) ??
-    ctx.keys.find((k) => k.apiKey && keyImage(k) && !isCodingOnlyKey(k)) ??
+    ctx.keys.find((k) => k.id === ctx.settings.imageKeyId && isRoutableKey(k) && !isCodingOnlyKey(k)) ??
+    ctx.keys.find((k) => isRoutableKey(k) && keyImage(k) && !isCodingOnlyKey(k)) ??
     null
   );
 }

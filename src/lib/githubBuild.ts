@@ -23,6 +23,8 @@ export interface GhRun {
   updated_at: string;
   event?: string;
   name?: string;
+  /** workflow 檔路徑（GitHub API 回傳，例如 .github/workflows/build.yml） */
+  path?: string;
   display_title?: string;
   head_branch?: string;
   head_sha?: string;

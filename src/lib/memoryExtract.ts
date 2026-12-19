@@ -5,6 +5,7 @@
 // 間隔內的新對話只保留最新一筆待處理。
 
 import { chat } from './llm';
+import { isRoutableKey } from './paidModelCore';
 import { isCodingOnlyKey, isNonTextKey, keyPurposes, loadKeys, loadSettings, type KeyEntry } from './store';
 import { rankCandidates } from './modelRouter';
 import { modelStats, modelStatsKey } from './perf';
@@ -33,7 +34,7 @@ const EXTRACT_SYSTEM =
 async function pickLightKeys(): Promise<KeyEntry[]> {
   const [keys, settings] = await Promise.all([loadKeys(), loadSettings()]);
   void settings;
-  const usable = keys.filter((k) => k.apiKey && k.baseUrl && k.model && !k.paidIsolated && !isCodingOnlyKey(k) && !isNonTextKey(k));
+  const usable = keys.filter((k) => isRoutableKey(k) && !isCodingOnlyKey(k) && !isNonTextKey(k));
   if (!usable.length) return [];
   const ranked = rankCandidates(
     usable.map((k, i) => ({

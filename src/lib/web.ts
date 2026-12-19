@@ -1,4 +1,5 @@
 import { generateImageWithKey } from './llm';
+import { paidIsolatedMessage } from './paidModelCore';
 import type { KeyEntry } from './store';
 
 // 上網工具：查網路、搜圖、生圖、抓網頁正文。
@@ -378,6 +379,8 @@ export async function generateImage(
   opts: { provider: 'agnes' | 'gemini' | 'other' | 'none'; key: string; ratio?: string; entry?: KeyEntry },
 ): Promise<GeneratedImage> {
   // 畫面上容易冒出假文字：一律補一句英文「不要文字」，使用者原句不動
+  // 付費隔離的金鑰不生圖（Agnes/Gemini 直連路徑也擋，不只 OpenAI 相容路徑）
+  if (opts.entry?.paidIsolated) throw new Error(paidIsolatedMessage(opts.entry));
   const clean = /no text/i.test(prompt)
     ? prompt
     : prompt.trim().replace(/[.。,，]+$/, '') +

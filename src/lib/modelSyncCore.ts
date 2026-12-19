@@ -180,13 +180,10 @@ export function mergeDiscovered(
       const disc = discovered.find((m) => m.id === k.model);
       const verdict = classifyDiscoveredModel(provider, k.model, disc?.free);
       if (verdict.verdict !== 'free' && !k.paidIsolated) {
-        if (k.manualModel || protectedIds.has(k.id)) {
-          // 手動/釘選保留可用，只標警告
-          next.push({ ...k, paidWarning: true, paidReason: verdict.reason });
-        } else {
-          paidIsolated.push(k.model);
-          next.push({ ...k, paidIsolated: true, paidReason: verdict.reason, quarantine: false, lastSeenAt: now, missCount: 0 });
-        }
+        // v0.50.88：手動/釘選/預設都一樣——非免費直接隔離，不試用、不探測。
+        // 保護只擋移除/降權，不擋付費隔離；使用者指定到它時會收到誠實訊息。
+        paidIsolated.push(k.model);
+        next.push({ ...k, paidIsolated: true, paidReason: verdict.reason, paidWarning: undefined, quarantine: false, lastSeenAt: now, missCount: 0 });
         continue;
       }
       if (verdict.verdict === 'free' && k.paidIsolated && k.autoManaged) {
@@ -216,8 +213,9 @@ export function mergeDiscovered(
   // 2) 新模型：只有判定免費的才加入隔離試用；付費/未知價格直接隔離、不試用
   const presetModel = preset?.model ?? '';
   const fresh = discovered.filter((m) => !existingModels.has(m.id));
+  // 預設模型不再豁免（v0.50.88）：付費預設一樣直接隔離、永不探測
   const paidFresh = fresh.filter(
-    (m) => classifyDiscoveredModel(provider, m.id, m.free).verdict !== 'free' && m.id !== presetModel,
+    (m) => classifyDiscoveredModel(provider, m.id, m.free).verdict !== 'free',
   );
   const paidRoom = Math.max(0, 40 - next.filter((k) => sameProvider(k) && k.paidIsolated).length);
   for (const m of paidFresh.slice(0, paidRoom)) {
@@ -249,7 +247,7 @@ export function mergeDiscovered(
   const room = Math.max(0, MAX_AUTO_PER_PROVIDER - autoCount);
   if (room > 0) {
     const candidates = fresh
-      .filter((m) => classifyDiscoveredModel(provider, m.id, m.free).verdict === 'free' || m.id === presetModel)
+      .filter((m) => classifyDiscoveredModel(provider, m.id, m.free).verdict === 'free')
       .map((m) => ({ m, score: discoveredScore(provider, m) + (m.id === presetModel ? 100 : 0) }))
       .filter((x) => x.score > -Infinity)
       .sort((a, b) => b.score - a.score)

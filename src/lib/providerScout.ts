@@ -11,6 +11,7 @@ import { recordDiag, recordError} from './diagnostics';
 import { chat} from './llm';
 import { isCodingOnlyKey, isNonTextKey, keyPurposes, loadKeys, loadSettings, saveKeys, PROVIDER_PRESETS, type KeyEntry} from './store';
 import { rankCandidates} from './modelRouter';
+import { isRoutableKey } from './paidModelCore';
 import { modelStats, modelStatsKey} from './perf';
 import { fetchPageText, webSearch} from './web';
 import { loadGmailCredentials, readGmailRaw, searchGmailRaw, isValidEmail} from './gmail';
@@ -240,7 +241,7 @@ const EXTRACT_SYSTEM =
 async function pickLightKeys(): Promise<KeyEntry[]> {
 const keys = await loadKeys();
 const usable = keys.filter(
-(k) => k.apiKey && k.baseUrl && k.model &&!isCodingOnlyKey(k) &&!isNonTextKey(k),
+(k) => isRoutableKey(k) &&!isCodingOnlyKey(k) &&!isNonTextKey(k),
 );
 if (!usable.length) return [];
 const ranked = rankCandidates(
@@ -251,6 +252,7 @@ model: k.model,
 label: k.label,
 purposes: keyPurposes(k),
 reserve: k.roster === 'reserve',
+paidIsolated: !!k.paidIsolated,
 quarantine:!!k.quarantine ||!!k.demoted,
 priority: i,
 stats: modelStats(modelStatsKey(k.provider, k.model), k.label || k.model),

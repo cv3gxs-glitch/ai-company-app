@@ -29,6 +29,7 @@ import { createTaskRecord, listTaskRecords, transitionTask} from './taskMachine'
 import { listGoals} from './goalStore';
 import { modelStatsSummary, perfSummary} from './perf';
 import { syncModels} from './modelSync';
+import { protectedIdsFor } from './paidModelCore';
 import { loadKeys, loadSettings, saveKeys} from './store';
 import { isNative, LocalModel} from './native';
 import { refreshCautionNotes, runCapabilityProbes} from './failureLearning';
@@ -464,10 +465,7 @@ learningLines.push('失敗學習注意事項：' + notes.length + ' 條（注入
 }
 try {
 const [syncKeys, syncSettings] = await Promise.all([loadKeys(), loadSettings()]);
-const protectedIds = new Set([
-...(syncSettings.brainOrder ?? []),
-...((syncSettings.ceoCodingModel || '').startsWith('key:') ? [syncSettings.ceoCodingModel.slice(4)] : []),
-]);
+const protectedIds = protectedIdsFor(syncKeys, syncSettings.ceoCodingModel);
 const syncResult = await syncModels(syncKeys, {
 force: true,
 protectedIds,

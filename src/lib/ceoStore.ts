@@ -2,6 +2,7 @@ import { useSyncExternalStore } from 'react';
 import { Preferences } from '@capacitor/preferences';
 import { offloadMediaList } from './mediaStore';
 import { cancelTaskRecord, createTaskRecord, transitionTask } from './taskMachine';
+import { mergeCheckpoint } from './ceoSafetyCore';
 
 /** CEO 分頁的對話訊息 */
 export interface CeoMetaGroup {
@@ -1138,55 +1139,76 @@ export interface CeoCheckpoint {
     activeModelKeyId?: string;
     modelDirty?: boolean;
   };
+  /** 身分（v0.50.88）：這份暫存基於哪個 repo 的哪個 commit；還原前驗證 */
+  repo?: string;
+  baseHeadSha?: string;
+  fingerprint?: string;
+  /** 呼叫端宣告 staged 是完整快照（合併時允許縮小）；存檔後不保留此旗標 */
+  stagedSnapshot?: boolean;
   updatedAt: number;
 }
 
-export async function saveCeoCheckpoint(taskId: string, cp: Omit<CeoCheckpoint, 'updatedAt'>): Promise<void> {
+/** checkpoint 讀寫序列化（v0.50.88）：所有 save/load/clear 排隊執行，
+ *  不再 read-modify-write 競態互相覆蓋 */
+let checkpointQueue: Promise<unknown> = Promise.resolve();
+function withCheckpointLock<T>(fn: () => Promise<T>): Promise<T> {
+  const run = checkpointQueue.then(fn, fn);
+  checkpointQueue = run.catch(() => undefined);
+  return run;
+}
+
+async function readAllCheckpoints(): Promise<Record<string, CeoCheckpoint>> {
+  const { value } = await Preferences.get({ key: CHECKPOINT_STORAGE });
+  if (!value) return {};
   try {
-    const { value } = await Preferences.get({ key: CHECKPOINT_STORAGE });
-    let all: Record<string, CeoCheckpoint> = {};
-    if (value) {
-      try {
-        const parsed = JSON.parse(value);
-        if (parsed && typeof parsed === 'object') all = parsed as Record<string, CeoCheckpoint>;
-      } catch {
-        all = {};
-      }
-    }
-    all[taskId] = { ...cp, updatedAt: Date.now() };
-    // 只留最近 8 個任務的中斷點，避免儲存越來越大
-    const keys = Object.keys(all).sort((a, b) => (all[a].updatedAt || 0) - (all[b].updatedAt || 0));
-    while (keys.length > 8) delete all[keys.shift() as string];
-    await Preferences.set({ key: CHECKPOINT_STORAGE, value: JSON.stringify(all) });
+    const parsed = JSON.parse(value);
+    if (parsed && typeof parsed === 'object') return parsed as Record<string, CeoCheckpoint>;
   } catch {
-    /* 存不下就算了 */
+    /* 損壞就當空的 */
   }
+  return {};
+}
+
+export async function saveCeoCheckpoint(taskId: string, cp: Omit<CeoCheckpoint, 'updatedAt'>): Promise<void> {
+  await withCheckpointLock(async () => {
+    try {
+      const all = await readAllCheckpoints();
+      // 合併而非覆蓋（v0.50.88）：沒帶的欄位（對話/狀態/身分）保留舊的
+      const merged = mergeCheckpoint(all[taskId] ?? null, cp as CeoCheckpoint);
+      all[taskId] = { ...merged, updatedAt: Date.now() };
+      // 只留最近 8 個任務的中斷點，避免儲存越來越大
+      const keys = Object.keys(all).sort((a, b) => (all[a].updatedAt || 0) - (all[b].updatedAt || 0));
+      while (keys.length > 8) delete all[keys.shift() as string];
+      await Preferences.set({ key: CHECKPOINT_STORAGE, value: JSON.stringify(all) });
+    } catch {
+      /* 存不下就算了 */
+    }
+  });
 }
 
 export async function loadCeoCheckpoint(taskId: string): Promise<CeoCheckpoint | null> {
-  try {
-    const { value } = await Preferences.get({ key: CHECKPOINT_STORAGE });
-    if (!value) return null;
-    const parsed = JSON.parse(value);
-    if (parsed && typeof parsed === 'object' && parsed[taskId]) return parsed[taskId] as CeoCheckpoint;
-  } catch {
-    /* ignore */
-  }
-  return null;
+  return withCheckpointLock(async () => {
+    try {
+      const all = await readAllCheckpoints();
+      return all[taskId] ?? null;
+    } catch {
+      return null;
+    }
+  });
 }
 
 export async function clearCeoCheckpoint(taskId: string): Promise<void> {
-  try {
-    const { value } = await Preferences.get({ key: CHECKPOINT_STORAGE });
-    if (!value) return;
-    const parsed = JSON.parse(value);
-    if (parsed && typeof parsed === 'object' && parsed[taskId]) {
-      delete parsed[taskId];
-      await Preferences.set({ key: CHECKPOINT_STORAGE, value: JSON.stringify(parsed) });
+  await withCheckpointLock(async () => {
+    try {
+      const all = await readAllCheckpoints();
+      if (all[taskId]) {
+        delete all[taskId];
+        await Preferences.set({ key: CHECKPOINT_STORAGE, value: JSON.stringify(all) });
+      }
+    } catch {
+      /* ignore */
     }
-  } catch {
-    /* ignore */
-  }
+  });
 }
 
 export function deleteCeoTask(id: string): void {

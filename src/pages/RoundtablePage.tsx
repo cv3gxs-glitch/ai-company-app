@@ -7,7 +7,8 @@ import {
   type RoundtableTranslation,
   type RoundtableTurn,
 } from '../lib/native';
-import { isCodingOnlyKey, loadFinmind, type KeyEntry } from '../lib/store';
+import { isCodingOnlyKey, isNonTextKey, loadFinmind, type KeyEntry } from '../lib/store';
+import { isRoutableKey } from '../lib/paidModelCore';
 import { t, useLocale } from '../lib/i18n';
 import { copyText } from '../lib/save';
 import { registerArtifact } from '../lib/artifactBus';
@@ -136,7 +137,7 @@ export default function RoundtablePage({ keys, pro, onNeedPro }: Props) {
     }
   }
 
-  const usable = keys.filter((k) => k.apiKey && k.baseUrl && k.model && !k.paidIsolated && !isCodingOnlyKey(k));
+  const usable = keys.filter((k) => isRoutableKey(k) && !isCodingOnlyKey(k) && !isNonTextKey(k));
 
   useEffect(() => {
     mounted.current = true;
@@ -322,7 +323,7 @@ export default function RoundtablePage({ keys, pro, onNeedPro }: Props) {
         model?: string;
         capability?: number;
         successRate?: number | null;
-      }> = routedOrder(order).map((k) => ({
+      }> = routedOrder(order.filter((k) => isRoutableKey(k) && !isCodingOnlyKey(k) && !isNonTextKey(k))).map((k) => ({
         id: k.id,
         label: k.label,
         provider: k.provider,

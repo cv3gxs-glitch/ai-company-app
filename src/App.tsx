@@ -25,6 +25,7 @@ import { VIDEO_GEN_ENABLED } from './lib/features';
 import { initScheduleRuntime } from './lib/scheduleRuntime';
 import { maybeAutoUploadSync } from './lib/encryptedSync';
 import { syncModels } from './lib/modelSync';
+import { protectedIdsFor } from './lib/paidModelCore';
 import { cleanupLegacyDriveCredentials, migrateProjectMemoryToLongTerm } from './lib/legacyCleanup';
 
 type Tab = 'chat' | 'ceo' | 'roundtable' | 'local' | 'browser' | 'records' | 'settings' | 'build';
@@ -184,10 +185,7 @@ export default function App() {
       // 模型自動迭代（v0.50.66）：開 App 時節流同步各 provider 模型清單，
       // 新模型自動加入隔離試用、消失的降權；不擋啟動，失敗保留內建清單。
       void syncModels(k, {
-        protectedIds: new Set([
-          ...(s.brainOrder ?? []),
-          ...((s.ceoCodingModel || '').startsWith('key:') ? [s.ceoCodingModel.slice(4)] : []),
-        ]),
+        protectedIds: protectedIdsFor(k, s.ceoCodingModel),
       })
         .then((r) => {
           if (r.changed) {

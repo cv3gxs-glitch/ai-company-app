@@ -10,6 +10,7 @@
 import { listDiag, recordDiag } from './diagnostics';
 import { perfMarksSnapshot } from './perf';
 import { isNonTextKey, type KeyEntry } from './store';
+import { isRoutableKey } from './paidModelCore';
 import {
   applyProbeOutcome,
   combineProbeScore,
@@ -122,7 +123,7 @@ export async function runCapabilityProbes(
   const limit = Math.max(0, opts.limit ?? PROBE_MAX_PER_RUN);
   const protectedIds = opts.protectedIds ?? new Set<string>();
   const store = loadHealthStore();
-  const usable = keys.filter((k) => k.apiKey && k.baseUrl && k.model && !k.paidIsolated && !isNonTextKey(k));
+  const usable = keys.filter((k) => isRoutableKey(k) && !isNonTextKey(k));
   // 同 provider+model 只探一次（多把金鑰共用同一份健康紀錄）
   const byModel = new Map<string, KeyEntry>();
   for (const k of usable) {

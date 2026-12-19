@@ -406,6 +406,7 @@ export function rankCandidates(
       const st = c.stats ?? {};
       if ((st.cooldownUntil ?? 0) > now) continue;
       if (c.demoted) continue;
+      if (c.paidIsolated) continue; // 付費隔離的新版不能擋住免費舊版
       const sr = st.successRate;
       const samples = st.samples ?? 0;
       if (typeof sr === 'number' && samples >= 3 && sr < 0.3) continue; // 最新版實測失敗
@@ -435,7 +436,8 @@ export function rankCandidates(
     const unmeasured = !(typeof avg === 'number' && Number.isFinite(avg) && avg > 0);
 
     let eligible = true;
-    if (candidate.paidIsolated && !candidate.manual) {
+    if (candidate.paidIsolated) {
+      // v0.50.88：付費隔離永遠不自動使用，手動/釘選也不例外（不試用）
       eligible = false;
       reasons.push('付費隔離（非免費模型，不自動路由）');
     }

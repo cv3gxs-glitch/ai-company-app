@@ -136,6 +136,7 @@ import {
 import { loadKeys } from '../lib/store';
 import { splitSeries } from '../lib/modelSeriesCore';
 import { loadModelSyncState, syncModels, type ModelSyncState } from '../lib/modelSync';
+import { protectedIdsFor } from '../lib/paidModelCore';
 import {
   clearCautionNotes,
   deleteCautionNote,
@@ -524,10 +525,7 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
     try {
       const r = await runCapabilityProbes(keys, {
         force: true,
-        protectedIds: new Set([
-          ...(settings.brainOrder ?? []),
-          ...((settings.ceoCodingModel || '').startsWith('key:') ? [settings.ceoCodingModel.slice(4)] : []),
-        ]),
+        protectedIds: protectedIdsFor(keys, settings.ceoCodingModel),
       });
       if (r.changed) await persist(r.keys);
       setHealthMsg(t('health_done', { n: String(r.probed), m: String(r.inconclusive) }));
@@ -544,10 +542,7 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
     try {
       const r = await syncModels(keys, {
         force: true,
-        protectedIds: new Set([
-          ...(settings.brainOrder ?? []),
-          ...((settings.ceoCodingModel || '').startsWith('key:') ? [settings.ceoCodingModel.slice(4)] : []),
-        ]),
+        protectedIds: protectedIdsFor(keys, settings.ceoCodingModel),
       });
       if (r.changed) await persist(r.keys);
       setSyncState(loadModelSyncState());
@@ -2784,6 +2779,16 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
       <div className="card">
         <h3>{t('brain_title')}</h3>
         <p className="muted">{t('brain_body')}</p>
+        <div className="row wrap" style={{ marginTop: 8, gap: 8 }}>
+          <span className="muted grow">
+            {(settings.brainOrder ?? []).length > 0 ? t('brain_manual_mode') : t('brain_auto_mode')}
+          </span>
+          {(settings.brainOrder ?? []).length > 0 ? (
+            <button className="ghost small" onClick={() => void patchSettings({ brainOrder: [] })}>
+              {t('brain_restore_auto')}
+            </button>
+          ) : null}
+        </div>
         <div style={{ marginTop: 8 }}>
           {brainList(keys, settings).map((b, i) => (
             <div className="row" key={b.id} style={{ padding: '6px 0' }}>
