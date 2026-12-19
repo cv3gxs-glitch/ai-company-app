@@ -137,7 +137,7 @@ check('供應商計數：主力只算已驗證、付費含驗證發現、其餘�
     rec('agnes', 'agnes-3.0-pro', 'paid'),
     rec('agnes', 'agnes-sys1-1.0', 'incompatible'),
   ]);
-  assert.deepEqual(providerRosterCounts(group, byKey, NOW), { active: 1, reserve: 2, paid: 2 });
+  assert.deepEqual(providerRosterCounts(group, byKey, NOW), { active: 1, worker: 0, reserve: 2, paid: 2 });
 });
 
 console.log(`\n${passed} passed`);

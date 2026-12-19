@@ -17,7 +17,7 @@ check('embedding 名稱漏判修復：nv-embedqa 是 embedding、用途空', () 
 
 check('進口閘門：只加免費文字，付費/未知/非文字/不相容略過', () => {
   assert.equal(intakeVerdict('nvidia', 'nvidia/llama-3.2-nv-embedqa-1b-v1').reason, 'non-text');
-  assert.equal(intakeVerdict('nvidia', 'nvidia/nemotron-3-ultra-550b-a55b').add, true);
+  assert.equal(intakeVerdict('nvidia', 'nvidia/nemotron-3-ultra-550b-a55b').reason, 'paid'); // ultra 推定付費（v0.50.103）
   assert.equal(intakeVerdict('openai', 'gpt-5.2').reason, 'paid');
   assert.equal(intakeVerdict('custom', 'some-model').reason, 'unknown-free');
   assert.equal(intakeVerdict('agnes', 'agnes-sys1-1.0').reason, 'incompatible');
@@ -34,8 +34,8 @@ check('同步截圖 fixture：embedqa 不加、免費文字才加、略過有原
     { id: 'nvidia/nemotron-3-ultra-550b-a55b' },
   ], 1000);
   assert.ok(!r.keys.some((k) => k.model.includes('embedqa')));
-  assert.deepEqual(r.skipped.map((x) => x.reason), ['non-text']);
-  assert.ok(r.added.includes('nvidia/nemotron-3-ultra-550b-a55b'));
+  assert.deepEqual(r.skipped.map((x) => x.reason).sort(), ['non-text', 'paid']);
+  assert.ok(!r.added.includes('nvidia/nemotron-3-ultra-550b-a55b'));
 });
 
 check('專家池上限：每家每類最多 2 顆', () => {
