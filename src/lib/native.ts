@@ -1,8 +1,4 @@
 import { Capacitor, registerPlugin, type PluginListenerHandle } from '@capacitor/core';
-import type { DetectionBox } from './visionCore';
-
-export type { DetectionBox };
-
 export interface DiagnoseResult {
   platform: string;
   osVersion: string;
@@ -420,16 +416,6 @@ export interface LocalModelPlugin {
     text: string;
     lines: number;
     engine?: 'ppocr' | 'mlkit';
-  }>;
-  /** 即時物件辨識模型（YOLO11n）狀態 */
-  yoloStatus(): Promise<{ ready: boolean; loaded: boolean }>;
-  /** 辨識一張圖裡的物件（YOLO11n 80 類，正規化座標）；conf 信心門檻預設 0.35 */
-  detectObjects(options: { imageBase64: string; conf?: number }): Promise<{
-    boxes: DetectionBox[];
-    count: number;
-    width: number;
-    height: number;
-    ms: number;
   }>;
   /** 紀錄語意搜尋 */
   ragStatus(): Promise<{ ready: boolean; count: number }>;

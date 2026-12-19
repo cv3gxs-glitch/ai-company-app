@@ -1,13 +1,6 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
-  boxIou,
-  countByLabel,
-  formatDetectResult,
-  nmsBoxes,
-  positionWord,
-} from '../src/lib/visionCore.ts';
-import {
   findScreenElementByText,
   formatScreenSnapshot,
   isSensitiveScreenText,
@@ -21,36 +14,6 @@ function check(name, fn) {
   passed++;
   console.log('ok -', name);
 }
-
-const box = (label, labelZh, confidence, x, y, w, h, classId) => ({
-  label, labelZh, confidence, x, y, w, h, classId,
-});
-
-check('vision: IoU 與 class-aware NMS', () => {
-  const a = box('person', '人', 0.9, 0.1, 0.1, 0.4, 0.4, 0);
-  const dup = box('person', '人', 0.8, 0.12, 0.12, 0.4, 0.4, 0); // 與 a 高度重疊
-  const other = box('dog', '狗', 0.7, 0.12, 0.12, 0.4, 0.4, 16); // 同位置不同類，保留
-  const far = box('person', '人', 0.6, 0.7, 0.7, 0.2, 0.2, 0);
-  assert.ok(boxIou(a, dup) > 0.45);
-  assert.equal(boxIou(a, far), 0);
-  const kept = nmsBoxes([dup, far, other, a]);
-  assert.deepEqual(kept.map((b) => b.label + b.confidence), ['person0.9', 'dog0.7', 'person0.6']);
-});
-
-check('vision: 計數、位置與結果格式化', () => {
-  const boxes = [
-    box('person', '人', 0.91, 0.05, 0.05, 0.2, 0.4, 0),
-    box('person', '人', 0.82, 0.7, 0.5, 0.2, 0.4, 0),
-    box('cell phone', '手機', 0.77, 0.45, 0.45, 0.1, 0.1, 67),
-  ];
-  assert.deepEqual(countByLabel(boxes).map((c) => c.labelZh + '×' + c.count), ['人×2', '手機×1']);
-  assert.equal(positionWord(boxes[0]), '左上');
-  assert.equal(positionWord(boxes[2]), '正中央');
-  const text = formatDetectResult(boxes, 120);
-  assert.ok(text.includes('辨識到 3 個物件：人×2、手機×1'));
-  assert.ok(text.includes('120 ms'));
-  assert.ok(formatDetectResult([]).includes('沒有辨識到物件'));
-});
 
 const el = (id, text, extra = {}) => ({
   id, text, desc: '', className: 'Button', clickable: true, password: false,
@@ -99,18 +62,15 @@ check('screen: 快照格式化 [eN]＋警告＋第三方提醒', () => {
   assert.ok(text.includes('第三方資料'));
 });
 
-check('registry: detect/screen 工具旗標與意圖分組', () => {
-  const detect = getToolDef('detect_objects');
-  assert.ok(detect && detect.owner === 'tools' && detect.heavyLocal);
+check('registry: screen 工具旗標與意圖分組（detect_objects 已移除）', () => {
+  assert.equal(getToolDef('detect_objects'), undefined);
   const read = getToolDef('screen_read');
   assert.ok(read && read.parallelReadonly && read.planAllowed);
   const tap = getToolDef('screen_tap');
   assert.ok(tap && tap.planBlockedWrite && !tap.parallelReadonly);
-  assert.deepEqual(toolIntentGroups('detect_objects'), ['media', 'research']);
   assert.deepEqual(toolIntentGroups('screen_read'), ['life', 'system']);
   assert.deepEqual(toolIntentGroups('screen_tap'), ['life', 'system']);
   // 意圖關鍵字能載入對應組
-  assert.ok(isToolLoaded('detect_objects', selectToolGroups({ kind: 'assistant', requirement: '這張照片裡有幾個人' })));
   assert.ok(isToolLoaded('screen_tap', selectToolGroups({ kind: 'assistant', requirement: '幫我點目前畫面的訂單' })));
 });
 
@@ -119,19 +79,18 @@ check('native 接線: manifest/MainActivity/bundle/版本', () => {
   assert.ok(manifest.includes('.ScreenAccessibilityService'));
   assert.ok(manifest.includes('BIND_ACCESSIBILITY_SERVICE'));
   assert.ok(manifest.includes('@xml/accessibility_service_config'));
-  assert.ok(manifest.includes('android.permission.CAMERA'));
+  assert.ok(!manifest.includes('android.permission.CAMERA'));
   const main = readFileSync(new URL('../android/app/src/main/java/com/cubelv/aicompany/MainActivity.java', import.meta.url), 'utf8');
   assert.ok(main.indexOf('registerPlugin(ScreenPlugin.class)') < main.indexOf('super.onCreate'));
   const plugin = readFileSync(new URL('../android/app/src/main/java/com/cubelv/aicompany/LocalModelPlugin.java', import.meta.url), 'utf8');
-  assert.ok(plugin.includes('new BundleDef("yolo"'));
-  assert.ok(plugin.includes('yolo11n.onnx'));
-  assert.ok(plugin.includes('10699288L'));
-  assert.ok(plugin.includes('public void detectObjects'));
+  assert.ok(!plugin.includes('new BundleDef("yolo"'));
+  assert.ok(!plugin.includes('public void detectObjects'));
+  assert.ok(plugin.includes('staleYolo')); // 升級自動刪舊 YOLO 模型檔
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-  assert.equal(pkg.version, '0.50.113');
+  assert.equal(pkg.version, '0.50.114');
   const gradle = readFileSync(new URL('../android/app/build.gradle', import.meta.url), 'utf8');
-  assert.ok(gradle.includes('versionCode 219'));
-  assert.ok(gradle.includes('versionName "0.50.113"'));
+  assert.ok(gradle.includes('versionCode 220'));
+  assert.ok(gradle.includes('versionName "0.50.114"'));
 });
 
 console.log(`\n${passed} passed`);

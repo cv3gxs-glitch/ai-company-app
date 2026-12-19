@@ -174,10 +174,6 @@
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <!-- 網頁裡的麥克風（getUserMedia）會連同這個權限一起檢查，少它會被直接拒絕 -->
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
-    <!-- 即時物件辨識（v0.50.113）：WebView getUserMedia 開相機預覽，
-         畫面只在本機送 YOLO 辨識、不上傳；執行時向使用者授權 -->
-    <uses-permission android:name="android.permission.CAMERA" />
-    <uses-feature android:name="android.hardware.camera" android:required="false" />
     <!-- 舊版 Android 存到「下載」資料夾要這個；Android 10 以後不用 -->
     <uses-permission
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"

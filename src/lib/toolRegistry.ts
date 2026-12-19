@@ -93,7 +93,6 @@ export const TOOL_DEFS: ToolDef[] = [
   { name: "generate_image_local", group: 4, owner: 'tools', promptLine: "", heavyLocal: true },
   { name: "upscale_image", group: 4, owner: 'tools', promptLine: "- upscale_image：把圖片放大 4 倍，參數 {\"from_artifact\":\"可選，預設用使用者附的第一張圖\"}", heavyLocal: true },
   { name: "ocr_image", group: 4, owner: 'tools', promptLine: "- ocr_image：辨識圖片文字，參數 {\"from_artifact\":\"可選，預設第一張附圖\"}\"", heavyLocal: true },
-  { name: "detect_objects", group: 4, owner: 'tools', promptLine: "- detect_objects：用地端 YOLO11n 辨識圖片裡的物件（80 類：人、車、貓狗、手機、椅子…，回數量、信心與位置），參數 {\"from_artifact\":\"可選，預設第一張附圖\",\"conf\":0.35}；即時相機辨識在「地端模型」頁的 YOLO11n 卡裡開。需要先下載 YOLO11n 模型（約 10 MB）", heavyLocal: true, actionLabel: "正在辨識物件…" },
   { name: "translate_text", group: 4, owner: 'tools', promptLine: "- translate_text：翻譯文字（離線），參數 {\"text\":\"文字（或 from_artifact）\",\"to\":\"zh-Hant|en|ja|...\"}", heavyLocal: true },
   { name: "text_to_speech", group: 4, owner: 'tools', promptLine: "- text_to_speech：把文字合成語音檔（存檔並可播放），參數 {\"text\":\"文字（或 from_artifact）\",\"lang\":\"zh-TW\"}", heavyLocal: true },
   { name: "speak_text", group: 4, owner: 'tools', promptLine: "- speak_text：直接用系統語音唸出來，參數 {\"text\":\"文字\",\"lang\":\"zh-TW\"}", heavyLocal: true },
@@ -255,7 +254,6 @@ const TOOL_INTENT_MAP: Record<string, ToolIntentGroup[]> = {
   generate_image_local: ['media'],
   upscale_image: ['media'],
   ocr_image: ['media', 'research'],
-  detect_objects: ['media', 'research'],
   screen_read: ['life', 'system'],
   screen_tap: ['life', 'system'],
   translate_text: ['media'],
@@ -300,7 +298,7 @@ export function isToolLoaded(name: string, groups: readonly ToolIntentGroup[]): 
   return own.includes('core') || own.some((g) => groups.includes(g));
 }
 const CODE_INTENT_RE = /(程式|寫碼|code|app|apk|github|repo|編譯|bug|修好|網站|遊戲|小工具|gradle|workflow|commit|push|腳本|script|python|javascript|kotlin)/i;
-const MEDIA_INTENT_RE = /(圖|照片|圖片|畫|影片|視頻|語音|聲音|唸|念|翻譯|聽譯|錄音|會議|ocr|辨識文字|放大|海報|頭像|插圖|動畫|物件辨識|辨識物件|相機|鏡頭|看到什麼|有幾個人|幾隻)/i;
+const MEDIA_INTENT_RE = /(圖|照片|圖片|畫|影片|視頻|語音|聲音|唸|念|翻譯|聽譯|錄音|會議|ocr|辨識文字|放大|海報|頭像|插圖|動畫|相機|鏡頭|看到什麼|有幾個人|幾隻)/i;
 const LIFE_INTENT_RE = /(提醒|行事曆|日曆|排程|通知|信件|郵件|email|gmail|寄信|目標|待辦|鬧鐘|生日|會議邀請|約|行程|訂票|訂位|預約|購物|下單|訂單|螢幕|畫面理解|目前畫面|代點|幫我點|操作其他)/i;
 const RESEARCH_INTENT_RE = /(查|搜尋|研究|報告|簡報|比較|新聞|資料|圓桌|討論|分析|摘要|整理|紀錄|知識|為什麼|怎麼|如何|是什麼|介紹|推薦|價格|天氣|網站|網頁|瀏覽器|登入|填表)/i;
 const SYSTEM_INTENT_RE = /(模型|下載|技能|能力|金鑰|額度|設定|狀態|記憶)/i;
