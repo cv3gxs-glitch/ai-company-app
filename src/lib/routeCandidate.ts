@@ -6,6 +6,7 @@ import { isCodingOnlyKey, isNonTextKey, keyPurposes, keyVision, type KeyEntry } 
 import { isRoutableKey } from './paidModelCore';
 import { modelStats, modelStatsKey } from './perf';
 import { healthRecordFor } from './failureLearningCore';
+import { verifyGateOf, verifyRecordFor, verifyStatusOf } from './modelVerifyCore';
 import {
   capabilityPriorForModel,
   rankCandidates,
@@ -30,6 +31,10 @@ export interface ToCandidateOptions {
 
 export function toRouteCandidate(k: KeyEntry, opts: ToCandidateOptions = {}): RouteCandidate {
   const health = healthRecordFor(k.provider, k.model);
+  // 免費實測驗證（v0.50.98）：只有已驗證（或近期真實成功）進主力；
+  // 未驗證/逾時/錯誤先備援，不相容/金鑰錯誤由 router 硬擋
+  const verify = verifyRecordFor(k.provider, k.model);
+  const verifyGate = verifyGateOf(verify);
   const stats = opts.stats ?? modelStats(modelStatsKey(k.provider, k.model), k.label || k.model);
   return {
     id: k.id,
@@ -39,7 +44,8 @@ export function toRouteCandidate(k: KeyEntry, opts: ToCandidateOptions = {}): Ro
     baseUrl: k.baseUrl,
     vision: keyVision(k),
     purposes: keyPurposes(k),
-    reserve: k.roster === 'reserve',
+    reserve: k.roster === 'reserve' || verifyGate !== 'active',
+    verifyStatus: verifyStatusOf(verify),
     paidIsolated: !!k.paidIsolated,
     quarantine: !!k.quarantine || !!k.demoted || !!health?.demoted,
     demoted: !!k.demoted,

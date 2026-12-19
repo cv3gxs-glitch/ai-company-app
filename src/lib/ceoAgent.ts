@@ -1699,6 +1699,9 @@ async function callModelInner(
     maxTokens,
     reasoningEffort,
     signal: opts.signal,
+    // 大腦呼叫（general/planning）45 秒沒新內容就中止換下一顆（v0.50.98），
+    // 不再等滿 2 分鐘；逾時會記延遲懲罰＋驗證降備援
+    inactivityMs: purpose === 'general' || purpose === 'planning' ? 45000 : undefined,
     onDelta: opts.onDelta
       ? (fullText: string) => {
           const visible = visibleStreamText(fullText);
@@ -1707,7 +1710,7 @@ async function callModelInner(
       : undefined,
     onWaitSeconds:
       label && opts.onInfo
-        ? (sec: number) => opts.onInfo?.(`「${label}」已 ${sec} 秒沒有新內容，最長 2 分鐘沒進展會中止這次呼叫`)
+        ? (sec: number) => opts.onInfo?.(`「${label}」已 ${sec} 秒沒有新內容，${purpose === 'general' || purpose === 'planning' ? '45 秒沒進展會中止換下一顆大腦' : '最長 2 分鐘沒進展會中止這次呼叫'}`)
         : undefined,
   });
 

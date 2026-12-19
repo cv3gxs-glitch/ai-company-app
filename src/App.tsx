@@ -25,6 +25,7 @@ import { VIDEO_GEN_ENABLED } from './lib/features';
 import { initScheduleRuntime } from './lib/scheduleRuntime';
 import { maybeAutoUploadSync } from './lib/encryptedSync';
 import { syncModels } from './lib/modelSync';
+import { runModelVerification } from './lib/modelVerify';
 import { protectedIdsFor } from './lib/paidModelCore';
 import { cleanupLegacyDriveCredentials, migrateProjectMemoryToLongTerm } from './lib/legacyCleanup';
 
@@ -199,10 +200,17 @@ export default function App() {
       void syncModels(k, {
         protectedIds: protectedIdsFor(k, s.ceoCodingModel),
       })
-        .then((r) => {
+        .then(async (r) => {
+          const base = r.changed ? r.keys : k;
           if (r.changed) {
             setKeys(r.keys);
             void saveKeys(r.keys, { mergeBase: k }).catch(() => undefined);
+          }
+          // 免費實測驗證（v0.50.98）：同步後只測新/未驗證/到期者，節流省額度
+          const v = await runModelVerification(base, {});
+          if (v.changed) {
+            setKeys(v.keys);
+            void saveKeys(v.keys, { mergeBase: base }).catch(() => undefined);
           }
         })
         .catch(() => undefined);

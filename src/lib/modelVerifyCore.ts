@@ -1,0 +1,229 @@
+// 免費模型實測驗證（v0.50.98）：清單裡「看起來免費」不等於真的能用。
+// 每顆主力模型打一個極小請求實測，分類：已驗證免費可用／付費隔離／
+// 端點不相容（sys/systemone 型）／逾時太慢降備援／金鑰錯誤／其他錯誤。
+// 只有已驗證（或近期真實使用成功）的模型進主力路由與大腦；
+// 未驗證先放備援，驗證通過自動回主力。純分類函式＋本機儲存。
+import { isPaymentErrorText } from './paidModelCore.ts';
+
+export type VerifyStatus =
+  | 'verified' // 實測免費可用
+  | 'paid' // 402/付費牆 → 付費隔離
+  | 'incompatible' // 端點不相容（400 要求別的路徑等）→ 排除文字路由
+  | 'timeout' // 逾時或太慢 → 降備援
+  | 'auth' // 401/403 金鑰錯誤 → 不進主力
+  | 'error' // 其他（限流/5xx/空回覆）→ 備援，之後重驗
+  | 'unverified'; // 還沒驗證
+
+export interface VerifyRecord {
+  /** provider:model */
+  key: string;
+  provider: string;
+  model: string;
+  status: Exclude<VerifyStatus, 'unverified'>;
+  /** 最後一次驗證成功時間（status=verified 時） */
+  verifiedAt: number;
+  lastAttemptAt: number;
+  latencyMs: number | null;
+  detail: string;
+  source: 'probe' | 'real';
+}
+
+export const VERIFY_INTERVAL_MS = 7 * 86_400_000; // 每週重驗
+export const VERIFY_FRESH_MS = 14 * 86_400_000; // 驗證成功 14 天內算主力資格
+export const VERIFY_SLOW_MS = 25_000; // 小請求超過 25 秒＝太慢，降備援
+export const VERIFY_PROBE_TIMEOUT_MS = 30_000;
+
+function bareModel(model?: string): string {
+  const raw = (model || '').toLowerCase().trim();
+  return raw.includes('/') ? raw.split('/').pop() || raw : raw;
+}
+
+/**
+ * 端點不相容型號（名稱判定）：Agnes agnes-sys1-1.0 是 System One 模型，
+ * 要走 /v1/systemone，chat completions 打它必回 400。進清單就先排除文字路由。
+ */
+export function isIncompatibleModelName(model?: string): boolean {
+  const m = bareModel(model);
+  return /(^|[-_/])sys\d|system[-_]?one|systemone/.test(m);
+}
+
+/**
+ * 看圖專家型號（名稱判定）：command-a-vision、*-vl、llava 等。
+ * 專家只做看圖，永遠不當大腦、不進一般 CEO 迴圈（v0.50.98 修漏）。
+ * 一般多模態（gemini/claude/gpt-4o）名稱不帶 vision/vl 標記，不受影響。
+ */
+export function isVisionSpecialistName(model?: string): boolean {
+  const m = bareModel(model);
+  return /(^|[-_/])vision($|[-_/])|llava|moondream|pixtral|(^|[-_/])vl($|[-_/])|qwen[\w.-]*-vl/.test(m);
+}
+
+/** 驗證錯誤分類：依 HTTP 狀態＋錯誤文字判定這顆模型能不能免費用 */
+export function classifyVerifyError(
+  message: string,
+  status?: number,
+): { status: Exclude<VerifyStatus, 'verified' | 'unverified'>; detail: string } {
+  const msg = String(message || '');
+  const code = status ?? Number(/\b(400|401|402|403|404|408|422|429|5\d\d)\b/.exec(msg)?.[1] ?? 0);
+  if (isPaymentErrorText(msg, code || undefined)) {
+    return { status: 'paid', detail: '實測回付費牆（402/餘額/付費方案），付費隔離不試用' };
+  }
+  if (code === 401 || code === 403 || /invalid api key|unauthorized|authentication|金鑰.*(錯誤|無效)/i.test(msg)) {
+    return { status: 'auth', detail: '金鑰錯誤（401/403），不進主力，修好金鑰後重驗' };
+  }
+  if (
+    /system ?one|systemone|請使用\s*\/v1\/|use\s+\/v1\/|not supported|unsupported (model|endpoint)|does not support|model not found|no such model|unknown model|invalid model/i.test(msg) ||
+    code === 404 ||
+    code === 422
+  ) {
+    return { status: 'incompatible', detail: '端點不相容（要求別的路徑或模型不存在），排除文字路由' };
+  }
+  if (code === 400) {
+    return { status: 'incompatible', detail: '實測回 400（請求格式/端點不相容），排除文字路由' };
+  }
+  if (code === 408 || /逾時|timeout|timed out|沒有進展|aborted/i.test(msg)) {
+    return { status: 'timeout', detail: '實測逾時，降備援' };
+  }
+  return { status: 'error', detail: '實測失敗（限流/伺服器/空回覆），先放備援之後重驗' };
+}
+
+export type VerifyGate = 'active' | 'reserve' | 'blocked';
+
+/**
+ * 路由資格：verified 且新鮮 → 主力；未驗證/逾時/錯誤/過期 → 備援
+ * （主力全不可用時備援仍會啟用，不會死鎖）；付費/不相容/金鑰錯誤 → 擋。
+ */
+export function verifyGateOf(
+  record: VerifyRecord | undefined,
+  now: number = Date.now(),
+): VerifyGate {
+  if (!record) return 'reserve';
+  switch (record.status) {
+    case 'verified':
+      return now - record.verifiedAt <= VERIFY_FRESH_MS ? 'active' : 'reserve';
+    case 'paid':
+    case 'incompatible':
+    case 'auth':
+      return 'blocked';
+    default:
+      return 'reserve';
+  }
+}
+
+export function verifyStatusOf(record: VerifyRecord | undefined): VerifyStatus {
+  return record?.status ?? 'unverified';
+}
+
+/** 該不該（重新）驗證：沒驗過、驗證滿一週、失敗滿一天（避免一直打壞模型） */
+export function verifyDue(record: VerifyRecord | undefined, now: number, force = false): boolean {
+  if (force) return true;
+  if (!record) return true;
+  if (record.status === 'verified') return now - record.verifiedAt >= VERIFY_INTERVAL_MS;
+  if (record.status === 'paid' || record.status === 'incompatible') return false; // 已定案，不再打
+  return now - record.lastAttemptAt >= 86_400_000;
+}
+
+export interface VerifySummary {
+  verified: number;
+  paid: number;
+  incompatible: number;
+  timeout: number;
+  auth: number;
+  error: number;
+  unverified: number;
+}
+
+export function summarizeVerify(
+  models: Array<{ provider?: string; model?: string }>,
+  byKey: Record<string, VerifyRecord>,
+): VerifySummary {
+  const out: VerifySummary = { verified: 0, paid: 0, incompatible: 0, timeout: 0, auth: 0, error: 0, unverified: 0 };
+  for (const m of models) {
+    const st = verifyStatusOf(byKey[verifyKeyOf(m.provider, m.model)]);
+    out[st] += 1;
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// 本機儲存（localStorage；Node 測試環境靜默回空）
+// ---------------------------------------------------------------------------
+
+const VERIFY_KEY = 'ai-company-model-verify-v1';
+
+export function verifyKeyOf(provider?: string, model?: string): string {
+  return (provider || '') + ':' + (model || '');
+}
+
+export interface VerifyStore {
+  byKey: Record<string, VerifyRecord>;
+  lastRunAt: number;
+}
+
+function storage(): Storage | null {
+  try {
+    return typeof localStorage !== 'undefined' ? localStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+export function loadVerifyStore(): VerifyStore {
+  try {
+    const raw = storage()?.getItem(VERIFY_KEY);
+    if (raw) {
+      const p = JSON.parse(raw) as Partial<VerifyStore>;
+      return {
+        byKey: p.byKey && typeof p.byKey === 'object' ? (p.byKey as Record<string, VerifyRecord>) : {},
+        lastRunAt: typeof p.lastRunAt === 'number' ? p.lastRunAt : 0,
+      };
+    }
+  } catch {
+    /* 損壞就重來，驗證紀錄可重建 */
+  }
+  return { byKey: {}, lastRunAt: 0 };
+}
+
+export function saveVerifyStore(store: VerifyStore): void {
+  try {
+    storage()?.setItem(VERIFY_KEY, JSON.stringify(store));
+  } catch {
+    /* 存不下就算了 */
+  }
+}
+
+export function verifyRecordFor(provider?: string, model?: string): VerifyRecord | undefined {
+  if (!provider && !model) return undefined;
+  return loadVerifyStore().byKey[verifyKeyOf(provider, model)];
+}
+
+/** 寫入一筆驗證結果（探測或真實使用學習共用） */
+export function recordVerifyOutcome(
+  provider: string,
+  model: string,
+  outcome: {
+    status: Exclude<VerifyStatus, 'unverified'>;
+    latencyMs?: number | null;
+    detail: string;
+    source: 'probe' | 'real';
+    now?: number;
+  },
+): VerifyRecord {
+  const now = outcome.now ?? Date.now();
+  const store = loadVerifyStore();
+  const key = verifyKeyOf(provider, model);
+  const prev = store.byKey[key];
+  const rec: VerifyRecord = {
+    key,
+    provider,
+    model,
+    status: outcome.status,
+    verifiedAt: outcome.status === 'verified' ? now : prev?.verifiedAt ?? 0,
+    lastAttemptAt: now,
+    latencyMs: outcome.latencyMs ?? prev?.latencyMs ?? null,
+    detail: outcome.detail,
+    source: outcome.source,
+  };
+  store.byKey[key] = rec;
+  saveVerifyStore(store);
+  return rec;
+}

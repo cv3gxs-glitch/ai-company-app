@@ -35,6 +35,7 @@ import { protectedIdsFor } from './paidModelCore';
 import { loadKeys, loadSettings, saveKeys} from './store';
 import { isNative, LocalModel} from './native';
 import { refreshCautionNotes, runCapabilityProbes} from './failureLearning';
+import { runModelVerification } from './modelVerify';
 
 export const NIGHTLY_SCHEDULE_ID = 'nightly-consolidation';
 const CONFIG_KEY = 'ai-company-nightly-v1';
@@ -502,6 +503,20 @@ learningLines.push(
 }
 } catch {
 /* 探測失敗不擋夜間整理 */
+}
+try {
+// 免費實測驗證每週重驗（v0.50.98）：只測到期者
+const verify = await runModelVerification(currentKeys, { now });
+if (verify.changed) await saveKeys(verify.keys, { mergeBase: currentKeys });
+if (!verify.skipped) {
+learningLines.push(
+'免費模型實測驗證：測 ' + verify.probed + ' 顆，已驗證 ' + verify.summary.verified +
+'、付費隔離 ' + verify.summary.paid + '、不相容 ' + verify.summary.incompatible +
+'、逾時 ' + verify.summary.timeout + '、未驗證 ' + verify.summary.unverified,
+);
+}
+} catch {
+/* 驗證失敗不擋夜間整理 */
 }
 } catch {
 /* 同步失敗不擋夜間整理 */

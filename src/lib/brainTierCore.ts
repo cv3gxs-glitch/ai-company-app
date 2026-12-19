@@ -9,6 +9,13 @@
 // 純函式、不讀全域狀態，方便單元測試；證據由呼叫端提供。
 import { capabilityPriorForModel, purposesForModel } from './modelRouter.ts';
 import { healthCapabilityDelta, healthRecordFor } from './failureLearningCore.ts';
+import {
+  isIncompatibleModelName,
+  isVisionSpecialistName,
+  verifyGateOf,
+  verifyRecordFor,
+  type VerifyStatus,
+} from './modelVerifyCore.ts';
 
 export type BrainTier = 'brain' | 'worker';
 
@@ -20,7 +27,8 @@ export type BrainTierReasonCode =
   | 'health' // 健康探測（工具呼叫／格式）太差或被降權
   | 'history' // 任務成功率太低
   | 'capability' // 分數達門檻
-  | 'below'; // 分數未達門檻
+  | 'below' // 分數未達門檻
+  | 'unverified'; // 尚未實測驗證免費可用（v0.50.98）
 
 export interface BrainTierInput {
   id: string;
@@ -37,6 +45,9 @@ export interface BrainTierInput {
   /** 任務成功歷史（modelMemory success/failureCount） */
   successCount?: number;
   failureCount?: number;
+  /** 免費實測驗證狀態（v0.50.98）：未驗證/逾時/不相容不當大腦 */
+  verifyStatus?: VerifyStatus;
+  verifyGate?: 'active' | 'reserve' | 'blocked';
 }
 
 export interface BrainTierVerdict {
@@ -78,6 +89,8 @@ function bareModel(model?: string): string {
 export function specialistKindOf(provider?: string, model?: string): string | null {
   const m = bareModel(model);
   const tags = purposesForModel(provider, model);
+  if (isIncompatibleModelName(m)) return '端點不相容';
+  if (isVisionSpecialistName(m)) return '看圖專家';
   if (tags.length === 0) return '非文字';
   if (tags.length === 1 && tags[0] === 'coding') return '寫程式專用';
   if (TRANSLATE_MODEL.test(m) || /(^|[-_/])aya($|[-_/])/.test(m)) return '翻譯/多語專家';
@@ -111,8 +124,8 @@ export function classifyBrainTier(input: BrainTierInput): BrainTierVerdict {
   if (input.paidIsolated) {
     return { ...base, tier: 'worker', reason: 'paid', detail: '付費隔離，不當大腦（釘選也不試用）' };
   }
-  if (specialist === '非文字') {
-    return { ...base, tier: 'worker', reason: 'nontext', detail: '非文字模型，不當大腦' };
+  if (specialist === '非文字' || specialist === '端點不相容') {
+    return { ...base, tier: 'worker', reason: 'nontext', detail: specialist + '模型，不當大腦' };
   }
   if (input.manualPinned) {
     return {
@@ -126,6 +139,15 @@ export function classifyBrainTier(input: BrainTierInput): BrainTierVerdict {
   }
   if (specialist) {
     return { ...base, tier: 'worker', reason: 'specialist', detail: `${specialist}，只做工人子任務` };
+  }
+  // 實測驗證（v0.50.98）：沒驗證過免費能用的不當大腦（釘選已在上面放行）
+  if (input.verifyGate && input.verifyGate !== 'active') {
+    return {
+      ...base, tier: 'worker', reason: 'unverified',
+      detail: input.verifyStatus === 'timeout'
+        ? '實測逾時/太慢，先當工人（重驗通過會自動升級）'
+        : '尚未實測驗證免費可用，先當工人（設定頁「立即驗證全部模型」）',
+    };
   }
   if (input.healthDemoted || (typeof input.healthScore === 'number' && input.healthScore < BRAIN_HEALTH_FLOOR)) {
     return {
@@ -164,6 +186,8 @@ export interface BrainTierEvidence {
   healthDemoted?: boolean;
   successCount?: number;
   failureCount?: number;
+  verifyStatus?: VerifyStatus;
+  verifyGate?: 'active' | 'reserve' | 'blocked';
 }
 
 /** 批次分類：keys 只要有 id/provider/model/paidIsolated，證據與釘選由呼叫端給 */
@@ -251,7 +275,10 @@ export function classifyWithMemories<K extends { id: string; provider?: string; 
       const health = healthRecordFor(k.provider, k.model);
       const memKey = `${String(k.provider || 'custom').toLowerCase().trim() || 'custom'}::${String(k.model || k.id || '').toLowerCase().trim() || 'unknown'}`;
       const mem = memByKey.get(memKey);
+      const verify = verifyRecordFor(k.provider, k.model);
       return {
+        verifyStatus: verify?.status ?? 'unverified',
+        verifyGate: verifyGateOf(verify),
         healthScore: health?.score ?? null,
         healthDemoted: !!health?.demoted,
         successCount: mem?.successCount ?? 0,

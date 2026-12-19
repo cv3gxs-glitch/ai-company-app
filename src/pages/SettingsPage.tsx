@@ -141,6 +141,7 @@ import { loadKeys } from '../lib/store';
 import { splitSeries } from '../lib/modelSeriesCore';
 import { loadModelSyncState, syncModels, type ModelSyncState } from '../lib/modelSync';
 import { protectedIdsFor } from '../lib/paidModelCore';
+import { loadVerifyStore, runModelVerification, summarizeVerify, verifyRecordFor } from '../lib/modelVerify';
 import {
   clearCautionNotes,
   deleteCautionNote,
@@ -571,8 +572,38 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
       });
       if (r.changed) await persist(r.keys, keys);
       setSyncState(loadModelSyncState());
+      // 同步後自動驗證新/未驗證模型（v0.50.98，節流）
+      const v = await runModelVerification(r.changed ? r.keys : keys, {});
+      if (v.changed) await persist(v.keys, r.changed ? r.keys : keys);
+      setVerifyVersion((x) => x + 1);
     } catch { /* 同步失敗保留現況 */ } finally {
       setModelSyncBusy(false);
+    }
+  }
+  /** 免費模型實測驗證（v0.50.98） */
+  const [verifyBusy, setVerifyBusy] = useState(false);
+  const [verifyMsg, setVerifyMsg] = useState('');
+  const [verifyVersion, setVerifyVersion] = useState(0);
+  async function runVerifyAll() {
+    if (verifyBusy) return;
+    setVerifyBusy(true);
+    setVerifyMsg('');
+    try {
+      const r = await runModelVerification(keys, {
+        force: true,
+        onProgress: (done, total, line) =>
+          setVerifyMsg(t('model_verify_progress', { done: String(done), total: String(total), label: line.label || line.model })),
+      });
+      if (r.changed) await persist(r.keys, keys);
+      setVerifyMsg(t('model_verify_summary', {
+        v: String(r.summary.verified), p: String(r.summary.paid), i: String(r.summary.incompatible),
+        t: String(r.summary.timeout), a: String(r.summary.auth), u: String(r.summary.unverified),
+      }));
+    } catch (e) {
+      setVerifyMsg(e instanceof Error ? e.message : String(e));
+    } finally {
+      setVerifyBusy(false);
+      setVerifyVersion((v) => v + 1);
     }
   }
   /** 免費 API 偵察員（v0.50.67） */
@@ -1057,6 +1088,7 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
       case 'health': return t('brain_reason_health');
       case 'history': return t('brain_reason_history');
       case 'capability': return t('brain_reason_capability');
+      case 'unverified': return t('brain_reason_unverified');
       default: return t('brain_reason_below');
     }
   };
@@ -2276,6 +2308,28 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
         {healthMsg ? (
           <p className="muted" style={{ marginTop: 6, fontSize: 13 }}>{healthMsg}</p>
         ) : null}
+        <p className="muted" style={{ marginTop: 10 }}>{t('model_verify_note')}</p>
+        {(() => {
+          void verifyVersion;
+          const active = keys.filter((k) => !k.paidIsolated && k.roster !== 'reserve' && k.apiKey && k.model);
+          const sum = summarizeVerify(active, loadVerifyStore().byKey);
+          return (
+            <div className="muted" style={{ marginTop: 6, fontSize: 13 }}>
+              {t('model_verify_summary', {
+                v: String(sum.verified), p: String(sum.paid), i: String(sum.incompatible),
+                t: String(sum.timeout), a: String(sum.auth), u: String(sum.unverified),
+              })}
+            </div>
+          );
+        })()}
+        <div className="row wrap" style={{ marginTop: 8, gap: 6 }}>
+          <button className="primary small" disabled={verifyBusy} onClick={() => void runVerifyAll()}>
+            {verifyBusy ? t('model_verify_busy') : t('model_verify_btn')}
+          </button>
+        </div>
+        {verifyMsg ? (
+          <p className="muted" style={{ marginTop: 6, fontSize: 13 }}>{verifyMsg}</p>
+        ) : null}
       </div>
 
       <SettingsCard title={t('scout_title')} open={!!ceoOpen['provider-scout']} onToggle={() => toggleCeoCard('provider-scout')}>
@@ -2682,9 +2736,9 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
                 >
                   {keyPurposes(entry).join(' · ') || 'non-text'}
                 </div>
-                {entry.roster || entry.autoManaged || entry.quarantine || entry.demoted || entry.manualModel || entry.paidIsolated || entry.paidWarning ? (
+                {entry.roster || entry.autoManaged || entry.quarantine || entry.demoted || entry.manualModel || entry.paidIsolated || entry.paidWarning || entry.apiKey ? (
                   <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
-                    {[entry.roster === 'reserve' ? t('model_reserve_badge') + (entry.rosterReason ? '（' + entry.rosterReason + '）' : '') : entry.roster === 'active' && !entry.paidIsolated ? t('model_active_badge') : '', entry.paidIsolated ? t('model_paid_badge') + (entry.paidReason ? '（' + entry.paidReason + '）' : '') : '', entry.paidWarning ? t('model_paid_warning') : '', entry.autoManaged ? t('model_auto_badge') : '', entry.quarantine ? t('model_quarantine_badge') : '', entry.demoted ? t('model_demoted_badge') : '', entry.manualModel ? t('model_manual_badge') : ''].filter(Boolean).join(' · ')}
+                    {[entry.roster === 'reserve' ? t('model_reserve_badge') + (entry.rosterReason ? '（' + entry.rosterReason + '）' : '') : entry.roster === 'active' && !entry.paidIsolated ? t('model_active_badge') : '', entry.paidIsolated ? t('model_paid_badge') + (entry.paidReason ? '（' + entry.paidReason + '）' : '') : '', entry.paidWarning ? t('model_paid_warning') : '', entry.autoManaged ? t('model_auto_badge') : '', entry.quarantine ? t('model_quarantine_badge') : '', entry.demoted ? t('model_demoted_badge') : '', entry.manualModel ? t('model_manual_badge') : '', (() => { void verifyVersion; const v = verifyRecordFor(entry.provider, entry.model); if (!v) return entry.paidIsolated ? '' : t('badge_unverified'); return v.status === 'verified' ? t('badge_verified') + (v.latencyMs ? ' ' + (v.latencyMs / 1000).toFixed(1) + 's' : '') : v.status === 'incompatible' ? t('badge_incompatible') : v.status === 'timeout' ? t('badge_timeout') : v.status === 'auth' ? t('badge_auth') : v.status === 'paid' ? t('model_paid_badge') : t('badge_unverified'); })()].filter(Boolean).join(' · ')}
                   </div>
                 ) : null}
                 {isCodingOnlyKey(entry) ? (

@@ -3,6 +3,7 @@
 
 import { modalityForModel, seriesKey, compareVersions } from './modelSeriesCore.ts';
 import { healthCapabilityDelta, healthLatencyFactor } from './failureLearningCore.ts';
+import { isIncompatibleModelName, isVisionSpecialistName, type VerifyStatus } from './modelVerifyCore.ts';
 
 export { modalityForModel, seriesKey, compareVersions, splitSeries } from './modelSeriesCore.ts';
 
@@ -58,6 +59,9 @@ export interface RouteCandidate {
   paidIsolated?: boolean;
   /** v0.50.85 備援庫：主力可用時不路由，全部主力不可用才作最後 fallback */
   reserve?: boolean;
+  /** v0.50.98 免費實測驗證狀態：未驗證/逾時由呼叫端併入 reserve；
+   * incompatible/auth 在此硬擋自動路由 */
+  verifyStatus?: VerifyStatus;
   /** 用途標籤（v0.50.64）：沒給時由 provider+model 推導；任務用途不在標籤內就排到備援 */
   purposes?: ModelPurposeTag[];
   /** 這顆模型的 TPM 預算覆寫；沒給時照 PROVIDER_TPM_BUDGETS */
@@ -179,6 +183,12 @@ export function purposesForModel(
   // chat/general/planning/light/roundtable 都能進、不進 coding 自動路由，
   // 就算使用者把 command 填進 cohereCode 條目也照 model id 判定。
   if (/north-mini-code/.test(m)) return ['coding'];
+  // 端點不相容型號（agnes-sys1-1.0 System One 型，v0.50.98）：chat 端點打不通，
+  // 不進任何文字路由（實測 400 也會學習持久化，見 modelVerifyCore）
+  if (isIncompatibleModelName(m)) return [];
+  // 看圖專家（command-a-vision／*-vl／llava，v0.50.98）：只做看圖，
+  // 永遠不當大腦、不進一般 CEO 迴圈/聊天/規劃（曾被當大腦用）
+  if (isVisionSpecialistName(m)) return ['vision'];
   if (/^command[-_]/.test(m) || m === 'command') {
     const tags: ModelPurposeTag[] = ['chat', 'general', 'planning', 'light', 'roundtable'];
     if (vision === true) tags.push('vision');
@@ -479,8 +489,10 @@ export function rankCandidates(
     const overBudget = !!decision?.overSoftCap;
     const cooldownUntil = c.stats?.cooldownUntil ?? 0;
     const inCooldown = cooldownUntil > now;
+    const verifyBlocked = c.verifyStatus === 'incompatible' || c.verifyStatus === 'auth';
     const baseEligible =
       !c.paidIsolated &&
+      !(verifyBlocked && !c.manual && !c.pinned) &&
       !(task.needsVision && !c.vision) &&
       !(purposeMismatch && !c.manual && !c.pinned) &&
       !(overBudget && !c.manual && !c.pinned) &&
@@ -525,6 +537,12 @@ export function rankCandidates(
       eligible = false;
       reasons.push('付費隔離（非免費模型，不自動路由）');
     }
+    if ((candidate.verifyStatus === 'incompatible' || candidate.verifyStatus === 'auth') && !candidate.manual && !candidate.pinned) {
+      eligible = false;
+      reasons.push(candidate.verifyStatus === 'incompatible' ? '實測端點不相容，排除文字路由' : '實測金鑰錯誤，不進主力');
+    }
+    if (candidate.verifyStatus === 'timeout') reasons.push('實測逾時/太慢，降備援');
+    if (candidate.verifyStatus === 'unverified') reasons.push('尚未實測驗證，先放備援');
     if (candidate.reserve && !candidate.manual && !candidate.pinned) {
       if (hasActiveUsable) {
         eligible = false;
@@ -634,6 +652,10 @@ export function rankCandidates(
       // 隔離期新模型／健康降權：各排序模式都大幅降權，先在備援位置小量試用
       score = ordering === 'capability' ? score + 40 : score * 3 + 500000;
       reasons.push('隔離試用／健康降權（低權重）');
+    }
+    if (candidate.verifyStatus === 'timeout' && !candidate.manual && !candidate.pinned) {
+      // 慢模型延遲懲罰（v0.50.98）：備援啟用時也排後面
+      score = ordering === 'capability' ? score + 25 : score * 2 + 250000;
     }
     if (decision?.preferredForShortTask && ordering !== 'priority' && !purposeMismatch) {
       // 短任務優先用有 TPM 預算的快模型（Groq）：等效延遲打折／能力分加分

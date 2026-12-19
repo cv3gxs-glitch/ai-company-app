@@ -1,5 +1,6 @@
 import type { KeyEntry } from './store';
 import { paidIsolatedMessage } from './paidModelCore';
+import { classifyVerifyError, recordVerifyOutcome } from './modelVerifyCore';
 import { makeAbortError } from './appError';
 import { modelStatsKey, recordModelLatency, recordModelOutcome, recordPerf } from './perf';
 import { recordError } from './diagnostics';
@@ -68,6 +69,9 @@ export interface ChatOptions {
   allowPaidManual?: boolean;
   /** 用量已由呼叫端預留（平行子任務）：llm 不再重複記 TPM 用量窗 */
   usageReserved?: boolean;
+  /** 無新內容逾時（ms，v0.50.98）：大腦呼叫傳 45000，太久沒首字就中止換下一顆；
+   * 缺省 116000（一般呼叫維持 2 分鐘） */
+  inactivityMs?: number;
 }
 
 type LlmError = Error & {
@@ -92,7 +96,7 @@ export function pumpLlmTimers(): void {
 function withInactivity(
   signal: AbortSignal | undefined,
   ms: number,
-  opts?: { hardMs?: number; onSlow?: (sec: number) => void },
+  opts?: { hardMs?: number; onSlow?: (sec: number) => void; slowAfterMs?: number },
 ): {
   signal: AbortSignal;
   touch: () => void;
@@ -115,7 +119,8 @@ function withInactivity(
       c.abort();
       return;
     }
-    if (opts?.onSlow && now - lastProgressAt >= 60000 && now - lastSlowLogAt >= 60000) {
+    const slowAfter = opts?.slowAfterMs ?? 60000;
+    if (opts?.onSlow && now - lastProgressAt >= slowAfter && now - lastSlowLogAt >= slowAfter) {
       lastSlowLogAt = now;
       opts.onSlow(Math.round((now - lastProgressAt) / 1000));
     }
@@ -151,7 +156,7 @@ function withInactivity(
 }
 
 function timeoutError(label: string): Error {
-  return new Error(label + ' 回應逾時（超過 2 分鐘沒有進展），請稍後再試或換一組金鑰');
+  return new Error(label + ' 回應逾時（太久沒有新內容），請稍後再試或換一組金鑰');
 }
 
 export function contentText(content: ChatMessage['content']): string {
@@ -253,7 +258,7 @@ async function geminiNative(
     const model = models[i];
     const remaining = deadline - Date.now();
     if (remaining <= 0) break;
-    const guard = withInactivity(opts.signal, Math.min(116000, remaining), { hardMs: remaining, onSlow: opts.onWaitSeconds });
+    const guard = withInactivity(opts.signal, Math.min(opts.inactivityMs ?? 116000, remaining), { hardMs: remaining, onSlow: opts.onWaitSeconds, slowAfterMs: Math.min(60000, opts.inactivityMs ?? 60000) });
     try {
     const action = streaming ? 'streamGenerateContent' : 'generateContent';
     const url =
@@ -414,7 +419,7 @@ async function chatCompat(
   if (!entry.baseUrl) throw new Error(entry.label + ' 還沒填端點位址');
   if (!entry.model) throw new Error(entry.label + ' 還沒填模型名稱');
 
-  const guard = withInactivity(opts.signal, 116000, { hardMs: 300000, onSlow: opts.onWaitSeconds });
+  const guard = withInactivity(opts.signal, opts.inactivityMs ?? 116000, { hardMs: 300000, onSlow: opts.onWaitSeconds, slowAfterMs: Math.min(60000, opts.inactivityMs ?? 60000) });
   try {
     const full: ChatMessage[] = [];
     if (opts.systemPrompt) full.push({ role: 'system', content: opts.systemPrompt });
@@ -694,6 +699,8 @@ export async function chat(
   const startedAt = Date.now();
   let succeeded = false;
   let retryAfterMs: number | undefined;
+  let lastErrorText = '';
+  let lastErrorStatus: number | undefined;
   try {
     const hasTools = Array.isArray(opts.tools) && opts.tools.length > 0;
     const useGeminiNative =
@@ -722,6 +729,8 @@ export async function chat(
     return result;
   } catch (e) {
     retryAfterMs = (e as { retryAfterMs?: number })?.retryAfterMs;
+    lastErrorText = e instanceof Error ? e.message : String(e);
+    lastErrorStatus = (e as { status?: number })?.status;
     // 失敗學習（v0.50.79）：模型失敗帶身分＋任務種類進診斷，夜間歸納注意事項。
     // 探測與使用者取消不記（探測失敗由健康檢查自己處理）。
     if (!opts.skipStats && !opts.signal?.aborted) {
@@ -750,6 +759,22 @@ export async function chat(
       const statsKey = modelStatsKey(entry.provider, entry.model);
       if (succeeded) recordModelLatency(statsKey, ms);
       if (!opts.signal?.aborted) recordModelOutcome(statsKey, succeeded, retryAfterMs);
+      // 免費實測驗證學習（v0.50.98）：真實使用成功＝已驗證免費可用；
+      // 端點不相容 400／付費牆／金鑰錯誤／無內容逾時持久化，之後路由自動避開
+      try {
+        if (succeeded) {
+          recordVerifyOutcome(entry.provider, entry.model, {
+            status: 'verified', latencyMs: Math.round(ms), detail: '真實使用成功，已驗證免費可用', source: 'real',
+          });
+        } else if (!opts.signal?.aborted && lastErrorText) {
+          const verdict = classifyVerifyError(lastErrorText, lastErrorStatus);
+          if (verdict.status === 'incompatible' || verdict.status === 'paid' || verdict.status === 'auth' || verdict.status === 'timeout') {
+            recordVerifyOutcome(entry.provider, entry.model, {
+              status: verdict.status, latencyMs: Math.round(ms), detail: verdict.detail + '（真實使用學習）', source: 'real',
+            });
+          }
+        }
+      } catch { /* 驗證紀錄寫不進去不擋呼叫 */ }
     }
   }
 }
