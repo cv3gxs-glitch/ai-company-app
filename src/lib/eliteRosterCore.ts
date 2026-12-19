@@ -87,7 +87,13 @@ function isProtected(k: KeyEntry, protectedIds: Set<string>): boolean {
 export interface EliteRosterOptions {
   /** 實測驗證閘門：active=已驗證免費；reserve=未驗證/逾時；blocked=不相容/金鑰/付費 */
   gateOf?: (k: KeyEntry) => 'active' | 'reserve' | 'blocked';
+  /** CEO 模擬狀態（v0.50.111 保證名額用）：pass＋先驗 ≥78＋一般用途必定主力 */
+  simStatusOf?: (k: KeyEntry) => string | undefined;
 }
+
+/** 保證主力名額門檻（v0.50.111）：sim pass＋能力先驗 ≥78 的一般模型
+ * （deepseek/gemini flash 80、command-a 78、command-a-plus 86） */
+export const GUARANTEED_PRIOR_THRESHOLD = 78;
 
 export function applyEliteRoster(
   keys: KeyEntry[],
@@ -101,6 +107,7 @@ export function applyEliteRoster(
   const scoreOf = (k: KeyEntry) => rosterScore(k, statsById.get(k.id));
   const reserveReason = new Map<string, string>();
   const activeIds = new Set<string>();
+  const guaranteedIds = new Set<string>();
 
   for (const k of pool) if (isProtected(k, protectedIds)) activeIds.add(k.id);
 
@@ -265,6 +272,39 @@ export function applyEliteRoster(
       }
     }
   }
+  // 4c) sim-pass 保證名額（v0.50.111）：sim 通過＋先驗 ≥78 的一般模型
+  //     必定主力，不被用途覆蓋/跨家去重/同系列/名額擠到備援（deepseek/
+  //     gemini flash 驗證全過卻不在主力清單的截圖實例）。名額滿擠掉同家
+  //     最低分、非保護、非保證名額的主力；全是保護/保證時 cap 6 優先。
+  if (opts.simStatusOf) {
+    const guaranteed = pool.filter((k) =>
+      opts.simStatusOf!(k) === 'pass' &&
+      (!opts.gateOf || opts.gateOf(k) === 'active') &&
+      capabilityPriorForModel(k.provider, k.model) >= GUARANTEED_PRIOR_THRESHOLD &&
+      purposesForModel(k.provider, k.model, k.vision ?? visionForModel(k.provider, k.model) ?? undefined).includes('general'));
+    for (const k of guaranteed) guaranteedIds.add(k.id);
+    for (const winner of guaranteed) {
+      if (activeIds.has(winner.id)) continue;
+      activeIds.add(winner.id);
+      reserveReason.delete(winner.id);
+      const group = entryGroupKey(winner);
+      const activeHere = pool.filter((k) => entryGroupKey(k) === group && activeIds.has(k.id));
+      if (activeHere.length > MAX_ACTIVE_PER_PROVIDER) {
+        const evict = activeHere
+          .filter((k) => k.id !== winner.id && !isProtected(k, protectedIds) && !guaranteedIds.has(k.id))
+          .sort((a, b) => scoreOf(a) - scoreOf(b))[0];
+        if (evict) {
+          activeIds.delete(evict.id);
+          reserveReason.set(evict.id, '讓位給 sim 通過的保證主力（先驗 ≥78）');
+        } else if (!isProtected(winner, protectedIds)) {
+          // 同家全是保護/保證主力、無人可擠：cap 6 與保護優先，保證者讓位
+          activeIds.delete(winner.id);
+          guaranteedIds.delete(winner.id);
+          reserveReason.set(winner.id, 'sim 通過保證主力，但同家主力全為保護/保證名額（cap 6）');
+        }
+      }
+    }
+  }
   // 5) 每家上限硬執行（v0.50.99）：保護條目（手動/釘選）也算在 6 顆內。
   //    超額先降未保護的最低分，再降保護的最低分，原因寫清楚。
   {
@@ -280,6 +320,7 @@ export function applyEliteRoster(
       if (list.length <= MAX_ACTIVE_PER_PROVIDER) continue;
       const demoteOrder = [...list].sort(
         (a, b) =>
+          Number(guaranteedIds.has(a.id)) - Number(guaranteedIds.has(b.id)) ||
           Number(isProtected(a, protectedIds)) - Number(isProtected(b, protectedIds)) ||
           scoreOf(a) - scoreOf(b),
       );

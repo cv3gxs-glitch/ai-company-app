@@ -2,7 +2,7 @@
 // pinned/quarantine 不被偏好覆蓋、能力先驗。
 // 跑法：node --experimental-transform-types tests/routing.test.mjs
 import assert from 'node:assert/strict';
-import { capabilityPriorForModel, purposesForModel, rankCandidates } from '../src/lib/modelRouter.ts';
+import { capabilityPriorForModel, isSimCandidateModel, purposesForModel, rankCandidates } from '../src/lib/modelRouter.ts';
 import { compareVersions, modalityForModel, seriesKey, splitSeries } from '../src/lib/modelSeriesCore.ts';
 
 let passed = 0;
@@ -82,6 +82,48 @@ check('能力先驗：旗艦 > 中階 > 小模型', () => {
   assert.ok(capabilityPriorForModel('cohere', 'north-mini-code-1.0') >= 80);
 });
 
+
+check('能力先驗 v0.50.111：flash/lite 錨定 token 先於家族分（截圖 fixture）', () => {
+  assert.equal(capabilityPriorForModel('deepseek', 'deepseek-v4-flash'), 80);
+  assert.equal(capabilityPriorForModel('gemini', 'gemini-2.5-flash'), 80);
+  assert.equal(capabilityPriorForModel('gemini', 'gemini-flash-latest'), 80);
+  assert.equal(capabilityPriorForModel('gemini', 'gemini-2.5-flash-lite'), 68);
+  assert.equal(capabilityPriorForModel('gemini', 'gemini-flash-lite-latest'), 68);
+  assert.equal(capabilityPriorForModel('openrouter', 'some-flash-lite'), 52);
+  assert.equal(capabilityPriorForModel('openai', 'gpt-5-mini'), 52); // mini 先於 gpt-5 家族
+  assert.equal(capabilityPriorForModel('agnes', 'agnes-3.0-flash'), 58);
+  assert.equal(capabilityPriorForModel('openrouter', 'poolside/laguna-xs.2:free'), 55);
+  assert.equal(capabilityPriorForModel('custom', 'totally-unknown-model'), 55);
+  assert.equal(capabilityPriorForModel('custom', 'minimax-m3.1-flash'), 55); // minimax 不含 max token
+});
+
+check('能力先驗 v0.50.111：移除 provider 地板/封頂', () => {
+  assert.equal(capabilityPriorForModel('anthropic', 'unknown-model'), 55);
+  assert.equal(capabilityPriorForModel('openai', 'unknown-model'), 55);
+  assert.equal(capabilityPriorForModel('groq', 'llama-3.3-70b-versatile'), 66); // 不再 cap 62
+  assert.equal(capabilityPriorForModel('groq', 'openai/gpt-oss-120b'), 66);
+  assert.equal(capabilityPriorForModel('openrouter', 'openai/gpt-oss-120b'), 66); // 同模型同先驗
+});
+
+check('用途標籤 v0.50.111：gemini 不再被誤判 mini，planning/coding 恢復', () => {
+  const flash = purposesForModel('gemini', 'gemini-2.5-flash');
+  assert.ok(flash.includes('planning') && flash.includes('coding') && flash.includes('general'), flash.join(','));
+  const lite = purposesForModel('gemini', 'gemini-2.5-flash-lite');
+  assert.ok(lite.includes('general') && lite.includes('light'));
+  assert.ok(!lite.includes('planning') && !lite.includes('coding'), lite.join(','));
+  const ds = purposesForModel('deepseek', 'deepseek-v4-flash');
+  assert.ok(ds.includes('planning') && ds.includes('coding') && ds.includes('general'), ds.join(','));
+});
+
+check('sim 候選 v0.50.111：一般＋先驗≥60，不看 roster', () => {
+  assert.equal(isSimCandidateModel('gemini', 'gemini-2.5-flash-lite'), true); // 68
+  assert.equal(isSimCandidateModel('deepseek', 'deepseek-v4-flash'), true); // 80
+  assert.equal(isSimCandidateModel('agnes', 'agnes-3.0-flash'), false); // 58
+  assert.equal(isSimCandidateModel('openrouter', 'poolside/laguna-xs.2:free'), false); // 55
+  assert.equal(isSimCandidateModel('cohere', 'north-mini-code-1.0'), false); // coding 專家
+  assert.equal(isSimCandidateModel('cohere', 'command-a-vision-07-2025'), false); // vision 專家
+  assert.equal(isSimCandidateModel('cohere', 'command-a-03-2025'), true); // 78
+});
 
 const agnesList = [
   'agnes-image-2.0', 'agnes-image-2.1', 'agnes-image-2.5-flash',

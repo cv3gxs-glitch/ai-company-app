@@ -76,11 +76,13 @@ export function SettingsTailTabs({ ctx }: { ctx: any }) {
         ) : (
           <>
             <p className="muted">
-              {ent?.inTrial
-                ? t('sub_trial', { d: String(ent.daysLeft) })
-                : ent?.pro
-                  ? t('sub_paid', { d: String(ent.daysLeft) })
-                  : t('sub_expired')}
+              {!ent
+                ? t('storage_reading')
+                : ent.inTrial
+                  ? t('sub_trial', { d: String(ent.daysLeft) })
+                  : ent.pro
+                    ? t('sub_paid', { d: String(ent.daysLeft) })
+                    : t('sub_expired')}
             </p>
             <div className="row wrap" style={{ marginTop: 8 }}>
               <button className="primary" disabled={!!buying} onClick={() => void buy('month')}>
@@ -123,8 +125,7 @@ export function SettingsTailTabs({ ctx }: { ctx: any }) {
 
       {tab === 'app' ? (
       <>
-      <div className="card">
-        <h3>{t('ui_title')}</h3>
+      <SettingsCard title={t('ui_title')} summary={t((settings.theme ?? 'system') === 'system' ? 'ui_theme_system' : settings.theme === 'light' ? 'ui_theme_light' : 'ui_theme_dark')} open={!!ceoOpen['ui']} onToggle={() => toggleCeoCard('ui')}>
         <div className="muted" style={{ marginBottom: 6 }}>{t('ui_theme')}</div>
         <div className="row">
           {(['system', 'light', 'dark'] as const).map((v) => {
@@ -132,6 +133,7 @@ export function SettingsTailTabs({ ctx }: { ctx: any }) {
             return (
               <button
                 key={v}
+                aria-pressed={on}
                 className={(on ? 'primary' : 'ghost') + ' small'}
                 onClick={() => void patchSettings({ theme: v })}
               >
@@ -147,6 +149,7 @@ export function SettingsTailTabs({ ctx }: { ctx: any }) {
             return (
               <button
                 key={k}
+                aria-pressed={on}
                 className={(on ? 'primary' : 'ghost') + ' small'}
                 onClick={() => void patchSettings({ fontScale: v })}
               >
@@ -155,15 +158,15 @@ export function SettingsTailTabs({ ctx }: { ctx: any }) {
             );
           })}
         </div>
-      </div>
-      <div className="card">
-        <h3>{t('routing_title')}</h3>
+      </SettingsCard>
+      <SettingsCard title={t('routing_title')} summary={t('routing_' + (settings.routingPreference ?? 'balanced'))} open={!!ceoOpen['routing']} onToggle={() => toggleCeoCard('routing')}>
         <div className="row wrap" style={{ gap: 6 }}>
           {(['speed', 'balanced', 'quality'] as const).map((v) => {
             const on = (settings.routingPreference ?? 'balanced') === v;
             return (
               <button
                 key={v}
+                aria-pressed={on}
                 className={(on ? 'primary' : 'ghost') + ' small'}
                 onClick={() => void patchSettings({ routingPreference: v })}
               >
@@ -173,7 +176,7 @@ export function SettingsTailTabs({ ctx }: { ctx: any }) {
           })}
         </div>
         <p className="muted" style={{ marginTop: 8 }}>{t('routing_note')}</p>
-      </div>
+      </SettingsCard>
       <SettingsCard title={t('perf_diag_title')} open={!!ceoOpen['perf-diag']} onToggle={() => toggleCeoCard('perf-diag')}>
         <div style={{ fontWeight: 600 }}>{t('perf_title')}</div>
         <p className="muted">{t('perf_note')}</p>
@@ -294,11 +297,11 @@ export function SettingsTailTabs({ ctx }: { ctx: any }) {
                 {t('cancel')}
               </button>
             </>
-          ) : (
+          ) : listDiag().length ? (
             <button className="ghost small" onClick={() => setDiagConfirm(true)}>
               {t('diag_clear')}
             </button>
-          )}
+          ) : null}
         </div>
         {diagMsg ? <div className="muted" style={{ marginTop: 6 }}>{diagMsg}</div> : null}
         {diagManual ? (
@@ -349,6 +352,7 @@ export function SettingsTailTabs({ ctx }: { ctx: any }) {
             </div>
           );
         })()}
+        {loadCautionNotes().some((n) => n.expiresAt > Date.now()) ? (
         <div className="row wrap" style={{ marginTop: 8, gap: 6 }}>
           <button
             className="ghost small"
@@ -369,9 +373,14 @@ export function SettingsTailTabs({ ctx }: { ctx: any }) {
             {t('learn_clear')}
           </button>
         </div>
+        ) : null}
       </SettingsCard>
-      <div className="card">
-        <h3>{t('app_version')}</h3>
+      <SettingsCard
+        title={t('app_version')}
+        summary={t('current_version', { v: versionText || (isNative() ? t('storage_reading') : t('web_preview')) })}
+        open={!!ceoOpen['app-version']}
+        onToggle={() => toggleCeoCard('app-version')}
+      >
         <p className="muted" onClick={tapVersion} style={{ cursor: 'default' }}>
           {t('current_version', { v: versionText || (isNative() ? t('storage_reading') : t('web_preview')) })}
           {latest ? ' · ' + t('update_available', { v: latest.versionName }) : ''}
@@ -432,9 +441,7 @@ export function SettingsTailTabs({ ctx }: { ctx: any }) {
           />
           <span>{t('auto_check_update')}</span>
         </label>
-        <h4 style={{ marginTop: 12 }}>{t('app_features_title')}</h4>
-        <div className="muted" style={{ whiteSpace: 'pre-line' }}>{t('app_features')}</div>
-      </div>
+      </SettingsCard>
       <SettingsCard title={t('guide_title')} open={!!ceoOpen['guide']} onToggle={() => toggleCeoCard('guide')}>
         <div className="muted" style={{ marginBottom: 4 }}>
           {t('guide_intro')}

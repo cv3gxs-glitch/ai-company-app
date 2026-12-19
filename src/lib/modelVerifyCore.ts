@@ -4,7 +4,7 @@
 // 只有已驗證（或近期真實使用成功）的模型進主力路由與大腦；
 // 未驗證先放備援，驗證通過自動回主力。純分類函式＋本機儲存。
 import { isPaymentErrorText } from './paidModelCore.ts';
-import { classifyModelFailure } from './modelSimCore.ts';
+import { classifyModelFailure, isTransientSimDetail } from './modelSimCore.ts';
 
 export type VerifyStatus =
   | 'verified' // 實測免費可用
@@ -27,8 +27,9 @@ export interface VerifyRecord {
   latencyMs: number | null;
   detail: string;
   source: 'probe' | 'real';
-  /** CEO 模擬測試（v0.50.109）：pass 才有大腦/主力資格；skipped=專家工人不測 */
-  simStatus?: 'pass' | 'fail' | 'skipped';
+  /** CEO 模擬測試（v0.50.109）：pass 才有大腦/主力資格；skipped=專家/低先驗不測；
+   * untested=429/逾時/413 沒測成（v0.50.111），之後重測、不算 fail */
+  simStatus?: 'pass' | 'fail' | 'skipped' | 'untested';
   simDetail?: string;
   simAt?: number;
   simLatencyMs?: number | null;
@@ -38,6 +39,17 @@ export const VERIFY_INTERVAL_MS = 7 * 86_400_000; // 每週重驗
 export const VERIFY_FRESH_MS = 14 * 86_400_000; // 驗證成功 14 天內算主力資格
 export const VERIFY_SLOW_MS = 25_000; // 小請求超過 25 秒＝太慢，降備援
 export const VERIFY_PROBE_TIMEOUT_MS = 30_000;
+/** sim untested（429/逾時/413）重測間隔：比 fail 的一天短，限流退燒後盡快補測 */
+export const SIM_UNTESTED_RETRY_MS = 60 * 60_000;
+
+/** 有效 sim 狀態：舊紀錄把 429/逾時/413 記成 fail 的，遷移視同 untested */
+export function effectiveSimStatus(
+  record: Pick<VerifyRecord, 'simStatus' | 'simDetail'> | undefined,
+): 'pass' | 'fail' | 'skipped' | 'untested' | undefined {
+  if (!record?.simStatus) return undefined;
+  if (record.simStatus === 'fail' && isTransientSimDetail(record.simDetail)) return 'untested';
+  return record.simStatus;
+}
 
 /**
  * 硬逾時（v0.50.110）：探測請求就算底層 fetch/WebView 不理 abort signal
@@ -133,7 +145,8 @@ export function verifyGateOf(
     case 'verified':
       // CEO 模擬不過（v0.50.109）：基本能聊但 CEO 任務用不了，不進主力/大腦，
       // 先當工人/備援（聊天與 fallback 仍可路由），模擬重驗通過自動回主力。
-      if (record.simStatus === 'fail') return 'reserve';
+      // untested（429/逾時/413 沒測成）不降備援，大腦資格另由 sim pass 把關。
+      if (effectiveSimStatus(record) === 'fail') return 'reserve';
       return now - record.verifiedAt <= VERIFY_FRESH_MS ? 'active' : 'reserve';
     case 'paid':
     case 'incompatible':
@@ -156,7 +169,11 @@ export function verifyDue(record: VerifyRecord | undefined, now: number, force =
     if (now - record.verifiedAt >= VERIFY_INTERVAL_MS) return true;
     // 主力候選還沒過 CEO 模擬（v0.50.109）：到期重測，模擬失敗一天後再試
     // （429 冷卻），沒測過立刻測，讓大腦資格有依據而不是猜。
-    if (needSim && record.simStatus !== 'pass') {
+    if (needSim && effectiveSimStatus(record) !== 'pass') {
+      // untested 是沒測成不是失敗：一小時後就重測，不等 fail 的一天
+      if (effectiveSimStatus(record) === 'untested') {
+        return !record.simAt || now - record.simAt >= SIM_UNTESTED_RETRY_MS;
+      }
       return !record.simAt || now - record.simAt >= 86_400_000;
     }
     return false;
@@ -249,7 +266,7 @@ export function recordVerifyOutcome(
     detail: string;
     source: 'probe' | 'real';
     now?: number;
-    simStatus?: 'pass' | 'fail' | 'skipped';
+    simStatus?: 'pass' | 'fail' | 'skipped' | 'untested';
     simDetail?: string;
     simLatencyMs?: number | null;
   },

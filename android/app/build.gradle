@@ -8,8 +8,8 @@ android {
         applicationId "com.cubelv.aicompany"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 216
-        versionName "0.50.110"
+        versionCode 217
+        versionName "0.50.111"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         // 手機只裝 arm64 版：本機生影片的引擎與模型本來就排除 32 位元裝置
         ndk {

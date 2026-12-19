@@ -69,7 +69,7 @@ check('到期：未驗證要測、已驗證一週重驗、定案不重打、失�
 check('未驗證不當大腦，已驗證強模型可當大腦', () => {
   const base = { id: 'x', provider: 'nvidia', model: 'minimax-m3.1-flash' };
   assert.equal(classifyBrainTier({ ...base, verifyGate: 'reserve', verifyStatus: 'unverified' }).tier, 'worker');
-  const strong = classifyBrainTier({ id: 'y', provider: 'cohere', model: 'command-a-plus-05-2026', verifyGate: 'active', verifyStatus: 'verified' });
+  const strong = classifyBrainTier({ id: 'y', provider: 'cohere', model: 'command-a-plus-05-2026', verifyGate: 'active', verifyStatus: 'verified', simStatus: 'pass' });
   assert.equal(strong.tier, 'brain');
 });
 

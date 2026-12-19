@@ -106,4 +106,48 @@ check('路由：備援主力可用時不排、全冷卻時 fallback', () => {
   assert.equal(ranked.find((x) => x.candidate.id === 'r').eligible, true);
 });
 
+check('保證名額 v0.50.111：sim pass＋先驗≥78 一般模型必定主力，擠掉最低分非保護者', () => {
+  // 5 顆手動保護＋1 顆弱主力占滿 6 名額，deepseek-flash 本來進不了
+  const protectedModels = ['alpha-120b', 'bravo-120b', 'charlie-120b', 'delta-120b', 'echo-120b'];
+  const keys = [
+    ...protectedModels.map((m, i) => entry('p' + i, 'openrouter', 'x/' + m, { manualModel: true })),
+    entry('weak', 'openrouter', 'meta-llama/llama-3.3-70b-instruct'),
+    entry('flash', 'openrouter', 'deepseek/deepseek-v4-flash'),
+  ];
+  const gateOf = () => 'active';
+  const simStatusOf = (k) => (k.id === 'flash' ? 'pass' : 'none');
+  // 弱模型靠實測統計墊高名單分、占走最後名額，flash 本來被擠到備援
+  const stats = new Map([['weak', { successRate: 1, samples: 10, avgLatencyMs: 500, healthScore: 100 }]]);
+  const r = applyEliteRoster(keys, new Set(), stats, { gateOf, simStatusOf });
+  assert.equal(r.keys.find((k) => k.id === 'flash').roster, 'active', JSON.stringify(r.keys.map((k) => [k.id, k.roster, k.rosterReason])));
+  assert.equal(r.keys.find((k) => k.id === 'weak').roster, 'reserve');
+  assert.match(r.keys.find((k) => k.id === 'weak').rosterReason, /保證主力/);
+  assert.equal(r.active, 6); // cap 6 不破
+  for (let i = 0; i < 5; i++) assert.equal(r.keys.find((k) => k.id === 'p' + i).roster, 'active');
+});
+
+check('保證名額門檻：sim 未 pass 或先驗 <78 不保證（gemini-flash-lite 68 不擠人）', () => {
+  const protectedModels = ['alpha-120b', 'bravo-120b', 'charlie-120b', 'delta-120b', 'echo-120b', 'foxtrot-120b'];
+  const mk = (extra) => [
+    ...protectedModels.map((m, i) => entry('p' + i, 'openrouter', 'x/' + m, { manualModel: true })),
+    entry('cand', 'openrouter', extra.model),
+  ];
+  const gateOf = () => 'active';
+  // 先驗 80 但 sim fail：不保證
+  let r = applyEliteRoster(mk({ model: 'deepseek/deepseek-v4-flash' }), new Set(), new Map(),
+    { gateOf, simStatusOf: () => 'fail' });
+  assert.equal(r.keys.find((k) => k.id === 'cand').roster, 'reserve');
+  // sim pass 但先驗 68：不保證
+  r = applyEliteRoster(mk({ model: 'google/gemini-2.5-flash-lite' }), new Set(), new Map(),
+    { gateOf, simStatusOf: () => 'pass' });
+  assert.equal(r.keys.find((k) => k.id === 'cand').roster, 'reserve');
+  assert.equal(r.active, 6);
+  // sim pass＋先驗 80 但同家 6 顆全保護、無非保護者可擠：保護與 cap 優先
+  r = applyEliteRoster(mk({ model: 'deepseek/deepseek-v4-flash' }), new Set(), new Map(),
+    { gateOf, simStatusOf: () => 'pass' });
+  assert.equal(r.keys.find((k) => k.id === 'cand').roster, 'reserve');
+  assert.equal(r.active, 6);
+  for (let i = 0; i < 6; i++) assert.equal(r.keys.find((k) => k.id === 'p' + i).roster, 'active');
+});
+
 console.log(`\n${passed} passed`);

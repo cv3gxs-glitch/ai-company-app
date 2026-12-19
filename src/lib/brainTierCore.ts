@@ -3,14 +3,17 @@
 // 工人負責輕量／子任務（分類、摘要、批評、翻譯等）。
 // 分類依據：能力先驗（capabilityPriorForModel）＋健康探測分
 // （JSON／格式／工具呼叫，failureLearningCore）＋任務成功歷史（modelMemory）。
-// 專家模型（翻譯／OCR／寫程式專用／small・mini・nano・lite／aya 型）
-// 永遠不當大腦，除非使用者手動釘選（pin）或手動指定（lock，呼叫端處理）。
+// 真專家（寫程式／看圖／翻譯／OCR／light-only）永遠不當大腦，除非使用者
+// 手動釘選（pin）或手動指定（lock，呼叫端處理）。大小詞（mini/lite/
+// flash-lite/xs…）只影響先驗、不硬擋（v0.50.111）：gemini-flash-lite
+// 先驗 68、sim 過可當大腦；只有 ≤14b／nano／tiny 硬擋。
 // 付費隔離與非文字模型釘選也不能當大腦（付費不試用規則不變）。
 // 純函式、不讀全域狀態，方便單元測試；證據由呼叫端提供。
-import { capabilityPriorForModel, purposesForModel } from './modelRouter.ts';
+import { capabilityPriorForModel, modelNameTokens, purposesForModel } from './modelRouter.ts';
 import { compareVersions, seriesKey } from './modelSeriesCore.ts';
 import { healthCapabilityDelta, healthRecordFor } from './failureLearningCore.ts';
 import {
+  effectiveSimStatus,
   isIncompatibleModelName,
   isVisionSpecialistName,
   verifyGateOf,
@@ -55,8 +58,8 @@ export interface BrainTierInput {
   verifyGate?: 'active' | 'reserve' | 'blocked';
   /** 菁英名單狀態（v0.50.100）：reserve 不當大腦；undefined=尚未計算，視同主力避免死鎖 */
   roster?: 'active' | 'reserve';
-  /** CEO 模擬測試（v0.50.109）：有給且不是 pass 就不當大腦；undefined=呼叫端未提供 */
-  simStatus?: 'pass' | 'fail' | 'skipped' | 'none';
+  /** CEO 模擬測試（v0.50.109/111）：自動大腦必須 pass，undefined/none/untested 都不算 */
+  simStatus?: 'pass' | 'fail' | 'skipped' | 'none' | 'untested';
   simDetail?: string;
 }
 
@@ -74,9 +77,12 @@ export interface BrainTierVerdict {
   detail: string;
 }
 
-/** 大腦門檻：先驗 58（Agnes 級）以上、或靠健康/歷史證據補上來才算大腦；
- * 未知型號先驗 55、flash/mini 級 48，沒有實測證據不當大腦。 */
-export const BRAIN_SCORE_THRESHOLD = 58;
+/** 自動大腦雙門檻（v0.50.111）：調整後先驗（先驗＋參數規模）≥65 且
+ * 綜合分（先驗＋健康＋歷史）≥70，另需 sim pass＋驗證閘門 active＋
+ * 一般用途＋非真專家。Agnes 58、laguna-xs 55 先驗不過，健康/歷史
+ * 補再多也不自動當大腦；gemini-flash-lite 68 靠健康/歷史補到 70 可當。 */
+export const BRAIN_PRIOR_THRESHOLD = 65;
+export const BRAIN_SCORE_THRESHOLD = 70;
 /** 健康探測低於此分（工具呼叫或格式明顯不行）直接工人，不看先驗 */
 export const BRAIN_HEALTH_FLOOR = 45;
 /** 成功歷史樣本夠多且成功率低於此值直接工人 */
@@ -85,17 +91,18 @@ export const BRAIN_HISTORY_MIN_RATE = 0.4;
 
 const TRANSLATE_MODEL = /(translat|nllb|seamless|madlad|opus-mt|m2m100|tower|aya[-_])/i;
 const OCR_MODEL = /(ocr|paddle|trocr|donut|layoutlm|document-qa|doc-qa)/i;
-/** small/mini/nano/lite 型小模型（north-mini-code 也命中，但它先被 coding-only 抓） */
-const SMALL_MODEL = /(flash-lite|[-_/](mini|nano|lite|small|tiny|micro|haiku|instant|lightning|light)([-_/]|$|\d)|^(mini|nano|lite|small|tiny|micro|haiku)[-_/])/i;
-/** 參數量明顯偏小（≤14b）：長推理與工具呼叫通常撐不住主迴圈 */
-const SMALL_PARAMS = /(?:^|[-_/])(\d+(?:\.\d+)?)b(?:[-_/]|$)/i;
+/** 參數量明顯偏小（≤14b）：長推理與工具呼叫通常撐不住主迴圈，硬擋 */
+const SMALL_PARAMS = /(?:^|[-_/])(\d+(?:\.\d+)?)b(?:[-_/.:]|$)/i;
 
 function bareModel(model?: string): string {
   const raw = (model || '').toLowerCase().trim();
   return raw.includes('/') ? raw.split('/').pop() || raw : raw;
 }
 
-/** 專家判定：回傳專家種類（中文）或 null。專家永遠工人（釘選除外）。 */
+/** 真專家判定（v0.50.111）：回傳專家種類（中文）或 null，專家永遠工人
+ * （釘選除外）。只認用途專家（coding/vision/翻譯/OCR/light-only）與
+ * 硬小模型（≤14b、nano、tiny token）；mini/lite/flash-lite/small/xs
+ * 等大小詞不硬擋，只透過先驗（52/55/68）與雙門檻把關。 */
 export function specialistKindOf(provider?: string, model?: string): string | null {
   const m = bareModel(model);
   const tags = purposesForModel(provider, model);
@@ -105,7 +112,9 @@ export function specialistKindOf(provider?: string, model?: string): string | nu
   if (tags.length === 1 && tags[0] === 'coding') return '寫程式專用';
   if (TRANSLATE_MODEL.test(m) || /(^|[-_/])aya($|[-_/])/.test(m)) return '翻譯/多語專家';
   if (OCR_MODEL.test(m)) return 'OCR/文件專家';
-  if (SMALL_MODEL.test(m)) return '小模型';
+  if (tags.length === 1 && tags[0] === 'light') return '輕量專家';
+  const tokens = modelNameTokens(m);
+  if (tokens.includes('nano') || tokens.includes('tiny')) return '小模型';
   const pm = SMALL_PARAMS.exec(m);
   if (pm && Number(pm[1]) <= 14) return '小參數模型';
   return null;
@@ -180,8 +189,9 @@ export function classifyBrainTier(input: BrainTierInput): BrainTierVerdict {
   if (!purposesForModel(input.provider, input.model).includes('general')) {
     return { ...base, score, tier: 'worker', reason: 'specialist', detail: '非一般用途，只做工人子任務' };
   }
-  // 實測驗證（v0.50.98）：沒驗證過免費能用的不當大腦（釘選已在上面放行）
-  if (input.verifyGate && input.verifyGate !== 'active') {
+  // 實測驗證（v0.50.98/111）：自動大腦必須驗證閘門 active，
+  // 沒給證據（undefined）也不算通過（釘選已在上面放行）
+  if (input.verifyGate !== 'active') {
     return {
       ...base, tier: 'worker', reason: 'unverified',
       detail: input.verifyStatus === 'timeout'
@@ -189,13 +199,20 @@ export function classifyBrainTier(input: BrainTierInput): BrainTierVerdict {
         : '尚未實測驗證免費可用，先當工人（設定頁「立即驗證全部模型」）',
     };
   }
-  // CEO 模擬（v0.50.109）：小請求過不算數，長提示＋工具格式模擬過了才當大腦
-  if (input.simStatus && input.simStatus !== 'pass') {
+  // CEO 模擬（v0.50.109/111）：自動大腦必須 sim pass，沒測/untested
+  // （429/逾時/413 沒測成，含舊 fail 紀錄遷移）都不算通過、也不算失敗
+  const sim = effectiveSimStatus({
+    simStatus: input.simStatus === 'none' ? undefined : input.simStatus,
+    simDetail: input.simDetail,
+  });
+  if (sim !== 'pass') {
     return {
       ...base, tier: 'worker', reason: 'sim',
-      detail: input.simStatus === 'fail'
+      detail: sim === 'fail'
         ? 'CEO 模擬測試未通過（' + (input.simDetail || '長提示/工具格式失敗') + '），先當工人'
-        : '尚未通過 CEO 模擬測試（設定頁「立即驗證全部模型」會測），先當工人',
+        : sim === 'untested'
+          ? 'CEO 模擬未測成（' + (input.simDetail || '429/逾時/413') + '），之後會重測，先當工人'
+          : '尚未通過 CEO 模擬測試（設定頁「立即驗證全部模型」會測），先當工人',
     };
   }
   if (input.healthDemoted || (typeof input.healthScore === 'number' && input.healthScore < BRAIN_HEALTH_FLOOR)) {
@@ -214,7 +231,9 @@ export function classifyBrainTier(input: BrainTierInput): BrainTierVerdict {
       detail: `任務成功率 ${Math.round(rate * 100)}%（${samples} 次），先當工人`,
     };
   }
-  if (score >= BRAIN_SCORE_THRESHOLD) {
+  // 雙門檻（v0.50.111）：調整後先驗 ≥65 且綜合分 ≥70，缺一不可——
+  // Agnes 58/laguna-xs 55 靠健康歷史衝到綜合 70 也不自動當大腦
+  if (prior >= BRAIN_PRIOR_THRESHOLD && score >= BRAIN_SCORE_THRESHOLD) {
     return {
       ...base,
       tier: 'brain',
@@ -226,7 +245,9 @@ export function classifyBrainTier(input: BrainTierInput): BrainTierVerdict {
     ...base,
     tier: 'worker',
     reason: 'below',
-    detail: `綜合分 ${score} 未達大腦門檻 ${BRAIN_SCORE_THRESHOLD}，先當工人（健康探測/成功紀錄好會自動升級，或手動釘選）`,
+    detail: prior < BRAIN_PRIOR_THRESHOLD
+      ? `調整後先驗 ${prior} 未達大腦先驗門檻 ${BRAIN_PRIOR_THRESHOLD}（綜合分 ${score}），先當工人（或手動釘選）`
+      : `綜合分 ${score} 未達大腦門檻 ${BRAIN_SCORE_THRESHOLD}（先驗 ${prior}），先當工人（健康探測/成功紀錄好會自動升級，或手動釘選）`,
   };
 }
 
@@ -237,7 +258,7 @@ export interface BrainTierEvidence {
   failureCount?: number;
   verifyStatus?: VerifyStatus;
   verifyGate?: 'active' | 'reserve' | 'blocked';
-  simStatus?: 'pass' | 'fail' | 'skipped' | 'none';
+  simStatus?: 'pass' | 'fail' | 'skipped' | 'none' | 'untested';
   simDetail?: string;
   /** 菁英名單狀態（v0.50.100）：reserve 不當大腦；undefined=尚未計算，視同主力避免死鎖 */
   roster?: 'active' | 'reserve';
@@ -370,7 +391,7 @@ export function classifyWithMemories<K extends { id: string; provider?: string; 
       return {
         verifyStatus: verify?.status ?? 'unverified',
         verifyGate: verifyGateOf(verify),
-        simStatus: verify?.simStatus ?? 'none',
+        simStatus: effectiveSimStatus(verify) ?? 'none',
         simDetail: verify?.simDetail,
         healthScore: health?.score ?? null,
         healthDemoted: !!health?.demoted,

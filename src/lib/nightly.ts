@@ -35,7 +35,9 @@ import { protectedIdsFor } from './paidModelCore';
 import { loadKeys, loadSettings, saveKeys} from './store';
 import { isNative, LocalModel} from './native';
 import { refreshCautionNotes, runCapabilityProbes} from './failureLearning';
-import { runModelVerification } from './modelVerify';
+import { runModelVerification} from './modelVerify';
+import { compareVersions, seriesKey} from './modelSeriesCore';
+import { canonicalProviderId} from './keyDedupeCore';
 
 export const NIGHTLY_SCHEDULE_ID = 'nightly-consolidation';
 const CONFIG_KEY = 'ai-company-nightly-v1';
@@ -489,34 +491,45 @@ protectedIds,
 });
 let currentKeys = syncResult.keys;
 if (syncResult.changed) await saveKeys(currentKeys, { mergeBase: syncKeys });
-modelSyncLine = '模型自動迭代：新增 ' + syncResult.added.length + '、移除 ' + syncResult.removed.length + '、晉升 ' + syncResult.promoted.length + (syncResult.errors.length ? '、失敗 ' + syncResult.errors.length + ' 家' : '');
+modelSyncLine = '模型同步與驗證：新增 ' + syncResult.added.length + '、移除 ' + syncResult.removed.length + '、晉升 ' + syncResult.promoted.length + (syncResult.errors.length ? '、失敗 ' + syncResult.errors.length + ' 家' : '');
+// 與手動按鈕同一管線：同步→免費證據閘門→基本＋CEO 模擬實測→健康探測。
+// 夜間只測到期者（節流）；舊系列不探測（排除後原樣併回）。
+try {
+const bare = (m: string) => (m || '').toLowerCase().split('/').pop() || '';
+const isOlder = (k: (typeof currentKeys)[number]) => {
+const sameProv = currentKeys.filter((o) => o.id !== k.id && canonicalProviderId(o.provider) === canonicalProviderId(k.provider));
+if (/^command-r([-_]|$)/.test(bare(k.model)) && sameProv.some((o) => /^command-a([-_]|$)/.test(bare(o.model)))) return true;
+return sameProv.some((o) => seriesKey(o.provider, o.model) === seriesKey(k.provider, k.model) && compareVersions(o.model, k.model) > 0);
+};
+const excluded = currentKeys.filter(isOlder);
+const excludedIds = new Set(excluded.map((k) => k.id));
+const verify = await runModelVerification(currentKeys.filter((k) => !excludedIds.has(k.id)), {});
+const mergedById = new Map(verify.keys.map((k) => [k.id, k]));
+for (const k of excluded) if (!mergedById.has(k.id)) mergedById.set(k.id, k);
+const merged = currentKeys.map((k) => mergedById.get(k.id)).filter((k): k is (typeof currentKeys)[number] => !!k);
+if (JSON.stringify(merged) !== JSON.stringify(currentKeys)) {
+await saveKeys(merged, { mergeBase: currentKeys });
+currentKeys = merged;
+}
+if (!verify.skipped) {
+learningLines.push('模型實測驗證：測 ' + verify.probed + ' 顆、實測可用 ' + verify.summary.verified + '、待驗證 ' + verify.summary.unverified);
+}
+} catch {
+/* 驗證失敗不擋夜間整理 */
+}
 try {
 const probe = await runCapabilityProbes(currentKeys, { protectedIds, now });
 if (probe.changed) await saveKeys(probe.keys, { mergeBase: currentKeys });
 if (!probe.skipped) {
 learningLines.push(
-'模型能力探測：探 ' + probe.probed + ' 顆' +
+'模型健康探測：探 ' + probe.probed + ' 顆' +
 (probe.inconclusive ? '、暫時性錯誤不計分 ' + probe.inconclusive + ' 顆' : '') +
-(probe.demotedNow.length ? '、新降權隔離 ' + probe.demotedNow.join('、') : '') +
+(probe.demotedNow.length ? '、新降權 ' + probe.demotedNow.join('、') : '') +
 (probe.recoveredNow.length ? '、恢復 ' + probe.recoveredNow.join('、') : ''),
 );
 }
 } catch {
 /* 探測失敗不擋夜間整理 */
-}
-try {
-// 免費實測驗證每週重驗（v0.50.98）：只測到期者
-const verify = await runModelVerification(currentKeys, { now });
-if (verify.changed) await saveKeys(verify.keys, { mergeBase: currentKeys });
-if (!verify.skipped) {
-learningLines.push(
-'免費模型實測驗證：測 ' + verify.probed + ' 顆，已驗證 ' + verify.summary.verified +
-'、付費隔離 ' + verify.summary.paid + '、不相容 ' + verify.summary.incompatible +
-'、逾時 ' + verify.summary.timeout + '、未驗證 ' + verify.summary.unverified,
-);
-}
-} catch {
-/* 驗證失敗不擋夜間整理 */
 }
 } catch {
 /* 同步失敗不擋夜間整理 */

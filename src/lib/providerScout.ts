@@ -1,7 +1,7 @@
 // 免費 AI API 供應商偵察員（v0.50.67）：定期上網找新的免費 API 供應商，
 // 評估後放進晨報與設定頁，使用者按「申請」才走半自動註冊：
 // CEO 開註冊頁填使用者自己的信箱＋系統產生密碼、讀 Gmail 驗證信、
-// 建 API key 並自動填入設定、觸發模型同步隔離試用。
+// 建 API key 並自動填入設定、觸發模型同步與驗證。
 // 界線：每家一個帳號（註冊表擋重複）、captcha/簡訊交接使用者不繞過、
 // 需要綁信用卡的直接跳過。密碼存 Preferences（與金鑰同方式），不進診斷。
 // 純邏輯在 providerScoutCore.ts。
@@ -464,7 +464,7 @@ candidate: ProviderCandidate;
 }
 
 /**
-* 半自動註冊一家候選供應商。成功：key 自動填入設定＋模型同步隔離試用。
+* 半自動註冊一家候選供應商。成功：key 自動填入設定＋模型同步與驗證。
 * captcha/簡訊/需要使用者：回 handoff，狀態留在 registering 供續跑（retry）。
 */
 let registerChain: Promise<unknown> = Promise.resolve();
@@ -652,7 +652,7 @@ deps,
 return fail('找不到 API key，已把瀏覽器打開交給你。', h.handoff);
 }
 
-// key 自動填入設定（custom OpenAI 相容條目）＋模型同步隔離試用
+// key 自動填入設定（custom OpenAI 相容條目）＋模型同步與驗證
 const endpoint = guessEndpoint(candidate);
 const keys = await loadKeys();
 const existing = keys.find(
@@ -694,7 +694,7 @@ if (!vr.ok) return fail('API key 驗證失敗（/models HTTP ' + vr.status + '�
 if (opts.signal?.aborted) throw e;
 return fail('API key 驗證連不上端點（' + endpoint + '），不標記已註冊。確認端點後按「繼續申請」續跑。');
 }
-stage('同步這家的模型清單（隔離試用）…');
+stage('同步並驗證這家的模型清單…');
 try {
 const synced = await syncModels(nextKeys, { force: true});
 if (synced.changed) nextKeys = synced.keys;
@@ -719,14 +719,14 @@ transitionTask(taskId, 'succeeded', { step: '註冊完成，金鑰已填入'});
 recordDiag({
 category: 'tool',
 source: 'providerScout.register',
-message: '供應商註冊完成：' + candidate.name + '，金鑰已自動填入並隔離試用',
+message: '供應商註冊完成：' + candidate.name + '，金鑰已自動填入，待同步驗證',
 meta: { host: candidate.host},
 });
 return {
 ok: true,
 text:
-'「' + candidate.name + '」註冊完成，API key 已自動填進設定，模型清單同步後先隔離試用，' +
-'成功率夠了會自動晉升。登入密碼已存在手機裡（設定頁這家的卡片可查看）。',
+'「' + candidate.name + '」註冊完成，API key 已自動填進設定；按「立即同步並驗證」實測免費可用後才會列入。' +
+'登入密碼已存在手機裡（設定頁這家的卡片可查看）。',
 keys: nextKeys,
 candidate,
 };

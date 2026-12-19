@@ -1,7 +1,7 @@
 {
   "name": "ai-company-app",
   "private": true,
-  "version": "0.50.110",
+  "version": "0.50.111",
   "type": "module",
   "scripts": {
     "dev": "vite",

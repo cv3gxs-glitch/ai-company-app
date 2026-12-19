@@ -49,6 +49,21 @@ export function classifyModelFailure(message: string, status?: number): Classifi
   return { code, reasonZh: '暫時性錯誤（伺服器/網路），之後重驗', status: 'error' };
 }
 
+/**
+ * CEO 模擬的暫時性失敗（v0.50.111）：429 限流／逾時／413 請求太長
+ * 不是模型能力不行，是這次沒測成——記 untested 之後重測，不記 fail
+ * （舊規則把 429 記 sim fail，好模型被誤降工人/備援一整天）。
+ * 格式不對、呼叫不存在工具等 judge 失敗才是真的 fail。
+ */
+export function isTransientSimFailure(f: ClassifiedFailure): boolean {
+  return f.code === 429 || f.code === 413 || f.status === 'timeout';
+}
+
+/** 舊紀錄遷移判定：sim fail 但 detail 是 429/逾時/413 類，視同 untested */
+export function isTransientSimDetail(detail?: string): boolean {
+  return /429|413|逾時|timeout|timed out|請求太長|額度用完|限流|rate.?limit/i.test(detail || '');
+}
+
 const SIM_TOOLS = [
   'web_search：搜尋網路，args {query}',
   'browse_web：開網頁讀內容，args {action, url}',

@@ -31,7 +31,8 @@ export const SETTINGS_TAB_KEY = 'settings_tab_v1';
 /** 對話頁工具列每一顆按鈕的用途（跟 ChatPage 的順序一致；開發者專用的四顆不列） */
 export const TOOL_GUIDE: Array<{ icon: IconName; title: string; desc: string }> = [
   { icon: 'attach', title: 'guide_t1', desc: 'guide_d1' },
-  { icon: 'mic', title: 'guide_t2', desc: 'guide_d2' },
+  { icon: 'bolt', title: 'guide_t2', desc: 'guide_d2' },
+  { icon: 'meeting', title: 'guide_t12', desc: 'guide_d12' },
   { icon: 'speaker', title: 'guide_t3', desc: 'guide_d3' },
   { icon: 'ocr', title: 'guide_t4', desc: 'guide_d4' },
   { icon: 'rag', title: 'guide_t5', desc: 'guide_d5' },
@@ -49,11 +50,14 @@ export const CEO_CARD_OPEN_KEY = 'settings_ceo_open_v1';
  *  開合狀態記在 localStorage。內容收起時不渲染，狀態都在父層不會遺失。 */
 export function SettingsCard({
   title,
+  summary,
   open,
   onToggle,
   children,
 }: {
   title: string;
+  /** 收起時也看得到的第二行摘要（計數/狀態），不展開也能判斷 */
+  summary?: string;
   open: boolean;
   onToggle: () => void;
   children: ReactNode;
@@ -66,7 +70,14 @@ export function SettingsCard({
         aria-expanded={open}
         onClick={onToggle}
       >
-        <span className="settings-card-title">{title}</span>
+        <span style={{ flex: '1 1 auto', minWidth: 0 }}>
+          <span className="settings-card-title" style={{ display: 'block' }}>{title}</span>
+          {summary ? (
+            <span className="muted" style={{ display: 'block', fontSize: 13, marginTop: 2, overflowWrap: 'anywhere' }}>
+              {summary}
+            </span>
+          ) : null}
+        </span>
         <span className={'settings-card-chevron' + (open ? ' open' : '')} aria-hidden="true">
           ▾
         </span>

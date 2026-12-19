@@ -22,7 +22,7 @@ import {
   shouldPromote,
 } from './modelSyncCore';
 import { entryGroupKey } from './keyDedupeCore';
-import { loadVerifyStore, verifyGateOf, verifyKeyOf } from './modelVerifyCore';
+import { effectiveSimStatus, loadVerifyStore, verifyGateOf, verifyKeyOf } from './modelVerifyCore';
 import { pruneIneligibleEntries, trimChallengerQueue } from './modelEligibilityCore';
 import { activeTombstoneKeys, addTombstones } from './modelTombstoneCore';
 import { providerVerifyIssues } from './modelVerify';
@@ -134,6 +134,7 @@ function rosterGateOpts() {
   const byKey = loadVerifyStore().byKey;
   return {
     gateOf: (k: KeyEntry) => verifyGateOf(byKey[verifyKeyOf(k.provider, k.model)]),
+    simStatusOf: (k: KeyEntry) => effectiveSimStatus(byKey[verifyKeyOf(k.provider, k.model)]),
   };
 }
 

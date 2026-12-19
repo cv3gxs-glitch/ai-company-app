@@ -14,7 +14,6 @@ import { checkAppUpdate, type AppRelease } from '../lib/updates';
 import {
 PROVIDER_PRESETS,
 cloudflareBaseUrl,
-isCodingOnlyKey,
 keyPurposes,
 keyVision,
 keyImage,
@@ -30,7 +29,7 @@ type ProviderId,
 import { brainList } from '../lib/brains';
 import { classifyWithMemories, type BrainTierReasonCode } from '../lib/brainTierCore';
 import { entryGroupKey, canonicalProviderId } from '../lib/keyDedupeCore';
-import { classifyDiscoveredModel, freeEvidenceLabel, freeEvidenceOf } from '../lib/paidModelCore';
+import { classifyDiscoveredModel, freeEvidenceOf } from '../lib/paidModelCore';
 import { copyText } from '../lib/save';
 import { LOCALES, setLocale, t, useLocale, type Locale } from '../lib/i18n';
 import GitHubSettingsCard from '../components/GitHubSettingsCard';
@@ -124,19 +123,16 @@ type SyncConfig,
 import { loadKeys } from '../lib/store';
 import { loadModelSyncState, syncModels, type ModelSyncState } from '../lib/modelSync';
 import { protectedIdsFor } from '../lib/paidModelCore';
-import { loadVerifyStore, runModelVerification, runRealisticModelTest, summarizeVerify, verifyRecordFor } from '../lib/modelVerify';
-import { pruneBrainOrder, providerRosterCounts } from '../lib/brainOrderCore';
-import { eligibleGeneralKeys, eligibleKeysForPurpose, isWorkerModel, modelDisplayLabel } from '../lib/modelEligibilityCore';
+import { loadVerifyStore, providerVerifyIssues, runModelVerification, runRealisticModelTest, verifyRecordFor } from '../lib/modelVerify';
+import { pruneBrainOrder } from '../lib/brainOrderCore';
+import { eligibleKeysForPurpose, isWorkerModel, modelDisplayLabel, specialistKindOf as workerKindOf } from '../lib/modelEligibilityCore';
+import { compareVersions, seriesKey } from '../lib/modelSeriesCore';
 import { AdvancedSection, CEO_CARD_OPEN_KEY, CLOUDFLARE_MODELS, PROVIDERS, SETTINGS_TAB_KEY, SettingsCard, type SetTab } from './settingsShared';
 import { SettingsTailTabs } from './settingsTailTabs';
 export type { SetTab };
 import { verifyGateOf, verifyKeyOf } from '../lib/modelVerifyCore';
 import { recordDiag } from '../lib/diagnostics';
-import {
-listHealthRecords,
-loadHealthStore,
-runCapabilityProbes,
-} from '../lib/failureLearning';
+import { runCapabilityProbes } from '../lib/failureLearning';
 import {
 loadProviderPassword,
 loadRegistry,
@@ -166,7 +162,7 @@ const locale = useLocale();
 const [tab, setTab] = useState<SetTab>('ai');
 /** CEO 分頁每張卡的開合（記在 localStorage；第一次來只展開第一張） */
 const [ceoOpen, setCeoOpen] = useState<Record<string, boolean>>(() => {
-  const known = new Set(['behavior','brain-tier','brief','cloud','cloud-adv','gmail','goal','guide','mem','nightly','notif','perf-diag','provider-scout','sched','scout-adv','scout-dismissed','skill','sync','sync-adv']);
+  const known = new Set(['behavior','brain-tier','brief','cloud','cloud-adv','gmail','goal','guide','mem','nightly','notif','perf-diag','provider-scout','sched','scout-adv','scout-dismissed','scout-registered','skill','sync','sync-adv','model-sync','add-model','auto-pick','tools','finmind','ui','routing','app-version']);
   try {
     const raw = localStorage.getItem(CEO_CARD_OPEN_KEY);
     if (raw) {
@@ -178,7 +174,7 @@ const [ceoOpen, setCeoOpen] = useState<Record<string, boolean>>(() => {
   } catch {
     /* 讀不到就用預設 */
   }
-  return { behavior: true };
+  return {};
 });
 function toggleCeoCard(id: string) {
   setCeoOpen((prev) => {
@@ -312,6 +308,7 @@ async function restore() {
   }
 }
 const [editing, setEditing] = useState<string | null>(null);
+const [deleteKeyConfirm, setDeleteKeyConfirm] = useState('');
 /** 模型卡開合（v0.50.66）：provider 群組與每顆模型都可摺疊、預設收起、記住狀態 */
 const [modelOpen, setModelOpen] = useState<Record<string, boolean>>(() => {
   try {
@@ -352,32 +349,26 @@ function openModelCard(id: string) {
 }
 const [syncState, setSyncState] = useState<ModelSyncState>(() => loadModelSyncState());
 const [modelSyncBusy, setModelSyncBusy] = useState(false);
-/** 模型能力健康探測（v0.50.79）＋失敗學習注意事項 */
-const [healthBusy, setHealthBusy] = useState(false);
-const [healthMsg, setHealthMsg] = useState('');
-const [healthVersion, setHealthVersion] = useState(0);
+const [verifyMsg, setVerifyMsg] = useState('');
+const [verifyVersion, setVerifyVersion] = useState(0);
 const [learnVersion, setLearnVersion] = useState(0);
-async function runHealthProbe() {
-  if (healthBusy) return;
-  setHealthBusy(true);
-  setHealthMsg('');
-  try {
-    const r = await runCapabilityProbes(keys, {
-      force: true,
-      protectedIds: protectedIdsFor(keys, settings.ceoCodingModel),
-    });
-    if (r.changed) await persist(r.keys, keys);
-    setHealthMsg(t('health_done', { n: String(r.probed), m: String(r.inconclusive) }));
-  } catch (e) {
-    setHealthMsg(e instanceof Error ? e.message : String(e));
-  } finally {
-    setHealthBusy(false);
-    setHealthVersion((v) => v + 1);
+const verifyAbortRef = useRef<AbortController | null>(null);
+/** 舊系列判定：同供應商同系列有更新版（或 command-a 取代 command-r）時，
+ *  舊版不探測、不列入（手動條目保留可見，見 usable/pending 判定）。 */
+function isOlderSeries(k: KeyEntry, all: KeyEntry[]): boolean {
+  const bare = (m: string) => (m || '').toLowerCase().split('/').pop() || '';
+  const sameProv = all.filter(
+    (o) => o.id !== k.id && canonicalProviderId(o.provider) === canonicalProviderId(k.provider),
+  );
+  if (/^command-r([-_]|$)/.test(bare(k.model)) && sameProv.some((o) => /^command-a([-_]|$)/.test(bare(o.model)))) {
+    return true;
   }
+  return sameProv.some(
+    (o) => seriesKey(o.provider, o.model) === seriesKey(k.provider, k.model) && compareVersions(o.model, k.model) > 0,
+  );
 }
 /**
- * 驗證/同步後清單跟上（v0.50.99）：重算菁英名單（節流同步只重分類）
- * ＋修剪 brainOrder（移除專家/不合格、新驗證通過 append），回傳移除數。
+ * 驗證/同步後清單跟上：重算菁英名單＋修剪 brainOrder，回傳移除數。
  */
 async function refreshListAfterVerify(baseKeys: KeyEntry[]): Promise<{ keys: KeyEntry[]; removed: number }> {
   const r = await syncModels(baseKeys, {
@@ -402,37 +393,17 @@ async function refreshListAfterVerify(baseKeys: KeyEntry[]): Promise<{ keys: Key
   }
   return { keys: nextKeys, removed: pruned.removed.length };
 }
-async function runModelSync() {
+/**
+ * 唯一管線（同步→免費證據閘門→基本＋CEO 模擬實測→健康探測）：
+ * 手動按鈕與夜間共用同一條；舊系列不探測。健康探測只探這輪實測
+ * 通過的主力（到期者），不再有分開的探測/驗證按鈕。
+ */
+async function runSyncVerifyPipeline() {
   if (modelSyncBusy) return;
   setModelSyncBusy(true);
-  try {
-    const r = await syncModels(keys, {
-      force: true,
-      protectedIds: protectedIdsFor(keys, settings.ceoCodingModel),
-    });
-    if (r.changed) await persist(r.keys, keys);
-    setSyncState(loadModelSyncState());
-    // 同步後自動驗證新/未驗證模型（v0.50.98，節流）
-    const v = await runModelVerification(r.changed ? r.keys : keys, {});
-    if (v.changed) await persist(v.keys, r.changed ? r.keys : keys);
-    await refreshListAfterVerify(v.keys);
-    setVerifyVersion((x) => x + 1);
-  } catch { /* 同步失敗保留現況 */ } finally {
-    setModelSyncBusy(false);
-  }
-}
-/** 免費模型實測驗證（v0.50.98） */
-const [verifyBusy, setVerifyBusy] = useState(false);
-const [verifyMsg, setVerifyMsg] = useState('');
-const [verifyVersion, setVerifyVersion] = useState(0);
-const verifyAbortRef = useRef<AbortController | null>(null);
-async function runVerifyAll() {
-  if (verifyBusy) return;
-  setVerifyBusy(true);
   setVerifyMsg('');
   const ctl = new AbortController();
   verifyAbortRef.current = ctl;
-  // 目前在測哪顆＋已等幾秒（v0.50.110）：卡住看得出來，也能按停止
   let currentLabel = '';
   let currentDone = 0;
   let currentTotal = 0;
@@ -445,7 +416,17 @@ async function runVerifyAll() {
     }));
   }, 1000);
   try {
-    const r = await runModelVerification(keys, {
+    const synced = await syncModels(keys, {
+      force: true,
+      protectedIds: protectedIdsFor(keys, settings.ceoCodingModel),
+    });
+    if (synced.changed) await persist(synced.keys, keys);
+    setSyncState(loadModelSyncState());
+    const base = synced.changed ? synced.keys : keys;
+    // 舊系列不探測：從驗證輸入排除，驗證後原樣併回（不誤刪）
+    const excluded = base.filter((k) => isOlderSeries(k, base));
+    const excludedIds = new Set(excluded.map((k) => k.id));
+    const v = await runModelVerification(base.filter((k) => !excludedIds.has(k.id)), {
       force: true,
       signal: ctl.signal,
       onCurrent: (done, total, label) => {
@@ -457,22 +438,33 @@ async function runVerifyAll() {
       onProgress: (done, total, line) =>
         setVerifyMsg(t('model_verify_progress', { done: String(done), total: String(total), label: line.label || line.model })),
     });
-    if (r.changed) await persist(r.keys, keys);
-    const refreshed = await refreshListAfterVerify(r.keys);
+    const mergedById = new Map(v.keys.map((k) => [k.id, k]));
+    for (const k of excluded) if (!mergedById.has(k.id)) mergedById.set(k.id, k);
+    const merged = base.map((k) => mergedById.get(k.id)).filter((k): k is KeyEntry => !!k);
+    if (JSON.stringify(merged) !== JSON.stringify(base)) await persist(merged, base);
+    const refreshed = await refreshListAfterVerify(merged);
+    // 健康探測接在同一輪結果後：只探實測通過的主力中到期的
+    if (!ctl.signal.aborted) {
+      const probe = await runCapabilityProbes(refreshed.keys, {
+        protectedIds: protectedIdsFor(refreshed.keys, settings.ceoCodingModel),
+      });
+      if (probe.changed) await persist(probe.keys, refreshed.keys);
+    }
+    setSyncState(loadModelSyncState());
     setVerifyMsg(
       t('model_verify_summary', {
-        v: String(r.summary.verified), p: String(r.summary.paid), i: String(r.summary.incompatible),
-        t: String(r.summary.timeout), a: String(r.summary.auth), u: String(r.summary.unverified),
+        v: String(v.summary.verified), p: String(v.summary.paid), i: String(v.summary.incompatible),
+        t: String(v.summary.timeout), a: String(v.summary.auth), u: String(v.summary.unverified),
       }) + (refreshed.removed ? ' · ' + t('model_verify_pruned', { n: String(refreshed.removed) }) : '')
-      + (r.cancelled ? ' · ' + t('model_verify_cancelled', { n: String(r.probed) }) : ''),
+      + (v.cancelled ? ' · ' + t('model_verify_cancelled', { n: String(v.probed) }) : ''),
     );
   } catch (e) {
     setVerifyMsg(e instanceof Error ? e.message : String(e));
   } finally {
     window.clearInterval(tick);
     verifyAbortRef.current = null;
-    setVerifyBusy(false);
-    setVerifyVersion((v) => v + 1);
+    setModelSyncBusy(false);
+    setVerifyVersion((x) => x + 1);
   }
 }
 /** 免費 API 偵察員（v0.50.67） */
@@ -550,6 +542,7 @@ const [profileMemConfirm, setProfileMemConfirm] = useState(false);
 const [skillVersion, setSkillVersion] = useState(0);
 const [skillClearConfirm, setSkillClearConfirm] = useState(false);
 const [cloudRepoDraft, setCloudRepoDraft] = useState('');
+const [cloudRepoSaved, setCloudRepoSaved] = useState('');
 const [cloudMsg, setCloudMsg] = useState('');
 const [cloudBusy, setCloudBusy] = useState(false);
 const [cloudCopied, setCloudCopied] = useState(false);
@@ -607,7 +600,7 @@ useEffect(() => {
   void loadFinmind().then((v) => setFinmind(v));
 }, []);
 useEffect(() => {
-  void loadCloudScriptRepo().then((v) => setCloudRepoDraft(v));
+  void loadCloudScriptRepo().then((v) => { setCloudRepoDraft(v); setCloudRepoSaved(v); });
 }, []);
 useEffect(() => {
   void scheduleNativeStatus().then(setSchedPerm);
@@ -620,6 +613,28 @@ useEffect(() => {
   void notificationStatus().then(setNotifStatus);
   void listPhoneNotifications().then((r) => setNotifRecent(r.items.slice(0, 10)));
 }, [tab]);
+/** 回到前景時重讀系統狀態（電池白名單/通知授權/精確鬧鐘/行事曆）：
+ *  使用者去系統設定改完回來，畫面要跟上，不用重開 App。 */
+useEffect(() => {
+  const refresh = () => {
+    if (document.visibilityState !== 'visible') return;
+    if (isNative()) {
+      void LocalModel.videoBgStatus()
+        .then((r) => setWebAiBgIgnoring(!!r.ignoring))
+        .catch(() => setWebAiBgIgnoring(null));
+    }
+    void scheduleNativeStatus().then(setSchedPerm);
+    void calendarPermissionStatus().then(setCalPerm);
+    void notificationStatus().then(setNotifStatus);
+    void listPhoneNotifications().then((r) => setNotifRecent(r.items.slice(0, 10)));
+  };
+  document.addEventListener('visibilitychange', refresh);
+  window.addEventListener('focus', refresh);
+  return () => {
+    document.removeEventListener('visibilitychange', refresh);
+    window.removeEventListener('focus', refresh);
+  };
+}, []);
 const gmailDirtyRef = useRef(false);
 useEffect(() => {
   void loadGmailCredentials().then((c) => {
@@ -639,7 +654,7 @@ function refreshAfterSync() {
   setBriefCfgs(loadBriefingConfigs());
   setNightlyCfg(loadNightlyConfig());
   setNotifCfg(loadNotificationConfig());
-  void loadCloudScriptRepo().then((v) => setCloudRepoDraft(v));
+  void loadCloudScriptRepo().then((v) => { setCloudRepoDraft(v); setCloudRepoSaved(v); });
   void loadKeys().then((k) => onChange(k));
   if (!gmailDirtyRef.current) {
     void loadGmailCredentials().then((c) => {
@@ -659,7 +674,7 @@ function runSync(direction: 'upload' | 'download') {
     setSyncMsg(t('sync_pass_short', { n: SYNC_MIN_PASSPHRASE }));
     return;
   }
-  if (syncPass && syncPassConfirm && syncPass !== syncPassConfirm) {
+  if (syncPass && syncPass !== syncPassConfirm) {
     setSyncMsg(t('sync_pass_mismatch'));
     return;
   }
@@ -715,6 +730,10 @@ function patchNotifCfg(next: NotificationConfig) {
   setNotifCfg(saveNotificationConfig(next));
 }
 async function saveGmail() {
+  if (!gmailEmail.trim() || !gmailPassword.trim()) {
+    setGmailMsg(t('gmail_fill_both'));
+    return;
+  }
   try {
     const saved = await saveGmailCredentials({ email: gmailEmail, appPassword: gmailPassword });
     setGmailEmail(saved.email);
@@ -725,7 +744,22 @@ async function saveGmail() {
     setGmailMsg(e instanceof Error ? e.message : String(e));
   }
 }
+async function clearGmail() {
+  try {
+    await saveGmailCredentials({ email: '', appPassword: '' });
+    setGmailEmail('');
+    setGmailPassword('');
+    gmailDirtyRef.current = false;
+    setGmailMsg(t('gmail_saved'));
+  } catch (e) {
+    setGmailMsg(e instanceof Error ? e.message : String(e));
+  }
+}
 async function testGmail() {
+  if (!gmailEmail.trim() || !gmailPassword.trim()) {
+    setGmailMsg(t('gmail_fill_both'));
+    return;
+  }
   setGmailBusy(true);
   setGmailMsg('');
   try {
@@ -863,6 +897,7 @@ async function copyKey(entry: KeyEntry) {
 async function removeKey(id: string) {
   await persist(keys.filter((k) => k.id !== id));
   if (editing === id) setEditing(null);
+  setDeleteKeyConfirm('');
 }
 async function updateKey(id: string, patch: Partial<KeyEntry>) {
   const target = keys.find((k) => k.id === id);
@@ -912,17 +947,103 @@ async function updateKey(id: string, patch: Partial<KeyEntry>) {
   );
 }
 const brains = useMemo(() => brainList(keys, settings), [keys, settings]);
-// 大腦分層（v0.50.95）：清單與理由，口徑與 CEO 路由共用 classifyWithMemories
+/**
+ * 統一 usable 選擇器（供應商計數/清單、大腦卡、同步摘要共用同一口徑）：
+ * 有金鑰＋模型＋免費證據＋實測閘門 active＋（菁英主力或手動指定已驗證）。
+ * manualModel 本身不是資格：未驗證手動條目進待設定列、不計數。
+ * 自動舊系列不列入；付費/無證據不列入。
+ */
+const usableKeys = useMemo(() => {
+  void verifyVersion;
+  const byKey = loadVerifyStore().byKey;
+  return keys.filter((k) => {
+    if (!k.apiKey.trim() || !k.model.trim() || k.paidIsolated) return false;
+    if (freeEvidenceOf(k.provider, k.model) === 'none') return false;
+    if (!keyPurposes(k).length) return false;
+    if (k.autoManaged && isOlderSeries(k, keys)) return false;
+    if (verifyGateOf(byKey[verifyKeyOf(k.provider, k.model)]) !== 'active') return false;
+    return k.roster === 'active' || !!k.manualModel;
+  });
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+}, [keys, verifyVersion]);
+const usableIds = useMemo(() => new Set(usableKeys.map((k) => k.id)), [usableKeys]);
+/** 待設定/待驗證列：新加入、偵察、手動未驗證條目要看得見（不計入可用）；
+ *  自動挑戰者隱藏（只計待驗證數），避免清單灌水。 */
+function pendingKind(k: KeyEntry): 'setup' | 'verify' | null {
+  if (usableIds.has(k.id)) return null;
+  if (k.autoManaged && !k.manualModel && k.apiKey.trim() && k.model.trim() && !k.id.startsWith('scout_')) {
+    return null; // 隱藏挑戰者
+  }
+  if (!k.apiKey.trim() || !k.model.trim() || k.paidIsolated || freeEvidenceOf(k.provider, k.model) === 'none') {
+    return 'setup';
+  }
+  return 'verify';
+}
+/** 待驗證總數（含隱藏挑戰者）：有金鑰模型、免費證據、尚未實測通過、非舊系列 */
+const pendingVerifyCount = useMemo(() => {
+  void verifyVersion;
+  const byKey = loadVerifyStore().byKey;
+  const seen = new Set<string>();
+  let n = 0;
+  for (const k of keys) {
+    if (!k.apiKey.trim() || !k.model.trim() || k.paidIsolated) continue;
+    if (freeEvidenceOf(k.provider, k.model) === 'none') continue;
+    if (!keyPurposes(k).length || isOlderSeries(k, keys)) continue;
+    const id = verifyKeyOf(k.provider, k.model);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    if (verifyGateOf(byKey[id]) !== 'active') n += 1;
+  }
+  return n;
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+}, [keys, verifyVersion]);
+// 大腦分層：只列 usable 集合，分大腦/主力未達大腦/工人(專家)三區，
+// 與供應商卡 主力/工人 計數同口徑（大腦+主力未達=主力，工人=工人）。
+const brainVerdicts = useMemo(
+  () => classifyWithMemories(keys, settings.brainPinnedIds ?? [], modelMems),
+  [keys, settings.brainPinnedIds, modelMems],
+);
 const brainTierRows = useMemo(() => {
-  const verdicts = classifyWithMemories(keys, settings.brainPinnedIds ?? [], modelMems);
-  return keys
-    .filter((k) => keyPurposes(k).length > 0)
-    .map((k) => ({ key: k, verdict: verdicts.get(k.id)! }))
+  return usableKeys
+    .map((k) => ({ key: k, verdict: brainVerdicts.get(k.id)! }))
     .filter((r) => r.verdict)
     .sort((a, b) =>
       Number(b.verdict.tier === 'brain') - Number(a.verdict.tier === 'brain') ||
       b.verdict.score - a.verdict.score);
-}, [keys, settings.brainPinnedIds, modelMems]);
+}, [usableKeys, brainVerdicts]);
+const brainRows = brainTierRows.filter((r) => r.verdict.tier === 'brain');
+const mainNonBrainRows = brainTierRows.filter((r) => r.verdict.tier !== 'brain' && !isWorkerModel(r.key));
+const workerRows = brainTierRows.filter((r) => r.verdict.tier !== 'brain' && isWorkerModel(r.key));
+/** 供應商分類與大腦卡同口徑：大腦（含釘選專家）算主力，其餘專家算工人 */
+function classOf(k: KeyEntry): 'main' | 'worker' {
+  if (brainVerdicts.get(k.id)?.tier === 'brain') return 'main';
+  return isWorkerModel(k) ? 'worker' : 'main';
+}
+const usableMainCount = usableKeys.filter((k) => classOf(k) === 'main').length;
+const usableWorkerCount = usableKeys.length - usableMainCount;
+/** 每家一行的簡潔失敗原因：只列整家沒有可用模型的供應商，
+ *  去掉巢狀重複的「暫時性錯誤」字樣。 */
+function providerFailureLines(): string[] {
+  void verifyVersion;
+  const usableProviders = new Set(usableKeys.map((k) => canonicalProviderId(k.provider)));
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const clean = (line: string): string => {
+    let x = line.replace(/暫時性錯誤（[^）]*）/g, '暫時性錯誤');
+    x = x.replace(/(暫時性錯誤)[（(]\s*暫時性錯誤[^）)]*[）)]/g, '$1');
+    x = x.replace(/（暫時性錯誤[，,][^）]*）/g, '');
+    x = x.replace(/暫時性錯誤（限流\/伺服器）/g, '暫時性錯誤');
+    return x.slice(0, 90);
+  };
+  for (const line of [...providerVerifyIssues(keys), ...syncState.errors]) {
+    const prov = line.split('：')[0].trim();
+    const canon = canonicalProviderId(prov as ProviderId);
+    if (!prov || seen.has(canon) || usableProviders.has(canon)) continue;
+    seen.add(canon);
+    out.push(clean(line));
+  }
+  return out;
+}
 const brainReasonText = (code: BrainTierReasonCode): string => {
   switch (code) {
     case 'pinned': return t('brain_reason_pinned');
@@ -994,15 +1115,19 @@ return (
           {t('set_tab_github')}
         </button>
       </div>
-      <div className="muted" style={{ marginTop: 8 }}>
-        {ent?.dev
-          ? t('sub_dev')
-          : ent?.inTrial
-            ? t('sub_trial', { d: String(ent.daysLeft) })
-            : ent?.pro
-              ? t('sub_paid', { d: String(ent.daysLeft) })
-              : t('sub_expired')}
-      </div>
+      {tab === 'sub' ? (
+        <div className="muted" style={{ marginTop: 8 }}>
+          {!ent
+            ? t('storage_reading')
+            : ent.dev
+              ? t('sub_dev')
+              : ent.inTrial
+                ? t('sub_trial', { d: String(ent.daysLeft) })
+                : ent.pro
+                  ? t('sub_paid', { d: String(ent.daysLeft) })
+                  : t('sub_expired')}
+        </div>
+      ) : null}
     </div>
     {tab === 'github' ? (
       <>
@@ -1012,9 +1137,7 @@ return (
     {tab === 'ceo' ? (
     <>
     <SettingsCard title={t('ceo_behavior_title')} open={!!ceoOpen['behavior']} onToggle={() => toggleCeoCard('behavior')}>
-      <div style={{ fontWeight: 600 }}>{t('ceo_brain_title')}</div>
-      <p className="muted" style={{ marginTop: 4 }}>{t('ceo_brain_hint')}</p>
-      <div className="row" style={{ alignItems: 'center', marginTop: 10 }}>
+      <div className="row" style={{ alignItems: 'center' }}>
         <div className="grow">
           <div style={{ fontWeight: 600 }}>{t('ceo_roundtable_title')}</div>
           <p className="muted" style={{ marginTop: 4 }}>{t('ceo_roundtable_hint')}</p>
@@ -1025,8 +1148,7 @@ return (
           onChange={(e) => void patchSettings({ ceoPlanningRoundtable: e.target.checked })}
         />
       </div>
-      <div style={{ fontWeight: 600, marginTop: 16 }}>{t('ceo_browser_title')}</div>
-      <div className="row" style={{ alignItems: 'center', marginTop: 4 }}>
+      <div className="row" style={{ alignItems: 'center', marginTop: 16 }}>
         <div className="grow" style={{ minWidth: 0 }}>
           <div style={{ fontWeight: 600 }}>{t('ceo_browser_toggle')}</div>
           <p className="muted" style={{ marginTop: 4 }}>{t('ceo_browser_hint')}</p>
@@ -1044,8 +1166,7 @@ return (
       >
         {t('ceo_browser_open')}
       </button>
-      <div style={{ fontWeight: 600, marginTop: 16 }}>{t('ceo_webai_title')}</div>
-      <div className="row" style={{ alignItems: 'center', marginTop: 4 }}>
+      <div className="row" style={{ alignItems: 'center', marginTop: 16 }}>
         <div className="grow" style={{ minWidth: 0 }}>
           <div style={{ fontWeight: 600 }}>{t('ceo_webai_toggle')}</div>
           <p className="muted" style={{ marginTop: 4 }}>{t('ceo_webai_hint')}</p>
@@ -1099,13 +1220,7 @@ return (
               <button
                 className="ghost small"
                 onClick={() => {
-                  void LocalModel.videoBgRequest()
-                    .catch(() => undefined)
-                    .then(() =>
-                      LocalModel.videoBgStatus()
-                        .then((r) => setWebAiBgIgnoring(!!r.ignoring))
-                        .catch(() => undefined),
-                    );
+                  void LocalModel.videoBgRequest().catch(() => undefined);
                 }}
               >
                 {t('ceo_webai_bg_allow')}
@@ -1122,11 +1237,21 @@ return (
       ) : schedPerm && (!schedPerm.exactAlarm || !schedPerm.notifications) ? (
         <div style={{ marginTop: 6 }}>
           <p className="muted" style={{ fontSize: 13 }}>{t('sched_perm_note')}</p>
-          {!schedPerm.exactAlarm ? (
-            <button className="ghost small" style={{ marginTop: 6 }} onClick={() => void openExactAlarmSettings()}>
-              {t('sched_open_exact')}
-            </button>
-          ) : null}
+          <div className="row wrap" style={{ marginTop: 6, gap: 6 }}>
+            {!schedPerm.exactAlarm ? (
+              <button className="ghost small" onClick={() => void openExactAlarmSettings()}>
+                {t('sched_open_exact')}
+              </button>
+            ) : null}
+            {!schedPerm.notifications ? (
+              <button
+                className="ghost small"
+                onClick={() => void requestSchedulePermissions().then(() => scheduleNativeStatus().then(setSchedPerm))}
+              >
+                {t('sched_notif_perm_btn')}
+              </button>
+            ) : null}
+          </div>
         </div>
       ) : null}
       {(() => {
@@ -1364,6 +1489,7 @@ return (
           </div>
         );
       })()}
+      {listMemoryEntries().length ? (
       <div className="row" style={{ marginTop: 8, gap: 6 }}>
         {profileMemConfirm ? (
           <>
@@ -1388,6 +1514,7 @@ return (
           </button>
         )}
       </div>
+      ) : null}
     </SettingsCard>
     <SettingsCard title={t('skill_title')} open={!!ceoOpen['skill']} onToggle={() => toggleCeoCard('skill')}>
       <p className="muted">{t('skill_note')}</p>
@@ -1426,6 +1553,7 @@ return (
           </div>
         );
       })()}
+      {listSkills().length ? (
       <div className="row" style={{ marginTop: 8, gap: 6 }}>
         {skillClearConfirm ? (
           <>
@@ -1450,6 +1578,7 @@ return (
           </button>
         )}
       </div>
+      ) : null}
     </SettingsCard>
     <SettingsCard title={t('goal_title')} open={!!ceoOpen['goal']} onToggle={() => toggleCeoCard('goal')}>
       <p className="muted">{t('goal_note')}</p>
@@ -1578,7 +1707,7 @@ return (
               onClick={() => {
                 const v = notifKeywordDraft.trim();
                 if (!v) return;
-                patchNotifCfg({ ...notifCfg, keywords: [...notifCfg.keywords, v] });
+                if (!notifCfg.keywords.some((x) => x.toLowerCase() === v.toLowerCase())) patchNotifCfg({ ...notifCfg, keywords: [...notifCfg.keywords, v] });
                 setNotifKeywordDraft('');
               }}
             >
@@ -1597,7 +1726,7 @@ return (
               onClick={() => {
                 const v = notifAppDraft.trim();
                 if (!v) return;
-                patchNotifCfg({ ...notifCfg, apps: [...notifCfg.apps, v] });
+                if (!notifCfg.apps.some((x) => x.toLowerCase() === v.toLowerCase())) patchNotifCfg({ ...notifCfg, apps: [...notifCfg.apps, v] });
                 setNotifAppDraft('');
               }}
             >
@@ -1645,6 +1774,7 @@ return (
           ) : (
             <div className="muted" style={{ marginTop: 6, fontSize: 13 }}>{t('notif_empty')}</div>
           )}
+          {notifRecent.length ? (
           <div className="row" style={{ marginTop: 8, gap: 6 }}>
             {notifClearConfirm ? (
               <>
@@ -1671,6 +1801,7 @@ return (
               </button>
             )}
           </div>
+          ) : null}
           <p className="muted" style={{ marginTop: 8, fontSize: 13 }}>{t('notif_privacy')}</p>
         </>
       )}
@@ -1699,28 +1830,36 @@ return (
             placeholder={t('gmail_password_ph')}
             onChange={(e) => { gmailDirtyRef.current = true; setGmailPassword(e.target.value); }}
           />
-          <div className="row" style={{ marginTop: 8, gap: 6 }}>
-            <button className="ghost small" onClick={() => void saveGmail()}>
+          <div className="row wrap" style={{ marginTop: 8, gap: 6 }}>
+            <button className="ghost small" disabled={!gmailEmail.trim() || !gmailPassword.trim()} onClick={() => void saveGmail()}>
               {t('gmail_save')}
             </button>
-            <button className="primary small" disabled={gmailBusy} onClick={() => void testGmail()}>
+            <button className="primary small" disabled={gmailBusy || !gmailEmail.trim() || !gmailPassword.trim()} onClick={() => void testGmail()}>
               {gmailBusy ? t('gmail_testing') : t('gmail_test')}
             </button>
+            {gmailEmail || gmailPassword ? (
+              <button className="ghost small" onClick={() => void clearGmail()}>
+                {t('gmail_clear')}
+              </button>
+            ) : null}
           </div>
           {gmailMsg ? (
             <p className="muted" style={{ marginTop: 6, fontSize: 13 }}>{gmailMsg}</p>
           ) : null}
-          <p className="muted" style={{ marginTop: 8, fontSize: 13, whiteSpace: 'pre-line' }}>
-            {t('gmail_setup_steps')}
-          </p>
+          <details open={!(gmailEmail.trim() && gmailPassword.trim())} style={{ marginTop: 8 }}>
+            <summary className="muted" style={{ fontSize: 13 }}>{t('advanced_title')}</summary>
+            <p className="muted" style={{ marginTop: 6, fontSize: 13, whiteSpace: 'pre-line' }}>
+              {t('gmail_setup_steps')}
+            </p>
+          </details>
         </>
       )}
     </SettingsCard>
     <SettingsCard title={t('cloud_title')} open={!!ceoOpen['cloud']} onToggle={() => toggleCeoCard('cloud')}>
           <p className="muted">{t('cloud_note')}</p>
           <div className="muted" style={{ marginTop: 8, fontSize: 13, overflowWrap: 'anywhere' }}>
-            {parseRepoSlug(cloudRepoDraft)
-              ? t('cloud_status_repo', { repo: parseRepoSlug(cloudRepoDraft)!.slug })
+            {parseRepoSlug(cloudRepoSaved)
+              ? t('cloud_status_repo', { repo: parseRepoSlug(cloudRepoSaved)!.slug })
               : t('cloud_status_unset')}
           </div>
           <div className="row wrap" style={{ marginTop: 8, gap: 6 }}>
@@ -1732,7 +1871,7 @@ return (
                 setCloudMsg(t('cloud_autoing'));
                 void provisionCloudScript({ stage: (text) => setCloudMsg(text) })
                   .then((r) => {
-                    if (r.slug) setCloudRepoDraft(r.slug);
+                    if (r.slug) { setCloudRepoDraft(r.slug); setCloudRepoSaved(r.slug); }
                     setCloudMsg([r.message, ...r.warnings].join('\n'));
                   })
                   .catch((e: unknown) =>
@@ -1770,7 +1909,7 @@ return (
                   }
                   setCloudBusy(true);
                   void saveCloudScriptRepo(draft)
-                    .then(() => setCloudMsg(t('cloud_repo_saved')))
+                    .then(() => { setCloudRepoSaved(draft); setCloudMsg(t('cloud_repo_saved')); })
                     .catch((e: unknown) => setCloudMsg(e instanceof Error ? e.message : String(e)))
                     .finally(() => setCloudBusy(false));
                 }}
@@ -1778,10 +1917,10 @@ return (
                 {t('cloud_repo_save')}
               </button>
             </div>
-            {parseRepoSlug(cloudRepoDraft) ? (
+            {parseRepoSlug(cloudRepoSaved) ? (
               <div className="row" style={{ marginTop: 8 }}>
-                <a href={'https://github.com/' + parseRepoSlug(cloudRepoDraft)!.slug} target="_blank" rel="noreferrer">
-                  {t('cloud_open_repo')}: {parseRepoSlug(cloudRepoDraft)!.slug}
+                <a href={'https://github.com/' + parseRepoSlug(cloudRepoSaved)!.slug} target="_blank" rel="noreferrer">
+                  {t('cloud_open_repo')}: {parseRepoSlug(cloudRepoSaved)!.slug}
                 </a>
               </div>
             ) : null}
@@ -1804,17 +1943,6 @@ return (
           </AdvancedSection>
         </SettingsCard>
     <SettingsCard title={t('sync_title')} open={!!ceoOpen['sync']} onToggle={() => toggleCeoCard('sync')}>
-          <p className="muted">{t('sync_note')}</p>
-          <div className="muted" style={{ margin: '8px 0 6px', fontSize: 13 }}>{t('sync_repo_label')}</div>
-          <input
-            className="grow"
-            style={{ width: '100%' }}
-            value={syncRepoDraft}
-            placeholder="owner/repo"
-            autoCapitalize="off"
-            autoCorrect="off"
-            onChange={(e) => setSyncRepoDraft(e.target.value)}
-          />
           <div className="muted" style={{ margin: '8px 0 6px', fontSize: 13 }}>{t('sync_pass_label')}</div>
           <input
             className="grow"
@@ -1880,22 +2008,6 @@ return (
               onChange={(e) => persistSyncCfg({ autoUpload: e.target.checked })}
             />
           </div>
-          <p className="muted" style={{ marginTop: 4, fontSize: 13 }}>{t('sync_auto_note')}</p>
-          <div className="row wrap" style={{ marginTop: 10, gap: 6 }}>
-            <button
-              className={restoreMode === 'merge' ? 'primary small' : 'ghost small'}
-              onClick={() => { setRestoreMode('merge'); setOverwriteConfirm(false); }}
-            >
-              {t('backup_mode_merge')}
-            </button>
-            <button
-              className={restoreMode === 'overwrite' ? 'primary small' : 'ghost small'}
-              onClick={() => setRestoreMode('overwrite')}
-            >
-              {t('backup_mode_overwrite')}
-            </button>
-          </div>
-          <p className="muted" style={{ marginTop: 4, fontSize: 13 }}>{t('backup_mode_hint')}</p>
           <div className="row wrap" style={{ marginTop: 10, gap: 6 }}>
             <button className="primary small" disabled={syncBusy} onClick={() => runSync('upload')}>
               {t('backup_now')}
@@ -1919,86 +2031,13 @@ return (
                 {t('backup_restore')}
               </button>
             )}
-            <button
-              className="ghost small"
-              disabled={syncBusy}
-              onClick={() => {
-                const repo = syncRepoDraft.trim();
-                if (repo && !parseRepoSlug(repo)) {
-                  setSyncMsg(t('sync_repo_invalid'));
-                  return;
-                }
-                try {
-                  validateSyncPath(syncPathDraft);
-                } catch (e) {
-                  setSyncMsg(e instanceof Error ? e.message : String(e));
-                  return;
-                }
-                if (syncPass) {
-                  if (syncPass.length < SYNC_MIN_PASSPHRASE) {
-                    setSyncMsg(t('sync_pass_short', { n: SYNC_MIN_PASSPHRASE }));
-                    return;
-                  }
-                  if (syncPassConfirm && syncPass !== syncPassConfirm) {
-                    setSyncMsg(t('sync_pass_mismatch'));
-                    return;
-                  }
-                  setSessionPassphrase(syncPass);
-                  setSyncPassStored(true);
-                }
-                persistSyncCfg({ repo, path: syncPathDraft.trim() });
-                setSyncMsg(t('sync_config_saved'));
-              }}
-            >
-              {t('sync_save_config')}
-            </button>
           </div>
-          <div className="muted" style={{ marginTop: 8, fontSize: 13 }}>
-            {syncCfg.lastSyncAt
-              ? t('sync_last', {
-                  time: new Date(syncCfg.lastSyncAt).toLocaleString(),
-                  dir: t(syncCfg.lastDirection === 'download' ? 'sync_last_download' : 'sync_last_upload'),
-                })
-              : t('sync_never')}
-            {syncCfg.lastSizeBytes > 0
-              ? ' · ' +
-                t('backup_last_size', {
-                  size:
-                    syncCfg.lastSizeBytes >= 1024 * 1024
-                      ? (syncCfg.lastSizeBytes / 1024 / 1024).toFixed(1) + ' MB'
-                      : Math.max(1, Math.round(syncCfg.lastSizeBytes / 1024)) + ' KB',
-                })
-              : ''}
-          </div>
-          {syncMsg ? (
-            <div className="muted" style={{ marginTop: 8, fontSize: 13, whiteSpace: 'pre-line' }}>{syncMsg}</div>
-          ) : null}
-          <AdvancedSection open={!!ceoOpen['sync-adv']} onToggle={() => toggleCeoCard('sync-adv')}>
-          <div className="muted" style={{ margin: '8px 0 6px', fontSize: 13 }}>{t('sync_path_label')}</div>
-          <input
-            className="grow"
-            style={{ width: '100%' }}
-            value={syncPathDraft}
-            placeholder="ai-company-sync.enc.json"
-            autoCapitalize="off"
-            autoCorrect="off"
-            onChange={(e) => setSyncPathDraft(e.target.value)}
-          />
-          <div className="row" style={{ marginTop: 8 }}>
-            <div className="grow">{t('sync_include_keys')}</div>
-            <input
-              type="checkbox"
-              checked={syncCfg.includeKeys}
-              onChange={(e) => persistSyncCfg({ includeKeys: e.target.checked })}
-            />
-          </div>
-          <p className="muted" style={{ marginTop: 4, fontSize: 13 }}>{t('sync_include_keys_warn')}</p>
           {(() => {
             void syncVersion;
             const backup = loadSyncBackupMeta();
             if (!backup) return null;
             return (
-              <div className="row wrap" style={{ marginTop: 6, gap: 6 }}>
+              <div className="row wrap" style={{ marginTop: 8, gap: 6 }}>
                 <span className="muted grow" style={{ fontSize: 13 }}>
                   {t('sync_backup_info', { time: new Date(backup.at).toLocaleString() })}
                 </span>
@@ -2021,6 +2060,110 @@ return (
               </div>
             );
           })()}
+          <div className="muted" style={{ marginTop: 8, fontSize: 13 }}>
+            {syncCfg.lastSyncAt
+              ? t('sync_last', {
+                  time: new Date(syncCfg.lastSyncAt).toLocaleString(),
+                  dir: t(syncCfg.lastDirection === 'download' ? 'sync_last_download' : 'sync_last_upload'),
+                })
+              : t('sync_never')}
+            {syncCfg.lastSizeBytes > 0
+              ? ' · ' +
+                t('backup_last_size', {
+                  size:
+                    syncCfg.lastSizeBytes >= 1024 * 1024
+                      ? (syncCfg.lastSizeBytes / 1024 / 1024).toFixed(1) + ' MB'
+                      : Math.max(1, Math.round(syncCfg.lastSizeBytes / 1024)) + ' KB',
+                })
+              : ''}
+          </div>
+          {syncMsg ? (
+            <div className="muted" style={{ marginTop: 8, fontSize: 13, whiteSpace: 'pre-line' }}>{syncMsg}</div>
+          ) : null}
+          <AdvancedSection open={!!ceoOpen['sync-adv']} onToggle={() => toggleCeoCard('sync-adv')}>
+          <p className="muted" style={{ fontSize: 13 }}>{t('sync_note')}</p>
+          <div className="muted" style={{ margin: '8px 0 6px', fontSize: 13 }}>{t('sync_repo_label')}</div>
+          <input
+            className="grow"
+            style={{ width: '100%' }}
+            value={syncRepoDraft}
+            placeholder="owner/repo"
+            autoCapitalize="off"
+            autoCorrect="off"
+            onChange={(e) => setSyncRepoDraft(e.target.value)}
+          />
+          <div className="muted" style={{ margin: '8px 0 6px', fontSize: 13 }}>{t('sync_path_label')}</div>
+          <input
+            className="grow"
+            style={{ width: '100%' }}
+            value={syncPathDraft}
+            placeholder="ai-company-sync.enc.json"
+            autoCapitalize="off"
+            autoCorrect="off"
+            onChange={(e) => setSyncPathDraft(e.target.value)}
+          />
+          <p className="muted" style={{ marginTop: 4, fontSize: 13 }}>{t('sync_auto_note')}</p>
+          <div className="row wrap" style={{ marginTop: 10, gap: 6 }}>
+            <button
+              aria-pressed={restoreMode === 'merge'}
+              className={restoreMode === 'merge' ? 'primary small' : 'ghost small'}
+              onClick={() => { setRestoreMode('merge'); setOverwriteConfirm(false); }}
+            >
+              {t('backup_mode_merge')}
+            </button>
+            <button
+              aria-pressed={restoreMode === 'overwrite'}
+              className={restoreMode === 'overwrite' ? 'primary small' : 'ghost small'}
+              onClick={() => setRestoreMode('overwrite')}
+            >
+              {t('backup_mode_overwrite')}
+            </button>
+          </div>
+          <p className="muted" style={{ marginTop: 4, fontSize: 13 }}>{t('backup_mode_hint')}</p>
+          <div className="row" style={{ marginTop: 8 }}>
+            <div className="grow">{t('sync_include_keys')}</div>
+            <input
+              type="checkbox"
+              checked={syncCfg.includeKeys}
+              onChange={(e) => persistSyncCfg({ includeKeys: e.target.checked })}
+            />
+          </div>
+          <p className="muted" style={{ marginTop: 4, fontSize: 13 }}>{t('sync_include_keys_warn')}</p>
+          <div className="row wrap" style={{ marginTop: 10, gap: 6 }}>
+            <button
+              className="ghost small"
+              disabled={syncBusy}
+              onClick={() => {
+                const repo = syncRepoDraft.trim();
+                if (repo && !parseRepoSlug(repo)) {
+                  setSyncMsg(t('sync_repo_invalid'));
+                  return;
+                }
+                try {
+                  validateSyncPath(syncPathDraft);
+                } catch (e) {
+                  setSyncMsg(e instanceof Error ? e.message : String(e));
+                  return;
+                }
+                if (syncPass) {
+                  if (syncPass.length < SYNC_MIN_PASSPHRASE) {
+                    setSyncMsg(t('sync_pass_short', { n: SYNC_MIN_PASSPHRASE }));
+                    return;
+                  }
+                  if (syncPass !== syncPassConfirm) {
+                    setSyncMsg(t('sync_pass_mismatch'));
+                    return;
+                  }
+                  setSessionPassphrase(syncPass);
+                  setSyncPassStored(true);
+                }
+                persistSyncCfg({ repo, path: syncPathDraft.trim() });
+                setSyncMsg(t('sync_config_saved'));
+              }}
+            >
+              {t('sync_save_config')}
+            </button>
+          </div>
           <div className="muted" style={{ marginTop: 8, fontSize: 13, whiteSpace: 'pre-line' }}>
             {t('sync_setup_steps')}
           </div>
@@ -2077,110 +2220,45 @@ return (
     ) : null}
     {tab === 'ai' ? (
     <>
-    <div className="card">
-      <h3>{t('keys_title')}</h3>
-      <p className="muted">{t('keys_body')} {t('key_security_body')}</p>
-    </div>
-    <div className="card">
-      <h3>{t('model_sync_title')}</h3>
-      <p className="muted">{t('model_sync_hint')}</p>
-      <div className="muted" style={{ marginTop: 6, fontSize: 13, lineHeight: 1.6 }}>
-        {syncState.lastSyncAt
+    <SettingsCard
+      title={t('model_sync_title')}
+      summary={t('model_sync_summary_line', {
+        last: syncState.lastSyncAt
           ? t('model_sync_last', { d: new Date(syncState.lastSyncAt).toLocaleString() })
-          : t('model_sync_never')}
-        {syncState.added.length ? ' · ' + t('model_sync_added', { n: syncState.added.length }) + '：' + syncState.added.slice(0, 4).join('、') : ''}
-        {syncState.removed.length ? ' · ' + t('model_sync_removed', { n: syncState.removed.length }) : ''}
-        {syncState.promoted.length ? ' · ' + t('model_sync_promoted', { n: syncState.promoted.length }) : ''}
-        {syncState.errors.length ? ' · ' + t('model_sync_errors', { n: syncState.errors.length }) : ''}
-        {syncState.skippedCounts && Object.values(syncState.skippedCounts).reduce((a, b) => a + b, 0) > 0
-          ? ' · ' + t('model_sync_skipped', { n: Object.values(syncState.skippedCounts).reduce((a, b) => a + b, 0) })
-          : ''}
-        {syncState.providerIssues?.length ? (
-          <div style={{ marginTop: 4 }}>{syncState.providerIssues.join('；')}</div>
-        ) : null}
-        {syncState.errors.length ? (
-          <div style={{ marginTop: 4 }}>{syncState.errors.slice(0, 4).join('；')}</div>
-        ) : null}
-      </div>
+          : t('model_sync_never'),
+        a: usableMainCount,
+        w: usableWorkerCount,
+        u: pendingVerifyCount,
+      })}
+      open={!!ceoOpen['model-sync']}
+      onToggle={() => toggleCeoCard('model-sync')}
+    >
+      <p className="muted">{t('model_sync_hint')}</p>
       <div className="row wrap" style={{ marginTop: 8, gap: 6 }}>
-        <button className="primary small" disabled={modelSyncBusy} onClick={() => void runModelSync()}>
+        <button className="primary small" disabled={modelSyncBusy} onClick={() => void runSyncVerifyPipeline()}>
           {modelSyncBusy ? t('model_sync_busy') : t('model_sync_btn')}
         </button>
-        <button
-          className="ghost small"
-          onClick={() => window.dispatchEvent(new CustomEvent('ai-company:open-tab', { detail: 'local' }))}
-        >
-          {t('models_local_btn')}
-        </button>
-      </div>
-      <p className="muted" style={{ marginTop: 10 }}>{t('health_note')}</p>
-      {(() => {
-        void healthVersion;
-        const store = loadHealthStore();
-        // 探測清單 UI 同源（v0.50.102）：只顯示單一資格集合一般主力的健康紀錄，
-        // 專家/已移除模型的舊紀錄不再列出
-        const eligibleHealth = new Set(
-          eligibleGeneralKeys(keys, loadVerifyStore().byKey, { tier: 'active' }).map((k) => k.provider + ':' + k.model),
-        );
-        const records = listHealthRecords().filter((r) => eligibleHealth.has(r.provider + ':' + r.model));
-        return (
-          <>
-            <div className="muted" style={{ marginTop: 6, fontSize: 13 }}>
-              {store.lastRunAt
-                ? t('health_last', { d: new Date(store.lastRunAt).toLocaleString() })
-                : t('health_never')}
-            </div>
-            {records.length ? (
-              <div className="muted" style={{ marginTop: 6, fontSize: 13, lineHeight: 1.7, overflowWrap: 'anywhere' }}>
-                {records.slice(0, 12).map((r) => (
-                  <div key={r.key}>
-                    {r.provider}/{r.model}
-                    {typeof r.score === 'number' ? ' · ' + t('health_score', { n: String(r.score) }) : ''}
-                    {r.demoted ? ' · ' + t('health_demoted') : ''}
-                  </div>
-                ))}
-              </div>
-            ) : null}
-          </>
-        );
-      })()}
-      <div className="row wrap" style={{ marginTop: 8, gap: 6 }}>
-        <button className="ghost small" disabled={healthBusy} onClick={() => void runHealthProbe()}>
-          {healthBusy ? t('health_busy') : t('health_btn')}
-        </button>
-      </div>
-      {healthMsg ? (
-        <p className="muted" style={{ marginTop: 6, fontSize: 13 }}>{healthMsg}</p>
-      ) : null}
-      <p className="muted" style={{ marginTop: 10 }}>{t('model_verify_note')}</p>
-      {(() => {
-        void verifyVersion;
-        const active = eligibleGeneralKeys(keys, loadVerifyStore().byKey, { tier: 'routable' }); // 驗證彙總同源
-        const sum = summarizeVerify(active, loadVerifyStore().byKey);
-        return (
-          <div className="muted" style={{ marginTop: 6, fontSize: 13 }}>
-            {t('model_verify_summary', {
-              v: String(sum.verified), p: String(sum.paid), i: String(sum.incompatible),
-              t: String(sum.timeout), a: String(sum.auth), u: String(sum.unverified),
-            })}
-          </div>
-        );
-      })()}
-      <div className="row wrap" style={{ marginTop: 8, gap: 6 }}>
-        <button className="primary small" disabled={verifyBusy} onClick={() => void runVerifyAll()}>
-          {verifyBusy ? t('model_verify_busy') : t('model_verify_btn')}
-        </button>
-        {verifyBusy ? (
+        {modelSyncBusy ? (
           <button className="ghost small" onClick={() => verifyAbortRef.current?.abort()}>
             {t('model_verify_cancel')}
           </button>
         ) : null}
       </div>
       {verifyMsg ? (
-        <p className="muted" style={{ marginTop: 6, fontSize: 13 }}>{verifyMsg}</p>
+        <p className="muted" style={{ marginTop: 6, fontSize: 13, overflowWrap: 'anywhere' }}>{verifyMsg}</p>
       ) : null}
-    </div>
-    <SettingsCard title={t('scout_title')} open={!!ceoOpen['provider-scout']} onToggle={() => toggleCeoCard('provider-scout')}>
+      {providerFailureLines().map((line) => (
+        <div key={line} className="muted" style={{ marginTop: 4, fontSize: 13, overflowWrap: 'anywhere' }}>
+          {line}
+        </div>
+      ))}
+    </SettingsCard>
+    <SettingsCard
+      title={t('scout_title')}
+      summary={scoutCfg.lastScoutAt ? t('scout_last', { d: new Date(scoutCfg.lastScoutAt).toLocaleString() }) : t('scout_never')}
+      open={!!ceoOpen['provider-scout']}
+      onToggle={() => toggleCeoCard('provider-scout')}
+    >
       <p className="muted">{t('scout_hint')}</p>
       <div className="row wrap" style={{ marginTop: 8, gap: 6, alignItems: 'center' }}>
         <button className="primary small" disabled={!!scoutBusy} onClick={() => void runScoutNow()}>
@@ -2198,9 +2276,20 @@ return (
         </div>
       ) : null}
       {(() => {
-        const active = scoutList.filter((c) => c.status !== 'dismissed');
-        const dismissed = scoutList.filter((c) => c.status === 'dismissed');
+        const dedupe = (list: ProviderCandidate[]) => {
+          const seen = new Set<string>();
+          return list.filter((c) => {
+            const k = (c.host || c.id).toLowerCase();
+            if (seen.has(k)) return false;
+            seen.add(k);
+            return true;
+          });
+        };
+        const active = dedupe(scoutList.filter((c) => c.status !== 'dismissed' && c.status !== 'registered'));
+        const registered = dedupe(scoutList.filter((c) => c.status === 'registered'));
+        const dismissed = dedupe(scoutList.filter((c) => c.status === 'dismissed'));
         const dismissedOpen = !!ceoOpen['scout-dismissed'];
+        const registeredOpen = !!ceoOpen['scout-registered'];
         const renderCandidate = (c: ProviderCandidate) => (
           <div
             key={c.id}
@@ -2215,13 +2304,18 @@ return (
                     ? t('scout_card')
                     : t('scout_card_unknown')}
                 {c.openAiCompatible === true ? ' · OpenAI' : ''}
-                {c.status !== 'dismissed' && c.score > 0 ? ' · ' + c.score : ''}
+                {c.status !== 'dismissed' && c.score > 0 ? ' · ' + t('scout_score', { n: c.score }) : ''}
               </span>
-              {c.status === 'registered' ? (
-                <span className="muted" style={{ fontSize: 12 }}>{t('scout_registered')}</span>
-              ) : c.status === 'failed' ? (
-                <span className="muted" style={{ fontSize: 12 }}>{t('scout_failed')}</span>
-              ) : null}
+              {' · '}
+              <span className="muted" style={{ fontSize: 12 }}>
+                {c.status === 'registered'
+                  ? t('scout_registered')
+                  : c.status === 'registering' || scoutBusy === c.id
+                    ? t('scout_status_applying')
+                    : c.status === 'failed'
+                      ? t('scout_failed')
+                      : t('scout_status_pending')}
+              </span>
             </div>
             {c.freeQuota ? (
               <div className="muted" style={{ fontSize: 13, marginTop: 4, overflowWrap: 'anywhere' }}>
@@ -2306,7 +2400,7 @@ return (
         );
         return (
           <>
-            {active.length === 0 && dismissed.length === 0 ? (
+            {active.length === 0 && dismissed.length === 0 && registered.length === 0 ? (
               <p className="muted" style={{ marginTop: 8 }}>{t('scout_empty')}</p>
             ) : (
               <>
@@ -2318,6 +2412,20 @@ return (
                 ) : null}
               </>
             )}
+            {registered.length ? (
+              <>
+                <button
+                  type="button"
+                  className="ghost small"
+                  style={{ marginTop: 8 }}
+                  aria-expanded={registeredOpen}
+                  onClick={() => toggleCeoCard('scout-registered')}
+                >
+                  {t('scout_registered_section', { n: registered.length })} {registeredOpen ? '▾' : '▸'}
+                </button>
+                {registeredOpen ? registered.slice(0, 20).map(renderCandidate) : null}
+              </>
+            ) : null}
             {dismissed.length ? (
               <>
                 <button
@@ -2381,7 +2489,10 @@ return (
     ].map((prov) => {
       const group = keys.filter((k) => canonicalProviderId(k.provider) === prov.id);
       const groupOpen = !!modelOpen['prov:' + prov.id];
-      const groupHasKey = group.some((k) => !!k.apiKey);
+      const groupUsable = group.filter((k) => usableIds.has(k.id));
+      const groupMain = groupUsable.filter((k) => classOf(k) === 'main').length;
+      const groupWorker = groupUsable.length - groupMain;
+      const groupPending = group.filter((k) => pendingKind(k)).length;
       return (
         <div className="card" key={prov.id}>
           <button
@@ -2390,62 +2501,64 @@ return (
             aria-expanded={groupOpen}
             onClick={() => toggleModelCard('prov:' + prov.id)}
           >
-            <span className="settings-card-title">
-              {prov.label} · {(() => { void verifyVersion; const c = providerRosterCounts(group, loadVerifyStore().byKey); return t('models_usable_counts', { a: c.active, w: c.worker }); })()}
-            </span>
-            <span className="muted" style={{ fontSize: 13 }}>
-              {groupHasKey ? t('key_filled') : t('key_empty')}
+            <span style={{ flex: '1 1 auto', minWidth: 0 }}>
+              <span className="settings-card-title" style={{ display: 'block' }}>{prov.label}</span>
+              <span className="muted" style={{ display: 'block', fontSize: 13, marginTop: 2 }}>
+                {t('models_usable_counts', { a: groupMain, w: groupWorker })}
+                {groupPending ? ' · ' + t('models_pending_section', { n: groupPending }) : ''}
+              </span>
             </span>
             <span className={'settings-card-chevron' + (groupOpen ? ' open' : '')} aria-hidden="true">▾</span>
           </button>
           {groupOpen
             ? (() => {
-                // 與計數同一口徑（v0.50.99）：主力只列已驗證主力，付費含驗證發現，
-                // 其餘（未驗證/備援/不相容）進備援區，不再灌水主力清單
-                const verifyByKey = loadVerifyStore().byKey;
-                const isPaidCounted = (k: KeyEntry) =>
-                  !!k.paidIsolated || verifyByKey[verifyKeyOf(k.provider, k.model)]?.status === 'paid';
-                const isActiveVerified = (k: KeyEntry) =>
-                  !isPaidCounted(k) &&
-                  k.roster === 'active' &&
-                  verifyGateOf(verifyByKey[verifyKeyOf(k.provider, k.model)]) === 'active';
-                // v0.50.103 使用者定義：主力＝chat/general 一般模型，
-                // 工人＝專家能力（coding/vision/翻譯/light）只派專長、
-                // 永不當大腦；大腦是主力中工具呼叫最強子集（大腦分層卡）。
-                // 兩區都只列已驗證可用＋手動指定（標示）；備援/付費隔離
-                // 廢除，不能用的已刪除＋墓碑，未驗證是隱藏挑戰者。
-                const usable = group.filter((k) => isActiveVerified(k) || k.manualModel);
-                const newest = usable.filter((k) => !isWorkerModel(k));
-                const workers = usable.filter((k) => isWorkerModel(k));
+                const usable = group.filter((k) => usableIds.has(k.id));
+                const newest = usable.filter((k) => classOf(k) === 'main');
+                const workers = usable.filter((k) => classOf(k) === 'worker');
+                const pendingSetup = group.filter((k) => pendingKind(k) === 'setup');
+                const pendingVerify = group.filter((k) => pendingKind(k) === 'verify');
                 const renderEntry = (entry: KeyEntry) => {
       const open = !!modelOpen['key:' + entry.id] || editing === entry.id;
+      const title = modelDisplayLabel(entry) || t('unnamed');
+      const v = verifyRecordFor(entry.provider, entry.model);
+      const latency = v?.latencyMs ? ' ' + (v.latencyMs / 1000).toFixed(1) + 's' : '';
+      const specialty = /translat|nllb|seamless|madlad|opus-mt|m2m100|ocr|paddle|trocr|donut|layoutlm/i.test(entry.model) || /(^|[-_/])aya($|[-_/])/i.test(entry.model)
+        ? t('worker_translate')
+        : workerKindOf(keyPurposes(entry)) === 'coding'
+          ? t('worker_coding')
+          : workerKindOf(keyPurposes(entry)) === 'vision'
+            ? t('worker_vision')
+            : workerKindOf(keyPurposes(entry)) === 'light'
+              ? t('worker_light')
+              : '';
+      const badge = usableIds.has(entry.id)
+        ? (classOf(entry) === 'worker' && specialty ? specialty + ' · ' : '') + t('badge_verified') + latency
+        : !entry.apiKey.trim()
+          ? t('key_empty')
+          : !entry.model.trim()
+            ? t('no_model')
+            : entry.paidIsolated || freeEvidenceOf(entry.provider, entry.model) === 'none'
+              ? t('model_paid_badge')
+              : v?.status === 'auth'
+                ? t('badge_auth')
+                : v?.status === 'incompatible'
+                  ? t('badge_incompatible')
+                  : v?.status === 'timeout'
+                    ? t('badge_timeout')
+                    : t('model_pending_badge');
+      const sub = (entry.model && !title.includes(entry.model) ? entry.model + ' · ' : '') + badge;
       return (
         <div key={entry.id} id={'key-card-' + entry.id} style={{ border: '1px solid var(--border)', borderRadius: 8, padding: 10, marginTop: 8 }}>
           <div className="row">
-            <div className="grow">
-              <div style={{ fontWeight: 600 }}>{entry.label || t('unnamed')}</div>
-              <div className="muted">
-                {entry.model || t('no_model')} · {entry.apiKey ? t('key_filled') : t('key_empty')}
+            <div className="grow" style={{ minWidth: 0 }}>
+              <div style={{ fontWeight: 600, overflowWrap: 'anywhere' }}>{title}</div>
+              <div className="muted" style={{ fontSize: 13, marginTop: 2, overflowWrap: 'anywhere' }}>
+                {sub}
               </div>
-              <div
-                className="muted"
-                style={{ fontSize: 12, marginTop: 2, overflowWrap: 'anywhere', lineHeight: 1.5 }}
-              >
-                {keyPurposes(entry).join(' · ') || 'non-text'}
-              </div>
-              {entry.roster || entry.autoManaged || entry.quarantine || entry.demoted || entry.manualModel || entry.paidIsolated || entry.paidWarning || entry.apiKey ? (
-                <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
-                  {[entry.roster === 'active' && !entry.paidIsolated ? t('model_active_badge') : '', entry.paidIsolated ? t('model_paid_badge') + (entry.paidReason ? '（' + entry.paidReason + '）' : '') : '', entry.paidWarning ? t('model_paid_warning') : '', entry.autoManaged ? t('model_auto_badge') : '', entry.quarantine ? t('model_quarantine_badge') : '', entry.demoted ? t('model_demoted_badge') : '', entry.manualModel ? t('model_manual_badge') : '', (() => { void verifyVersion; const v = verifyRecordFor(entry.provider, entry.model); if (!v) return entry.paidIsolated ? '' : t('badge_unverified'); return v.status === 'verified' ? t('badge_verified') + '（' + freeEvidenceLabel(freeEvidenceOf(entry.provider, entry.model)) + '）' + (v.latencyMs ? ' ' + (v.latencyMs / 1000).toFixed(1) + 's' : '') : v.status === 'incompatible' ? t('badge_incompatible') : v.status === 'timeout' ? t('badge_timeout') : v.status === 'auth' ? t('badge_auth') : v.status === 'paid' ? t('model_paid_badge') : t('badge_unverified'); })()].filter(Boolean).join(' · ')}
-                </div>
-              ) : null}
-              {isCodingOnlyKey(entry) ? (
-                <div className="muted" style={{ fontSize: 13, marginTop: 2 }}>
-                  {t('coding_only_note')}
-                </div>
-              ) : null}
             </div>
             <button
               className="ghost small"
+              aria-expanded={open}
               onClick={() => {
                 if (editing === entry.id) setEditing(null);
                 toggleModelCard('key:' + entry.id);
@@ -2556,7 +2669,7 @@ return (
               </div>
               <div>
                 <label>{t('model_name')}</label>
-                <input value={entry.model} onChange={(e) => void updateKey(entry.id, { model: e.target.value, manualModel: true, autoManaged: false, quarantine: false, roster: 'active' as const, rosterReason: undefined })} />
+                <input value={entry.model} onChange={(e) => void updateKey(entry.id, { model: e.target.value, manualModel: true, autoManaged: false, quarantine: false, roster: undefined, rosterReason: undefined })} />
                 {entry.provider === 'cloudflare' ? (
                   <div className="row wrap" style={{ gap: 4, marginTop: 5 }}>
                     {CLOUDFLARE_MODELS.map((m) => (
@@ -2564,7 +2677,7 @@ return (
                         key={m}
                         type="button"
                         className="ghost small"
-                        onClick={() => void updateKey(entry.id, { model: m, manualModel: true, autoManaged: false, quarantine: false, roster: 'active' as const, rosterReason: undefined })}
+                        onClick={() => void updateKey(entry.id, { model: m, manualModel: true, autoManaged: false, quarantine: false, roster: undefined, rosterReason: undefined })}
                       >
                         {m.replace('@cf/', '')}
                       </button>
@@ -2621,9 +2734,21 @@ return (
                     {t('apply_preset')}
                   </button>
                 ) : null}
-                <button className="danger small" onClick={() => void removeKey(entry.id)}>
-                  {t('delete_group')}
-                </button>
+                {deleteKeyConfirm === entry.id ? (
+                  <>
+                    <span className="muted" style={{ fontSize: 13 }}>{t('delete_key_confirm')}</span>
+                    <button className="danger small" onClick={() => void removeKey(entry.id)}>
+                      {t('delete_group')}
+                    </button>
+                    <button className="ghost small" onClick={() => setDeleteKeyConfirm('')}>
+                      {t('cancel')}
+                    </button>
+                  </>
+                ) : (
+                  <button className="danger small" onClick={() => setDeleteKeyConfirm(entry.id)}>
+                    {t('delete_group')}
+                  </button>
+                )}
               </div>
               {testResult[entry.id] ? <div className="muted">{testResult[entry.id]}</div> : null}
             </div>
@@ -2637,6 +2762,13 @@ return (
                     {newest.map(renderEntry)}
                     {workers.length ? <div className="muted" style={{ marginTop: 12, fontSize: 13 }}>{t('models_worker_section', { n: workers.length })}</div> : null}
                     {workers.map(renderEntry)}
+                    {pendingSetup.length ? <div className="muted" style={{ marginTop: 12, fontSize: 13 }}>{t('models_pending_section', { n: pendingSetup.length })}</div> : null}
+                    {pendingSetup.map(renderEntry)}
+                    {pendingVerify.length ? <div className="muted" style={{ marginTop: 12, fontSize: 13 }}>{t('models_pending_verify_section', { n: pendingVerify.length })}</div> : null}
+                    {pendingVerify.map(renderEntry)}
+                    {!usable.length && !pendingSetup.length && !pendingVerify.length ? (
+                      <div className="muted" style={{ marginTop: 8, fontSize: 13 }}>{t('models_empty_usable')}</div>
+                    ) : null}
                   </>
                 );
               })()
@@ -2644,11 +2776,18 @@ return (
         </div>
       );
     })}
-    <div className="card">
-      <h3>{t('add_group')}</h3>
-      <button className="primary small" onClick={() => setAddOpen((v) => !v)}>
-        ＋ {t('add_group')}
-      </button>
+    <SettingsCard title={t('add_group')} summary={t('add_hint')} open={!!ceoOpen['add-model']} onToggle={() => toggleCeoCard('add-model')}>
+      <div className="row wrap" style={{ gap: 6 }}>
+        <button className="primary small" aria-expanded={addOpen} onClick={() => setAddOpen((v) => !v)}>
+          ＋ {t('add_group')}
+        </button>
+        <button
+          className="ghost small"
+          onClick={() => window.dispatchEvent(new CustomEvent('ai-company:open-tab', { detail: 'local' }))}
+        >
+          {t('models_local_btn')}
+        </button>
+      </div>
       {addOpen ? (
         <div className="row wrap" style={{ marginTop: 8 }}>
           {PROVIDERS.map((p) => (
@@ -2658,12 +2797,13 @@ return (
           ))}
         </div>
       ) : null}
-      <p className="muted" style={{ marginTop: 8 }}>
-        {t('add_hint')}
-      </p>
-    </div>
-    <div className="card">
-      <h3>{t('brain_title')}</h3>
+    </SettingsCard>
+    <SettingsCard
+      title={t('brain_title')}
+      summary={(settings.brainOrder ?? []).length > 0 ? t('brain_manual_mode') : t('brain_auto_mode')}
+      open={!!ceoOpen['auto-pick']}
+      onToggle={() => toggleCeoCard('auto-pick')}
+    >
       <p className="muted">{t('brain_body')}</p>
       <div className="row wrap" style={{ marginTop: 8, gap: 8 }}>
         <span className="muted grow">
@@ -2676,10 +2816,16 @@ return (
         ) : null}
       </div>
       <div style={{ marginTop: 8 }}>
-        {brains.map((b, i) => (
+        {brains.map((b, i) => {
+          const entry = keys.find((k) => k.id === b.id);
+          const provLabel = entry
+            ? (PROVIDERS.find((p) => p.id === canonicalProviderId(entry.provider))?.label || entry.provider)
+            : '';
+          const rowLabel = entry ? provLabel + ' · ' + entry.model : b.label;
+          return (
           <div className="row" key={b.id} style={{ padding: '6px 0' }}>
-            <div className="grow">
-              {i + 1}. {b.label}
+            <div className="grow" style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
+              {i + 1}. {rowLabel}
               {b.verified ? <span className="muted"> · {t('badge_verified')}</span> : null}
             </div>
             <button className="ghost small" disabled={i === 0} onClick={() => moveBrain(b.id, -1)}>
@@ -2693,7 +2839,8 @@ return (
               ↓
             </button>
           </div>
-        ))}
+          );
+        })}
         {brains.length <= 1 ? <div className="muted">{t('only_local')}</div> : null}
       </div>
       <div className="row" style={{ marginTop: 10 }}>
@@ -2707,73 +2854,73 @@ return (
       <p className="muted" style={{ marginTop: 4 }}>
         {t('img_fallback_off')}
       </p>
-    </div>
-    <SettingsCard title={t('brain_tier_title')} open={!!ceoOpen['brain-tier']} onToggle={() => toggleCeoCard('brain-tier')}>
+    </SettingsCard>
+    <SettingsCard
+      title={t('brain_tier_title')}
+      summary={t('brain_section_brain', { n: brainRows.length }) + ' · ' + t('brain_section_main', { n: mainNonBrainRows.length }) + ' · ' + t('brain_section_worker', { n: workerRows.length })}
+      open={!!ceoOpen['brain-tier']}
+      onToggle={() => toggleCeoCard('brain-tier')}
+    >
       <p className="muted">{t('brain_tier_body')}</p>
-      {brainTierRows.length > 0 && !brainTierRows.some((r) => r.verdict.tier === 'brain') ? (
+      {brainTierRows.length > 0 && brainRows.length === 0 ? (
         <p className="err" style={{ marginTop: 6 }}>{t('brain_tier_none')}</p>
       ) : null}
-      <div style={{ marginTop: 8 }}>
-        {[...brainTierRows.filter((r) => r.verdict.tier === 'brain')].map(({ key: k, verdict: v }) => {
-          const pinned = (settings.brainPinnedIds ?? []).includes(k.id);
-          return (
-            <div className="row wrap" key={k.id} style={{ padding: '6px 0', gap: 8 }}>
-              <div className="grow" style={{ minWidth: 160 }}>
-                <div>
-                  <strong>{v.tier === 'brain' ? t('brain_tier_brain') : t('brain_tier_worker')}</strong>
-                  {' · '}{k.label || k.model}
-                </div>
-                <div className="muted" style={{ fontSize: 13 }}>
-                  {k.model} · {t('brain_tier_score', { n: String(v.score) })} · {brainReasonText(v.reason)}
-                  {v.tier === 'brain' ? ' · ' + t('badge_verified') : ''}
-                  {v.specialist ? '（' + v.specialist + '）' : ''}
-                </div>
-              </div>
-              <button
-                className={(pinned ? 'primary' : 'ghost') + ' small'}
-                disabled={!!k.paidIsolated}
-                onClick={() => toggleBrainPin(k.id)}
-              >
-                {pinned ? t('brain_tier_unpin') : t('brain_tier_pin')}
-              </button>
-            </div>
-          );
-        })}
-        {brainTierRows.some((r) => r.verdict.tier !== 'brain') ? (
-          <details style={{ marginTop: 8 }}>
-            <summary className="muted">{t('brain_tier_workers', { n: String(brainTierRows.filter((r) => r.verdict.tier !== 'brain').length) })}</summary>
-            {brainTierRows.filter((r) => r.verdict.tier !== 'brain').map(({ key: k, verdict: v }) => {
-              const pinned = (settings.brainPinnedIds ?? []).includes(k.id);
-              return (
-                <div className="row wrap" key={k.id} style={{ padding: '6px 0', gap: 8 }}>
-                  <div className="grow" style={{ minWidth: 160 }}>
-                    <div><strong>{t('brain_tier_worker')}</strong>{' · '}{k.label || k.model}</div>
-                    <div className="muted" style={{ fontSize: 13 }}>
-                      {k.model} · {t('brain_tier_score', { n: String(v.score) })} · {brainReasonText(v.reason)}
-                      {v.specialist ? '（' + v.specialist + '）' : ''}
-                    </div>
+      {([
+        ['brain', t('brain_section_brain', { n: brainRows.length }), brainRows],
+        ['main', t('brain_section_main', { n: mainNonBrainRows.length }), mainNonBrainRows],
+        ['worker', t('brain_section_worker', { n: workerRows.length }), workerRows],
+      ] as const).map(([section, heading, rows]) => (
+        <div key={section} style={{ marginTop: 10 }}>
+          <div className="muted" style={{ fontSize: 13 }}>{heading}</div>
+          {rows.map(({ key: k, verdict: v }) => {
+            const pinned = (settings.brainPinnedIds ?? []).includes(k.id);
+            const pinEligible =
+              section === 'main' &&
+              verifyGateOf(verifyRecordFor(k.provider, k.model)) === 'active' &&
+              freeEvidenceOf(k.provider, k.model) !== 'none';
+            const provLabel = PROVIDERS.find((p) => p.id === canonicalProviderId(k.provider))?.label || k.provider;
+            return (
+              <div className="row wrap" key={k.id} style={{ padding: '6px 0', gap: 8 }}>
+                <div className="grow" style={{ minWidth: 160 }}>
+                  <div style={{ overflowWrap: 'anywhere' }}>
+                    {provLabel} · {k.model}
+                    {pinned ? <span className="muted"> · {t('brain_pinned_badge')}</span> : null}
                   </div>
-                  <button className={(pinned ? 'primary' : 'ghost') + ' small'} disabled={!!k.paidIsolated} onClick={() => toggleBrainPin(k.id)}>
-                    {pinned ? t('brain_tier_unpin') : t('brain_tier_pin')}
-                  </button>
+                  <div className="muted" style={{ fontSize: 13, overflowWrap: 'anywhere' }}>
+                    {t('brain_tier_score', { n: String(v.score) })} · {brainReasonText(v.reason)} · {t('badge_verified')}
+                  </div>
                 </div>
-              );
-            })}
-          </details>
-        ) : null}
-      </div>
+                {section === 'brain' && pinned ? (
+                  <button aria-pressed={true} className="primary small" onClick={() => toggleBrainPin(k.id)}>
+                    {t('brain_tier_unpin')}
+                  </button>
+                ) : pinEligible ? (
+                  <button aria-pressed={false} className="ghost small" onClick={() => toggleBrainPin(k.id)}>
+                    {t('brain_tier_pin')}
+                  </button>
+                ) : null}
+              </div>
+            );
+          })}
+        </div>
+      ))}
     </SettingsCard>
-    <div className="card">
-      <h3>{t('tools_title')}</h3>
+    <SettingsCard title={t('tools_title')} open={!!ceoOpen['tools']} onToggle={() => toggleCeoCard('tools')}>
       {/* 生圖一律用金鑰；本機生圖模型在下載後於「地端模型」頁挑 */}
       <label>{t('img_key_pick')}</label>
       <select value={settings.imageKeyId} onChange={(e) => void patchSettings({ imageKeyId: e.target.value })}>
         <option value="">{t('img_key_auto')}</option>
-        {eligibleKeysForPurpose(keys, 'vision', loadVerifyStore().byKey, { tier: 'routable' }).map((k) => (
-          <option key={k.id} value={k.id}>
-            {modelDisplayLabel(k)}
-          </option>
-        ))}
+        {(() => {
+          const routable = eligibleKeysForPurpose(keys, 'vision', loadVerifyStore().byKey, { tier: 'routable' })
+            .filter((k) => keyImage(k) && k.apiKey.trim());
+          const current = keys.find((k) => k.id === settings.imageKeyId);
+          const options = current && !routable.some((k) => k.id === current.id) ? [current, ...routable] : routable;
+          return options.map((k) => (
+            <option key={k.id} value={k.id}>
+              {modelDisplayLabel(k)}
+            </option>
+          ));
+        })()}
       </select>
       <p className="muted" style={{ marginTop: 6 }}>
         {t('img_key_note')}
@@ -2805,9 +2952,13 @@ return (
           <input value={settings.googleCx} onChange={(e) => void patchSettings({ googleCx: e.target.value })} />
         </>
       ) : null}
-    </div>
-    <div className="card">
-      <h3>{t('set_finmind')}</h3>
+    </SettingsCard>
+    <SettingsCard
+      title={t('set_finmind')}
+      summary={finmind.trim() ? t('key_filled') : t('key_empty')}
+      open={!!ceoOpen['finmind']}
+      onToggle={() => toggleCeoCard('finmind')}
+    >
       <input
         value={finmind}
         onChange={(e) => {
@@ -2831,7 +2982,7 @@ return (
       <p className="muted" style={{ marginTop: 6 }}>
         {t('set_finmind_note')}
       </p>
-    </div>
+    </SettingsCard>
     </>
     ) : null}
     <SettingsTailTabs ctx={{tab, settings, patchSettings, ceoOpen, toggleCeoCard, ent, apkBusy, apkFail, apkMsg, apkPct, buying, checking, diagConfirm, diagManual, diagMsg, latest, perfVersion, restoreNo, subMsg, tapVersion, unlockCode, unlockMsg, unlockOpen, updateMsg, versionText, learnVersion, setDiagConfirm, setDiagManual, setDiagMsg, setDiagVersion, setPerfVersion, setRestoreNo, setUnlockCode, setUnlockOpen, buy, restore, doUnlock, checkUpdate, installUpdate, diagVersion, setLearnVersion}} />

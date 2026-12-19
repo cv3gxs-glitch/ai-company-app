@@ -1,8 +1,8 @@
 // 真實情境測試（v0.50.109）：CEO 模擬提示/解析、錯誤分類、
 // 模擬不過不當大腦/主力、產物片段清理。
 import assert from 'node:assert/strict';
-import { buildCeoSimPrompt, classifyModelFailure, judgeCeoSimReply } from '../src/lib/modelSimCore.ts';
-import { verifyDue, verifyGateOf } from '../src/lib/modelVerifyCore.ts';
+import { buildCeoSimPrompt, classifyModelFailure, isTransientSimFailure, judgeCeoSimReply } from '../src/lib/modelSimCore.ts';
+import { effectiveSimStatus, verifyDue, verifyGateOf } from '../src/lib/modelVerifyCore.ts';
 import { classifyBrainTier } from '../src/lib/brainTierCore.ts';
 import { cleanArtifactRecords, isFragmentArtifact } from '../src/lib/artifactCleanupCore.ts';
 
@@ -62,6 +62,34 @@ check('模擬到期：主力候選沒測過立刻測、失敗一天後重測、�
   assert.equal(verifyDue(rec({ simStatus: 'fail', simAt: now }), now, false, true), false);
   assert.equal(verifyDue(rec({ simStatus: 'fail', simAt: now - 2 * DAY }), now, false, true), true);
   assert.equal(verifyDue(rec(), now, false, false), false); // 非主力候選不因模擬到期
+});
+
+check('sim 暫時性失敗 v0.50.111：429/逾時/413 是 untested 不是 fail', () => {
+  assert.equal(isTransientSimFailure(classifyModelFailure('rate limit', 429)), true);
+  assert.equal(isTransientSimFailure(classifyModelFailure('探測逾時（30 秒無回應）')), true);
+  assert.equal(isTransientSimFailure(classifyModelFailure('context length exceeded', 413)), true);
+  assert.equal(isTransientSimFailure(classifyModelFailure('bad request', 400)), false);
+  // untested：gate 不降備援、大腦仍需 pass、1 小時後重測（不等 fail 的一天）
+  assert.equal(verifyGateOf(rec({ simStatus: 'untested', simDetail: '429 額度' }), now), 'active');
+  assert.equal(verifyDue(rec({ simStatus: 'untested', simAt: now }), now, false, true), false);
+  assert.equal(verifyDue(rec({ simStatus: 'untested', simAt: now - 2 * 3_600_000 }), now, false, true), true);
+  const strong = {
+    id: 'x', provider: 'deepseek', model: 'deepseek-v4-flash',
+    verifyGate: 'active', verifyStatus: 'verified',
+  };
+  const untested = classifyBrainTier({ ...strong, simStatus: 'untested', simDetail: '429 額度用完' });
+  assert.equal(untested.tier, 'worker');
+  assert.match(untested.detail, /未測成/);
+  assert.equal(classifyBrainTier({ ...strong, simStatus: 'pass' }).tier, 'brain');
+});
+
+check('舊 sim fail 紀錄遷移：detail 是 429/逾時/413 視同 untested', () => {
+  assert.equal(effectiveSimStatus({ simStatus: 'fail', simDetail: '429 額度用完或限流' }), 'untested');
+  assert.equal(effectiveSimStatus({ simStatus: 'fail', simDetail: '逾時（太久沒有回覆）' }), 'untested');
+  assert.equal(effectiveSimStatus({ simStatus: 'fail', simDetail: '請求太長，超過上限' }), 'untested');
+  assert.equal(effectiveSimStatus({ simStatus: 'fail', simDetail: '沒照工具格式回覆' }), 'fail');
+  assert.equal(verifyGateOf(rec({ simStatus: 'fail', simDetail: '429 額度' }), now), 'active');
+  assert.equal(verifyGateOf(rec({ simStatus: 'fail', simDetail: '沒照工具格式回覆' }), now), 'reserve');
 });
 
 check('產物片段判定：章節卡/網頁內容是碎片，報告/圖片/圓桌保留', () => {

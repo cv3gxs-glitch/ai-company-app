@@ -13,24 +13,71 @@ export type RouteTaskKind = 'chat' | 'coding' | 'vision' | 'roundtable' | 'plann
  * speed＝實測延遲優先；balanced＝延遲與能力混合；quality＝能力優先、延遲只作 tie-break */
 export type RoutingPreference = 'speed' | 'balanced' | 'quality';
 
-/** 一般能力先驗（0-100）：依模型名稱粗估，quality/balanced 排序用；呼叫端有更好分數時以 capabilityScore 覆蓋 */
+/** 模型名 token（以 -_/.: 切）：大小詞必須是完整 token 才算，
+ * 避免子字串誤判（gemini 含 mini、minimax 含 max 都不是大小詞）。 */
+export function modelNameTokens(model?: string): string[] {
+  const raw = (model || '').toLowerCase().trim();
+  const m = raw.includes('/') ? raw.split('/').pop() || raw : raw;
+  return m.split(/[-_/.:]+/).filter(Boolean);
+}
+
+const SMALL_TOKENS = new Set([
+  'mini', 'lite', 'small', 'nano', 'tiny', 'micro', 'haiku', 'instant', 'lightning', 'light',
+]);
+
+/**
+ * 一般能力先驗（0-100）：依模型名稱粗估，quality/balanced 排序用；
+ * 呼叫端有更好分數時以 capabilityScore 覆蓋。
+ * 判定順序（v0.50.111 大腦資格審計）：lite/small 錨定 token 先於家族分，
+ * 家族強不代表 lite 版強（gemini-2.5-flash-lite 曾吃到 gemini 家族 86、
+ * deepseek/gemini flash 又被 flash 小模型分壓到 48、Agnes flash 48）。
+ * provider 不再加地板/封頂（anthropic/openai floor 86、Groq cap 62 已移除）：
+ * 同一顆模型掛哪家先驗都一樣，差異交給實測健康/歷史。
+ */
 export function capabilityPriorForModel(provider?: string, model?: string): number {
   const rawModel = (model || '').toLowerCase().trim();
   // 去 org 前綴（openai/gpt-oss、cohere/command-a、@cf/meta/llama…）：
   // 用途以模型本體判定，不被掛在哪個 org 命名空間下影響
   const m = rawModel.includes('/') ? rawModel.split('/').pop() || rawModel : rawModel;
-  const p = (provider || '').toLowerCase();
-  let score = 55;
-  if (/opus|gpt-5|o3|o4|ultra|max|235b|405b/.test(m)) score = 95;
-  else if (/sonnet|gpt-4\.1|gemini.*(pro|2\.5|3)|deepseek|grok-[34]|qwen.*(max|235)|command-a-plus|north-mini-code/.test(m)) score = 86;
-  else if (/haiku|flash|mini|lite|nano|small|instant|turbo|8b|7b|3b|1\.5b/.test(m)) score = 48;
-  else if (/command-a(?!-plus)/.test(m)) score = 78; // command-a 是 command-r 的後繼世代（v0.50.100）
-  else if (/command-r/.test(m)) score = 60;
-  else if (/llama|qwen|mistral|nemotron|gpt-oss|command/.test(m)) score = 66;
-  else if (/agnes/.test(m)) score = 58;
-  if (p === 'anthropic' || p === 'openai') score = Math.max(score, 86);
-  if (p === 'groq') score = Math.min(score, 62);
-  return score;
+  void provider;
+  const tokens = modelNameTokens(m);
+  const has = (t: string) => tokens.includes(t);
+  // 寫程式專家例外：north-mini-code 的 mini 是產品線名，寫程式能力強，
+  // 先驗供 coding 排序用，不套一般 mini 的 52（它永遠不當大腦，專家判定另行把關）
+  if (/north-mini-code/.test(m)) return 86;
+  const isFlashLite = has('flash') && has('lite');
+  // gemini flash-lite 是免費層主力級（68），其他 flash-lite/mini 是小模型（52）
+  if (isFlashLite) return has('gemini') ? 68 : 52;
+  // deepseek/gemini 的 flash（非 lite）是主力級 80，不套小模型分
+  if (has('flash') && (has('deepseek') || has('gemini'))) return 80;
+  // xs/xxs 小型號（laguna-xs）：55，未知級，不進大腦/sim 候選
+  if (has('xs') || has('xxs')) return 55;
+  // lite/small 錨定 token 先於家族分：mini/lite/small/nano/tiny/micro/
+  // haiku/instant/lightning/light 一律 52（gemini 不含 mini token，不誤判）
+  if (tokens.some((t) => SMALL_TOKENS.has(t))) return 52;
+  // 參數 ≤14b 先於家族分（qwen3-14b 不吃 qwen 家族分）
+  const params = /(?:^|[-_/])(\d+(?:\.\d+)?)b(?:[-_/.:]|$)/.exec(m);
+  if (params && Number(params[1]) <= 14) return 52;
+  // Agnes 一般模型 58（agnes-3.0-flash 不被 flash 小模型分壓低）
+  if (has('agnes')) return 58;
+  if (has('opus') || has('ultra') || has('max') || has('o3') || has('o4') ||
+      has('235b') || has('405b') || /^gpt-5/.test(m)) return 95;
+  if (/sonnet|gpt-4\.1|gemini.*(pro|2\.5|3)|deepseek|grok-[34]|qwen.*(max|235)|command-a-plus/.test(m)) return 86;
+  if (/command-a(?!-plus)/.test(m)) return 78; // command-a 是 command-r 的後繼世代（v0.50.100）
+  if (/command-r/.test(m)) return 60;
+  if (/llama|qwen|mistral|nemotron|gpt-oss|command/.test(m)) return 66;
+  return 55; // 未知型號
+}
+
+/**
+ * CEO 模擬候選（v0.50.111）：一般用途＋先驗 ≥60，不看 roster——
+ * 挑戰者（備援）也要先跑 sim 才有資格升主力/大腦，不能等升主力才測
+ * （舊規則的死鎖）；先驗 <60（Agnes 58、laguna-xs 55、mini 52）就算
+ * sim 過也當不了大腦，不燒額度測。gemini-flash-lite 68、flash 80 都測。
+ */
+export function isSimCandidateModel(provider?: string, model?: string, vision?: boolean): boolean {
+  if (!purposesForModel(provider, model, vision).includes('general')) return false;
+  return capabilityPriorForModel(provider, model) >= 60;
 }
 
 export interface RouteCandidate {
@@ -212,13 +259,17 @@ export function purposesForModel(
   if (VISION_ONLY_MODEL.test(m)) return ['vision', 'chat'];
   let tags = [...(PROVIDER_PURPOSE_TAGS[p] ?? ALL_PURPOSES)];
   // 輕量型號（lite/mini/nano/haiku…）：補 light，並拿掉 planning/coding——
-  // 小模型不進規劃與寫程式自動路由（provider 預設 ALL_PURPOSES 曾讓它全進）
-  const isLite = /flash-lite|mini|lite|nano|haiku|small|instant|turbo|lightning/.test(m);
+  // 小模型不進規劃與寫程式自動路由（provider 預設 ALL_PURPOSES 曾讓它全進）。
+  // 大小詞必須是錨定 token（v0.50.111）：舊子字串 regex 把 gemini 誤判成
+  // mini，所有 gemini flash 的 planning/coding 標籤都被拿掉。
+  const tokens = modelNameTokens(m);
+  const isLite = tokens.some((t) =>
+    SMALL_TOKENS.has(t) || t === 'turbo' || t === 'xs' || t === 'xxs');
   if (isLite) {
     if (!tags.includes('light')) tags.push('light');
     tags = tags.filter((t) => t !== 'planning' && t !== 'coding');
   }
-  if (!isLite && /claude|gpt-5|gpt-4\.1|gemini.*pro|deepseek|grok/.test(m)) {
+  if (!isLite && /claude|gpt-5|gpt-4\.1|gemini|deepseek|grok/.test(m)) {
     for (const t of ['planning', 'coding'] as ModelPurposeTag[]) if (!tags.includes(t)) tags.push(t);
   }
   if (vision === false) tags = tags.filter((t) => t !== 'vision');
