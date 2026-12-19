@@ -11,7 +11,7 @@ import { listDiag, recordDiag } from './diagnostics';
 import { perfMarksSnapshot } from './perf';
 import type { KeyEntry } from './store';
 import { eligibleGeneralKeys } from './modelEligibilityCore';
-import { loadVerifyStore } from './modelVerifyCore';
+import { loadVerifyStore, withHardTimeout, VERIFY_PROBE_TIMEOUT_MS } from './modelVerifyCore';
 import {
   applyProbeOutcome,
   combineProbeScore,
@@ -170,14 +170,17 @@ async function runCapabilityProbesInner(
     // 任一邊暫時性錯誤（限流／逾時／金鑰）整顆不計分，避免把額度問題誤判成能力差；
     // 非暫時性錯誤（例如端點不支援 tools 回 400）該項記 0 分照常計分。
     try {
-      const r = await chat(entry, [{ role: 'user', content: PROBE_JSON_USER }], {
-        systemPrompt: PROBE_JSON_SYSTEM,
-        temperature: 0,
-        maxTokens: 64,
-        taskKind: 'probe',
-        skipStats: true,
-        signal: AbortSignal.timeout(30000),
-      });
+      const r = await withHardTimeout(
+        (signal) => chat(entry, [{ role: 'user', content: PROBE_JSON_USER }], {
+          systemPrompt: PROBE_JSON_SYSTEM,
+          temperature: 0,
+          maxTokens: 64,
+          taskKind: 'probe',
+          skipStats: true,
+          signal,
+        }),
+        VERIFY_PROBE_TIMEOUT_MS,
+      );
       jsonText = r.text || '';
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
@@ -185,14 +188,17 @@ async function runCapabilityProbesInner(
     }
     if (!transientNote) {
       try {
-        const r = await chat(entry, [{ role: 'user', content: PROBE_TOOL_USER }], {
-          temperature: 0,
-          maxTokens: 64,
-          tools: PROBE_TOOLS,
-          taskKind: 'probe',
-          skipStats: true,
-          signal: AbortSignal.timeout(30000),
-        });
+        const r = await withHardTimeout(
+          (signal) => chat(entry, [{ role: 'user', content: PROBE_TOOL_USER }], {
+            temperature: 0,
+            maxTokens: 64,
+            tools: PROBE_TOOLS,
+            taskKind: 'probe',
+            skipStats: true,
+            signal,
+          }),
+          VERIFY_PROBE_TIMEOUT_MS,
+        );
         toolCalls = r.toolCalls;
         // 有些模型不走原生 tool_calls、改在文字裡吐 JSON：不算工具呼叫成功（格式分已在上一顆評）
       } catch (e) {

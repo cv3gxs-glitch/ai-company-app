@@ -167,9 +167,16 @@ export function eligibleKeysForPurpose(
     const tags = purposesForModel(k.provider, k.model, k.vision);
     if (!tags.length) return false;
     // vision 用途：看圖專家與能看圖的一般模型都算
+    // coding 用途（v0.50.110 放寬）：寫程式專家工人＋已驗證主力/大腦級
+    // 一般模型（Gemini flash、command-a 等本來就會寫程式，先前被用途
+    // 標籤擋掉只剩兩顆可選）；翻譯/vision/OCR/light 專家（tags 只剩
+    // 單一專家用途）仍排除。active 層的已驗證門檻在下方把關。
     const purposeOk = purpose === 'vision'
       ? tags.includes('vision') || tags.includes('chat')
-      : tags.includes(purpose);
+      : purpose === 'coding'
+        ? tags.includes('coding') ||
+          ((tags.includes('chat') || tags.includes('general')) && specialistKindOf(tags) === null)
+        : tags.includes(purpose);
     if (!purposeOk) return false;
     if (tier === 'routable') {
       // 路由層：付費/不相容/金鑰錯誤硬擋（verify blocked），備援可 fallback

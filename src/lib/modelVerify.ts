@@ -19,6 +19,8 @@ import {
   summarizeVerify,
   verifyDue,
   verifyKeyOf,
+  withHardTimeout,
+  isVerifyCancelled,
   VERIFY_PROBE_TIMEOUT_MS,
   VERIFY_SLOW_MS,
   type VerifyStatus,
@@ -51,6 +53,8 @@ export interface VerifyRunResult {
   lines: VerifyLine[];
   summary: VerifySummary;
   lastRunAt: number;
+  /** 使用者按停止驗證（v0.50.110）：已測的照常入帳，沒測的不假裝測過 */
+  cancelled?: boolean;
 }
 
 export interface VerifyOptions {
@@ -61,6 +65,10 @@ export interface VerifyOptions {
   concurrency?: number;
   now?: number;
   onProgress?: (done: number, total: number, line: VerifyLine) => void;
+  /** 開始測某一顆時通知（進度顯示目前模型＋已等秒數，v0.50.110） */
+  onCurrent?: (done: number, total: number, label: string) => void;
+  /** 停止驗證（v0.50.110） */
+  signal?: AbortSignal;
 }
 
 const CONCURRENCY = 3;
@@ -94,25 +102,30 @@ interface SimOutcome {
 }
 
 /** CEO 模擬：長提示＋工具清單/規則＋串流＋工具格式回覆（v0.50.109） */
-async function runCeoSim(chat: ChatFn, entry: KeyEntry): Promise<SimOutcome> {
+async function runCeoSim(chat: ChatFn, entry: KeyEntry, external?: AbortSignal): Promise<SimOutcome> {
   const { systemPrompt, userPrompt } = buildCeoSimPrompt();
   const startedAt = Date.now();
   let streamed = '';
   try {
-    const r = await chat(entry, [{ role: 'user', content: userPrompt }], {
-      systemPrompt,
-      temperature: 0,
-      maxTokens: 1024,
-      taskKind: 'probe',
-      skipStats: true,
-      inactivityMs: 45_000,
-      signal: AbortSignal.timeout(60_000),
-      onDelta: (text) => { streamed = text; },
-    });
+    const r = await withHardTimeout(
+      (signal) => chat(entry, [{ role: 'user', content: userPrompt }], {
+        systemPrompt,
+        temperature: 0,
+        maxTokens: 1024,
+        taskKind: 'probe',
+        skipStats: true,
+        inactivityMs: VERIFY_PROBE_TIMEOUT_MS,
+        signal,
+        onDelta: (text) => { streamed = text; },
+      }),
+      VERIFY_PROBE_TIMEOUT_MS,
+      external,
+    );
     const latencyMs = Date.now() - startedAt;
     const verdict = judgeCeoSimReply(r.text || streamed);
     return { ok: verdict.ok, latencyMs, detail: verdict.detail };
   } catch (e) {
+    if (isVerifyCancelled(e)) throw e;
     const latencyMs = Date.now() - startedAt;
     const msg = e instanceof Error ? e.message : String(e);
     const c = classifyModelFailure(msg, (e as { status?: number })?.status);
@@ -138,10 +151,12 @@ export async function runRealisticModelTest(entry: KeyEntry): Promise<string> {
   const { chat } = await import('./llm');
   const startedAt = Date.now();
   try {
-    const r = await chat(entry, [{ role: 'user', content: '回一個字：好' }], {
-      temperature: 0, maxTokens: 64, taskKind: 'probe', skipStats: true,
-      signal: AbortSignal.timeout(VERIFY_PROBE_TIMEOUT_MS),
-    });
+    const r = await withHardTimeout(
+      (signal) => chat(entry, [{ role: 'user', content: '回一個字：好' }], {
+        temperature: 0, maxTokens: 64, taskKind: 'probe', skipStats: true, signal,
+      }),
+      VERIFY_PROBE_TIMEOUT_MS,
+    );
     if (!r.text || !r.text.trim()) {
       recordVerifyOutcome(entry.provider, entry.model, {
         status: 'error', latencyMs: Date.now() - startedAt,
@@ -217,7 +232,14 @@ async function runInner(keys: KeyEntry[], opts: VerifyOptions): Promise<VerifyRu
   let targets = active.filter((k) => {
     if (freeEvidenceOf(k.provider, k.model) === 'none') return false; // Gate1 不過不探測
     if (isIncompatibleModelName(k.model)) return false; // 名稱已判定不相容，不打
-    return verifyDue(store.byKey[verifyKeyOf(k.provider, k.model)], now, !!opts.force, isSimCandidate(k));
+    const rec = store.byKey[verifyKeyOf(k.provider, k.model)];
+    if (opts.force) {
+      // 立即驗證範圍（v0.50.110）：只測主力候選（跑 CEO 模擬者）＋
+      // 新/未驗證/未通過者；已驗證的工人與挑戰者不重打，45 顆全測
+      // 又慢又燒額度、還容易卡在最後一顆。
+      return isSimCandidate(k) || !rec || rec.status !== 'verified';
+    }
+    return verifyDue(rec, now, false, isSimCandidate(k));
   });
   // 驗證優先序（v0.50.103，Gemini 死鎖修復）：整家還沒有已驗證主力者
   // 最優先（新版 flash 先測），未驗證者先於到期重驗者，不再照清單
@@ -243,19 +265,26 @@ async function runInner(keys: KeyEntry[], opts: VerifyOptions): Promise<VerifyRu
   const paidIds = new Set<string>();
   let done = 0;
   let cursor = 0;
+  let cancelled = false;
   const worker = async () => {
     while (cursor < targets.length) {
+      if (opts.signal?.aborted) { cancelled = true; return; }
       const entry = targets[cursor++];
+      opts.onCurrent?.(done, targets.length, entry.label || entry.model);
       const startedAt = Date.now();
       let line: VerifyLine;
       try {
-        const r = await chat(entry, [{ role: 'user', content: '回一個字：好' }], {
-          temperature: 0,
-          maxTokens: 64,
-          taskKind: 'probe',
-          skipStats: true,
-          signal: AbortSignal.timeout(VERIFY_PROBE_TIMEOUT_MS),
-        });
+        const r = await withHardTimeout(
+          (signal) => chat(entry, [{ role: 'user', content: '回一個字：好' }], {
+            temperature: 0,
+            maxTokens: 64,
+            taskKind: 'probe',
+            skipStats: true,
+            signal,
+          }),
+          VERIFY_PROBE_TIMEOUT_MS,
+          opts.signal,
+        );
         const latencyMs = Date.now() - startedAt;
         if (!r.text || !r.text.trim()) {
           recordVerifyOutcome(entry.provider, entry.model, {
@@ -280,7 +309,7 @@ async function runInner(keys: KeyEntry[], opts: VerifyOptions): Promise<VerifyRu
         } else if (isSimCandidate(entry)) {
           // 第二段 CEO 模擬（v0.50.109）：基本過不算數，長提示＋工具格式
           // 過了才有大腦/主力資格；不過先當工人，404/付費整顆定案刪除。
-          const sim = await runCeoSim(chat, entry);
+          const sim = await runCeoSim(chat, entry, opts.signal);
           const status = sim.fatalStatus ?? 'verified';
           recordVerifyOutcome(entry.provider, entry.model, {
             status, latencyMs,
@@ -306,6 +335,7 @@ async function runInner(keys: KeyEntry[], opts: VerifyOptions): Promise<VerifyRu
           line = { provider: entry.provider, model: entry.model, label: entry.label, status: 'verified', latencyMs, detail: specialist ? '基本 ✓（專家工人，不跑 CEO 模擬）' : '基本 ✓（挑戰者，升主力後補 CEO 模擬）' };
         }
       } catch (e) {
+        if (isVerifyCancelled(e)) { cancelled = true; return; }
         const latencyMs = Date.now() - startedAt;
         const msg = e instanceof Error ? e.message : String(e);
         const status = (e as { status?: number })?.status;
@@ -372,6 +402,7 @@ async function runInner(keys: KeyEntry[], opts: VerifyOptions): Promise<VerifyRu
     lines,
     summary,
     lastRunAt: after.lastRunAt,
+    cancelled,
   };
 }
 

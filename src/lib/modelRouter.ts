@@ -250,6 +250,13 @@ export function visionForModel(provider?: string, model?: string): boolean | nul
 export function purposeAllowed(tags: ModelPurposeTag[], kind: RouteTaskKind): boolean {
   // vision 任務：能看圖的模型都行（chat/general 標籤＋vision 能力由 needsVision 另外把關）
   if (kind === 'vision') return tags.includes('vision') || tags.includes('chat');
+  // coding 任務（v0.50.110 放寬）：寫程式專家＋一般主力模型都算候選
+  // （依編譯成功率＋codingScore 排序）；翻譯/vision/light 專家 tags
+  // 只剩單一專家用途、沒有 chat/general，自然排除。未驗證者由
+  // reserve 機制排 fallback，已驗證主力優先。
+  if (kind === 'coding') {
+    return tags.includes('coding') || tags.includes('chat') || tags.includes('general');
+  }
   return tags.includes(kind);
 }
 

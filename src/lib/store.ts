@@ -367,7 +367,8 @@ export interface AppSettings extends WebToolSettings {
   /** 手動釘選為大腦的金鑰 id（v0.50.95 大腦分層）：專家/小模型釘了才准當 CEO 主迴圈大腦；
    * 付費隔離與非文字模型釘選也不當大腦。沒釘的照 brainTierCore 自動分類。 */
   brainPinnedIds: string[];
-  /** CEO 寫程式／修編譯時優先用的模型：'' 自動依模型寫程式能力挑、'key:<金鑰 id>' 指定某一顆 */
+  /** 已廢除（v0.50.110 進階設定拿掉）：寫程式模型全自動依編譯成功率＋能力挑，
+   *  舊值載入時清掉；欄位保留只為備份/同步相容。 */
   ceoCodingModel: string;
   /** 規劃圓桌（v0.50.62，預設開）：全新 App／大型修改在 propose_plan 前先讓 2–3 顆模型批評盲點 */
   ceoPlanningRoundtable: boolean;
@@ -425,6 +426,7 @@ export async function loadSettings(): Promise<AppSettings> {
       merged.routingPreference =
         raw.fastMode === true ? 'speed' : raw.fastMode === false ? 'quality' : 'balanced';
     }
+    merged.ceoCodingModel = ''; // v0.50.110：進階設定移除，舊手動指定不再生效
     return merged;
   } catch {
     backupCorruptValue(SETTINGS_STORAGE, value);

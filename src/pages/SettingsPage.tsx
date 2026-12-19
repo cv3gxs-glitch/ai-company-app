@@ -34,17 +34,7 @@ import { classifyDiscoveredModel, freeEvidenceLabel, freeEvidenceOf } from '../l
 import { copyText } from '../lib/save';
 import { LOCALES, setLocale, t, useLocale, type Locale } from '../lib/i18n';
 import GitHubSettingsCard from '../components/GitHubSettingsCard';
-import {
-addModelRule,
-formatOneModelMemory,
-listModelMemories,
-modelMemoryKey,
-removeModelRule,
-resetModelMemories,
-setModelMaxRequestTokens,
-type ModelMemory,
-} from '../lib/modelMemory';
-import { resetCeoAutoCursor } from '../lib/ceoStore';
+import { listModelMemories, type ModelMemory } from '../lib/modelMemory';
 import { showCeoBrowser } from '../lib/ceoBrowser';
 import { loadWebAiStats, showWebAiSite } from '../lib/webAiAsk';
 import { expectedLatencyMs, successRate } from '../lib/webAiCore';
@@ -176,7 +166,7 @@ const locale = useLocale();
 const [tab, setTab] = useState<SetTab>('ai');
 /** CEO 分頁每張卡的開合（記在 localStorage；第一次來只展開第一張） */
 const [ceoOpen, setCeoOpen] = useState<Record<string, boolean>>(() => {
-  const known = new Set(['ai-adv','behavior','brain-tier','brief','cloud','cloud-adv','gmail','goal','guide','mem','nightly','notif','perf-diag','provider-scout','sched','scout-adv','scout-dismissed','skill','sync','sync-adv']);
+  const known = new Set(['behavior','brain-tier','brief','cloud','cloud-adv','gmail','goal','guide','mem','nightly','notif','perf-diag','provider-scout','sched','scout-adv','scout-dismissed','skill','sync','sync-adv']);
   try {
     const raw = localStorage.getItem(CEO_CARD_OPEN_KEY);
     if (raw) {
@@ -242,66 +232,10 @@ const [unlockMsg, setUnlockMsg] = useState('');
 const versionTaps = useRef(0);
 const versionTimer = useRef<number | null>(null);
 const [modelMems, setModelMems] = useState<ModelMemory[]>([]);
-const [memRuleDraft, setMemRuleDraft] = useState<Record<string, string>>({});
-const [memLimitDraft, setMemLimitDraft] = useState<Record<string, string>>({});
-const [memRuleEdit, setMemRuleEdit] = useState<{ keyId: string; old: string; text: string } | null>(null);
-const [memConfirm, setMemConfirm] = useState('');
-async function refreshModelMems() {
-  try {
-    setModelMems(await listModelMemories());
-  } catch {
-    setModelMems([]);
-  }
-}
+// 模型表現記憶後台自動累積（v0.50.110 手動編輯 UI 已移除），大腦分層卡讀取顯示
 useEffect(() => {
-  void refreshModelMems();
+  listModelMemories().then(setModelMems).catch(() => setModelMems([]));
 }, []);
-async function addMemRuleFor(k: KeyEntry) {
-  const text = (memRuleDraft[k.id] || '').trim();
-  if (!text) return;
-  await addModelRule(k, text);
-  setMemRuleDraft((prev) => ({ ...prev, [k.id]: '' }));
-  await refreshModelMems();
-}
-async function removeMemRuleFor(k: KeyEntry, rule: string) {
-  await removeModelRule(k, rule);
-  await refreshModelMems();
-}
-async function saveMemRuleEdit() {
-  if (!memRuleEdit) return;
-  const k = keys.find((x) => x.id === memRuleEdit.keyId);
-  const next = memRuleEdit.text.trim();
-  if (k && next) {
-    if (next !== memRuleEdit.old) {
-      await removeModelRule(k, memRuleEdit.old);
-      await addModelRule(k, next);
-    }
-  }
-  setMemRuleEdit(null);
-  await refreshModelMems();
-}
-async function saveMemLimitFor(k: KeyEntry) {
-  const raw = (memLimitDraft[k.id] ?? '').replace(/,/g, '').trim();
-  let limit: number | null = null;
-  if (raw !== '') {
-    const n = Number(raw);
-    if (!Number.isFinite(n) || n <= 0) return;
-    limit = Math.round(n);
-  }
-  await setModelMaxRequestTokens(k, limit);
-  setMemLimitDraft((prev) => ({ ...prev, [k.id]: '' }));
-  await refreshModelMems();
-}
-async function resetOneModelMem(k: KeyEntry) {
-  await resetModelMemories(modelMemoryKey(k));
-  setMemConfirm('');
-  await refreshModelMems();
-}
-async function clearAllModelMems() {
-  await resetModelMemories();
-  setMemConfirm('');
-  await refreshModelMems();
-}
 /** 版本號連按七下才出現解鎖框（一般使用者不會誤觸） */
 function tapVersion() {
   versionTaps.current += 1;
@@ -491,13 +425,35 @@ async function runModelSync() {
 const [verifyBusy, setVerifyBusy] = useState(false);
 const [verifyMsg, setVerifyMsg] = useState('');
 const [verifyVersion, setVerifyVersion] = useState(0);
+const verifyAbortRef = useRef<AbortController | null>(null);
 async function runVerifyAll() {
   if (verifyBusy) return;
   setVerifyBusy(true);
   setVerifyMsg('');
+  const ctl = new AbortController();
+  verifyAbortRef.current = ctl;
+  // 目前在測哪顆＋已等幾秒（v0.50.110）：卡住看得出來，也能按停止
+  let currentLabel = '';
+  let currentDone = 0;
+  let currentTotal = 0;
+  let currentSince = Date.now();
+  const tick = window.setInterval(() => {
+    if (!currentLabel) return;
+    setVerifyMsg(t('model_verify_current', {
+      done: String(currentDone), total: String(currentTotal), label: currentLabel,
+      sec: String(Math.round((Date.now() - currentSince) / 1000)),
+    }));
+  }, 1000);
   try {
     const r = await runModelVerification(keys, {
       force: true,
+      signal: ctl.signal,
+      onCurrent: (done, total, label) => {
+        currentDone = done; currentTotal = total; currentLabel = label; currentSince = Date.now();
+        setVerifyMsg(t('model_verify_current', {
+          done: String(done), total: String(total), label, sec: '0',
+        }));
+      },
       onProgress: (done, total, line) =>
         setVerifyMsg(t('model_verify_progress', { done: String(done), total: String(total), label: line.label || line.model })),
     });
@@ -507,11 +463,14 @@ async function runVerifyAll() {
       t('model_verify_summary', {
         v: String(r.summary.verified), p: String(r.summary.paid), i: String(r.summary.incompatible),
         t: String(r.summary.timeout), a: String(r.summary.auth), u: String(r.summary.unverified),
-      }) + (refreshed.removed ? ' · ' + t('model_verify_pruned', { n: String(refreshed.removed) }) : ''),
+      }) + (refreshed.removed ? ' · ' + t('model_verify_pruned', { n: String(refreshed.removed) }) : '')
+      + (r.cancelled ? ' · ' + t('model_verify_cancelled', { n: String(r.probed) }) : ''),
     );
   } catch (e) {
     setVerifyMsg(e instanceof Error ? e.message : String(e));
   } finally {
+    window.clearInterval(tick);
+    verifyAbortRef.current = null;
     setVerifyBusy(false);
     setVerifyVersion((v) => v + 1);
   }
@@ -2211,6 +2170,11 @@ return (
         <button className="primary small" disabled={verifyBusy} onClick={() => void runVerifyAll()}>
           {verifyBusy ? t('model_verify_busy') : t('model_verify_btn')}
         </button>
+        {verifyBusy ? (
+          <button className="ghost small" onClick={() => verifyAbortRef.current?.abort()}>
+            {t('model_verify_cancel')}
+          </button>
+        ) : null}
       </div>
       {verifyMsg ? (
         <p className="muted" style={{ marginTop: 6, fontSize: 13 }}>{verifyMsg}</p>
@@ -2408,162 +2372,6 @@ return (
         style={{ marginTop: 8 }}
       />
       </AdvancedSection>
-    </SettingsCard>
-    <SettingsCard title={t('advanced_title')} open={!!ceoOpen['ai-adv']} onToggle={() => toggleCeoCard('ai-adv')}>
-      <div style={{ fontWeight: 600 }}>{t('ceo_coding_model')}</div>
-      <div>
-        <p className="muted" style={{ marginTop: 4 }}>{t('ceo_coding_model_hint')}</p>
-        <select
-          value={settings.ceoCodingModel || ''}
-          onChange={(e) => {
-            void patchSettings({ ceoCodingModel: e.target.value });
-            void resetCeoAutoCursor();
-          }}
-          style={{ marginTop: 6 }}
-        >
-          <option value="">{t('ceo_coding_model_auto')}</option>
-          {/* 寫程式選單走單一資格集合（v0.50.102）：只列已驗證免費的 coding 用途主力，
-              翻譯/aya/vision 不再混進來；名稱去重不重複顯示 */}
-          {eligibleKeysForPurpose(keys, 'coding', loadVerifyStore().byKey, { tier: 'active' }).map((k) => (
-            <option key={k.id} value={'key:' + k.id}>
-              {modelDisplayLabel(k)}
-            </option>
-          ))}
-        </select>
-        {keys.length === 0 ? <p className="muted" style={{ marginTop: 4 }}>{t('ceo_coding_model_no_keys')}</p> : null}
-      </div>
-      <div style={{ fontWeight: 600, marginTop: 16 }}>{t('model_memory_title')}</div>
-      <div>
-        <p className="muted" style={{ marginTop: 4 }}>{t('model_memory_hint')}</p>
-        {keys.filter((k) => !!k.apiKey && !!k.baseUrl && !!k.model).length === 0 ? (
-          <p className="muted" style={{ marginTop: 4 }}>{t('model_memory_empty')}</p>
-        ) : (
-          keys
-            .filter((k) => !!k.apiKey && !!k.baseUrl && !!k.model)
-            .map((k) => {
-              const mem = modelMems.find((m) => m.key === modelMemoryKey(k)) || null;
-              const memKey = modelMemoryKey(k);
-              const limitVal =
-                memLimitDraft[k.id] ?? (mem?.maxRequestTokens ? String(mem.maxRequestTokens) : '');
-              return (
-                <div
-                  key={k.id}
-                  style={{
-                    border: '1px solid var(--border)',
-                    borderRadius: 8,
-                    padding: 10,
-                    marginTop: 8,
-                  }}
-                >
-                  <div style={{ fontWeight: 600 }}>{k.label || k.model}</div>
-                  <div className="muted" style={{ fontSize: 13, marginTop: 4, whiteSpace: 'pre-wrap' }}>
-                    {formatOneModelMemory(k, mem)}
-                  </div>
-                  <div className="row" style={{ marginTop: 8, gap: 6 }}>
-                    <input
-                      className="grow"
-                      inputMode="numeric"
-                      placeholder={t('model_memory_limit_ph')}
-                      value={limitVal}
-                      onChange={(e) => setMemLimitDraft((prev) => ({ ...prev, [k.id]: e.target.value }))}
-                      style={{ marginBottom: 0 }}
-                    />
-                    <button className="ghost small" onClick={() => void saveMemLimitFor(k)}>
-                      {t('model_memory_save_limit')}
-                    </button>
-                  </div>
-                  <div className="muted" style={{ fontSize: 13, marginTop: 2 }}>
-                    {t('model_memory_limit_note')}
-                  </div>
-                  {mem?.rules?.length ? (
-                    <div style={{ marginTop: 6 }}>
-                      {mem.rules.map((r, i) => (
-                        <div className="row" key={i} style={{ gap: 6, alignItems: 'flex-start' }}>
-                          {memRuleEdit && memRuleEdit.keyId === k.id && memRuleEdit.old === r ? (
-                            <>
-                              <input
-                                className="grow"
-                                value={memRuleEdit.text}
-                                onChange={(e) => setMemRuleEdit((prev) => (prev ? { ...prev, text: e.target.value } : prev))}
-                                style={{ marginBottom: 0 }}
-                              />
-                              <button className="primary small" onClick={() => void saveMemRuleEdit()}>
-                                {t('ceo_save')}
-                              </button>
-                              <button className="ghost small" onClick={() => setMemRuleEdit(null)}>
-                                {t('cancel')}
-                              </button>
-                            </>
-                          ) : (
-                            <>
-                              <div className="grow" style={{ fontSize: 15 }}>・{r}</div>
-                              <button
-                                className="ghost small"
-                                onClick={() => setMemRuleEdit({ keyId: k.id, old: r, text: r })}
-                              >
-                                ✎
-                              </button>
-                              <button className="ghost small" onClick={() => void removeMemRuleFor(k, r)}>
-                                ×
-                              </button>
-                            </>
-                          )}
-                        </div>
-                      ))}
-                    </div>
-                  ) : null}
-                  <div className="row" style={{ marginTop: 6 }}>
-                    <input
-                      className="grow"
-                      placeholder={t('model_memory_rule_ph')}
-                      value={memRuleDraft[k.id] || ''}
-                      onChange={(e) => setMemRuleDraft((prev) => ({ ...prev, [k.id]: e.target.value }))}
-                    />
-                    <button className="ghost small" onClick={() => void addMemRuleFor(k)}>
-                      {t('model_memory_add')}
-                    </button>
-                  </div>
-                  {memConfirm === memKey ? (
-                    <div className="row" style={{ marginTop: 8, gap: 6, alignItems: 'center' }}>
-                      <span className="muted grow" style={{ fontSize: 13 }}>{t('model_memory_confirm_reset')}</span>
-                      <button className="danger small" onClick={() => void resetOneModelMem(k)}>
-                        {t('model_memory_reset_yes')}
-                      </button>
-                      <button className="ghost small" onClick={() => setMemConfirm('')}>
-                        {t('cancel')}
-                      </button>
-                    </div>
-                  ) : mem ? (
-                    <button
-                      className="ghost small"
-                      style={{ marginTop: 6 }}
-                      onClick={() => setMemConfirm(memKey)}
-                    >
-                      {t('model_memory_reset_one')}
-                    </button>
-                  ) : null}
-                </div>
-              );
-            })
-        )}
-        {modelMems.length > 0 ? (
-          memConfirm === 'all' ? (
-            <div className="row" style={{ marginTop: 8, gap: 6, alignItems: 'center' }}>
-              <span className="muted grow" style={{ fontSize: 13 }}>{t('model_memory_confirm_reset_all')}</span>
-              <button className="danger small" onClick={() => void clearAllModelMems()}>
-                {t('model_memory_reset_yes')}
-              </button>
-              <button className="ghost small" onClick={() => setMemConfirm('')}>
-                {t('cancel')}
-              </button>
-            </div>
-          ) : (
-            <button className="ghost small" style={{ marginTop: 8 }} onClick={() => setMemConfirm('all')}>
-              {t('model_memory_reset')}
-            </button>
-          )
-        ) : null}
-      </div>
     </SettingsCard>
     {[
       ...PROVIDERS.filter((prov) => keys.some((k) => canonicalProviderId(k.provider) === prov.id)),

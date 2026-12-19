@@ -39,6 +39,47 @@ export const VERIFY_FRESH_MS = 14 * 86_400_000; // 驗證成功 14 天內算主�
 export const VERIFY_SLOW_MS = 25_000; // 小請求超過 25 秒＝太慢，降備援
 export const VERIFY_PROBE_TIMEOUT_MS = 30_000;
 
+/**
+ * 硬逾時（v0.50.110）：探測請求就算底層 fetch/WebView 不理 abort signal
+ * （驗證卡在最後一顆不動的截圖實例），到時也強制放棄等待、標逾時繼續，
+ * 不讓整輪驗證/探測永遠卡住。外部 signal（停止驗證）同樣立刻放棄。
+ * 被放棄的請求之後自己結束/失敗都吞掉，不影響結果。
+ */
+export async function withHardTimeout<T>(
+  fn: (signal: AbortSignal) => Promise<T>,
+  ms: number = VERIFY_PROBE_TIMEOUT_MS,
+  external?: AbortSignal,
+): Promise<T> {
+  const ctl = new AbortController();
+  const onExternal = () => ctl.abort();
+  if (external) {
+    if (external.aborted) ctl.abort();
+    else external.addEventListener('abort', onExternal, { once: true });
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      ctl.abort();
+      reject(new Error(`探測逾時（${Math.round(ms / 1000)} 秒無回應，已跳過）`));
+    }, ms);
+  });
+  const cancelled = new Promise<never>((_, reject) => {
+    if (!external) return;
+    if (external.aborted) reject(new Error('驗證已取消'));
+    else external.addEventListener('abort', () => reject(new Error('驗證已取消')), { once: true });
+  });
+  try {
+    return await Promise.race([fn(ctl.signal), timeout, cancelled]);
+  } finally {
+    if (timer) clearTimeout(timer);
+    external?.removeEventListener('abort', onExternal);
+  }
+}
+
+export function isVerifyCancelled(e: unknown): boolean {
+  return e instanceof Error && /驗證已取消/.test(e.message);
+}
+
 function bareModel(model?: string): string {
   const raw = (model || '').toLowerCase().trim();
   return raw.includes('/') ? raw.split('/').pop() || raw : raw;

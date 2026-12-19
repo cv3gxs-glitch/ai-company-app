@@ -71,8 +71,9 @@ check('單一資格集合：一般/探測只含已驗證一般主力，專家不
   for (const k of keys) byKey[k.provider + ':' + k.model] = verified(k.provider, k.model);
   // 健康探測/大腦/自動挑模型共用：只有 command-a-plus
   assert.deepEqual(eligibleGeneralKeys(keys, byKey, { tier: 'active', now }).map((k) => k.id), ['a']);
-  // 寫程式選單：只有 coding 專家
-  assert.deepEqual(eligibleKeysForPurpose(keys, 'coding', byKey, { tier: 'active', now }).map((k) => k.id), ['e']);
+  // 寫程式候選（v0.50.110 放寬）：coding 專家＋已驗證主力一般模型，
+  // 翻譯/vision 專家仍排除
+  assert.deepEqual(eligibleKeysForPurpose(keys, 'coding', byKey, { tier: 'active', now }).map((k) => k.id), ['a', 'e']);
   // 看圖選單（routable）：vision 專家＋能看圖的一般模型，不含翻譯/coding
   const visionIds = eligibleKeysForPurpose(keys, 'vision', byKey, { tier: 'routable', now }).map((k) => k.id);
   assert.ok(visionIds.includes('d') && !visionIds.includes('b') && !visionIds.includes('e'));
