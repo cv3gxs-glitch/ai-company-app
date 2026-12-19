@@ -20,6 +20,7 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(GmailPlugin.class);
         registerPlugin(CeoBrowserPlugin.class);
         registerPlugin(DownloadsPlugin.class);
+        registerPlugin(ScreenPlugin.class);
         super.onCreate(savedInstanceState);
         captureScheduleLaunch(getIntent());
         captureWebAiHandoff(getIntent());

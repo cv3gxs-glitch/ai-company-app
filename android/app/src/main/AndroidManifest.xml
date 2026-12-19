@@ -76,12 +76,6 @@
             android:exported="false"
             android:foregroundServiceType="dataSync" />
 
-        <!-- 網頁版 AI 背景回答（v0.50.96）：切 App、關螢幕都不中斷 -->
-        <service
-            android:name=".WebAiService"
-            android:exported="false"
-            android:foregroundServiceType="dataSync" />
-
         <!-- 地端生影片（Wan 2.1）長時間高負載：專用前景服務＋通知列進度與取消 -->
         <service
             android:name=".VideoGenService"
@@ -104,6 +98,21 @@
             <intent-filter>
                 <action android:name="android.service.notification.NotificationListenerService" />
             </intent-filter>
+        </service>
+
+        <!-- 畫面理解（v0.50.113）：使用者在系統無障礙設定手動開啟後，
+             CEO 才能讀目前畫面元素並代點；密碼/付款元素程式寫死拒絕 -->
+        <service
+            android:name=".ScreenAccessibilityService"
+            android:label="@string/accessibility_service_label"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_service_config" />
         </service>
 
         <!-- 排程鬧鐘觸發（v0.50.52）：AlarmManager 到時間叫這支跳通知 -->
@@ -165,6 +174,10 @@
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <!-- 網頁裡的麥克風（getUserMedia）會連同這個權限一起檢查，少它會被直接拒絕 -->
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <!-- 即時物件辨識（v0.50.113）：WebView getUserMedia 開相機預覽，
+         畫面只在本機送 YOLO 辨識、不上傳；執行時向使用者授權 -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
     <!-- 舊版 Android 存到「下載」資料夾要這個；Android 10 以後不用 -->
     <uses-permission
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"

@@ -18,6 +18,7 @@ import {
 } from '../lib/videoLog';
 import VoiceClonePanel from '../components/VoiceClonePanel';
 import SpeakerEnrollPanel from '../components/SpeakerEnrollPanel';
+import VisionPanel from '../components/VisionPanel';
 import { useNativeListener } from '../lib/useNativeListener';
 import { VIDEO_GEN_ENABLED } from '../lib/features';
 
@@ -26,6 +27,7 @@ const SHORT_NAME: Record<string, string> = {
   gemma4e2b: 'Gemma 4 E2B',
   sensevoice: 'SenseVoice',
   speaker: '講者分離 · Speaker',
+  yolo: 'YOLO11n · 即時辨識',
   zipvoice: 'ZipVoice',
   embed: 'EmbeddingGemma',
   ultrasharp: '4x-UltraSharp',
@@ -44,6 +46,7 @@ const KIND_KEY: Record<string, string> = {
   '即時聽打（地端）': 'kind_dictate',
   '模仿聲音（地端）': 'kind_clone',
   '講者分離（地端）': 'kind_speaker',
+  '即時辨識（地端）': 'kind_vision',
   放大: 'kind_upscale',
   生圖: 'kind_image',
   圖片生影片: 'kind_video',
@@ -59,6 +62,7 @@ const FALLBACK: ModelInfo[] = [
   { id: 'embed', name: 'EmbeddingGemma 2', kind: '語意搜尋', bytes: 164626432, hasSource: true, downloaded: false, downloadedBytes: 0 },
   { id: 'sensevoice', name: 'SenseVoice（中英日韓粵）', kind: '即時聽打（地端）', bytes: 239549735, hasSource: true, downloaded: false, downloadedBytes: 0 },
   { id: 'speaker', name: '講者分離＋聲紋（中英）', kind: '講者分離（地端）', bytes: 34274078, hasSource: true, downloaded: false, downloadedBytes: 0 },
+  { id: 'yolo', name: 'YOLO11n 即時物件辨識', kind: '即時辨識（地端）', bytes: 10699288, hasSource: true, downloaded: false, downloadedBytes: 0 },
   { id: 'zipvoice', name: 'ZipVoice 聲音克隆（中英）', kind: '模仿聲音（地端）', bytes: 204152464, hasSource: true, downloaded: false, downloadedBytes: 0 },
   { id: 'ultrasharp', name: '4x-UltraSharp', kind: '放大', bytes: 67002795, hasSource: true, downloaded: false, downloadedBytes: 0 },
   { id: 'bonsai', name: 'Bonsai 4B', kind: '生圖', bytes: 4264287292, hasSource: true, downloaded: false, downloadedBytes: 0 },
@@ -69,7 +73,7 @@ const FALLBACK: ModelInfo[] = [
 ];
 
 /** 這幾顆目前手機上有原生推論可用；其餘仍列在清單、推論還沒接上。 */
-const READY_IDS = ['sensevoice', 'speaker', 'zipvoice', 'gemma4e2b', 'ultrasharp', 'ppocr', 'embed', 'wan13b', 'wanvace', 'bonsai', 'iris'];
+const READY_IDS = ['sensevoice', 'speaker', 'yolo', 'zipvoice', 'gemma4e2b', 'ultrasharp', 'ppocr', 'embed', 'wan13b', 'wanvace', 'bonsai', 'iris'];
 
 /** 先收起來的模型：Bonsai 下載一直不穩，等 0.16.0 換 iris-3b；另外兩顆沒有可用模型檔 */
 const HIDDEN_IDS = ['bonsai', 'z-image', 'ltx-video'];
@@ -81,6 +85,7 @@ const PURPOSE_KEY: Record<string, string> = {
   sensevoice: 'purpose_sensevoice',
   zipvoice: 'purpose_zipvoice',
   speaker: 'purpose_speaker',
+  yolo: 'purpose_yolo',
   ultrasharp: 'purpose_ultrasharp',
   ppocr: 'purpose_ppocr',
   wan13b: 'purpose_wan13b',
@@ -97,6 +102,7 @@ const NEEDS: Record<string, { ramMb: number; note: string }> = {
   sensevoice: { ramMb: 2048, note: 'note_sensevoice' },
   zipvoice: { ramMb: 4096, note: 'note_zipvoice' },
   speaker: { ramMb: 2048, note: 'note_speaker' },
+  yolo: { ramMb: 2048, note: 'note_yolo' },
   bonsai: { ramMb: 4096, note: 'note_bonsai' },
   iris: { ramMb: 4096, note: 'note_iris' },
   ppocr: { ramMb: 2048, note: 'note_ppocr' },
@@ -110,7 +116,7 @@ const GROUPS: { key: string; title: string; ids: string[] }[] = [
   { key: 'image', title: 'grp_image', ids: ['iris', 'bonsai', 'z-image'] },
   { key: 'voice', title: 'grp_voice', ids: ['sensevoice', 'speaker', 'zipvoice', 'tts'] },
   { key: 'text', title: 'grp_text', ids: ['gemma4e2b', 'embed'] },
-  { key: 'tools', title: 'grp_tools', ids: ['ultrasharp', 'ppocr'] },
+  { key: 'tools', title: 'grp_tools', ids: ['ultrasharp', 'ppocr', 'yolo'] },
 ];
 
 /** 語音設定卡的虛擬 id（系統朗讀不用下載模型） */
@@ -1011,6 +1017,7 @@ export default function LocalModelsPage({
             </div>
 
             {m.id === 'speaker' && m.downloaded ? <SpeakerEnrollPanel /> : null}
+            {m.id === 'yolo' ? <VisionPanel downloaded={m.downloaded} /> : null}
 
             {shop ? (
               <div className="model-settings">

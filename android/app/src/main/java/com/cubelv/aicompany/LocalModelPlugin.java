@@ -294,6 +294,12 @@ public class LocalModelPlugin extends Plugin {
                             28281165L,
                             "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx")
             }),
+            // 即時物件辨識：YOLO11n（Ultralytics，AGPL-3.0），相機預覽逐幀辨識 80 類物件
+            new BundleDef("yolo", "YOLO11n 即時物件辨識", "即時辨識（地端）", new FileDef[]{
+                    new FileDef("yolo11n.onnx",
+                            "https://huggingface.co/unileon-robotics/YOLO11-ONNX/resolve/main/yolo11n.onnx",
+                            10699288L)
+            }),
             // 聲音克隆：整包 zip（encoder／decoder／聲碼器／詞表），下載完解到 models/zipvoice/
             new BundleDef("zipvoice", "ZipVoice 聲音克隆（中英）", "模仿聲音（地端）", new FileDef[]{
                     new FileDef("zipvoice.zip",
@@ -1784,6 +1790,10 @@ public class LocalModelPlugin extends Plugin {
             ppocr.close();
             ppocr = null;
         }
+        if (yolo != null) {
+            yolo.close();
+            yolo = null;
+        }
         JSObject ret = new JSObject();
         ret.put("freed", freed);
         call.resolve(ret);
@@ -1995,6 +2005,108 @@ public class LocalModelPlugin extends Plugin {
             } catch (Throwable e) {
                 writeLiveError("ocrImage", e);
                 call.reject("辨識文字失敗：" + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()));
+            }
+        }).start();
+    }
+
+    /* ------------------------------------------------------ 即時物件辨識 */
+
+    private YoloEngine yolo;
+
+    private File yoloModel() {
+        return new File(modelDir(), "yolo11n.onnx");
+    }
+
+    private boolean yoloReady() {
+        return yoloModel().length() > 5L * 1024 * 1024;
+    }
+
+    private synchronized YoloEngine yolo() throws Exception {
+        if (yolo == null) {
+            if (!yoloReady()) throw new Exception("YOLO11n 模型還沒下載（地端模型頁，約 10 MB）");
+            yolo = new YoloEngine(yoloModel());
+        }
+        return yolo;
+    }
+
+    @PluginMethod
+    public void yoloStatus(PluginCall call) {
+        JSObject ret = new JSObject();
+        ret.put("ready", yoloReady());
+        ret.put("loaded", yolo != null);
+        call.resolve(ret);
+    }
+
+    /**
+     * 辨識一張圖裡的物件（YOLO11n，80 類）。imageBase64 可帶 data URL 前綴；
+     * conf 信心門檻（預設 0.35）。回傳 boxes（正規化座標 x/y/w/h＋x1/y1/x2/y2、
+     * label 英文、labelZh 中文、confidence）與耗時 ms。
+     * 即時面板逐幀呼叫：JS 端忙碌跳幀，這裡不排佇列（引擎 synchronized）。
+     */
+    @PluginMethod
+    public void detectObjects(final PluginCall call) {
+        String b64 = call.getString("imageBase64", "");
+        if (b64 != null && b64.startsWith("data:")) {
+            int comma = b64.indexOf(',');
+            if (comma >= 0) b64 = b64.substring(comma + 1);
+        }
+        final String imageB64 = b64 == null ? "" : b64;
+        Double confD = call.getDouble("conf", 0.35);
+        final float conf = confD == null ? 0.35f : confD.floatValue();
+        if (imageB64.isEmpty()) {
+            call.reject("沒有圖片可以辨識");
+            return;
+        }
+        if (!yoloReady()) {
+            call.reject("YOLO11n 模型還沒下載（地端模型頁，約 10 MB）");
+            return;
+        }
+        new Thread(() -> {
+            long t0 = System.currentTimeMillis();
+            try {
+                byte[] bytes = Base64.decode(imageB64, Base64.DEFAULT);
+                Bitmap bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
+                if (bmp == null) {
+                    call.reject("這張圖讀不進來");
+                    return;
+                }
+                int longSide = Math.max(bmp.getWidth(), bmp.getHeight());
+                if (longSide > 1280) {
+                    float k = 1280f / longSide;
+                    bmp = Bitmap.createScaledBitmap(bmp,
+                            Math.max(1, Math.round(bmp.getWidth() * k)),
+                            Math.max(1, Math.round(bmp.getHeight() * k)), true);
+                }
+                java.util.List<YoloEngine.Detection> dets = yolo().detect(bmp, conf);
+                JSArray boxes = new JSArray();
+                for (YoloEngine.Detection d : dets) {
+                    JSObject o = new JSObject();
+                    o.put("label", d.label);
+                    o.put("labelZh", d.labelZh);
+                    o.put("classId", d.classId);
+                    o.put("confidence", (double) d.confidence);
+                    o.put("x", (double) d.x);
+                    o.put("y", (double) d.y);
+                    o.put("w", (double) d.w);
+                    o.put("h", (double) d.h);
+                    o.put("x1", (double) d.x);
+                    o.put("y1", (double) d.y);
+                    o.put("x2", (double) (d.x + d.w));
+                    o.put("y2", (double) (d.y + d.h));
+                    boxes.put(o);
+                }
+                JSObject ret = new JSObject();
+                ret.put("boxes", boxes);
+                ret.put("count", dets.size());
+                ret.put("width", bmp.getWidth());
+                ret.put("height", bmp.getHeight());
+                ret.put("ms", System.currentTimeMillis() - t0);
+                call.resolve(ret);
+            } catch (Throwable e) {
+                Log.w("LocalModel", "detectObjects failed", e);
+                writeLiveError("detectObjects", e);
+                call.reject("物件辨識失敗：" + (e.getMessage() == null
+                        ? e.getClass().getSimpleName() : e.getMessage()));
             }
         }).start();
     }
@@ -2681,6 +2793,10 @@ public class LocalModelPlugin extends Plugin {
         if ("speaker".equals(id)) {
             SpeakerEngine.closeShared();
         }
+        if ("yolo".equals(id) && yolo != null) {
+            yolo.close();
+            yolo = null;
+        }
         if ("zipvoice".equals(id) && voiceClone != null) {
             // 先放掉引擎，資料夾才刪得掉
             voiceClone.close();
@@ -2848,6 +2964,13 @@ public class LocalModelPlugin extends Plugin {
      */
     private void releaseHeavyForListen() {
         SpeakerEngine.closeShared();
+        if (yolo != null) {
+            try {
+                yolo.close();
+            } catch (Throwable ignored) {
+            }
+            yolo = null;
+        }
         try {
             llm.close();
         } catch (Throwable ignored) {
@@ -4180,7 +4303,7 @@ public class LocalModelPlugin extends Plugin {
 
     /**
      * 用到吃記憶體的地端模型前，先把其他引擎關掉。keep 寫這次要留下的那一個
-     * （llm／iris／tts／zipvoice／ppocr／sensevoice／rag），沒列到的都放掉。
+     * （llm／iris／tts／zipvoice／ppocr／sensevoice／speaker／yolo／rag），沒列到的都放掉。
      * 回傳被關掉的引擎名稱，前端可以顯示「已釋放…」。
      */
     private synchronized List<String> releaseOthers(String keep) {
@@ -4211,6 +4334,11 @@ public class LocalModelPlugin extends Plugin {
         if (!"speaker".equals(keep)) {
             SpeakerEngine.closeShared();
             closed.add("講者分離");
+        }
+        if (!"yolo".equals(keep) && yolo != null) {
+            try { yolo.close(); } catch (Throwable ignored) {}
+            yolo = null;
+            closed.add("物件辨識");
         }
         try { rag.close(); } catch (Throwable ignored) {}
         if (!"iris".equals(keep)) {

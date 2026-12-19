@@ -35,6 +35,7 @@ import { LOCALES, setLocale, t, useLocale, type Locale } from '../lib/i18n';
 import GitHubSettingsCard from '../components/GitHubSettingsCard';
 import { listModelMemories, type ModelMemory } from '../lib/modelMemory';
 import { showCeoBrowser } from '../lib/ceoBrowser';
+import { openScreenSettings, screenStatus, type ScreenStatus } from '../lib/screen';
 import { loadWebAiStats, showWebAiSite } from '../lib/webAiAsk';
 import { expectedLatencyMs, successRate } from '../lib/webAiCore';
 import { batteryGuidanceState } from '../lib/webAiBgCore';
@@ -162,7 +163,7 @@ const locale = useLocale();
 const [tab, setTab] = useState<SetTab>('ai');
 /** CEO 分頁每張卡的開合（記在 localStorage；第一次來只展開第一張） */
 const [ceoOpen, setCeoOpen] = useState<Record<string, boolean>>(() => {
-  const known = new Set(['behavior','brain-tier','brief','cloud','cloud-adv','gmail','goal','guide','mem','nightly','notif','perf-diag','provider-scout','sched','scout-adv','scout-dismissed','scout-registered','skill','sync','sync-adv','model-sync','add-model','auto-pick','tools','finmind','ui','routing','app-version']);
+  const known = new Set(['behavior','brain-tier','brief','cloud','cloud-adv','gmail','goal','guide','mem','nightly','notif','perf-diag','provider-scout','sched','scout-adv','scout-dismissed','scout-registered','skill','sync','sync-adv','model-sync','screen','add-model','auto-pick','tools','finmind','ui','routing','app-version']);
   try {
     const raw = localStorage.getItem(CEO_CARD_OPEN_KEY);
     if (raw) {
@@ -527,6 +528,8 @@ const [diagConfirm, setDiagConfirm] = useState(false);
 const [schedVersion, setSchedVersion] = useState(0);
 // 網頁版 AI 背景執行電池白名單狀態（v0.50.96）：null=讀不到
 const [webAiBgIgnoring, setWebAiBgIgnoring] = useState<boolean | null>(null);
+// 畫面理解無障礙授權狀態（v0.50.113）
+const [screenSt, setScreenSt] = useState<ScreenStatus | null>(null);
 const [schedPerm, setSchedPerm] = useState<{ exactAlarm: boolean; notifications: boolean } | null>(null);
 const [briefCfgs, setBriefCfgs] = useState<Record<BriefingKind, BriefingConfig>>(() =>
   loadBriefingConfigs(),
@@ -610,6 +613,7 @@ useEffect(() => {
 }, [schedVersion]);
 useEffect(() => {
   void syncNotificationConfig();
+  void screenStatus().then(setScreenSt);
   void notificationStatus().then(setNotifStatus);
   void listPhoneNotifications().then((r) => setNotifRecent(r.items.slice(0, 10)));
 }, [tab]);
@@ -625,6 +629,7 @@ useEffect(() => {
     }
     void scheduleNativeStatus().then(setSchedPerm);
     void calendarPermissionStatus().then(setCalPerm);
+    void screenStatus().then(setScreenSt);
     void notificationStatus().then(setNotifStatus);
     void listPhoneNotifications().then((r) => setNotifRecent(r.items.slice(0, 10)));
   };
@@ -1229,6 +1234,36 @@ return (
           </div>
         );
       })()}
+    </SettingsCard>
+    <SettingsCard
+      title={t('screen_title')}
+      summary={
+        screenSt && !screenSt.supported
+          ? t('screen_summary_unsupported')
+          : screenSt?.enabled
+            ? t('screen_summary_on')
+            : t('screen_summary_off')
+      }
+      open={!!ceoOpen['screen']}
+      onToggle={() => toggleCeoCard('screen')}
+    >
+      <p className="muted">{t('screen_hint')}</p>
+      <div className="row" style={{ alignItems: 'center', marginTop: 8, gap: 8 }}>
+        <span className="grow" style={{ minWidth: 0, fontSize: 13 }}>
+          {screenSt?.enabled ? t('screen_status_on') : t('screen_status_off')}
+        </span>
+        {screenSt?.supported !== false && !screenSt?.enabled ? (
+          <button
+            className="ghost small"
+            onClick={() => {
+              void openScreenSettings();
+            }}
+          >
+            {t('screen_open_settings')}
+          </button>
+        ) : null}
+      </div>
+      <p className="muted" style={{ marginTop: 8, fontSize: 13 }}>{t('screen_manual_note')}</p>
     </SettingsCard>
     <SettingsCard title={t('sched_title')} open={!!ceoOpen['sched']} onToggle={() => toggleCeoCard('sched')}>
       <p className="muted">{t('sched_note')}</p>

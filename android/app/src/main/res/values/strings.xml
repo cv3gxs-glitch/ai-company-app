@@ -4,4 +4,6 @@
     <string name="title_activity_main">AI智能公司</string>
     <string name="package_name">com.cubelv.aicompany</string>
     <string name="custom_url_scheme">com.cubelv.aicompany</string>
+    <string name="accessibility_service_label">AI智能公司畫面理解</string>
+    <string name="accessibility_service_description">開啟後，CEO 才能讀目前畫面的文字與按鈕並代你點按（例如幫你操作其他 App）。密碼與付款相關元素不會讀取內容、也不會代點；畫面內容只在本機處理、不上傳。可隨時在系統設定關閉。</string>
 </resources>
