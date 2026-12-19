@@ -1123,4 +1123,8 @@ export const ko: Record<string, string> = {
   brain_reason_history: "작업 성공률 낮음",
   brain_reason_capability: "능력과 기록이 브레인 기준 충족",
   brain_reason_below: "점수가 브레인 기준 미달",
+  brain_reason_reserve: "예비 풀, 주력 아님",
+  brain_reason_older: "같은 시리즈 최신판 존재, 구버전은 예비",
+  brain_reason_duplicate: "같은 모델은 더 좋은 공급자 유지",
+  brain_tier_workers: "워커 ({n}개, 눌러서 펼치기)",
 };

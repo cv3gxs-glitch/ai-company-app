@@ -1123,4 +1123,8 @@ export const vi: Record<string, string> = {
   brain_reason_history: "Tỷ lệ thành công thấp",
   brain_reason_capability: "Năng lực và hồ sơ đạt ngưỡng não",
   brain_reason_below: "Điểm dưới ngưỡng não",
+  brain_reason_reserve: "Nhóm dự phòng, không phải chính",
+  brain_reason_older: "Đã có bản mới hơn; bản cũ chỉ dự phòng",
+  brain_reason_duplicate: "Cùng mô hình giữ nhà cung cấp tốt hơn",
+  brain_tier_workers: "Công nhân ({n}, chạm để mở)",
 };

@@ -1123,4 +1123,8 @@ export const zhHant: Record<string, string> = {
   brain_reason_history: "任務成功率太低",
   brain_reason_capability: "能力與紀錄達大腦門檻",
   brain_reason_below: "分數未達大腦門檻",
+  brain_reason_reserve: "備援庫，非菁英主力",
+  brain_reason_older: "同系列已有更新版，舊版只當備援",
+  brain_reason_duplicate: "同一模型已有更好的供應商",
+  brain_tier_workers: "工人（{n} 顆，點開看）",
 };

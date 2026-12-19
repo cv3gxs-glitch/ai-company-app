@@ -1123,4 +1123,8 @@ export const id: Record<string, string> = {
   brain_reason_history: "Tingkat keberhasilan tugas rendah",
   brain_reason_capability: "Kemampuan dan riwayat memenuhi ambang otak",
   brain_reason_below: "Skor di bawah ambang otak",
+  brain_reason_reserve: "Pool cadangan, bukan utama",
+  brain_reason_older: "Versi lebih baru ada; lama hanya cadangan",
+  brain_reason_duplicate: "Model sama di penyedia yang lebih baik",
+  brain_tier_workers: "Pekerja ({n}, ketuk untuk buka)",
 };

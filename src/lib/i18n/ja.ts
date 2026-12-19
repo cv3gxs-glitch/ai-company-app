@@ -1123,4 +1123,8 @@ export const ja: Record<string, string> = {
   brain_reason_history: "タスク成功率が低い",
   brain_reason_capability: "能力と実績がブレイン基準を満たす",
   brain_reason_below: "スコアがブレイン基準未満",
+  brain_reason_reserve: "予備プール（主力ではない）",
+  brain_reason_older: "同系列に新しい版あり、旧版は予備のみ",
+  brain_reason_duplicate: "同一モデルはより良い提供元を保持",
+  brain_tier_workers: "ワーカー（{n}、タップで展開）",
 };

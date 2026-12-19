@@ -8,6 +8,7 @@
 // 付費隔離與非文字模型釘選也不能當大腦（付費不試用規則不變）。
 // 純函式、不讀全域狀態，方便單元測試；證據由呼叫端提供。
 import { capabilityPriorForModel, purposesForModel } from './modelRouter.ts';
+import { compareVersions, seriesKey } from './modelSeriesCore.ts';
 import { healthCapabilityDelta, healthRecordFor } from './failureLearningCore.ts';
 import {
   isIncompatibleModelName,
@@ -28,7 +29,10 @@ export type BrainTierReasonCode =
   | 'history' // 任務成功率太低
   | 'capability' // 分數達門檻
   | 'below' // 分數未達門檻
-  | 'unverified'; // 尚未實測驗證免費可用（v0.50.98）
+  | 'unverified' // 尚未實測驗證免費可用（v0.50.98）
+  | 'reserve' // 備援庫（非菁英主力，v0.50.100 單一真相）
+  | 'older-series' // 同系列/同家族已有更新世代
+  | 'duplicate'; // 同一基礎模型跨供應商已保留最佳 2 家
 
 export interface BrainTierInput {
   id: string;
@@ -48,6 +52,8 @@ export interface BrainTierInput {
   /** 免費實測驗證狀態（v0.50.98）：未驗證/逾時/不相容不當大腦 */
   verifyStatus?: VerifyStatus;
   verifyGate?: 'active' | 'reserve' | 'blocked';
+  /** 菁英名單狀態（v0.50.100）：reserve 不當大腦；undefined=尚未計算，視同主力避免死鎖 */
+  roster?: 'active' | 'reserve';
 }
 
 export interface BrainTierVerdict {
@@ -110,11 +116,34 @@ export function historyDeltaOf(successCount = 0, failureCount = 0): number {
   return Math.round(Math.max(-10, Math.min(6, (rate - 0.7) * 20)) * weight);
 }
 
+export function paramsBOf(model?: string): number | null {
+  const m = /(?:^|[-_/])(\d+(?:\.\d+)?)b(?:[-_/]|$)/i.exec(bareModel(model));
+  return m ? Number(m[1]) : null;
+}
+/** 參數規模調整（v0.50.100）：先驗不看大小曾讓 gpt-oss-20b 靠健康分排到
+ * 120b 前面。>=100b +6、60-99b +3、15-35b -8；小模型分數再封頂，
+ * 除非健康探測與成功歷史都 exceptional 才放寬。 */
+export function sizeDeltaOf(model?: string): number {
+  const b = paramsBOf(model);
+  if (b === null) return 0;
+  if (b >= 100) return 6;
+  if (b >= 60) return 3;
+  if (b <= 35) return -8;
+  return 0;
+}
+
 export function classifyBrainTier(input: BrainTierInput): BrainTierVerdict {
-  const prior = capabilityPriorForModel(input.provider, input.model);
+  const prior = capabilityPriorForModel(input.provider, input.model) + sizeDeltaOf(input.model);
   const healthDelta = healthCapabilityDelta(input.healthScore);
   const historyDelta = historyDeltaOf(input.successCount, input.failureCount);
-  const score = prior + healthDelta + historyDelta;
+  let score = prior + healthDelta + historyDelta;
+  const paramsB = paramsBOf(input.model);
+  if (paramsB !== null && paramsB > 14 && paramsB <= 35) {
+    const samples0 = Math.max(0, input.successCount ?? 0) + Math.max(0, input.failureCount ?? 0);
+    const rate0 = samples0 > 0 ? Math.max(0, input.successCount ?? 0) / samples0 : 0;
+    const exceptional = (input.healthScore ?? 0) >= 85 && samples0 >= 12 && rate0 >= 0.8;
+    score = Math.min(score, exceptional ? 66 : 60);
+  }
   const specialist = specialistKindOf(input.provider, input.model);
   const base = { id: input.id, score, capabilityPrior: prior, healthDelta, historyDelta, specialist };
   const samples = Math.max(0, input.successCount ?? 0) + Math.max(0, input.failureCount ?? 0);
@@ -139,6 +168,13 @@ export function classifyBrainTier(input: BrainTierInput): BrainTierVerdict {
   }
   if (specialist) {
     return { ...base, tier: 'worker', reason: 'specialist', detail: `${specialist}，只做工人子任務` };
+  }
+  // 單一真相（v0.50.100）：備援庫/非一般用途不當大腦（釘選已放行）
+  if (input.roster === 'reserve') {
+    return { ...base, score, tier: 'worker', reason: 'reserve', detail: '備援庫（非菁英主力），先當工人；升上主力會自動重算' };
+  }
+  if (!purposesForModel(input.provider, input.model).includes('general')) {
+    return { ...base, score, tier: 'worker', reason: 'specialist', detail: '非一般用途，只做工人子任務' };
   }
   // 實測驗證（v0.50.98）：沒驗證過免費能用的不當大腦（釘選已在上面放行）
   if (input.verifyGate && input.verifyGate !== 'active') {
@@ -188,10 +224,12 @@ export interface BrainTierEvidence {
   failureCount?: number;
   verifyStatus?: VerifyStatus;
   verifyGate?: 'active' | 'reserve' | 'blocked';
+  /** 菁英名單狀態（v0.50.100）：reserve 不當大腦；undefined=尚未計算，視同主力避免死鎖 */
+  roster?: 'active' | 'reserve';
 }
 
 /** 批次分類：keys 只要有 id/provider/model/paidIsolated，證據與釘選由呼叫端給 */
-export function classifyBrainTiers<K extends { id: string; provider?: string; model?: string; paidIsolated?: boolean }>(
+export function classifyBrainTiers<K extends { id: string; provider?: string; model?: string; paidIsolated?: boolean; roster?: 'active' | 'reserve' }>(
   keys: K[],
   opts: {
     pinnedIds?: Iterable<string>;
@@ -210,9 +248,47 @@ export function classifyBrainTiers<K extends { id: string; provider?: string; mo
         model: k.model,
         paidIsolated: k.paidIsolated,
         manualPinned: pinned.has(k.id),
+        roster: k.roster,
         ...ev,
       }),
     );
+  }
+  // 批次後處理（v0.50.100，與驗證/菁英名單同一真相，啟動/同步/驗證後
+  // 都經 classifyWithMemories 重算）：同系列舊版、同家族舊世代、
+  // 同基礎模型跨供應商超額者降工人。釘選不降。
+  const demote = (k: K, reason: BrainTierReasonCode, detail: string) => {
+    const v = out.get(k.id)!;
+    out.set(k.id, { ...v, tier: 'worker', reason, detail });
+  };
+  const brains = keys.filter((k) => out.get(k.id)?.tier === 'brain' && !pinned.has(k.id));
+  // 同系列：有更新版在場，舊版不當大腦
+  for (const k of brains) {
+    const newer = keys.some((o) => o.id !== k.id && !o.paidIsolated &&
+      seriesKey(o.provider, o.model) === seriesKey(k.provider, k.model) &&
+      compareVersions(o.model, k.model) > 0);
+    if (newer) demote(k, 'older-series', '同系列已有更新版，舊版只當備援工人');
+  }
+  // 同家族舊世代：command-r 被 command-a 取代（系列鍵不同，另行判定）
+  const hasCommandA = keys.some((o) => !o.paidIsolated && /^command-a([-_]|$)/.test(bareModel(o.model)));
+  if (hasCommandA) {
+    for (const k of brains) {
+      if (out.get(k.id)?.tier === 'brain' && /^command-r([-_]|$)/.test(bareModel(k.model))) {
+        demote(k, 'older-series', 'command-r 已被 command-a 取代，只當備援工人');
+      }
+    }
+  }
+  // 同基礎模型跨供應商：大腦候選只留分數最佳 2 家
+  const byBase = new Map<string, K[]>();
+  for (const k of keys) {
+    if (out.get(k.id)?.tier !== 'brain' || pinned.has(k.id)) continue;
+    const base = bareModel(k.model).replace(/[-_](instruct|chat|versatile|fp8|int4|awq|gguf|free)$/, '');
+    if (!base) continue;
+    byBase.set(base, [...(byBase.get(base) ?? []), k]);
+  }
+  for (const list of byBase.values()) {
+    if (list.length <= 2) continue;
+    const sorted = [...list].sort((a, b) => (out.get(b.id)?.score ?? 0) - (out.get(a.id)?.score ?? 0));
+    for (const k of sorted.slice(2)) demote(k, 'duplicate', '同一模型已有更好的供應商當大腦，這家先當工人');
   }
   return out;
 }
@@ -263,7 +339,7 @@ export function nextIndexWithinTier<K extends { id: string }>(
  * 成功歷史吃 modelMemory 清單（key=provider::model）。UI/圓桌/CEO 共用，
  * 分類口徑一致。純分類邏輯仍在 classifyBrainTier。
  */
-export function classifyWithMemories<K extends { id: string; provider?: string; model?: string; paidIsolated?: boolean }>(
+export function classifyWithMemories<K extends { id: string; provider?: string; model?: string; paidIsolated?: boolean; roster?: 'active' | 'reserve' }>(
   keys: K[],
   pinnedIds: Iterable<string>,
   memories: Array<{ key: string; successCount?: number; failureCount?: number }> = [],

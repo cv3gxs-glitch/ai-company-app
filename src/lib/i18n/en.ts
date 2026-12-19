@@ -1123,4 +1123,8 @@ export const en: Record<string, string> = {
   brain_reason_history: "Low task success rate",
   brain_reason_capability: "Capability and record meet the brain bar",
   brain_reason_below: "Score below the brain bar",
+  brain_reason_reserve: "Reserve pool, not elite-active",
+  brain_reason_older: "Newer version in series exists; older is fallback only",
+  brain_reason_duplicate: "Same model kept at better providers",
+  brain_tier_workers: "Workers ({n}, tap to expand)",
 };

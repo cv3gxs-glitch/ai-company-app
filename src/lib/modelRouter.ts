@@ -24,6 +24,8 @@ export function capabilityPriorForModel(provider?: string, model?: string): numb
   if (/opus|gpt-5|o3|o4|ultra|max|235b|405b/.test(m)) score = 95;
   else if (/sonnet|gpt-4\.1|gemini.*(pro|2\.5|3)|deepseek|grok-[34]|qwen.*(max|235)|command-a-plus|north-mini-code/.test(m)) score = 86;
   else if (/haiku|flash|mini|lite|nano|small|instant|turbo|8b|7b|3b|1\.5b/.test(m)) score = 48;
+  else if (/command-a(?!-plus)/.test(m)) score = 78; // command-a 是 command-r 的後繼世代（v0.50.100）
+  else if (/command-r/.test(m)) score = 60;
   else if (/llama|qwen|mistral|nemotron|gpt-oss|command/.test(m)) score = 66;
   else if (/agnes/.test(m)) score = 58;
   if (p === 'anthropic' || p === 'openai') score = Math.max(score, 86);

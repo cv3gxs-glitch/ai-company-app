@@ -1123,4 +1123,8 @@ export const zhHans: Record<string, string> = {
   brain_reason_history: "任务成功率太低",
   brain_reason_capability: "能力与纪录达大脑门槛",
   brain_reason_below: "分数未达大脑门槛",
+  brain_reason_reserve: "备援库，非菁英主力",
+  brain_reason_older: "同系列已有更新版，旧版只当备援",
+  brain_reason_duplicate: "同一模型已有更好的供应商",
+  brain_tier_workers: "工人（{n} 颗，点开看）",
 };

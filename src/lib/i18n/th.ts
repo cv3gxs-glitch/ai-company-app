@@ -1123,4 +1123,8 @@ export const th: Record<string, string> = {
   brain_reason_history: "อัตราสำเร็จของงานต่ำ",
   brain_reason_capability: "ความสามารถและประวัติถึงเกณฑ์สมอง",
   brain_reason_below: "คะแนนต่ำกว่าเกณฑ์สมอง",
+  brain_reason_reserve: "พูลสำรอง ไม่ใช่ตัวหลัก",
+  brain_reason_older: "มีรุ่นใหม่กว่าในซีรีส์ รุ่นเก่าเป็นสำรองเท่านั้น",
+  brain_reason_duplicate: "โมเดลเดียวกันเก็บผู้ให้บริการที่ดีกว่า",
+  brain_tier_workers: "คนงาน ({n} แตะเพื่อขยาย)",
 };

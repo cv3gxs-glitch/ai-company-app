@@ -1123,6 +1123,9 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
       case 'history': return t('brain_reason_history');
       case 'capability': return t('brain_reason_capability');
       case 'unverified': return t('brain_reason_unverified');
+      case 'reserve': return t('brain_reason_reserve');
+      case 'older-series': return t('brain_reason_older');
+      case 'duplicate': return t('brain_reason_duplicate');
       default: return t('brain_reason_below');
     }
   };
@@ -3103,7 +3106,7 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
           <p className="err" style={{ marginTop: 6 }}>{t('brain_tier_none')}</p>
         ) : null}
         <div style={{ marginTop: 8 }}>
-          {brainTierRows.map(({ key: k, verdict: v }) => {
+          {[...brainTierRows.filter((r) => r.verdict.tier === 'brain')].map(({ key: k, verdict: v }) => {
             const pinned = (settings.brainPinnedIds ?? []).includes(k.id);
             return (
               <div className="row wrap" key={k.id} style={{ padding: '6px 0', gap: 8 }}>
@@ -3114,6 +3117,7 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
                   </div>
                   <div className="muted" style={{ fontSize: 13 }}>
                     {k.model} · {t('brain_tier_score', { n: String(v.score) })} · {brainReasonText(v.reason)}
+                    {v.tier === 'brain' ? ' · ' + t('badge_verified') : ''}
                     {v.specialist ? '（' + v.specialist + '）' : ''}
                   </div>
                 </div>
@@ -3127,6 +3131,28 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
               </div>
             );
           })}
+          {brainTierRows.some((r) => r.verdict.tier !== 'brain') ? (
+            <details style={{ marginTop: 8 }}>
+              <summary className="muted">{t('brain_tier_workers', { n: String(brainTierRows.filter((r) => r.verdict.tier !== 'brain').length) })}</summary>
+              {brainTierRows.filter((r) => r.verdict.tier !== 'brain').map(({ key: k, verdict: v }) => {
+                const pinned = (settings.brainPinnedIds ?? []).includes(k.id);
+                return (
+                  <div className="row wrap" key={k.id} style={{ padding: '6px 0', gap: 8 }}>
+                    <div className="grow" style={{ minWidth: 160 }}>
+                      <div><strong>{t('brain_tier_worker')}</strong>{' · '}{k.label || k.model}</div>
+                      <div className="muted" style={{ fontSize: 13 }}>
+                        {k.model} · {t('brain_tier_score', { n: String(v.score) })} · {brainReasonText(v.reason)}
+                        {v.specialist ? '（' + v.specialist + '）' : ''}
+                      </div>
+                    </div>
+                    <button className={(pinned ? 'primary' : 'ghost') + ' small'} disabled={!!k.paidIsolated} onClick={() => toggleBrainPin(k.id)}>
+                      {pinned ? t('brain_tier_unpin') : t('brain_tier_pin')}
+                    </button>
+                  </div>
+                );
+              })}
+            </details>
+          ) : null}
         </div>
       </SettingsCard>
 
