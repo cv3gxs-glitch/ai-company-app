@@ -28,6 +28,7 @@ import {
   type ProviderId,
 } from '../lib/store';
 import { brainList } from '../lib/brains';
+import { classifyWithMemories, type BrainTierReasonCode } from '../lib/brainTierCore';
 import { entryGroupKey, canonicalProviderId } from '../lib/keyDedupeCore';
 import { classifyDiscoveredModel } from '../lib/paidModelCore';
 import { copyText } from '../lib/save';
@@ -279,7 +280,7 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
   const [tab, setTab] = useState<SetTab>('ai');
   /** CEO 分頁每張卡的開合（記在 localStorage；第一次來只展開第一張） */
   const [ceoOpen, setCeoOpen] = useState<Record<string, boolean>>(() => {
-    const known = new Set(['ai-adv','behavior','brief','cloud','cloud-adv','gmail','goal','guide','mem','nightly','notif','perf-diag','provider-scout','sched','scout-adv','scout-dismissed','skill','sync','sync-adv']);
+    const known = new Set(['ai-adv','behavior','brain-tier','brief','cloud','cloud-adv','gmail','goal','guide','mem','nightly','notif','perf-diag','provider-scout','sched','scout-adv','scout-dismissed','skill','sync','sync-adv']);
     try {
       const raw = localStorage.getItem(CEO_CARD_OPEN_KEY);
       if (raw) {
@@ -1026,6 +1027,35 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
   }
 
   const brains = useMemo(() => brainList(keys, settings), [keys, settings]);
+  // 大腦分層（v0.50.95）：清單與理由，口徑與 CEO 路由共用 classifyWithMemories
+  const brainTierRows = useMemo(() => {
+    const verdicts = classifyWithMemories(keys, settings.brainPinnedIds ?? [], modelMems);
+    return keys
+      .filter((k) => keyPurposes(k).length > 0)
+      .map((k) => ({ key: k, verdict: verdicts.get(k.id)! }))
+      .filter((r) => r.verdict)
+      .sort((a, b) =>
+        Number(b.verdict.tier === 'brain') - Number(a.verdict.tier === 'brain') ||
+        b.verdict.score - a.verdict.score);
+  }, [keys, settings.brainPinnedIds, modelMems]);
+  const brainReasonText = (code: BrainTierReasonCode): string => {
+    switch (code) {
+      case 'pinned': return t('brain_reason_pinned');
+      case 'specialist': return t('brain_reason_specialist');
+      case 'paid': return t('brain_reason_paid');
+      case 'nontext': return t('brain_reason_nontext');
+      case 'health': return t('brain_reason_health');
+      case 'history': return t('brain_reason_history');
+      case 'capability': return t('brain_reason_capability');
+      default: return t('brain_reason_below');
+    }
+  };
+  function toggleBrainPin(id: string) {
+    const cur = settings.brainPinnedIds ?? [];
+    void patchSettings({
+      brainPinnedIds: cur.includes(id) ? cur.filter((x) => x !== id) : [...cur, id],
+    });
+  }
   function moveBrain(id: string, dir: -1 | 1) {
     const ids = brains.map((b) => b.id);
     const i = ids.indexOf(id);
@@ -2926,6 +2956,39 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
           {t('img_fallback_off')}
         </p>
       </div>
+
+      <SettingsCard title={t('brain_tier_title')} open={!!ceoOpen['brain-tier']} onToggle={() => toggleCeoCard('brain-tier')}>
+        <p className="muted">{t('brain_tier_body')}</p>
+        {brainTierRows.length > 0 && !brainTierRows.some((r) => r.verdict.tier === 'brain') ? (
+          <p className="err" style={{ marginTop: 6 }}>{t('brain_tier_none')}</p>
+        ) : null}
+        <div style={{ marginTop: 8 }}>
+          {brainTierRows.map(({ key: k, verdict: v }) => {
+            const pinned = (settings.brainPinnedIds ?? []).includes(k.id);
+            return (
+              <div className="row wrap" key={k.id} style={{ padding: '6px 0', gap: 8 }}>
+                <div className="grow" style={{ minWidth: 160 }}>
+                  <div>
+                    <strong>{v.tier === 'brain' ? t('brain_tier_brain') : t('brain_tier_worker')}</strong>
+                    {' · '}{k.label || k.model}
+                  </div>
+                  <div className="muted" style={{ fontSize: 13 }}>
+                    {k.model} · {t('brain_tier_score', { n: String(v.score) })} · {brainReasonText(v.reason)}
+                    {v.specialist ? '（' + v.specialist + '）' : ''}
+                  </div>
+                </div>
+                <button
+                  className={(pinned ? 'primary' : 'ghost') + ' small'}
+                  disabled={!!k.paidIsolated}
+                  onClick={() => toggleBrainPin(k.id)}
+                >
+                  {pinned ? t('brain_tier_unpin') : t('brain_tier_pin')}
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      </SettingsCard>
 
       <div className="card">
         <h3>{t('tools_title')}</h3>

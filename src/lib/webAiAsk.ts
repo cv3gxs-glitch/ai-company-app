@@ -74,6 +74,8 @@ enabled: boolean;
 taskId?: string;
 signal?: AbortSignal;
 stage: (text: string) => void;
+/** 大腦備援模式（v0.50.95）：回傳未包裝的原文，讓 CEO 主迴圈照常解析工具格式 */
+raw?: boolean;
 }): Promise<AskWebAiResult> {
 const stats = loadWebAiStats();
 const decision = decideWebAi({
@@ -178,6 +180,7 @@ text:
 '），該站進入 10 分鐘冷卻。請改用 API 模型或另一站（site 指定）完成，不要重複呼叫同一站。',
 };
 }
+if (opts.raw) return { decision, text: r.text.trim() };
 return {
 decision,
 text:

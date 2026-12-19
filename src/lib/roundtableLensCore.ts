@@ -204,6 +204,9 @@ export interface RoundtableModelHint {
   /** 備援庫/隔離挑戰者：排序一律最後，只在沒別的可用時才上場 */
   reserve?: boolean;
   quarantine?: boolean;
+  /** 大腦分層（v0.50.95）：主席只從大腦挑；沒給視為未知（舊呼叫端行為不變）。
+   * 全部都不是大腦時退回最強者當主席（圓桌不能沒主席，呼叫端應誠實記錄）。 */
+  brain?: boolean;
 }
 
 export interface RoleAssignment {
@@ -220,8 +223,12 @@ export function assignRoles(
   // reserve/quarantine 一律排最後（同級內才比能力），主席也不從它們裡挑（除非只剩它們）
   const tier = (m: RoundtableModelHint) => (m.quarantine ? 2 : m.reserve ? 1 : 0);
   const byCapAll = [...pool].sort((a, b) => tier(a) - tier(b) || (b.capability ?? 55) - (a.capability ?? 55));
+  // 大腦分層：主席只從大腦挑（工人可以當與會者子任務）；有大腦時最強大腦保留當主席，
+  // 沒有大腦才退回最強者（呼叫端記錄誠實說明）
+  const brainsByCap = byCapAll.filter((m) => m.brain === true);
+  const chairPool = brainsByCap.length ? brainsByCap : byCapAll;
   // 主席先保留：模型夠多時最強者不下場當與會者，避免自我偏好
-  const reservedChair = pool.length > lenses.length ? byCapAll[0] : undefined;
+  const reservedChair = pool.length > lenses.length ? chairPool[0] : undefined;
   const byCap = reservedChair ? byCapAll.filter((m) => m.id !== reservedChair.id) : byCapAll;
   const used = new Set<string>();
   const usedProviders = new Set<string>();
@@ -269,7 +276,7 @@ export function assignRoles(
     }
     roles.push({ lens, modelId: chosen?.id ?? '' });
   }
-  const chair = reservedChair ?? byCapAll[0] ?? models[0];
+  const chair = reservedChair ?? chairPool[0] ?? models[0];
   return { roles, chairModelId: chair?.id ?? '' };
 }
 

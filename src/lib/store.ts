@@ -224,12 +224,17 @@ export async function loadKeys(): Promise<KeyEntry[]> {
           if (mappedId) touched = true;
           return mappedId || id;
         });
+        const brainPinnedIds = (settings.brainPinnedIds ?? []).map((id) => {
+          const mappedId = idMap.get(id);
+          if (mappedId) touched = true;
+          return mappedId || id;
+        });
         let ceoCodingModel = settings.ceoCodingModel;
         if (ceoCodingModel.startsWith('key:')) {
           const mappedId = idMap.get(ceoCodingModel.slice(4));
           if (mappedId) { ceoCodingModel = 'key:' + mappedId; touched = true; }
         }
-        if (touched) await saveSettings({ ...settings, brainOrder: [...new Set(brainOrder)], ceoCodingModel });
+        if (touched) await saveSettings({ ...settings, brainOrder: [...new Set(brainOrder)], brainPinnedIds: [...new Set(brainPinnedIds)], ceoCodingModel });
       } catch { /* 設定遷移失敗不擋金鑰載入 */ }
     }
     return list;
@@ -359,6 +364,9 @@ export interface AppSettings extends WebToolSettings {
    * 沒列到的排後面；沒網路一律走地端，不看這個。
    */
   brainOrder: string[];
+  /** 手動釘選為大腦的金鑰 id（v0.50.95 大腦分層）：專家/小模型釘了才准當 CEO 主迴圈大腦；
+   * 付費隔離與非文字模型釘選也不當大腦。沒釘的照 brainTierCore 自動分類。 */
+  brainPinnedIds: string[];
   /** CEO 寫程式／修編譯時優先用的模型：'' 自動依模型寫程式能力挑、'key:<金鑰 id>' 指定某一顆 */
   ceoCodingModel: string;
   /** 規劃圓桌（v0.50.62，預設開）：全新 App／大型修改在 propose_plan 前先讓 2–3 顆模型批評盲點 */
@@ -391,6 +399,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   preferLocal: true,
   autoRoute: true,
   brainOrder: [],
+  brainPinnedIds: [],
   ceoCodingModel: '',
   ceoPlanningRoundtable: true,
   ceoVerifierEnabled: true,

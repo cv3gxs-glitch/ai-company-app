@@ -4,6 +4,13 @@
 import { PLANNING_ANGLES } from './roundtableLensCore';
 import { chat, pumpLlmTimers, type ChatMessage } from './llm';
 import { codingScore } from './brains';
+import {
+  classifyWithMemories,
+  filterBrains,
+  nextIndexWithinTier,
+  rotateWithinTier,
+  type BrainTierVerdict,
+} from './brainTierCore';
 import { unzipSync } from 'fflate';
 import { isCodingOnlyKey, isNonTextKey, type AppSettings, type KeyEntry } from './store';
 import { modelStats, modelStatsKey, recordPerf } from './perf';
@@ -1148,6 +1155,23 @@ function staticLightScore(k: KeyEntry): number {
 /** 自動挑模型的順序（統一 ModelRouter 評分，強化階段 2）：
  * 寫程式看實際編譯成功率→指定偏好→寫程式能力；規劃看指定偏好→能力；
  * 一般任務照手動優先順序＋記憶微調；輕量工作挑實測/靜態估計最快的。 */
+/**
+ * 大腦分層（v0.50.95）：general（CEO 主迴圈）與 planning（規劃）只用大腦，
+ * 工人（專家/小模型/健康或歷史太差）只做 light 等子任務。
+ * coding 維持既有編譯成功率路由（寫程式專家本來就是那條線的主力）。
+ * 手動釘選（brainPinnedIds）與規劃釘選（ceoCodingModel）算大腦；
+ * 使用者手動指定（locked choice）在 orderedCandidates 直接覆蓋，不走這裡。
+ */
+export function brainVerdictsFor(
+  keys: KeyEntry[],
+  settings: AppSettings,
+  memories: Record<string, ModelMemory> = {},
+): Map<string, BrainTierVerdict> {
+  const pinned = new Set(settings.brainPinnedIds ?? []);
+  if ((settings.ceoCodingModel || '').startsWith('key:')) pinned.add(settings.ceoCodingModel.slice(4));
+  return classifyWithMemories(keys, pinned, Object.values(memories));
+}
+
 function autoOrderedKeys(
   keys: KeyEntry[],
   settings: AppSettings,
@@ -1156,9 +1180,13 @@ function autoOrderedKeys(
   budgetOpts: { estimatedPromptTokens?: number; reservedOutputTokens?: number } = {},
 ): KeyEntry[] {
   // 用途標籤：非文字模型永遠不進；寫程式專用只進 coding（其餘標籤不符者由 router 排備援）
-  const usable = usableKeys(keys).filter(
+  let usable = usableKeys(keys).filter(
     (k) => !isNonTextKey(k) && (purpose === 'coding' || !isCodingOnlyKey(k)),
   );
+  // 大腦分層：主迴圈/規劃只留大腦（備援庫大腦仍在清單尾端，菁英名單 fallback 不變）
+  if (purpose === 'general' || purpose === 'planning') {
+    usable = filterBrains(usable, brainVerdictsFor(usable, settings, memories));
+  }
   const order = settings.brainOrder ?? [];
   const idx = (k: KeyEntry) => {
     const i = order.indexOf(k.id);
@@ -1279,10 +1307,9 @@ function orderedCandidates(
     if (keys.some((k) => k.id === lockedId && k.paidIsolated)) return [];
   }
   let list = autoOrderedKeys(keys, settings, purpose, memories, budgetOpts);
-  if (offset > 0 && list.length > 1) {
-    const n = ((offset % list.length) + list.length) % list.length;
-    list = [...list.slice(n), ...list.slice(0, n)];
-  }
+  // 大腦黏性：offset 只在這份清單內輪替（general/planning 清單已是大腦限定），
+  // 不會因為輪替轉到工人身上
+  if (offset !== 0) list = rotateWithinTier(list, offset);
   // 看圖優先＋冷卻避開交給統一 ModelRouter 判定；fallback 語意不變：
   // 不看圖的仍保留在後面備援；有未冷卻者就剔除冷卻中，全部冷卻則全保留。
   const ranked = rankKeys(
@@ -1370,7 +1397,22 @@ async function initTaskModelOffset(
   }
   // 先記住排序起點（memory 會影響排序），之後 callModel 也照同一份記憶排
   const list = autoOrderedKeys(keys, settings, purpose, memories);
-  if (list.length === 0) return 0;
+  if (list.length === 0) {
+    // 大腦分層：有工人但沒有大腦時誠實說明，主迴圈改走網頁版 AI 大腦備援，
+    // 不偷偷拿弱模型當大腦（callModel 執行，trigger=api_down）
+    if (purpose === 'general' || purpose === 'planning') {
+      const workers = usableKeys(keys).filter((k) => !isNonTextKey(k) && !isCodingOnlyKey(k));
+      if (workers.length > 0) {
+        logTask(
+          taskId,
+          'model',
+          `大腦分層：目前 ${workers.length} 顆可用模型都是工人級（專家/小模型或分數未達門檻），沒有大腦可用；` +
+            '主迴圈將改問網頁版 ChatGPT/Gemini 當大腦備援，不拿弱模型硬撐。到設定「大腦分層」可手動釘選一顆當大腦。',
+        );
+      }
+    }
+    return 0;
+  }
   const pref = coding && (settings.ceoCodingModel || '').startsWith('key:') ? settings.ceoCodingModel.slice(4) : '';
   // 寫程式自動模式：每次都從編譯成功率最高的開始，不讓上次輪到的游標把較差的模型帶到前面
   let idx = -1;
@@ -1393,7 +1435,7 @@ async function initTaskModelOffset(
   logTask(
     taskId,
     'model',
-    `自動挑模型：這件任務從「${keyLabelOf(list[idx])}」${note} 開始（${statsNote}；共 ${list.length} 顆可用模型）`,
+    `自動挑模型：這件任務從「${keyLabelOf(list[idx])}」${note} 開始（${statsNote}；共 ${list.length} 顆${purpose === 'general' || purpose === 'planning' ? '大腦，輪替只在大腦之間' : '可用模型'}）`,
   );
   return idx;
 }
@@ -1414,17 +1456,8 @@ async function advanceAutoModel(ctx: RunCtx, reason: string): Promise<void> {
     return;
   }
   const prevId = ctx.activeModelKeyId || '';
-  let startIdx = prevId ? list.findIndex((k) => k.id === prevId) : -1;
-  if (startIdx < 0) startIdx = Math.min(Math.max(0, ctx.modelOffset), list.length - 1);
-  let nextIdx = -1;
-  for (let step = 1; step <= list.length; step++) {
-    const i = (startIdx + step) % list.length;
-    if (!prevId || list[i].id !== prevId) {
-      nextIdx = i;
-      break;
-    }
-  }
-  if (nextIdx < 0) nextIdx = (startIdx + 1) % list.length;
+  // 大腦黏性：只在同一份清單（general=大腦限定）內前進，不跳去工人
+  const nextIdx = nextIndexWithinTier(list, prevId, ctx.modelOffset);
   ctx.modelOffset = nextIdx;
   const next = list[nextIdx];
   await saveCeoAutoCursor(list[(nextIdx + 1) % list.length].id);
@@ -1483,7 +1516,122 @@ function shrinkMessagesForLimit(
   return kept;
 }
 
+
+/**
+ * 模型呼叫入口（v0.50.95 大腦分層）：
+ * general/planning（CEO 主迴圈/規劃）自動模式只用大腦；沒有大腦可用
+ * （全是工人、或大腦全失敗/冷卻）時改問網頁版 ChatGPT/Gemini 當大腦
+ * （ask_web_ai trigger=api_down），不拿弱模型硬撐，並誠實記錄。
+ * 手動指定（locked）、coding、light 子任務不走網頁備援，行為不變。
+ */
 async function callModel(
+  messages: ChatMessage[],
+  systemPrompt: string,
+  opts: Parameters<typeof callModelInner>[2],
+): Promise<{ text: string; label: string; tokens: number; keyId?: string }> {
+  const purpose: ModelPurpose = opts.purpose || (opts.coding ? 'coding' : 'general');
+  const brainPurpose = purpose === 'general' || purpose === 'planning';
+  if (!brainPurpose || lockedChoiceKeyId(opts.choice)) {
+    return callModelInner(messages, systemPrompt, opts);
+  }
+  // 先確認有沒有大腦：沒有就直接走網頁備援，不先燒一輪工人呼叫
+  let memories: Record<string, ModelMemory> = {};
+  try {
+    memories = memoryMapOf(await listModelMemories());
+  } catch {
+    memories = {};
+  }
+  const brains = autoOrderedKeys(opts.keys, opts.settings, purpose, memories);
+  if (brains.length > 0) {
+    try {
+      return await callModelInner(messages, systemPrompt, opts);
+    } catch (e) {
+      if (isAbort(e) || opts.signal?.aborted) throw e;
+      const msg = e instanceof Error ? e.message : String(e);
+      opts.onInfo?.(
+        `大腦模型全數失敗（${msg.slice(0, 160)}），改問網頁版 AI 當大腦備援，不降級用工人模型`,
+      );
+      return webBrainFallback(messages, systemPrompt, opts, '大腦 API 模型全數失敗/額度用完');
+    }
+  }
+  const workers = usableKeys(opts.keys).filter((k) => !isNonTextKey(k) && !isCodingOnlyKey(k));
+  if (workers.length === 0) {
+    // 連工人也沒有：維持原本「沒有可用金鑰」的誠實錯誤，不假裝網頁版能取代設定
+    return callModelInner(messages, systemPrompt, opts);
+  }
+  opts.onInfo?.(
+    `大腦分層：${workers.length} 顆可用模型都是工人級，沒有大腦可用；改問網頁版 AI 當大腦備援，不拿弱模型硬撐`,
+  );
+  return webBrainFallback(messages, systemPrompt, opts, '沒有大腦級 API 模型可用（只有工人模型）');
+}
+
+/** 無大腦時問網頁版 AI（api_down 硬觸發）：失敗就誠實報錯，絕不退回工人模型 */
+async function webBrainFallback(
+  messages: ChatMessage[],
+  systemPrompt: string,
+  opts: Parameters<typeof callModelInner>[2],
+  why: string,
+): Promise<{ text: string; label: string; tokens: number; keyId?: string }> {
+  // 組自包含 prompt：系統提示優先完整保留（工具格式在裡面），對話取最近的塞滿預算
+  const BUDGET = 30000;
+  const sys = systemPrompt.length > 22000
+    ? systemPrompt.slice(0, 16000) + '\n…（系統提示中段省略）…\n' + systemPrompt.slice(systemPrompt.length - 6000)
+    : systemPrompt;
+  const lines: string[] = [];
+  let used = sys.length;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    const content = typeof m.content === 'string' ? m.content : '';
+    if (!content) continue;
+    const line = (m.role === 'user' ? '【使用者/系統回報】\n' : '【你上一輪的回覆】\n') + content;
+    if (used + line.length > BUDGET && lines.length > 0) break;
+    lines.unshift(line.slice(0, Math.max(0, BUDGET - used)));
+    used += line.length;
+  }
+  const prompt =
+    '你是這個 App 裡 CEO 代理人的大腦（API 大腦模型暫時不可用，由你代班）。' +
+    '請嚴格照下面系統提示的角色、工具格式與輸出格式回覆，只輸出系統提示要求的那一則回覆，不要解釋你是網頁版 AI。\n\n' +
+    '【系統提示】\n' + sys + '\n\n【對話】\n' + lines.join('\n\n');
+  const { askWebAi } = await import('./webAiAsk');
+  const r = await askWebAi({
+    site: 'auto',
+    prompt,
+    reason: why + '，需要網頁版 AI 當 CEO 大腦備援',
+    trigger: 'api_down',
+    difficulty: 'hard',
+    apiHealth: 0,
+    preference: opts.settings.routingPreference ?? 'balanced',
+    enabled: opts.settings.ceoWebAiEnabled !== false,
+    taskId: opts.taskId,
+    signal: opts.signal,
+    stage: (text) => opts.onInfo?.(text),
+    raw: true,
+  });
+  if (opts.signal?.aborted) throw abortError();
+  if (r.handoff) {
+    throw new Error(
+      '沒有大腦級 API 模型可用，網頁版 AI 大腦備援需要你先登入：' + r.handoff.question +
+        '\n登入後再送一次，或到設定「大腦分層」手動釘選一顆模型當大腦。',
+    );
+  }
+  if (!r.decision.invoke || !r.text.trim() || /^(系統評估後決定不調用|網頁版 .*沒有成功回答|本任務已調用|prompt 含大量|網頁版 AI 只能在)/.test(r.text.trim())) {
+    throw new Error(
+      '沒有大腦級 API 模型可用，網頁版 AI 大腦備援也沒成功：' + r.text.trim().slice(0, 300) +
+        '\n沒有降級用工人模型硬撐。到設定「大腦分層」可手動釘選一顆當大腦，或等大腦模型額度恢復。',
+    );
+  }
+  const label = '網頁版 AI（大腦備援）';
+  opts.onInfo?.(`網頁版 AI 大腦備援回覆完成（${why}）`);
+  recordDiag({
+    category: 'tool',
+    source: 'ceo.brain-tier',
+    message: '無大腦可用，網頁版 AI 大腦備援完成：' + why,
+    meta: { trigger: 'api_down', promptChars: prompt.length, replyChars: r.text.length },
+  });
+  return { text: r.text, label, tokens: estimateTokens(messages, systemPrompt, r.text) };
+}
+
+async function callModelInner(
   messages: ChatMessage[],
   systemPrompt: string,
   opts: {
@@ -1506,6 +1654,8 @@ async function callModel(
     onAttemptFailure?: (text: string) => void;
     /** 模型記憶相關提示（指定模型時精簡上下文、套用記憶等） */
     onInfo?: (text: string) => void;
+    /** 任務 id：無大腦時網頁版備援的每任務上限計數用 */
+    taskId?: string;
   },
 ): Promise<{ text: string; label: string; tokens: number; keyId?: string }> {
   const cooldowns = await currentCooldowns();
@@ -4674,6 +4824,7 @@ async function executePlanning(
         modelOffset: ctx.modelOffset,
         coding: ctx.kind === 'app',
         purpose: ctx.kind === 'app' ? 'planning' : 'general',
+        taskId,
         onDelta: stream.push,
         onAttemptFailure: (line) => logTask(taskId, 'model', '自動換模：' + line),
         onInfo: (line) => logTask(taskId, 'model', line),
@@ -4905,6 +5056,7 @@ async function executeTask(
         modelOffset: ctx.modelOffset,
         coding: ctx.kind === 'app',
         purpose: ctx.kind === 'app' ? 'coding' : 'general',
+        taskId,
         reasoningEffort: thinkOnce ? 'high' : undefined,
         onDelta: stream.push,
         onAttemptFailure: (line) => logTask(taskId, 'model', '自動換模：' + line),

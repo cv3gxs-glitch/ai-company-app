@@ -1,0 +1,262 @@
+// 大腦分層（v0.50.95）：把可用模型分成「大腦 brain」與「工人 worker」。
+// 大腦負責 CEO 主迴圈／規劃／圓桌主席（要長推理、工具呼叫、格式穩定）；
+// 工人負責輕量／子任務（分類、摘要、批評、翻譯等）。
+// 分類依據：能力先驗（capabilityPriorForModel）＋健康探測分
+// （JSON／格式／工具呼叫，failureLearningCore）＋任務成功歷史（modelMemory）。
+// 專家模型（翻譯／OCR／寫程式專用／small・mini・nano・lite／aya 型）
+// 永遠不當大腦，除非使用者手動釘選（pin）或手動指定（lock，呼叫端處理）。
+// 付費隔離與非文字模型釘選也不能當大腦（付費不試用規則不變）。
+// 純函式、不讀全域狀態，方便單元測試；證據由呼叫端提供。
+import { capabilityPriorForModel, purposesForModel } from './modelRouter.ts';
+import { healthCapabilityDelta, healthRecordFor } from './failureLearningCore.ts';
+
+export type BrainTier = 'brain' | 'worker';
+
+export type BrainTierReasonCode =
+  | 'pinned' // 使用者手動釘選
+  | 'specialist' // 專家／小模型，硬規則不當大腦
+  | 'paid' // 付費隔離
+  | 'nontext' // 非文字模型
+  | 'health' // 健康探測（工具呼叫／格式）太差或被降權
+  | 'history' // 任務成功率太低
+  | 'capability' // 分數達門檻
+  | 'below'; // 分數未達門檻
+
+export interface BrainTierInput {
+  id: string;
+  provider?: string;
+  model?: string;
+  label?: string;
+  paidIsolated?: boolean;
+  /** 使用者手動釘選為大腦（settings.brainPinnedIds） */
+  manualPinned?: boolean;
+  /** 健康探測分 0-100（null/undefined＝還沒探測，不獎不罰） */
+  healthScore?: number | null;
+  /** 健康探測連續失敗被降權隔離 */
+  healthDemoted?: boolean;
+  /** 任務成功歷史（modelMemory success/failureCount） */
+  successCount?: number;
+  failureCount?: number;
+}
+
+export interface BrainTierVerdict {
+  id: string;
+  tier: BrainTier;
+  /** 綜合分：能力先驗＋健康調整＋歷史調整（專家/付費仍算分供 UI 顯示） */
+  score: number;
+  capabilityPrior: number;
+  healthDelta: number;
+  historyDelta: number;
+  specialist: string | null;
+  reason: BrainTierReasonCode;
+  /** 給執行紀錄看的一句話（中文） */
+  detail: string;
+}
+
+/** 大腦門檻：先驗 58（Agnes 級）以上、或靠健康/歷史證據補上來才算大腦；
+ * 未知型號先驗 55、flash/mini 級 48，沒有實測證據不當大腦。 */
+export const BRAIN_SCORE_THRESHOLD = 58;
+/** 健康探測低於此分（工具呼叫或格式明顯不行）直接工人，不看先驗 */
+export const BRAIN_HEALTH_FLOOR = 45;
+/** 成功歷史樣本夠多且成功率低於此值直接工人 */
+export const BRAIN_HISTORY_MIN_SAMPLES = 12;
+export const BRAIN_HISTORY_MIN_RATE = 0.4;
+
+const TRANSLATE_MODEL = /(translat|nllb|seamless|madlad|opus-mt|m2m100|tower|aya[-_])/i;
+const OCR_MODEL = /(ocr|paddle|trocr|donut|layoutlm|document-qa|doc-qa)/i;
+/** small/mini/nano/lite 型小模型（north-mini-code 也命中，但它先被 coding-only 抓） */
+const SMALL_MODEL = /(flash-lite|[-_/](mini|nano|lite|small|tiny|micro|haiku|instant|lightning|light)([-_/]|$|\d)|^(mini|nano|lite|small|tiny|micro|haiku)[-_/])/i;
+/** 參數量明顯偏小（≤14b）：長推理與工具呼叫通常撐不住主迴圈 */
+const SMALL_PARAMS = /(?:^|[-_/])(\d+(?:\.\d+)?)b(?:[-_/]|$)/i;
+
+function bareModel(model?: string): string {
+  const raw = (model || '').toLowerCase().trim();
+  return raw.includes('/') ? raw.split('/').pop() || raw : raw;
+}
+
+/** 專家判定：回傳專家種類（中文）或 null。專家永遠工人（釘選除外）。 */
+export function specialistKindOf(provider?: string, model?: string): string | null {
+  const m = bareModel(model);
+  const tags = purposesForModel(provider, model);
+  if (tags.length === 0) return '非文字';
+  if (tags.length === 1 && tags[0] === 'coding') return '寫程式專用';
+  if (TRANSLATE_MODEL.test(m) || /(^|[-_/])aya($|[-_/])/.test(m)) return '翻譯/多語專家';
+  if (OCR_MODEL.test(m)) return 'OCR/文件專家';
+  if (SMALL_MODEL.test(m)) return '小模型';
+  const pm = SMALL_PARAMS.exec(m);
+  if (pm && Number(pm[1]) <= 14) return '小參數模型';
+  return null;
+}
+
+/** 成功歷史調整：樣本越多越可信，成功率高加分、低扣分（-10..+6） */
+export function historyDeltaOf(successCount = 0, failureCount = 0): number {
+  const samples = Math.max(0, successCount) + Math.max(0, failureCount);
+  if (samples === 0) return 0;
+  const rate = Math.max(0, successCount) / samples;
+  const weight = Math.min(1, samples / 10);
+  return Math.round(Math.max(-10, Math.min(6, (rate - 0.7) * 20)) * weight);
+}
+
+export function classifyBrainTier(input: BrainTierInput): BrainTierVerdict {
+  const prior = capabilityPriorForModel(input.provider, input.model);
+  const healthDelta = healthCapabilityDelta(input.healthScore);
+  const historyDelta = historyDeltaOf(input.successCount, input.failureCount);
+  const score = prior + healthDelta + historyDelta;
+  const specialist = specialistKindOf(input.provider, input.model);
+  const base = { id: input.id, score, capabilityPrior: prior, healthDelta, historyDelta, specialist };
+  const samples = Math.max(0, input.successCount ?? 0) + Math.max(0, input.failureCount ?? 0);
+  const rate = samples > 0 ? Math.max(0, input.successCount ?? 0) / samples : null;
+
+  // 付費隔離／非文字：釘選也不能當大腦（不試用、不進文字路由的規則不變）
+  if (input.paidIsolated) {
+    return { ...base, tier: 'worker', reason: 'paid', detail: '付費隔離，不當大腦（釘選也不試用）' };
+  }
+  if (specialist === '非文字') {
+    return { ...base, tier: 'worker', reason: 'nontext', detail: '非文字模型，不當大腦' };
+  }
+  if (input.manualPinned) {
+    return {
+      ...base,
+      tier: 'brain',
+      reason: 'pinned',
+      detail: specialist
+        ? `你手動釘選為大腦（本來是${specialist}，照你的指定）`
+        : '你手動釘選為大腦',
+    };
+  }
+  if (specialist) {
+    return { ...base, tier: 'worker', reason: 'specialist', detail: `${specialist}，只做工人子任務` };
+  }
+  if (input.healthDemoted || (typeof input.healthScore === 'number' && input.healthScore < BRAIN_HEALTH_FLOOR)) {
+    return {
+      ...base,
+      tier: 'worker',
+      reason: 'health',
+      detail: `健康探測${input.healthDemoted ? '被降權' : `只有 ${input.healthScore} 分`}（工具呼叫/格式不穩），先當工人`,
+    };
+  }
+  if (samples >= BRAIN_HISTORY_MIN_SAMPLES && rate !== null && rate < BRAIN_HISTORY_MIN_RATE) {
+    return {
+      ...base,
+      tier: 'worker',
+      reason: 'history',
+      detail: `任務成功率 ${Math.round(rate * 100)}%（${samples} 次），先當工人`,
+    };
+  }
+  if (score >= BRAIN_SCORE_THRESHOLD) {
+    return {
+      ...base,
+      tier: 'brain',
+      reason: 'capability',
+      detail: `綜合分 ${score}（先驗 ${prior}${healthDelta ? `、健康 ${healthDelta > 0 ? '+' : ''}${healthDelta}` : ''}${historyDelta ? `、歷史 ${historyDelta > 0 ? '+' : ''}${historyDelta}` : ''}），可當大腦`,
+    };
+  }
+  return {
+    ...base,
+    tier: 'worker',
+    reason: 'below',
+    detail: `綜合分 ${score} 未達大腦門檻 ${BRAIN_SCORE_THRESHOLD}，先當工人（健康探測/成功紀錄好會自動升級，或手動釘選）`,
+  };
+}
+
+export interface BrainTierEvidence {
+  healthScore?: number | null;
+  healthDemoted?: boolean;
+  successCount?: number;
+  failureCount?: number;
+}
+
+/** 批次分類：keys 只要有 id/provider/model/paidIsolated，證據與釘選由呼叫端給 */
+export function classifyBrainTiers<K extends { id: string; provider?: string; model?: string; paidIsolated?: boolean }>(
+  keys: K[],
+  opts: {
+    pinnedIds?: Iterable<string>;
+    evidenceOf?: (k: K) => BrainTierEvidence | undefined;
+  } = {},
+): Map<string, BrainTierVerdict> {
+  const pinned = new Set(opts.pinnedIds ?? []);
+  const out = new Map<string, BrainTierVerdict>();
+  for (const k of keys) {
+    const ev = opts.evidenceOf?.(k) ?? {};
+    out.set(
+      k.id,
+      classifyBrainTier({
+        id: k.id,
+        provider: k.provider,
+        model: k.model,
+        paidIsolated: k.paidIsolated,
+        manualPinned: pinned.has(k.id),
+        ...ev,
+      }),
+    );
+  }
+  return out;
+}
+
+export function isBrainVerdict(v: BrainTierVerdict | undefined): boolean {
+  return v?.tier === 'brain';
+}
+
+/** 只留大腦（順序不變）：主迴圈/規劃/主席的候選清單用 */
+export function filterBrains<K extends { id: string }>(
+  keys: K[],
+  verdicts: Map<string, BrainTierVerdict>,
+): K[] {
+  return keys.filter((k) => isBrainVerdict(verdicts.get(k.id)));
+}
+
+/**
+ * 大腦黏性（v0.50.95）：offset 輪替只能在同一份清單內轉。
+ * 主迴圈清單已先過濾成大腦，輪替不會轉到工人身上；
+ * offset 超界/負數一律正規化，空清單回空。
+ */
+export function rotateWithinTier<K>(list: K[], offset: number): K[] {
+  if (list.length <= 1) return list.slice();
+  const n = ((Math.trunc(offset) % list.length) + list.length) % list.length;
+  if (n === 0) return list.slice();
+  return [...list.slice(n), ...list.slice(0, n)];
+}
+
+/** 換下一顆（同清單內前進一格，黏性：不跳出清單）；找不到現任從頭開始 */
+export function nextIndexWithinTier<K extends { id: string }>(
+  list: K[],
+  currentId: string,
+  fallbackIndex = 0,
+): number {
+  if (list.length === 0) return -1;
+  if (list.length === 1) return 0;
+  let start = currentId ? list.findIndex((k) => k.id === currentId) : -1;
+  if (start < 0) start = Math.min(Math.max(0, Math.trunc(fallbackIndex)), list.length - 1);
+  for (let step = 1; step <= list.length; step++) {
+    const i = (start + step) % list.length;
+    if (!currentId || list[i].id !== currentId) return i;
+  }
+  return (start + 1) % list.length;
+}
+
+/**
+ * 執行期便利版：健康探測直接讀本機紀錄（healthRecordFor），
+ * 成功歷史吃 modelMemory 清單（key=provider::model）。UI/圓桌/CEO 共用，
+ * 分類口徑一致。純分類邏輯仍在 classifyBrainTier。
+ */
+export function classifyWithMemories<K extends { id: string; provider?: string; model?: string; paidIsolated?: boolean }>(
+  keys: K[],
+  pinnedIds: Iterable<string>,
+  memories: Array<{ key: string; successCount?: number; failureCount?: number }> = [],
+): Map<string, BrainTierVerdict> {
+  const memByKey = new Map(memories.map((m) => [m.key, m]));
+  return classifyBrainTiers(keys, {
+    pinnedIds,
+    evidenceOf: (k) => {
+      const health = healthRecordFor(k.provider, k.model);
+      const memKey = `${String(k.provider || 'custom').toLowerCase().trim() || 'custom'}::${String(k.model || k.id || '').toLowerCase().trim() || 'unknown'}`;
+      const mem = memByKey.get(memKey);
+      return {
+        healthScore: health?.score ?? null,
+        healthDemoted: !!health?.demoted,
+        successCount: mem?.successCount ?? 0,
+        failureCount: mem?.failureCount ?? 0,
+      };
+    },
+  });
+}

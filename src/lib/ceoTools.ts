@@ -8,6 +8,7 @@ import { isCodingOnlyKey, isNonTextKey, keyImage, keyPurposes, keyVision, loadFi
 import { capabilityPriorForModel, tpmBudgetFor } from './modelRouter';
 import { eligibleKeys, routableTextKeys } from './routeCandidate';
 import { assignRoles, classifyTopic, presetLenses, quickLenses, rolePayload } from './roundtableLensCore';
+import { classifyWithMemories } from './brainTierCore';
 import { modelStats, modelStatsKey } from './perf';
 import { enrichHits, fetchPageText, generateImage, imageSearch, webSearch } from './web';
 import { VIDEO_GEN_ENABLED } from './features';
@@ -1157,9 +1158,20 @@ async function runCeoToolInner(
     try {
       const cls = classifyTopic(topic);
       const lenses = mode === 'full' ? presetLenses(cls.preset, cls.type) : quickLenses(cls.preset);
+      // 大腦分層：主席只從大腦挑（工人可當與會者）；沒有大腦時 assignRoles 退回最強者
+      let brainIds = new Set<string>();
+      try {
+        const verdicts = classifyWithMemories(
+          ctx.keys,
+          ctx.settings.brainPinnedIds ?? [],
+          await listModelMemories(),
+        );
+        brainIds = new Set([...verdicts.values()].filter((v) => v.tier === 'brain').map((v) => v.id));
+      } catch { /* 分類失敗不擋圓桌，主席照能力挑 */ }
       const assigned = assignRoles(lenses, models.map((m) => ({
         id: m.id, provider: m.provider, capability: m.capability, successRate: m.successRate,
         local: m.provider === 'local', reserve: m.reserve, quarantine: m.quarantine,
+        brain: brainIds.has(m.id),
       })));
       started = await LocalModel.roundtableStart({
         topic,

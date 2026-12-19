@@ -7,7 +7,7 @@ import {
   type RoundtableTranslation,
   type RoundtableTurn,
 } from '../lib/native';
-import { isCodingOnlyKey, isNonTextKey, loadFinmind, type KeyEntry } from '../lib/store';
+import { isCodingOnlyKey, isNonTextKey, loadFinmind, loadSettings, type KeyEntry } from '../lib/store';
 import { isRoutableKey } from '../lib/paidModelCore';
 import { t, useLocale } from '../lib/i18n';
 import { copyText } from '../lib/save';
@@ -21,6 +21,8 @@ import {
   type RoundtablePreset,
 } from '../lib/roundtableLensCore';
 import { codingScore } from '../lib/brains';
+import { classifyWithMemories } from '../lib/brainTierCore';
+import { listModelMemories } from '../lib/modelMemory';
 import { useNativeListener } from '../lib/useNativeListener';
 import {
   cancelTaskRecord,
@@ -330,6 +332,13 @@ export default function RoundtablePage({ keys, pro, onNeedPro }: Props) {
       const chosenPreset: Exclude<RoundtablePreset, 'auto'> =
         preset === 'auto' ? cls.preset : preset;
       const lenses = mode === 'full' ? presetLenses(chosenPreset, cls.type) : quickLenses(chosenPreset);
+      // 大腦分層：主席只從大腦挑（工人可當與會者）；分類失敗照能力挑
+      let brainIds = new Set<string>();
+      try {
+        const [settings, memories] = await Promise.all([loadSettings(), listModelMemories()]);
+        const verdicts = classifyWithMemories(order, settings.brainPinnedIds ?? [], memories);
+        brainIds = new Set([...verdicts.values()].filter((v) => v.tier === 'brain').map((v) => v.id));
+      } catch { /* 不擋圓桌 */ }
       const hints = models.map((m) => {
         const k = order.find((x) => x.id === m.id);
         const st = k ? modelStats(modelStatsKey(k.provider, k.model), k.label || k.model) : null;
@@ -337,6 +346,7 @@ export default function RoundtablePage({ keys, pro, onNeedPro }: Props) {
           id: m.id, provider: m.provider, capability: m.capability,
           successRate: m.successRate, avgLatencyMs: st?.avgLatencyMs ?? null,
           local: m.provider === 'local', reserve: m.reserve, quarantine: m.quarantine,
+          brain: brainIds.has(m.id),
         };
       });
       const assigned = assignRoles(lenses, hints);
