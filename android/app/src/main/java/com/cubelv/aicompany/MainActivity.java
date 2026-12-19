@@ -21,6 +21,7 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(CeoBrowserPlugin.class);
         super.onCreate(savedInstanceState);
         captureScheduleLaunch(getIntent());
+        captureWebAiHandoff(getIntent());
         installCrashLogger();
         try {
             WebView wv = getBridge() != null ? getBridge().getWebView() : null;
@@ -50,6 +51,19 @@ public class MainActivity extends BridgeActivity {
         super.onNewIntent(intent);
         setIntent(intent);
         captureScheduleLaunch(intent);
+        captureWebAiHandoff(intent);
+    }
+
+    /** 網頁版 AI 需要登入／驗證交接（v0.50.96）：打開該站頁面讓使用者處理 */
+    private void captureWebAiHandoff(Intent intent) {
+        try {
+            if (intent == null) return;
+            String site = intent.getStringExtra(WebAiService.EXTRA_SITE);
+            if (site != null && !site.isEmpty()) {
+                WebAIPlugin.showSiteFromHandoff(site);
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     @Override

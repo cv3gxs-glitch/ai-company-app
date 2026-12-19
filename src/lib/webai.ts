@@ -74,6 +74,8 @@ export interface WebAIPlugin {
     only?: string;
     forceSingle?: boolean;
     image?: boolean;
+    /** v0.50.96 背景模式：離屏 WebView＋前景服務，切 App／關螢幕繼續跑 */
+    background?: boolean;
   }): Promise<{ started?: boolean; count?: number }>;
   addListener(
     eventName: 'progress',

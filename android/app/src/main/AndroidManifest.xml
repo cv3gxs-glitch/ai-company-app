@@ -76,6 +76,12 @@
             android:exported="false"
             android:foregroundServiceType="dataSync" />
 
+        <!-- 網頁版 AI 背景回答（v0.50.96）：切 App、關螢幕都不中斷 -->
+        <service
+            android:name=".WebAiService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
         <!-- 地端生影片（Wan 2.1）長時間高負載：專用前景服務＋通知列進度與取消 -->
         <service
             android:name=".VideoGenService"

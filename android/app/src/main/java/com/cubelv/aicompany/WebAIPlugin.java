@@ -96,6 +96,7 @@ public class WebAIPlugin extends Plugin {
 
     private FrameLayout container;
     private LinearLayout webHolder;
+    private LinearLayout topBar;
     private TextView titleView;
 
     private FrameLayout overlay;
@@ -110,9 +111,37 @@ public class WebAIPlugin extends Plugin {
             new java.util.concurrent.atomic.AtomicBoolean(false);
     private static java.lang.ref.WeakReference<WebAIPlugin> instanceRef;
 
+    private static volatile String pendingHandoffSite = null;
+
     @Override
     public void load() {
         instanceRef = new java.lang.ref.WeakReference<>(this);
+        String site = pendingHandoffSite;
+        if (site != null) {
+            pendingHandoffSite = null;
+            ui.postDelayed(() -> showSite(site), 600L);
+        }
+    }
+
+    /** 交接通知／拉回前景時打開該站頁面讓使用者處理（冷啟動先記著，load 後補開） */
+    public static void showSiteFromHandoff(String site) {
+        if (site == null || !Arrays.asList(SITES).contains(site)) return;
+        WebAIPlugin p = instanceRef == null ? null : instanceRef.get();
+        if (p == null) {
+            pendingHandoffSite = site;
+            return;
+        }
+        p.ui.post(() -> p.showSite(site));
+    }
+
+    private void showSite(String site) {
+        try {
+            attach(site);
+            if (overlay != null) overlay.setVisibility(View.GONE);
+            restoreStage();
+            container.setVisibility(View.VISIBLE);
+        } catch (Throwable ignored) {
+        }
     }
 
     /** MainActivity 返回鍵：WebAI 容器開著時先處理（網頁後退→收容器），回 true 表示吃掉 */
@@ -136,10 +165,21 @@ public class WebAIPlugin extends Plugin {
     @Override
     protected void handleOnPause() {
         super.handleOnPause();
-        // 容器沒開時暫停網頁計時器省電；送出中不暫停（回答會被節流）
+        // 容器沒開時暫停網頁計時器省電；送出中不暫停（回答會被節流）。
+        // 背景模式（v0.50.96）更要主動 resume：App 切背景／關螢幕時
+        // 前景服務＋wake lock＋原生輪詢讓回答繼續跑完。
         if (askState == null) {
             for (WebView wv : views.values()) {
                 try { wv.onPause(); } catch (Throwable ignored) { }
+            }
+        } else {
+            for (WebView wv : views.values()) {
+                try { wv.onResume(); } catch (Throwable ignored) { }
+                try { wv.resumeTimers(); } catch (Throwable ignored) { }
+            }
+            if (askState.background) {
+                WebAiService.start(getContext(), labelOf(askState.targets.isEmpty()
+                        ? shown : askState.targets.get(0)));
             }
         }
     }
@@ -161,6 +201,7 @@ public class WebAIPlugin extends Plugin {
             }
             askState = null;
             askBusy.set(false);
+            try { WebAiService.stop(getContext(), "", ""); } catch (Throwable ignored) { }
             for (WebView wv : views.values()) {
                 try {
                     wv.stopLoading();
@@ -181,6 +222,7 @@ public class WebAIPlugin extends Plugin {
             }
             container = null;
             webHolder = null;
+            topBar = null;
             overlay = null;
             if (instanceRef != null && instanceRef.get() == this) instanceRef = null;
         } catch (Throwable ignored) {
@@ -245,10 +287,22 @@ public class WebAIPlugin extends Plugin {
         final String rid;
         final int total;
         final Set<String> finished = new HashSet<>();
+        /** v0.50.96 背景模式（ask_web_ai）：離屏 WebView＋前景服務，不蓋處理中畫面 */
+        final boolean background;
+        final List<String> targets;
+        final Set<String> succeeded = new HashSet<>();
+        boolean cancelled = false;
+        boolean handoff = false;
 
         AskState(String rid, int total) {
+            this(rid, total, false, new ArrayList<>());
+        }
+
+        AskState(String rid, int total, boolean background, List<String> targets) {
             this.rid = rid;
             this.total = total;
+            this.background = background;
+            this.targets = targets;
         }
     }
 
@@ -302,6 +356,7 @@ public class WebAIPlugin extends Plugin {
         col.setBackgroundColor(Color.WHITE);
 
         LinearLayout bar = new LinearLayout(act);
+        topBar = bar;
         bar.setOrientation(LinearLayout.HORIZONTAL);
         bar.setGravity(Gravity.CENTER_VERTICAL);
         bar.setBackgroundColor(Color.parseColor("#15151A"));
@@ -762,6 +817,7 @@ public class WebAIPlugin extends Plugin {
         getActivity().runOnUiThread(() -> {
             attach(site);
             if (overlay != null) overlay.setVisibility(View.GONE);
+            restoreStage();
             container.setVisibility(View.VISIBLE);
         });
         call.resolve();
@@ -1226,6 +1282,8 @@ public class WebAIPlugin extends Plugin {
         // 這種不會帶 image 旗標，所以從句子自己判斷，不然永遠不會去把圖抓回來
         final boolean image = Boolean.TRUE.equals(call.getBoolean("image", false))
                 || looksLikeImage(text);
+        // v0.50.96：ask_web_ai 走背景模式（離屏＋前景服務），手動發送維持原畫面
+        final boolean background = Boolean.TRUE.equals(call.getBoolean("background", false));
         if (text == null || text.trim().isEmpty()) {
             call.reject("沒有內容");
             return;
@@ -1247,13 +1305,18 @@ public class WebAIPlugin extends Plugin {
 
         getActivity().runOnUiThread(() -> {
             ensureContainer();
-            askState = new AskState(rid, targets.size());
-            // 看門狗：任何一站沒走到 markFinished，4 分鐘後也要釋放，別把 ask 鎖死
+            askState = new AskState(rid, targets.size(), background, new ArrayList<>(targets));
+            // 看門狗：任何一站沒走到 markFinished，4 分鐘後也要釋放，別把 ask 鎖死；
+            // 背景模式還要把錯誤交回 CEO 並收掉前景服務，不能只默默釋放
             ui.postDelayed(() -> {
                 if (askState != null && rid.equals(askState.rid)) {
-                    askState = null;
-                    askBusy.set(false);
-                    hideStage();
+                    if (askState.background) {
+                        cancelAskLocked("等太久沒有回答（背景逾時），已停止這次網頁版 AI 調用。");
+                    } else {
+                        askState = null;
+                        askBusy.set(false);
+                        hideStage();
+                    }
                 }
             }, 240000L);
             for (String s : SITES) {
@@ -1265,14 +1328,36 @@ public class WebAIPlugin extends Plugin {
             }
             attach(targets.get(0));
             layoutViews(targets.size() > 1);
-            if (titleView != null) titleView.setText(targets.size() > 1 ? "同時送出" : labelOf(targets.get(0)));
-            if (ovSub != null) {
-                ovSub.setText(targets.size() > 1
-                        ? "全部同時跑，好了會自動收起"
-                        : "只送給 " + labelOf(targets.get(0)) + "，好了會自動收起");
+            if (background) {
+                // 離屏舞台：同一個 WebView（共享 cookie／登入）全尺寸保持 VISIBLE
+                // 讓 renderer 不節流，但 alpha 0 且不吃觸控，使用者照常操作 App；
+                // 切背景／關螢幕後由 WebAiService 前景服務＋wake lock＋心跳撐住。
+                offscreenStage();
+                WebAiService.start(getContext(), labelOf(targets.get(0)));
+                for (String site : targets) {
+                    WebView wv = views.get(site);
+                    if (wv != null) {
+                        try { wv.onResume(); } catch (Throwable ignored) { }
+                        try { wv.resumeTimers(); } catch (Throwable ignored) { }
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            try {
+                                wv.setRendererPriorityPolicy(
+                                        WebView.RENDERER_PRIORITY_IMPORTANT, false);
+                            } catch (Throwable ignored) { }
+                        }
+                    }
+                }
+            } else {
+                restoreStage();
+                if (titleView != null) titleView.setText(targets.size() > 1 ? "同時送出" : labelOf(targets.get(0)));
+                if (ovSub != null) {
+                    ovSub.setText(targets.size() > 1
+                            ? "全部同時跑，好了會自動收起"
+                            : "只送給 " + labelOf(targets.get(0)) + "，好了會自動收起");
+                }
+                if (overlay != null) overlay.setVisibility(View.VISIBLE);
+                container.setVisibility(View.VISIBLE);
             }
-            if (overlay != null) overlay.setVisibility(View.VISIBLE);
-            container.setVisibility(View.VISIBLE);
             for (String site : targets) {
                 // ChatGPT 的編輯器不接受程式塞字，改用它支援的網址直接帶問題過去；
                 // 有附件時才退回填字流程（網址帶不了檔案）。
@@ -1298,6 +1383,7 @@ public class WebAIPlugin extends Plugin {
     private void hideStage() {
         if (askState != null) return;
         if (overlay != null) overlay.setVisibility(View.GONE);
+        restoreStage();
         if (container != null) container.setVisibility(View.GONE);
         if (titleView != null) titleView.setText("");
         if (ovTitle != null) ovTitle.setText("正在發送");
@@ -1308,9 +1394,140 @@ public class WebAIPlugin extends Plugin {
         }
     }
 
+    /**
+     * 背景模式離屏舞台（v0.50.96）：容器全尺寸 VISIBLE（renderer 不節流、
+     * DOM 排版與點擊座標正常），但 alpha 0、不吃觸控、不搶焦點，
+     * 使用者看到與操作到的仍是底下的 App。
+     */
+    private void offscreenStage() {
+        ensureContainer();
+        if (overlay != null) overlay.setVisibility(View.GONE);
+        if (topBar != null) topBar.setVisibility(View.INVISIBLE);
+        container.setAlpha(0f);
+        container.setClickable(false);
+        container.setFocusable(false);
+        container.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+        for (WebView wv : views.values()) {
+            wv.setClickable(false);
+            wv.setFocusable(false);
+            wv.setFocusableInTouchMode(false);
+        }
+        container.setVisibility(View.VISIBLE);
+    }
+
+    /** 還原舞台外觀（手動開啟、交接、收尾時）；不改 visibility，由呼叫端決定 */
+    private void restoreStage() {
+        if (container == null) return;
+        if (topBar != null) topBar.setVisibility(View.VISIBLE);
+        container.setAlpha(1f);
+        container.setClickable(true);
+        container.setFocusable(true);
+        container.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
+        for (WebView wv : views.values()) {
+            wv.setClickable(true);
+            wv.setFocusable(true);
+            wv.setFocusableInTouchMode(true);
+        }
+    }
+
+    /** WebAiService 每秒心跳：喚醒目標 WebView 的 timers（背景／關螢幕不被節流） */
+    public static void heartbeatBackground() {
+        WebAIPlugin p = instanceRef == null ? null : instanceRef.get();
+        if (p == null || p.askState == null || !p.askState.background) return;
+        for (String site : p.askState.targets) {
+            WebView wv = p.views.get(site);
+            if (wv == null) continue;
+            try { wv.onResume(); } catch (Throwable ignored) { }
+            try { wv.resumeTimers(); } catch (Throwable ignored) { }
+        }
+    }
+
+    /** 通知列「停止」／前景服務逾時：取消進行中的背景 ask，錯誤交回 CEO */
+    public static void cancelBackgroundAsk() {
+        WebAIPlugin p = instanceRef == null ? null : instanceRef.get();
+        if (p == null) return;
+        p.ui.post(() -> {
+            if (p.askState != null && p.askState.background) {
+                p.cancelAskLocked("已從通知列停止這次網頁版 AI 調用。");
+            }
+        });
+    }
+
+    /** 取消整場 ask（UI 執行緒）：未完成的站以錯誤收尾，走正常 markFinished 收尾 */
+    private void cancelAskLocked(String message) {
+        AskState st = askState;
+        if (st == null || st.cancelled) return;
+        st.cancelled = true;
+        for (String site : new ArrayList<>(st.targets)) {
+            if (!st.finished.contains(site)) {
+                notifyState(st.rid, site, "error", message);
+                markFinished(site);
+            }
+        }
+        if (st.targets.isEmpty()) {
+            askState = null;
+            askBusy.set(false);
+            restoreStage();
+            if (container != null) container.setVisibility(View.GONE);
+            WebAiService.stop(getContext(), "", "");
+        }
+    }
+
+    /**
+     * 登入／驗證牆偵測（v0.50.96）：回 "login"／"captcha"／null。
+     * 只認網址落在登入／挑戰頁，或頁面出現明確的驗證字樣，
+     * 避免把回答內容裡提到「登入」誤判成交接。
+     */
+    private static String classifyBlock(String url, String text) {
+        String u = url == null ? "" : url.toLowerCase(java.util.Locale.ROOT);
+        if (u.contains("challenges.cloudflare.com") || u.contains("/cdn-cgi/challenge")
+                || u.contains("recaptcha") || u.contains("hcaptcha")) {
+            return "captcha";
+        }
+        if (u.contains("accounts.google.com/signin") || u.contains("accounts.google.com/v3/signin")
+                || u.contains("auth.openai.com") || u.contains("login.microsoftonline.com")
+                || u.contains("appleid.apple.com/auth") || u.contains("/auth/login")
+                || u.contains("/login")) {
+            return "login";
+        }
+        String t = text == null ? "" : text;
+        String low = t.toLowerCase(java.util.Locale.ROOT);
+        if (low.contains("verify you are human") || low.contains("confirm you are human")
+                || t.contains("確認您是人類") || t.contains("確認你是人類")
+                || t.contains("我不是機器人") || low.contains("i'm not a robot")
+                || low.contains("unusual activity") && low.contains("verify")) {
+            return "captcha";
+        }
+        return null;
+    }
+
+    /**
+     * 需要使用者處理時交接（v0.50.96）：把 App 拉回前景、直接打開該站頁面，
+     * 錯誤訊息帶 handoff: 前綴，CEO 層據此走既有 handoff 流程等使用者回覆。
+     */
+    private void handoffToUser(String site, String rid, String reason) {
+        if (askState != null && rid.equals(askState.rid)) askState.handoff = true;
+        String label = labelOf(site);
+        String what = "captcha".equals(reason) ? "需要完成驗證" : "需要重新登入";
+        WebAiService.bringToForeground(getContext(), site, reason, label);
+        ui.post(() -> {
+            try {
+                attach(site);
+                if (overlay != null) overlay.setVisibility(View.GONE);
+                restoreStage();
+                container.setVisibility(View.VISIBLE);
+            } catch (Throwable ignored) {
+            }
+        });
+        notifyState(rid, site, "error",
+                "handoff:" + reason + ":" + label + " " + what + "，已打開頁面交給使用者處理。");
+        markFinished(site);
+    }
+
     /** 短暫把網頁顯示出來（被藏起來的網頁 JS 會被節流，點選單、讀清單都會失敗） */
     private void showStage(String title, String sub) {
         ensureContainer();
+        restoreStage();
         layoutViews(false);
         if (titleView != null) titleView.setText(title);
         if (ovTitle != null) ovTitle.setText(title);
@@ -2351,6 +2568,11 @@ public class WebAIPlugin extends Plugin {
     }
 
     private void poll(final PollState st) {
+        // 已取消／已交接／換場：停止輪詢，遲到的結果不要蓋掉錯誤收尾
+        if (askState == null || !st.rid.equals(askState.rid)
+                || askState.cancelled || askState.finished.contains(st.site)) {
+            return;
+        }
         if (System.currentTimeMillis() - st.startAt > TIMEOUT_MS || st.polls > MAX_POLLS) {
             // 等太久了：只要中間已經讀到東西，就當作完成，不要讓使用者一直看它在跑
             if (st.lastLen > 0 || st.lastImgN > st.baseImgs) {
@@ -2386,6 +2608,16 @@ public class WebAIPlugin extends Plugin {
                 /* 這輪還沒好 */
             }
 
+            // 登入／驗證牆（v0.50.96）：送出後被導到登入或挑戰頁、且沒有新回答，
+            // 不要空等到逾時——拉回前景交接使用者，CEO 走既有 handoff 流程。
+            // 等幾輪再判定，避開送出當下的短暫跳轉。
+            if (st.polls >= 3 && turns <= st.baseTurns) {
+                String block = classifyBlock(urlNow, t);
+                if (block != null) {
+                    handoffToUser(st.site, st.rid, block);
+                    return;
+                }
+            }
             final boolean newTurn = turns > st.baseTurns;
             final boolean newImg = imgN > st.baseImgs;
             // 「正在使用 Nano Banana 3 生成圖片」這種是狀態提示，不是答案
@@ -2818,19 +3050,41 @@ public class WebAIPlugin extends Plugin {
             askBusy.set(false);
             return;
         }
+        if (askState.finished.contains(site)) return; // 遲到的重複收尾不重發通知
         askState.finished.add(site);
         if (askState.finished.size() < askState.total) return;
+        final boolean background = askState.background;
+        final boolean handoff = askState.handoff;
+        final boolean anyOk = !askState.succeeded.isEmpty();
+        final String label = labelOf(askState.targets.isEmpty() ? site : askState.targets.get(0));
         askState = null;
         askBusy.set(false);
+        if (background) {
+            // 背景模式收尾（v0.50.96）：收前景服務＋完成通知；
+            // 交接時不發完成通知、也不收起登入／驗證頁面。
+            if (handoff) {
+                WebAiService.stop(getContext(), "", "");
+            } else {
+                WebAiService.stop(getContext(),
+                        label + (anyOk ? " 回答完成" : " 沒有完成"),
+                        anyOk ? "CEO 已收到回答並繼續處理。" : "打開 App 看 CEO 的下一步處理。");
+            }
+        }
         ui.postDelayed(() -> {
             if (overlay != null) overlay.setVisibility(View.GONE);
-            if (container != null) container.setVisibility(View.GONE);
+            if (!handoff) {
+                restoreStage();
+                if (container != null) container.setVisibility(View.GONE);
+            }
             if (titleView != null) titleView.setText("");
             CookieManager.getInstance().flush();
-        }, 1500);
+        }, handoff ? 0L : 1500L);
     }
 
     private void notifyState(String rid, String site, String state, String message) {
+        if (askState != null && rid.equals(askState.rid) && "done".equals(state)) {
+            askState.succeeded.add(site);
+        }
         TextView row = ovRows.get(site);
         if (row != null) row.setText(labelOf(site) + " · " + stateText(state));
 
@@ -2852,6 +3106,11 @@ public class WebAIPlugin extends Plugin {
 
     private void notifyResult(String rid, String site, String text, String imagesJson, String note,
                               String urlsJson) {
+        // 取消／交接後遲到的結果不交回，避免蓋掉錯誤收尾
+        if (askState != null && rid.equals(askState.rid)
+                && (askState.cancelled || askState.finished.contains(site))) {
+            return;
+        }
         JSObject o = new JSObject();
         o.put("requestId", rid);
         o.put("site", site);

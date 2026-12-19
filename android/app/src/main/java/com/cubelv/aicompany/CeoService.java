@@ -57,6 +57,29 @@ public class CeoService extends Service {
         return running;
     }
 
+    /**
+     * 喚醒一次 CEO 網頁層（v0.50.96 抽出）：WebAiService 背景回答時也呼叫，
+     * 即使 CeoService 本身沒在跑，CEO 的等待計時與下一步仍被心跳驅動。
+     */
+    public static void pumpOnce() {
+        try {
+            WebView wv = webViewRef == null ? null : webViewRef.get();
+            if (wv != null) {
+                try {
+                    wv.resumeTimers();
+                } catch (Throwable ignored) {
+                }
+                try {
+                    wv.evaluateJavascript(
+                            "(function(){try{if(window.__ceoBgPump){window.__ceoBgPump();return '1';}}catch(e){}return '0';})()",
+                            null);
+                } catch (Throwable ignored) {
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
     /** 背景時每 1 秒叫一次網頁的 __ceoBgPump，讓等待計時不靠被系統節流的 setTimeout */
     private static final Runnable heartbeatRunnable = new Runnable() {
         @Override
@@ -65,22 +88,7 @@ public class CeoService extends Service {
                 heartbeatScheduled = false;
                 return;
             }
-            try {
-                WebView wv = webViewRef == null ? null : webViewRef.get();
-                if (wv != null) {
-                    try {
-                        wv.resumeTimers();
-                    } catch (Throwable ignored) {
-                    }
-                    try {
-                        wv.evaluateJavascript(
-                                "(function(){try{if(window.__ceoBgPump){window.__ceoBgPump();return '1';}}catch(e){}return '0';})()",
-                                null);
-                    } catch (Throwable ignored) {
-                    }
-                }
-            } catch (Throwable ignored) {
-            }
+            pumpOnce();
             heartbeatHandler.postDelayed(this, 1000);
         }
     };

@@ -54,6 +54,7 @@ import { resetCeoAutoCursor } from '../lib/ceoStore';
 import { showCeoBrowser } from '../lib/ceoBrowser';
 import { loadWebAiStats, showWebAiSite } from '../lib/webAiAsk';
 import { expectedLatencyMs, successRate } from '../lib/webAiCore';
+import { batteryGuidanceState } from '../lib/webAiBgCore';
 import { listSchedules, removeSchedule } from '../lib/scheduleStore';
 import {
   hasNativeAlarms,
@@ -632,6 +633,8 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
   const [diagManual, setDiagManual] = useState('');
   const [diagConfirm, setDiagConfirm] = useState(false);
   const [schedVersion, setSchedVersion] = useState(0);
+  // 網頁版 AI 背景執行電池白名單狀態（v0.50.96）：null=讀不到
+  const [webAiBgIgnoring, setWebAiBgIgnoring] = useState<boolean | null>(null);
   const [schedPerm, setSchedPerm] = useState<{ exactAlarm: boolean; notifications: boolean } | null>(null);
   const [briefCfgs, setBriefCfgs] = useState<Record<BriefingKind, BriefingConfig>>(() =>
     loadBriefingConfigs(),
@@ -694,6 +697,13 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
     void LocalModel.appVersion()
       .then((v) => setVersionText(v.versionName || String(v.versionCode)))
       .catch(() => undefined);
+  }, []);
+
+  useEffect(() => {
+    if (!isNative()) return;
+    void LocalModel.videoBgStatus()
+      .then((r) => setWebAiBgIgnoring(!!r.ignoring))
+      .catch(() => setWebAiBgIgnoring(null));
   }, []);
 
   useEffect(() => {
@@ -1206,6 +1216,38 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
             {t('ceo_webai_login_gemini')}
           </button>
         </div>
+        <div style={{ fontWeight: 600, marginTop: 16 }}>{t('ceo_webai_bg_title')}</div>
+        <p className="muted" style={{ marginTop: 4 }}>{t('ceo_webai_bg_hint')}</p>
+        {(() => {
+          const guidance = batteryGuidanceState(webAiBgIgnoring);
+          return (
+            <div className="row" style={{ alignItems: 'center', marginTop: 8, gap: 8 }}>
+              <span className="grow" style={{ minWidth: 0, fontSize: 13 }}>
+                {guidance === 'allowed'
+                  ? t('ceo_webai_bg_allowed')
+                  : guidance === 'restricted'
+                    ? t('ceo_webai_bg_restricted')
+                    : t('ceo_webai_bg_unknown')}
+              </span>
+              {guidance !== 'allowed' ? (
+                <button
+                  className="ghost small"
+                  onClick={() => {
+                    void LocalModel.videoBgRequest()
+                      .catch(() => undefined)
+                      .then(() =>
+                        LocalModel.videoBgStatus()
+                          .then((r) => setWebAiBgIgnoring(!!r.ignoring))
+                          .catch(() => undefined),
+                      );
+                  }}
+                >
+                  {t('ceo_webai_bg_allow')}
+                </button>
+              ) : null}
+            </div>
+          );
+        })()}
       </SettingsCard>
       <SettingsCard title={t('sched_title')} open={!!ceoOpen['sched']} onToggle={() => toggleCeoCard('sched')}>
         <p className="muted">{t('sched_note')}</p>

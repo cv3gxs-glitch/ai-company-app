@@ -247,7 +247,7 @@ export async function askBrowser(
   text: string,
   site: WebSite,
   only: WebSite | '',
-  opts?: { forceSingle?: boolean; image?: boolean },
+  opts?: { forceSingle?: boolean; image?: boolean; background?: boolean },
 ): Promise<{ ok: boolean; error?: string; single?: WebSite | ''; targets?: WebSite[]; id?: string }> {
   if (!isNative()) {
     return { ok: false, error: t('br_phone_only') };
@@ -263,6 +263,7 @@ export async function askBrowser(
   set({ busy: true });
   // 看門狗：原生端自己有 180 秒逾時，但若事件遺失（WebView 被回收等），
   // 這一輪會永遠卡在 running。210 秒後還沒結果就標成錯誤讓使用者能重送。
+  // 背景模式（v0.50.96）放寬到 260 秒，讓原生 240 秒看門狗先以事件收尾。
   window.setTimeout(() => {
     const round = state.rounds.find((r) => r.id === id);
     if (!round) return;
@@ -286,7 +287,7 @@ export async function askBrowser(
         return { ...r, answers: next };
       }),
     );
-  }, 210000);
+  }, opts?.background ? 260000 : 210000);
   try {
     await WebAI.ask({
       text,
@@ -294,6 +295,7 @@ export async function askBrowser(
       only: single,
       forceSingle: opts?.forceSingle,
       image,
+      background: opts?.background,
     });
     if (state.attach) {
       void WebAI.clearAttachment().catch(() => undefined);
@@ -330,26 +332,45 @@ export async function askBrowserAndWait(
 ): Promise<{ ok: boolean; text: string; error?: string; latencyMs: number }> {
   const started = Date.now();
   ensureBrowserInit();
-  const sent = await askBrowser(text, site, site, { forceSingle: true });
+  // v0.50.96 背景模式：離屏 WebView＋前景服務，切 App／關螢幕也跑得完
+  const sent = await askBrowser(text, site, site, { forceSingle: true, background: true });
   if (!sent.ok || !sent.id) {
     return { ok: false, text: '', error: sent.error || t('br_send_fail'), latencyMs: Date.now() - started };
   }
   const timeoutMs = opts?.timeoutMs ?? 240000;
-  for (;;) {
-    if (opts?.signal?.aborted) {
-      return { ok: false, text: '', error: 'aborted', latencyMs: Date.now() - started };
-    }
-    const round = state.rounds.find((r) => r.id === sent.id);
-    const ans = round?.answers[site];
-    if (ans?.state === 'done') {
-      return { ok: true, text: ans.text, latencyMs: Date.now() - started };
-    }
-    if (ans?.state === 'error') {
-      return { ok: false, text: '', error: ans.note || t('br_not_done'), latencyMs: Date.now() - started };
-    }
-    if (Date.now() - started > timeoutMs) {
-      return { ok: false, text: '', error: 'timeout', latencyMs: Date.now() - started };
-    }
-    await new Promise((r) => window.setTimeout(r, 1000));
-  }
+  const id = sent.id;
+  // 事件驅動等待（v0.50.96）：結果由原生事件經 subscribeBrowser 送達，
+  // 不靠會被背景節流的 setTimeout 輪詢；計時器只作前景時的逾時備援，
+  // 背景逾時由原生看門狗以 error 事件收尾。
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (r: { ok: boolean; text: string; error?: string }) => {
+      if (settled) return;
+      settled = true;
+      unsub();
+      window.clearTimeout(timer);
+      opts?.signal?.removeEventListener('abort', onAbort);
+      resolve({ ...r, latencyMs: Date.now() - started });
+    };
+    const check = () => {
+      if (opts?.signal?.aborted) {
+        finish({ ok: false, text: '', error: 'aborted' });
+        return;
+      }
+      const round = state.rounds.find((r) => r.id === id);
+      const ans = round?.answers[site];
+      if (ans?.state === 'done') {
+        finish({ ok: true, text: ans.text });
+      } else if (ans?.state === 'error') {
+        finish({ ok: false, text: '', error: ans.note || t('br_not_done') });
+      } else if (Date.now() - started > timeoutMs) {
+        finish({ ok: false, text: '', error: 'timeout' });
+      }
+    };
+    const onAbort = () => finish({ ok: false, text: '', error: 'aborted' });
+    const unsub = subscribeBrowser(check);
+    const timer = window.setTimeout(check, timeoutMs + 1000);
+    opts?.signal?.addEventListener('abort', onAbort, { once: true });
+    check();
+  });
 }

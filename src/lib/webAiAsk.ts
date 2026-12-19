@@ -1,6 +1,7 @@
 // ask_web_ai runtime（v0.50.87）：統計持久化、登入檢查/交接、送出等回答。
 // 決策（速度 vs 品質）在 webAiCore.decideWebAi；這裡只執行與記錄。
 import { isNative} from './native';
+import { parseWebAiHandoff} from './webAiBgCore';
 import { askBrowserAndWait, ensureBrowserInit} from './browserStore';
 import { WebAI, SITES} from './webai';
 import { recordDiag} from './diagnostics';
@@ -165,7 +166,10 @@ throw e;
 }
 if (opts.signal?.aborted) { releaseReservation(); throw new Error('已取消'); }
 const ok = r.ok && r.text.trim().length > 0;
+const handoffEarly = ok ? null : parseWebAiHandoff(r.error);
+if (!handoffEarly) {
 saveWebAiStats(recordWebAiResult(loadWebAiStats(), site, ok, r.latencyMs, Date.now()));
+}
 recordDiag({
 category: 'tool',
 source: 'ceo.ask_web_ai',
@@ -173,6 +177,23 @@ message: siteName + (ok? ' 回答完成': ' 失敗') + '（' + Math.round(r.late
 meta: { site, trigger: opts.trigger, score: decision.score, threshold: decision.threshold, masked: clean.masked},
 });
 if (!ok) {
+// 登入／驗證牆（v0.50.96）：原生已把 App 拉回前景並打開該站，
+// 走既有 handoff 流程等使用者處理完回覆，不記冷卻（不是站台失敗）
+const handoff = handoffEarly;
+if (handoff) {
+releaseReservation();
+return {
+decision,
+text: handoff.message || (siteName + ' 需要你先處理登入／驗證。'),
+handoff: {
+question:
+siteName + ' 網頁版' + (handoff.reason === 'captcha' ? '需要完成驗證' : '需要重新登入') +
+'，已打開頁面給你處理。完成後回覆「好了」，我會繼續。',
+reason: 'webai-' + handoff.reason,
+url: 'https://' + (SITES.find((s) => s.id === site)?.home?? ''),
+},
+};
+}
 return {
 decision,
 text:
