@@ -1206,7 +1206,16 @@ async function runCeoToolInner(
     }
     const verdict = task.verdict || task.research?.card || '（沒有產出結論）';
     const art = addArtifact(ctx, 'text', verdict, '圓桌結論：' + topic.slice(0, 30));
-    return { text: '圓桌結論：\n' + verdict.slice(0, 6000) + artNote(art) };
+    // 硬證據（v0.50.104）：圓桌事實清單（FM1–FM7 FinMind／YH1）附在工具結果，
+    // 驗證與來源附錄才認得這些數字有依據，不用 URL
+    const facts = (task.research?.facts || [])
+      .filter((f) => f && (f.no || f.text))
+      .slice(0, 20)
+      .map((f) => `[${f.no || '事實'}] ${f.text || ''}（${f.src || ''}${f.date ? '，' + f.date : ''}）`);
+    const factBlock = facts.length
+      ? '\n\n圓桌事實清單（工具硬證據，引用標 [FM編號] 或 [FinMind]）：\n' + facts.join('\n')
+      : '';
+    return { text: '圓桌結論：\n' + verdict.slice(0, 6000) + factBlock + artNote(art) };
   }
 
   // ---- 生影片 / 圖片動畫 ----

@@ -248,6 +248,13 @@ import {
   type ResearchSource,
 } from './reportArtifactCore';
 import { saveReportArtifact } from './reportStore';
+import {
+  evidenceAppendixLines,
+  extractToolEvidence,
+  filterFalseVerifierIssues,
+  formatEvidenceForVerifier,
+  type ToolEvidence,
+} from './evidenceCore';
 
 // 取消錯誤已一般化到 appError（強化階段 4）：共用 '__APP_ABORT__'，
 // 舊 '__CEO_ABORT__' 仍被 isAbortError 認得，CEO 行為不變。
@@ -519,6 +526,22 @@ function collectResearchSources(ctx: RunCtx, output: string): ResearchSource[] {
   return extractSources(texts);
 }
 
+/**
+ * 工具硬證據蒐集（v0.50.104）：只認工具結果與系統注入（【工具結果】／
+ * 【編譯成功…】），不認模型自己的產出——FinMind 卡、圓桌 FM 事實、編譯
+ * 成功、檔案存檔本身就是證明，驗證與來源附錄共用，不需要 URL。
+ */
+function collectToolEvidence(ctx: RunCtx): ToolEvidence[] {
+  const texts: string[] = [];
+  for (const m of ctx.messages) {
+    if (m.role !== 'user' || typeof m.content !== 'string') continue;
+    if (m.content.includes('【工具結果】') || m.content.includes('【編譯成功')) {
+      texts.push(m.content);
+    }
+  }
+  return extractToolEvidence(texts);
+}
+
 export interface FinalizedOutput {
   text: string;
   report?: { title: string; fileName: string; uri?: string; location: string; ragSaved: boolean };
@@ -572,7 +595,12 @@ async function runCrossModelVerification(
     output,
     planSteps: opts.isPlan ? undefined : plan?.steps?.map((st) => st.title + '（' + st.status + '）'),
     actions: ctx.recentActions,
-    sources: formatSourcesForVerifier(collectResearchSources(ctx, output)),
+    sources: [
+      formatSourcesForVerifier(collectResearchSources(ctx, output)),
+      formatEvidenceForVerifier(collectToolEvidence(ctx)),
+    ]
+      .filter(Boolean)
+      .join('\n\n'),
     outputLabel: opts.isPlan ? '助理提出的計畫' : '助理的完成總結／答覆',
   });
   const failOpen = (reason: string): FinishCheckOutcome => {
@@ -641,7 +669,28 @@ async function runCrossModelVerification(
       );
       ctx.callsThisRun += 1;
       ctx.tokensThisRun += res.tokens;
-      const verdict = parseVerifierVerdict(res.text);
+      const rawVerdict = parseVerifierVerdict(res.text);
+      // 程式過濾誤判（v0.50.104）：數字在 FinMind 證據卡上、或拿不同指標
+      // （股價 vs MA20/MA60）互比判矛盾的，不退回、不註記
+      const verdict = rawVerdict
+        ? (() => {
+            const { kept, dropped } = filterFalseVerifierIssues(
+              rawVerdict.issues,
+              collectToolEvidence(ctx),
+            );
+            if (dropped.length) {
+              recordDiag({
+                category: 'tool',
+                source: 'ceo.verifier',
+                message:
+                  '驗證誤判已由硬證據過濾 ' + dropped.length + ' 項：' +
+                  dropped.map(formatIssueLine).join('；'),
+                meta: { verifier: label, dropped: dropped.length },
+              });
+            }
+            return { verdict: kept.length ? ('issues' as const) : ('pass' as const), issues: kept };
+          })()
+        : null;
       if (!verdict) {
         lastError = label + ' 回覆無法解析';
         recordDiag({
@@ -745,7 +794,11 @@ async function runFinishSelfCheck(
     // 研究報告先補來源附錄再驗證，驗證者看得到附錄與研究來源（v0.50.86）
     const withSources =
       ctx.kind !== 'app' && isResearchRequirement(ctx.task.requirement)
-        ? ensureSourceAppendix(summary, collectResearchSources(ctx, summary))
+        ? ensureSourceAppendix(
+            summary,
+            collectResearchSources(ctx, summary),
+            evidenceAppendixLines(collectToolEvidence(ctx)),
+          )
         : summary;
     return runCrossModelVerification(ctx, withSources, { important: vGate.important });
   }

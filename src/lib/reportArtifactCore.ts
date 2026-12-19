@@ -81,15 +81,34 @@ return SOURCE_SECTION_RE.test(output || '');
 * 保證研究報告有「資料來源」附錄：已有附錄就只補上附錄裡沒有的來源；
 * 沒有附錄就整段補上。來源為空時明寫「未取得可引用來源」，不假裝有。
 */
-export function ensureSourceAppendix(output: string, sources: ResearchSource[]): string {
+export function ensureSourceAppendix(
+output: string,
+sources: ResearchSource[],
+/** 工具硬證據附錄條目（v0.50.104）：FinMind 資料集＋日期、編譯結果等，不需要 URL */
+evidenceLines: string[] = [],
+): string {
 const text = (output || '').trimEnd();
 const missing = (sources || []).filter((s) => s.url &&!text.includes(s.url));
+const missingEvidence = (evidenceLines || []).filter(
+(l) => l && !text.includes(l.slice(0, 24)),
+);
 if (hasSourceAppendix(text)) {
-if (!missing.length) return text;
-return text + '\n' + missing.map((s, i) => formatSourceLine(s, i)).join('\n');
+if (!missing.length && !missingEvidence.length) return text;
+const base = (sources || []).length;
+return (
+text + '\n' +
+[
+...missing.map((s, i) => formatSourceLine(s, base + i)),
+...missingEvidence.map((l, i) => `${base + missing.length + i + 1}. ${l}`),
+].join('\n')
+);
 }
-const lines = (sources || []).length
-? (sources || []).map((s, i) => formatSourceLine(s, i)).join('\n')
+const all = [
+...(sources || []).map((s, i) => formatSourceLine(s, i)),
+...(evidenceLines || []).map((l, i) => `${(sources || []).length + i + 1}. ${l}`),
+];
+const lines = all.length
+? all.join('\n')
 : '- （本次研究未取得可引用的網路來源；文中數字視為未經證實，請勿直接引用。）';
 return text + '\n\n## 資料來源\n' + lines;
 }
@@ -159,6 +178,7 @@ export const REPORT_SAVE_PROMPT =
 '\u3010報告自動存檔\u3011長報告／研究／分析產出由 App 自動存成 Markdown 檔案、加入紀錄（RAG）並登記產物索引，' +
 '聊天裡會出現報告卡（可開啟／下載／分享）。你不需要、也不可以問使用者要存到哪裡、要不要存，' +
 '更不要提供「存紀錄或下載文字檔」之類的選項；finish 時直接說報告已自動存檔即可。' +
-'研究型任務：每個關鍵數字／事實宣稱要在句中標來源（機構名＋年份或 [S編號]），' +
+'研究型任務：每個關鍵數字／事實宣稱要在句中標來源（機構名＋年份、[S編號] 或 [FinMind]），' +
 '文末必須有「## 資料來源」附錄，逐條列出實際查到的來源標題、URL 與日期；' +
+'FinMind 數據卡的數字句中標 [FinMind] 與日期，附錄列 FinMind 資料集＋日期就是合格來源，不用另外找 URL；' +
 '查不到來源的數字不要寫，或明寫「未經證實」。絕不編造來源、機構數字或日期。';
