@@ -3,6 +3,8 @@
 // 「注意事項」注入 CEO prompt；能力探測（JSON／格式／工具呼叫，不看速度）
 // 的評分與降權判定也在這裡，執行層在 failureLearning.ts。
 
+import { backupCorruptValue } from './storageCore.ts';
+
 export interface DiagLike {
 t: number;
 category: string;
@@ -441,17 +443,22 @@ return null;
 }
 
 export function loadCautionNotes(): CautionNote[] {
+let raw: string | null | undefined = null;
 try {
-const raw = storage()?.getItem(NOTES_KEY);
+raw = storage()?.getItem(NOTES_KEY);
 if (!raw) return [];
 const arr = JSON.parse(raw) as unknown;
-if (!Array.isArray(arr)) return [];
+if (!Array.isArray(arr)) {
+backupCorruptValue(NOTES_KEY, raw);
+return [];
+}
 return arr.filter(
 (n): n is CautionNote =>
 !!n && typeof n === 'object' && typeof (n as CautionNote).key === 'string' &&
 typeof (n as CautionNote).text === 'string',
 );
 } catch {
+if (raw) backupCorruptValue(NOTES_KEY, raw);
 return [];
 }
 }
@@ -494,8 +501,9 @@ lastRunAt: number;
 }
 
 export function loadHealthStore(): HealthStore {
+let raw: string | null | undefined = null;
 try {
-const raw = storage()?.getItem(HEALTH_KEY);
+raw = storage()?.getItem(HEALTH_KEY);
 if (raw) {
 const p = JSON.parse(raw) as Partial<HealthStore>;
 return {
@@ -504,7 +512,7 @@ lastRunAt: typeof p.lastRunAt === 'number'? p.lastRunAt: 0,
 };
 }
 } catch {
-/* 讀不到就當沒探測過 */
+if (raw) backupCorruptValue(HEALTH_KEY, raw);
 }
 return { byKey: {}, lastRunAt: 0};
 }

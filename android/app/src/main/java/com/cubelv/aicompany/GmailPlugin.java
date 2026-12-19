@@ -13,8 +13,11 @@ import java.util.Comparator;
 import java.util.Date;
 import java.util.List;
 import java.util.Properties;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 
 import javax.mail.Address;
 import javax.mail.AuthenticationFailedException;
@@ -64,14 +67,40 @@ public class GmailPlugin extends Plugin {
     private static final int TIMEOUT_MS = 25000;
     private static final int MAX_BODY_CHARS = 8000;
 
-    private final ExecutorService executor = Executors.newSingleThreadExecutor();
+    /** 單執行緒＋有界 queue：大量呼叫不會無限累積（滿了直接回錯誤） */
+    private final ExecutorService executor = new ThreadPoolExecutor(
+            1, 1, 0L, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(8));
 
     private interface MailTask {
         JSObject run() throws Exception;
     }
 
+    /** 寄信階段追蹤：sendMessage 已開始後的逾時＝可能已寄出 */
+    private static final class SendPhase {
+        volatile boolean sending;
+        volatile String messageId;
+    }
+
     private void runAsync(PluginCall call, String email, String password, MailTask task) {
-        executor.execute(() -> {
+        runAsync(call, email, password, task, null);
+    }
+
+    private void runAsync(PluginCall call, String email, String password, MailTask task,
+                          SendPhase phase) {
+        try {
+            executor.execute(() -> runTask(call, password, task, phase));
+        } catch (RejectedExecutionException e) {
+            JSObject ret = new JSObject();
+            ret.put("ok", false);
+            ret.put("errorType", "other");
+            ret.put("error", "郵件佇列已滿，請稍後再試");
+            if (phase != null && phase.messageId != null) ret.put("messageId", phase.messageId);
+            call.resolve(ret);
+        }
+    }
+
+    private void runTask(PluginCall call, String password, MailTask task, SendPhase phase) {
+        {
             try {
                 JSObject ret = task.run();
                 ret.put("ok", true);
@@ -81,9 +110,16 @@ public class GmailPlugin extends Plugin {
                 ret.put("ok", false);
                 ret.put("errorType", classify(e));
                 ret.put("error", sanitize(messageOf(e), password));
+                if (phase != null) {
+                    if (phase.messageId != null) ret.put("messageId", phase.messageId);
+                    // 已進入 sendMessage 後的網路逾時：信可能已寄出，不要重寄
+                    if (phase.sending && "network".equals(classify(e))) {
+                        ret.put("possiblySent", true);
+                    }
+                }
                 call.resolve(ret);
             }
-        });
+        }
     }
 
     private String classify(Exception e) {
@@ -115,7 +151,14 @@ public class GmailPlugin extends Plugin {
     private String sanitize(String s, String password) {
         if (s == null) return "";
         String out = s;
-        if (password != null && !password.isEmpty()) out = out.replace(password, "******");
+        if (password != null && !password.isEmpty()) {
+            out = out.replace(password, "******");
+            if (password.length() == 16) {
+                String spaced = password.substring(0, 4) + " " + password.substring(4, 8)
+                        + " " + password.substring(8, 12) + " " + password.substring(12, 16);
+                out = out.replace(spaced, "******");
+            }
+        }
         return out;
     }
 
@@ -127,6 +170,7 @@ public class GmailPlugin extends Plugin {
         p.put("mail.imaps.ssl.enable", "true");
         p.put("mail.imaps.connectiontimeout", String.valueOf(TIMEOUT_MS));
         p.put("mail.imaps.timeout", String.valueOf(TIMEOUT_MS));
+        p.put("mail.imaps.writetimeout", String.valueOf(TIMEOUT_MS));
         p.put("mail.transport.protocol", "smtps");
         p.put("mail.smtps.host", SMTP_HOST);
         p.put("mail.smtps.port", String.valueOf(SMTP_PORT));
@@ -134,6 +178,7 @@ public class GmailPlugin extends Plugin {
         p.put("mail.smtps.auth", "true");
         p.put("mail.smtps.connectiontimeout", String.valueOf(TIMEOUT_MS));
         p.put("mail.smtps.timeout", String.valueOf(TIMEOUT_MS));
+        p.put("mail.smtps.writetimeout", String.valueOf(TIMEOUT_MS));
         return Session.getInstance(p, new javax.mail.Authenticator() {
             @Override
             protected PasswordAuthentication getPasswordAuthentication() {
@@ -306,6 +351,9 @@ public class GmailPlugin extends Plugin {
         final String to = trimOrEmpty(call.getString("to", ""));
         final String subject = call.getString("subject", "");
         final String body = call.getString("body", "");
+        final String messageId = call.getString("messageId", "");
+        final SendPhase phase = new SendPhase();
+        phase.messageId = messageId == null || messageId.isEmpty() ? null : messageId;
         runAsync(call, email, password, () -> {
             Session session = session(email, password);
             MimeMessage msg = new MimeMessage(session);
@@ -314,9 +362,14 @@ public class GmailPlugin extends Plugin {
             msg.setSubject(subject == null ? "" : subject, "UTF-8");
             msg.setText(body == null ? "" : body, "UTF-8");
             msg.setSentDate(new Date());
+            if (phase.messageId != null) {
+                // 自訂 Message-ID：逾時可能已寄出時可到寄件備份核對，避免重寄
+                msg.setHeader("Message-ID", phase.messageId);
+            }
             Transport transport = session.getTransport("smtps");
             try {
                 transport.connect(SMTP_HOST, SMTP_PORT, email, password);
+                phase.sending = true;
                 transport.sendMessage(msg, msg.getAllRecipients());
             } finally {
                 try {
@@ -326,8 +379,9 @@ public class GmailPlugin extends Plugin {
             }
             JSObject ret = new JSObject();
             ret.put("to", to);
+            if (phase.messageId != null) ret.put("messageId", phase.messageId);
             return ret;
-        });
+        }, phase);
     }
 
     private static String trimOrEmpty(String s) {

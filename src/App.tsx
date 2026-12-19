@@ -148,6 +148,18 @@ export default function App() {
     };
   }, []);
 
+  // 同步還原後重新讀金鑰／設定，避免舊 in-memory 狀態蓋回還原結果（v0.50.89）
+  useEffect(() => {
+    const onSyncApplied = () => {
+      void Promise.all([loadKeys(), loadSettings()]).then(([k, s]) => {
+        setKeys(k);
+        setSettings(s);
+      }).catch(() => undefined);
+    };
+    window.addEventListener('ai-company:sync-applied', onSyncApplied);
+    return () => window.removeEventListener('ai-company:sync-applied', onSyncApplied);
+  }, []);
+
   // 加密跨裝置同步自動上傳（v0.50.57）：每 30 秒檢查內容有沒有變，
   // 有開開關＋本次開啟填過同步密碼才會上傳，內部有節流；沒開就幾乎零成本
   useEffect(() => {
@@ -190,7 +202,7 @@ export default function App() {
         .then((r) => {
           if (r.changed) {
             setKeys(r.keys);
-            void saveKeys(r.keys).catch(() => undefined);
+            void saveKeys(r.keys, { mergeBase: k }).catch(() => undefined);
           }
         })
         .catch(() => undefined);

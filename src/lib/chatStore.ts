@@ -17,6 +17,9 @@ import { createStreamThrottle } from './streamThrottle';
 import { formatMemoryPrompt } from './memoryProfile';
 import { ARTIFACT_FORMAT_PROMPT } from './artifactCardCore';
 import { scheduleMemoryExtraction } from './memoryExtract';
+import { isPersistPaused } from './persistGuard';
+import { backupCorruptValue } from './storageCore';
+import { recordTombstone, recordTombstones } from './tombstoneCore';
 
 export interface ChatMsg {
   id: string;
@@ -102,6 +105,7 @@ export function useChatState(): ChatState {
 }
 
 async function persist(): Promise<void> {
+  if (isPersistPaused()) return; // 同步還原中：舊 in-memory 狀態不可蓋回還原結果
   const write = async (messages: ChatMsg[]) => {
     await Preferences.set({ key: STORAGE, value: JSON.stringify(messages) });
   };
@@ -169,10 +173,20 @@ async function migrateOldMedia(): Promise<void> {
 }
 
 export async function hydrateChat(): Promise<void> {
+  let raw: string | null = null;
   try {
     const { value } = await Preferences.get({ key: STORAGE });
-    if (!value) return;
+    raw = value;
+    if (!value) {
+      set({ messages: [] });
+      return;
+    }
     const parsed = JSON.parse(value);
+    if (!Array.isArray(parsed)) {
+      backupCorruptValue(STORAGE, value);
+      set({ messages: [] });
+      return;
+    }
     if (Array.isArray(parsed)) {
       // 舊版存的訊息沒有 videos、audios 欄位，讀回來時補空陣列；單筆壞掉只丟那一筆
       const clean: ChatMsg[] = [];
@@ -196,8 +210,14 @@ export async function hydrateChat(): Promise<void> {
       void migrateOldMedia();
     }
   } catch {
-    // 壞掉就當沒有，不要把整個 App 停住
+    if (raw) backupCorruptValue(STORAGE, raw);
+    set({ messages: [] });
   }
+}
+
+/** 同步還原後重新讀取（v0.50.89） */
+export async function rehydrateChat(): Promise<void> {
+  await hydrateChat();
 }
 
 export function setSelectedKey(id: string): void {
@@ -265,6 +285,7 @@ export function pushLiveLine(text: string, translation: string): void {
 export function clearChat(): void {
   abort?.abort();
   abort = null;
+  recordTombstones(state.messages.map((m) => ({ kind: 'conversation' as const, id: m.id })));
   // 地端大腦也一起忘掉前文，不然清完畫面它還記得剛剛聊過什麼
   if (isNative()) void LocalModel.localChatReset().catch(() => undefined);
   set({ messages: [], busy: false, stage: '', error: '' });
@@ -272,6 +293,7 @@ export function clearChat(): void {
 }
 
 export function deleteMessage(id: string): void {
+  recordTombstone('conversation', id);
   set({ messages: state.messages.filter((m) => m.id !== id) });
   void persist();
 }

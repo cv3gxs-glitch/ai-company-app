@@ -1,7 +1,11 @@
 import { Preferences } from '@capacitor/preferences';
 import { DEFAULT_WEB_SETTINGS, type WebToolSettings } from './web';
 import { purposesForModel, PROVIDER_PURPOSE_TAGS, type ModelPurposeTag, type RoutingPreference } from './modelRouter';
-import { dedupeKeyEntries } from './keyDedupeCore';
+import { dedupeKeyEntries, mergeKeysForSave } from './keyDedupeCore';
+import { backupCorruptValue } from './storageCore';
+import { clearTombstone, diffFieldTombstones, recordTombstones } from './tombstoneCore';
+
+export { mergeKeysForSave };
 
 export type { RoutingPreference };
 
@@ -32,6 +36,8 @@ export interface KeyEntry {
   accountId?: string;
   apiKey: string;
   createdAt: number;
+  /** 最後編輯時間（v0.50.89 同步合併判定；舊條目沒有就用 createdAt） */
+  updatedAt?: number;
   /** 這個模型能不能看圖；沒填就照 provider 預設 */
   vision?: boolean;
   /** 這組金鑰能不能生圖；沒填就照 provider 預設 */
@@ -194,7 +200,10 @@ export async function loadKeys(): Promise<KeyEntry[]> {
   if (!value) return [];
   try {
     const parsed = JSON.parse(value);
-    if (!Array.isArray(parsed)) return [];
+    if (!Array.isArray(parsed)) {
+      backupCorruptValue(KEYS_STORAGE, value);
+      return [];
+    }
     const { list, changed, idMap } = migrateKeys(parsed as KeyEntry[]);
     if (changed) await saveKeys(list);
     if (idMap.size) {
@@ -217,12 +226,54 @@ export async function loadKeys(): Promise<KeyEntry[]> {
     }
     return list;
   } catch {
+    backupCorruptValue(KEYS_STORAGE, value);
     return [];
   }
 }
 
-export async function saveKeys(keys: KeyEntry[]): Promise<void> {
-  await Preferences.set({ key: KEYS_STORAGE, value: JSON.stringify(keys) });
+/**
+ * 存金鑰清單（整包）：內容有變的條目 bump updatedAt、被移除的條目記墓碑
+ * （刪除跨裝置傳播）、重新出現的清墓碑。回傳是否存成功。
+ * opts.mergeWithCurrent：背景流程用，存檔前先與現況合併（見 mergeKeysForSave）。
+ */
+export async function saveKeys(
+  keys: KeyEntry[],
+  opts?: { mergeBase?: KeyEntry[] },
+): Promise<boolean> {
+  try {
+    const { value } = await Preferences.get({ key: KEYS_STORAGE });
+    let current: KeyEntry[] = [];
+    try {
+      const parsed = value ? (JSON.parse(value) as unknown) : [];
+      if (Array.isArray(parsed)) current = parsed as KeyEntry[];
+    } catch {
+      if (value) backupCorruptValue(KEYS_STORAGE, value);
+    }
+    const effective = opts?.mergeBase ? mergeKeysForSave(opts.mergeBase, keys, current) : keys;
+    const currentById = new Map(current.map((k) => [k.id, k]));
+    const now = Date.now();
+    const stripVolatile = (k: KeyEntry) => {
+      const { updatedAt: _u, lastSeenAt: _l, missCount: _m, ...rest } = k;
+      return JSON.stringify(rest);
+    };
+    const out = effective.map((k) => {
+      const prev = currentById.get(k.id);
+      if (!prev) return { ...k, updatedAt: k.updatedAt ?? now };
+      if (stripVolatile(k) !== stripVolatile(prev)) return { ...k, updatedAt: now };
+      return { ...k, updatedAt: k.updatedAt ?? prev.updatedAt ?? prev.createdAt };
+    });
+    await Preferences.set({ key: KEYS_STORAGE, value: JSON.stringify(out) });
+    const keptIds = new Set(out.map((k) => k.id));
+    recordTombstones(
+      current
+        .filter((k) => !keptIds.has(k.id))
+        .map((k) => ({ kind: 'key' as const, id: k.id })),
+    );
+    for (const k of out) clearTombstone('key', k.id, undefined, k.updatedAt ?? k.createdAt);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function newKeyEntry(provider: ProviderId): KeyEntry {
@@ -236,6 +287,7 @@ export function newKeyEntry(provider: ProviderId): KeyEntry {
     accountId: '',
     apiKey: '',
     createdAt: Date.now(),
+    updatedAt: Date.now(),
     vision: DEFAULT_VISION[provider],
     image: DEFAULT_IMAGE[provider],
   };
@@ -347,10 +399,23 @@ export async function loadSettings(): Promise<AppSettings> {
     }
     return merged;
   } catch {
+    backupCorruptValue(SETTINGS_STORAGE, value);
     return { ...DEFAULT_SETTINGS };
   }
 }
 
-export async function saveSettings(s: AppSettings): Promise<void> {
-  await Preferences.set({ key: SETTINGS_STORAGE, value: JSON.stringify(s) });
+export async function saveSettings(s: AppSettings): Promise<boolean> {
+  try {
+    // brainOrder 移除的元素記 field 墓碑，同步合併時不復活
+    try {
+      const prev = await loadSettings();
+      diffFieldTombstones(SETTINGS_STORAGE, 'brainOrder', prev.brainOrder, s.brainOrder);
+    } catch {
+      /* 墓碑失敗不擋存檔 */
+    }
+    await Preferences.set({ key: SETTINGS_STORAGE, value: JSON.stringify(s) });
+    return true;
+  } catch {
+    return false;
+  }
 }

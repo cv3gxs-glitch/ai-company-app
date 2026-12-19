@@ -4,6 +4,8 @@
 // 寫入前遮蔽疑似金鑰；沒有核准層，使用者在設定頁可查看／刪除／清除。
 
 import { recordDiag, redactSecrets} from './diagnostics';
+import { backupCorruptValue } from './storageCore';
+import { clearTombstone, recordTombstone, recordTombstones } from './tombstoneCore';
 
 export interface SkillRecord {
 id: string;
@@ -67,12 +69,14 @@ r.steps.length > 0
 }
 
 function load(): SkillRecord[] {
+let raw: string | null = null;
 try {
-const raw = localStorage.getItem(STORE_KEY);
+raw = localStorage.getItem(STORE_KEY);
 if (!raw) return [];
 const parsed = JSON.parse(raw) as unknown;
 if (!Array.isArray(parsed)) {
-recordDiag({ category: 'parse', source: 'skillStore.load', message: '技能格式不是陣列，已忽略'});
+backupCorruptValue(STORE_KEY, raw);
+recordDiag({ category: 'parse', source: 'skillStore.load', message: '技能格式不是陣列，已備份 _corrupt 後忽略'});
 return [];
 }
 return parsed.filter(isSkill).map((e) => ({
@@ -86,16 +90,17 @@ createdAt: Number(e.createdAt) || Date.now(),
 updatedAt: Number(e.updatedAt) || Date.now(),
 })).filter((e) => e.steps.length > 0);
 } catch (e) {
+if (raw) backupCorruptValue(STORE_KEY, raw);
 recordDiag({
 category: 'parse',
 source: 'skillStore.load',
-message: '技能讀取失敗，已忽略：' + (e instanceof Error? e.message: String(e)),
+message: '技能讀取失敗，已備份 _corrupt 後忽略：' + (e instanceof Error? e.message: String(e)),
 });
 return [];
 }
 }
 
-function save(skills: SkillRecord[]): void {
+function save(skills: SkillRecord[]): boolean {
 try {
 let out = skills;
 if (out.length > MAX_SKILLS) {
@@ -105,8 +110,9 @@ out = [...out]
 .slice(out.length - MAX_SKILLS);
 }
 localStorage.setItem(STORE_KEY, JSON.stringify(out));
+return true;
 } catch {
-/* 存不下就算了，不能影響主流程 */
+return false;
 }
 }
 
@@ -149,7 +155,8 @@ existing.name = name;
 if (description) existing.description = description;
 existing.steps = steps;
 existing.updatedAt = now;
-save(skills);
+if (!save(skills)) return null;
+clearTombstone('skill', existing.id, normalizeSkillName(name), now);
 return existing;
 }
 const rec: SkillRecord = {
@@ -162,7 +169,8 @@ createdAt: now,
 updatedAt: now,
 };
 skills.push(rec);
-save(skills);
+if (!save(skills)) return null;
+clearTombstone('skill', rec.id, normalizeSkillName(name), now);
 return rec;
 } catch {
 return null;
@@ -192,7 +200,7 @@ const rec = skills.find((s) => s.id === found.id);
 if (!rec) return null;
 rec.usageCount += 1;
 rec.lastUsedAt = now;
-save(skills);
+if (!save(skills)) return null;
 return rec;
 } catch {
 return null;
@@ -202,9 +210,11 @@ return null;
 export function removeSkill(id: string): boolean {
 try {
 const skills = load();
+const target = skills.find((s) => s.id === id);
 const next = skills.filter((s) => s.id!== id);
-if (next.length === skills.length) return false;
-save(next);
+if (!target || next.length === skills.length) return false;
+if (!save(next)) return false;
+recordTombstone('skill', id, normalizeSkillName(target.name));
 return true;
 } catch {
 return false;
@@ -213,7 +223,13 @@ return false;
 
 export function clearSkills(): void {
 try {
+const skills = load();
 localStorage.removeItem(STORE_KEY);
+recordTombstones(skills.map((s) => ({
+kind: 'skill' as const,
+id: s.id,
+identity: normalizeSkillName(s.name),
+})));
 } catch {
 /* ignore */
 }
@@ -258,7 +274,8 @@ return lines.length > 1? lines.join('\n'): '';
 }
 
 /** 整批取代技能（v0.50.57 跨裝置同步還原用）：清洗後存檔，合併判定在 encryptedSync。 */
-export function replaceSkills(skills: SkillRecord[]): number {
+export function replaceSkills(skills: SkillRecord[]): boolean {
+  const before = load();
   const clean = skills
     .filter(isSkill)
     .map((e) => ({
@@ -272,6 +289,19 @@ export function replaceSkills(skills: SkillRecord[]): number {
       updatedAt: Number(e.updatedAt) || Date.now(),
     }))
     .filter((e) => e.steps.length > 0);
-  save(clean);
-  return clean.length;
+  if (!save(clean)) return false;
+  const keptIds = new Set(clean.map((e) => e.id));
+  const keptNames = new Set(clean.map((e) => normalizeSkillName(e.name)));
+  recordTombstones(
+    before
+      .filter((e) => !keptIds.has(e.id))
+      .map((e) => ({
+        kind: 'skill' as const,
+        id: e.id,
+        identity: keptNames.has(normalizeSkillName(e.name))
+          ? undefined
+          : normalizeSkillName(e.name),
+      })),
+  );
+  return true;
 }

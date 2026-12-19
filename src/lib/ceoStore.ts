@@ -3,6 +3,9 @@ import { Preferences } from '@capacitor/preferences';
 import { offloadMediaList } from './mediaStore';
 import { cancelTaskRecord, createTaskRecord, transitionTask } from './taskMachine';
 import { mergeCheckpoint } from './ceoSafetyCore';
+import { isPersistPaused } from './persistGuard';
+import { backupCorruptValue } from './storageCore';
+import { recordTombstone, recordTombstones } from './tombstoneCore';
 
 /** CEO 分頁的對話訊息 */
 export interface CeoMetaGroup {
@@ -388,6 +391,7 @@ function compactCeoTaskHistory(list: CeoTask[]): { list: CeoTask[]; dropped: str
 }
 
 async function persistMessages(): Promise<void> {
+  if (isPersistPaused()) return;
   try {
     await Preferences.set({
       key: CHAT_STORAGE,
@@ -416,6 +420,7 @@ async function persistMessages(): Promise<void> {
 }
 
 async function persistTasks(): Promise<void> {
+  if (isPersistPaused()) return;
   try {
     await Preferences.set({
       key: TASKS_STORAGE,
@@ -495,6 +500,22 @@ export async function hydrateCeo(): Promise<void> {
   return hydrating;
 }
 
+/** 同步還原後重新讀取全部 CEO 狀態（保留執行中 runtime 欄位，v0.50.89） */
+export async function rehydrateCeo(): Promise<void> {
+  if (hydrating) await hydrating.catch(() => undefined);
+  const runtime = {
+    busy: state.busy,
+    stage: state.stage,
+    activeTaskId: state.activeTaskId,
+    activity: state.activity,
+    streamingText: state.streamingText,
+    unread: state.unread,
+  };
+  hydrated = false;
+  await hydrateCeo();
+  if (runtime.busy) set(runtime);
+}
+
 async function hydrateCeoOnce(): Promise<void> {
   let loadError = '';
   try {
@@ -514,8 +535,11 @@ async function hydrateCeoOnce(): Promise<void> {
           groups = (g as CeoMetaGroup[])
             .filter((x) => x && typeof x.id === 'string' && x.id)
             .map((x) => ({ id: x.id, name: String(x.name || '1'), createdAt: Number(x.createdAt) || 0 }));
+        } else {
+          backupCorruptValue(GROUPS_STORAGE, groupsPref.value);
         }
       } catch {
+        backupCorruptValue(GROUPS_STORAGE, groupsPref.value);
         groups = [];
       }
     }
@@ -528,7 +552,9 @@ async function hydrateCeoOnce(): Promise<void> {
       try {
         const q = JSON.parse(queued.value);
         if (Array.isArray(q)) queue = (q as CeoQueueItem[]).map((x) => ({ ...x, groupId: x.groupId || groups[0].id }));
+        else backupCorruptValue(QUEUE_STORAGE, queued.value);
       } catch {
+        backupCorruptValue(QUEUE_STORAGE, queued.value);
         queue = [];
       }
     }
@@ -556,6 +582,7 @@ async function hydrateCeoOnce(): Promise<void> {
         // 這份壞了：先備一份原始字串，再把看起來完好的每一則救回來，不要整份丟掉
         loadError = '舊的 CEO 對話紀錄格式有問題，已保留備份，可用的訊息會照常顯示。';
         try {
+          backupCorruptValue(CHAT_STORAGE, chat.value);
           await Preferences.set({ key: CHAT_STORAGE + '_bak', value: chat.value.slice(0, 200000) });
         } catch {
           /* 備份也存不下就算了 */
@@ -597,6 +624,7 @@ async function hydrateCeoOnce(): Promise<void> {
         }
       } catch {
         try {
+          backupCorruptValue(TASKS_STORAGE, tasks.value);
           await Preferences.set({ key: TASKS_STORAGE + '_bak', value: tasks.value.slice(0, 200000) });
         } catch {
           /* 備份也存不下就算了 */
@@ -817,6 +845,7 @@ export function updateCeoMessage(id: string, patch: Partial<CeoMsg>): void {
 }
 
 export function deleteCeoMessage(id: string): void {
+  recordTombstone('ceo-conversation', id);
   set({ messages: state.messages.filter((m) => m.id !== id) });
   void persistMessages();
 }
@@ -948,6 +977,10 @@ export function clearCeoStreaming(): void {
 export function clearCeoChat(): void {
   if (state.busy) return;
   const gid = state.activeGroupId;
+  recordTombstones([
+    ...state.messages.filter((m) => m.groupId === gid).map((m) => ({ kind: 'ceo-conversation' as const, id: m.id })),
+    ...state.tasks.filter((t) => t.groupId === gid).map((t) => ({ kind: 'ceo-task' as const, id: t.id })),
+  ]);
   const gone = state.tasks.filter((t) => t.groupId === gid).map((t) => t.id);
   for (const id of gone) void clearCeoCheckpoint(id);
   for (const q of state.queue.filter((q) => q.groupId === gid)) cancelTaskRecord(ceoQueueTaskId(q.id), '已取消排隊');
@@ -968,6 +1001,7 @@ export function clearCeoChat(): void {
 // ---- 對話分組 ----
 
 async function persistGroups(): Promise<void> {
+  if (isPersistPaused()) return;
   try {
     await Promise.all([
       Preferences.set({ key: GROUPS_STORAGE, value: JSON.stringify(state.groups) }),
@@ -1011,6 +1045,11 @@ export function deleteCeoGroup(id: string): boolean {
   if (state.busy && state.tasks.some((t) => t.groupId === id && (t.status === 'running' || t.status === 'planning' || t.id === state.activeTaskId))) return false;
   const groups = state.groups.filter((g) => g.id !== id);
   if (groups.length === state.groups.length) return false;
+  recordTombstones([
+    { kind: 'ceo-group' as const, id },
+    ...state.messages.filter((m) => m.groupId === id).map((m) => ({ kind: 'ceo-conversation' as const, id: m.id })),
+    ...state.tasks.filter((t) => t.groupId === id).map((t) => ({ kind: 'ceo-task' as const, id: t.id })),
+  ]);
   const gone = state.tasks.filter((t) => t.groupId === id).map((t) => t.id);
   for (const tid of gone) void clearCeoCheckpoint(tid);
   for (const q of state.queue.filter((q) => q.groupId === id)) cancelTaskRecord(ceoQueueTaskId(q.id), '已取消排隊');
@@ -1048,6 +1087,7 @@ export function groupOf(stateNow: CeoState, groupId?: string): { messages: CeoMs
 // ---- 訊息佇列：任務還在跑時先排隊，做完自動接著處理 ----
 
 async function persistQueue(): Promise<void> {
+  if (isPersistPaused()) return;
   try {
     await Preferences.set({ key: QUEUE_STORAGE, value: JSON.stringify(state.queue) });
   } catch {

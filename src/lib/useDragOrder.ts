@@ -2,18 +2,22 @@
 // 元素只要加 data-drag-id，flex 排列的容器套上 bind 即可。
 
 import { useEffect, useRef, useState } from 'react';
+import { backupCorruptValue } from './storageCore';
 
 const PREFIX = 'ai_company_drag_order_v1_';
 
 function loadOrder(key: string, ids: string[]): string[] {
   let saved: string[] = [];
+  let raw: string | null = null;
   try {
-    const raw = localStorage.getItem(PREFIX + key);
+    raw = localStorage.getItem(PREFIX + key);
     if (raw) {
       const parsed = JSON.parse(raw);
       if (Array.isArray(parsed)) saved = parsed.filter((x): x is string => typeof x === 'string');
+      else backupCorruptValue(PREFIX + key, raw);
     }
   } catch {
+    if (raw) backupCorruptValue(PREFIX + key, raw);
     saved = [];
   }
   return mergeOrder(saved, ids);

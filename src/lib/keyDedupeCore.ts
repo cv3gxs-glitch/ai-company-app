@@ -12,6 +12,8 @@ export interface DedupeEntry {
   accountId?: string;
   apiKey: string;
   createdAt: number;
+  /** 最後編輯時間（v0.50.89 同步合併判定；舊條目沒有就用 createdAt） */
+  updatedAt?: number;
   vision?: boolean;
   image?: boolean;
   autoManaged?: boolean;
@@ -107,6 +109,7 @@ export function dedupeKeyEntries<T extends DedupeEntry>(
       vision: winner.vision || loser.vision,
       image: winner.image || loser.image,
       createdAt: Math.min(winner.createdAt || loser.createdAt, loser.createdAt || winner.createdAt),
+      updatedAt: Math.max(winner.updatedAt || 0, loser.updatedAt || 0) || undefined,
       discoveredAt: winner.discoveredAt ?? loser.discoveredAt,
       lastSeenAt: Math.max(winner.lastSeenAt || 0, loser.lastSeenAt || 0) || undefined,
       missCount: Math.min(winner.missCount ?? 0, loser.missCount ?? 0),
@@ -114,4 +117,48 @@ export function dedupeKeyEntries<T extends DedupeEntry>(
   });
   const out = order.map((s) => s.entry);
   return { keys: out, idMap, removed: keys.length - out.length };
+}
+
+/**
+ * 背景流程（夜間模型同步／探測）存回金鑰時與現況合併，不整包覆寫（v0.50.89）：
+ * base＝流程開始時讀到的清單，next＝流程算出的清單，current＝存檔當下的清單。
+ * - 流程期間使用者新增的條目保留；使用者刪掉的條目不被流程復活。
+ * - 流程刪除的條目（base 有、next 沒有）刪掉，除非使用者期間編輯過（updatedAt 變新）。
+ * - 同 id 欄位：使用者期間改過的欄位（與 base 不同）保留使用者版本，其餘用 next。
+ */
+export function mergeKeysForSave<T extends DedupeEntry>(base: T[], next: T[], current: T[]): T[] {
+  const baseById = new Map(base.map((k) => [k.id, k]));
+  const nextById = new Map(next.map((k) => [k.id, k]));
+  const out: T[] = [];
+  for (const cur of current) {
+    const b = baseById.get(cur.id);
+    const n = nextById.get(cur.id);
+    if (!b) {
+      out.push(cur); // 使用者期間新增
+      continue;
+    }
+    if (!n) {
+      // 流程刪掉：使用者期間編輯過就保留
+      if ((cur.updatedAt || 0) > (b.updatedAt || 0)) out.push(cur);
+      continue;
+    }
+    const merged: Record<string, unknown> = { ...(n as Record<string, unknown>) };
+    const baseRec = b as Record<string, unknown>;
+    const curRec = cur as Record<string, unknown>;
+    for (const field of Object.keys(curRec)) {
+      if (field === 'updatedAt') continue;
+      if (JSON.stringify(curRec[field]) !== JSON.stringify(baseRec[field])) {
+        merged[field] = curRec[field];
+      }
+    }
+    merged.updatedAt = Math.max(n.updatedAt || 0, cur.updatedAt || 0) || undefined;
+    out.push(merged as T);
+  }
+  const currentIds = new Set(current.map((k) => k.id));
+  for (const n of next) {
+    if (currentIds.has(n.id)) continue;
+    if (baseById.has(n.id)) continue; // 使用者期間刪掉，不復活
+    out.push(n); // 流程新增
+  }
+  return out;
 }

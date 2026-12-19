@@ -6,6 +6,7 @@
 // 純邏輯（parse/merge/晉升判定）與 fetch 分開，方便 runtime 測試。
 
 import { recordDiag } from './diagnostics';
+import { backupCorruptValue } from './storageCore';
 import { applyEliteRoster, type RosterStats } from './eliteRosterCore';
 import { healthRecordFor } from './failureLearningCore';
 import { isPaymentErrorText, shouldIsolateFromHistory } from './paidModelCore';
@@ -49,8 +50,9 @@ const STATE_KEY = 'ai-company-model-sync-v1';
 export const MODEL_SYNC_THROTTLE_MS = 12 * 60 * 60 * 1000;
 
 export function loadModelSyncState(): ModelSyncState {
+  let raw: string | null = null;
   try {
-    const raw = localStorage.getItem(STATE_KEY);
+    raw = localStorage.getItem(STATE_KEY);
     if (raw) {
       const p = JSON.parse(raw) as Partial<ModelSyncState>;
       return {
@@ -64,7 +66,7 @@ export function loadModelSyncState(): ModelSyncState {
       };
     }
   } catch {
-    /* 讀不到就當沒同步過 */
+    if (raw) backupCorruptValue(STATE_KEY, raw);
   }
   return { lastSyncAt: 0, added: [], removed: [], demoted: [], promoted: [], paidIsolated: [], errors: [] };
 }

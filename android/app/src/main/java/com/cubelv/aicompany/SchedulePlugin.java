@@ -76,15 +76,7 @@ public class SchedulePlugin extends Plugin {
     public void cancelSchedule(PluginCall call) {
         String id = call.getString("id", "");
         if (id != null && !id.isEmpty()) {
-            ScheduleAlarms.disarm(getContext(), id);
-            // 同步清掉存檔副本，避免開機重註冊把已取消的排程復活
-            JSONArray items = ScheduleAlarms.loadItems(getContext());
-            JSONArray next = new JSONArray();
-            for (int i = 0; i < items.length(); i++) {
-                JSONObject it = items.optJSONObject(i);
-                if (it != null && !id.equals(it.optString("id"))) next.put(it);
-            }
-            ScheduleAlarms.saveItems(getContext(), next);
+            ScheduleAlarms.cancelAndRemove(getContext(), id);
         }
         JSObject ret = new JSObject();
         ret.put("ok", true);
@@ -104,12 +96,31 @@ public class SchedulePlugin extends Plugin {
         call.resolve(ret);
     }
 
+    /** JS 處理完 pending fires 後 ack（只移除已處理的，處理中被殺下次重送） */
+    @PluginMethod
+    public void ackPendingFires(PluginCall call) {
+        try {
+            JSArray keys = call.getArray("keys");
+            java.util.HashSet<String> set = new java.util.HashSet<>();
+            if (keys != null) {
+                for (int i = 0; i < keys.length(); i++) set.add(keys.getString(i));
+            }
+            ScheduleAlarms.ackPending(getContext(), set);
+        } catch (Exception ignored) {
+        }
+        JSObject ret = new JSObject();
+        ret.put("ok", true);
+        call.resolve(ret);
+    }
+
     @PluginMethod
     public void clearPendingFires(PluginCall call) {
-        try {
-            ScheduleAlarms.prefs(getContext()).edit()
-                    .putString(ScheduleAlarms.KEY_PENDING, "[]").apply();
-        } catch (Exception ignored) {
+        synchronized (ScheduleAlarms.LOCK) {
+            try {
+                ScheduleAlarms.prefs(getContext()).edit()
+                        .putString(ScheduleAlarms.KEY_PENDING, "[]").commit();
+            } catch (Exception ignored) {
+            }
         }
         JSObject ret = new JSObject();
         ret.put("ok", true);

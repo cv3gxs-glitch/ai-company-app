@@ -7,6 +7,7 @@
 // 不遷移既有儲存、不改變任何流程；寫入失敗一律吞掉。只存手機 localStorage，不上傳。
 
 import { recordDiag, redactSecrets } from './diagnostics';
+import { backupCorruptValue } from './storageCore';
 
 export type ArtifactKind = 'image' | 'video' | 'audio' | 'apk' | 'file' | 'text';
 export type ArtifactSource = 'ceo' | 'chat' | 'roundtable' | 'build' | 'tool';
@@ -44,6 +45,16 @@ function clean(text: unknown, max: number): string {
   return redactSecrets(String(text ?? '')).slice(0, max);
 }
 
+/** locator 網址 query 裡的祕密參數遮蔽（key/token/signature 等），其餘參數保留 */
+export function redactLocatorQuery(locator: string): string {
+  return redactSecrets(
+    String(locator ?? '').replace(
+      /([?&](?:key|api[_-]?key|access[_-]?token|refresh[_-]?token|token|password|passwd|secret|auth|authorization|signature|sig|x-amz-signature|x-goog-signature)=)[^&#\s"']+/gi,
+      '$1[已遮蔽]',
+    ),
+  );
+}
+
 /** 這個值看起來像 base64 本體或 dataURL 本體嗎？索引一律拒收。 */
 export function looksLikeBase64Payload(value: string): boolean {
   const v = String(value || '').trim();
@@ -69,34 +80,38 @@ function isRecord(x: unknown): x is ArtifactRecord {
 }
 
 function load(): ArtifactRecord[] {
+  let raw: string | null = null;
   try {
-    const raw = localStorage.getItem(STORE_KEY);
+    raw = localStorage.getItem(STORE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw) as unknown;
     if (!Array.isArray(parsed)) {
-      recordDiag({ category: 'parse', source: 'artifactBus.load', message: '產物索引格式不是陣列，已忽略' });
+      backupCorruptValue(STORE_KEY, raw);
+      recordDiag({ category: 'parse', source: 'artifactBus.load', message: '產物索引格式不是陣列，已備份 _corrupt 後忽略' });
       return [];
     }
     return parsed.filter(isRecord).map((r) => ({
       ...r,
       label: clean(r.label, MAX_LABEL),
-      locator: r.locator.slice(0, MAX_LOCATOR),
+      locator: redactLocatorQuery(r.locator).slice(0, MAX_LOCATOR),
       createdAt: Number(r.createdAt) || Date.now(),
     }));
   } catch (e) {
+    if (raw) backupCorruptValue(STORE_KEY, raw);
     recordDiag({
       category: 'parse',
       source: 'artifactBus.load',
-      message: '產物索引讀取失敗，已忽略：' + (e instanceof Error ? e.message : String(e)),
+      message: '產物索引讀取失敗，已備份 _corrupt 後忽略：' + (e instanceof Error ? e.message : String(e)),
     });
     return [];
   }
 }
 
-function save(records: ArtifactRecord[]): void {
+function save(records: ArtifactRecord[]): boolean {
   try {
     const out = records.length > MAX_RECORDS ? records.slice(records.length - MAX_RECORDS) : records;
     localStorage.setItem(STORE_KEY, JSON.stringify(out));
+    return true;
   } catch (e) {
     // 存不下不能影響主流程，但要留診斷，否則索引悄悄消失無從查起
     recordDiag({
@@ -104,6 +119,7 @@ function save(records: ArtifactRecord[]): void {
       source: 'artifactBus.save',
       message: '產物索引寫入失敗：' + (e instanceof Error ? e.message : String(e)),
     });
+    return false;
   }
 }
 
@@ -135,7 +151,7 @@ function makeId(): string {
  */
 export function registerArtifact(input: ArtifactInput): RegisterResult {
   try {
-    const locator = String(input.locator || '').trim();
+    const locator = redactLocatorQuery(String(input.locator || '').trim());
     if (!locator) return { ok: false, reason: 'locator 為空' };
     if (looksLikeBase64Payload(locator)) {
       return { ok: false, reason: 'locator 是 base64 本體，索引不存本體' };
@@ -226,7 +242,7 @@ export function locatorForValue(
 ): { locatorType: ArtifactLocatorType; locator: string; mime?: string; sizeBytes?: number } | null {
   const v = String(value || '').trim();
   if (!v) return null;
-  if (/^https?:\/\//i.test(v)) return { locatorType: 'url', locator: v };
+  if (/^https?:\/\//i.test(v)) return { locatorType: 'url', locator: redactLocatorQuery(v) };
   const m = /^data:([^;,]+)?(;base64)?,(.*)$/s.exec(v);
   if (m) {
     if (!storageRef) return null;
@@ -239,5 +255,5 @@ export function locatorForValue(
     };
   }
   if (looksLikeBase64Payload(v)) return null;
-  return { locatorType: 'file', locator: v };
+  return { locatorType: 'file', locator: redactLocatorQuery(v) };
 }

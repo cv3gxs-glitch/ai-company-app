@@ -5,10 +5,13 @@
 // 遮蔽／比對／節流純函式與原生 NotificationStore.java 是同一套規則，改一邊要改另一邊。
 
 import { registerPlugin } from '@capacitor/core';
-import { recordDiag } from './diagnostics';
+import { recordDiag, redactSecrets } from './diagnostics';
+import { backupCorruptValue } from './storageCore';
 import { isAndroidNative } from './scheduleNative';
 
 export interface PhoneNotification {
+  /** StatusBarNotification key（原生端去重用，舊紀錄沒有） */
+  key?: string;
   package: string;
   appName: string;
   title: string;
@@ -43,8 +46,9 @@ const CONFIG_KEY = 'ai-company-notification-config-v1';
 export const MAX_NOTIFICATIONS = 200;
 
 export function loadNotificationConfig(): NotificationConfig {
+  let raw: string | null = null;
   try {
-    const raw = localStorage.getItem(CONFIG_KEY);
+    raw = localStorage.getItem(CONFIG_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<NotificationConfig>;
       return {
@@ -54,7 +58,7 @@ export function loadNotificationConfig(): NotificationConfig {
       };
     }
   } catch {
-    /* 讀不到就用預設 */
+    if (raw) backupCorruptValue(CONFIG_KEY, raw);
   }
   return { enabled: true, keywords: [], apps: [] };
 }
@@ -116,10 +120,22 @@ export async function listPhoneNotifications(): Promise<{ items: PhoneNotificati
   try {
     const r = await NotificationsNative.getNotifications();
     const items = Array.isArray(r.items) ? r.items : [];
+    const seenKeys = new Set<string>();
+    const deduped = items
+      .filter((it) => it && typeof it.postedAt === 'number')
+      .filter((it) => {
+        if (!it.key) return true;
+        if (seenKeys.has(it.key)) return false;
+        seenKeys.add(it.key);
+        return true;
+      })
+      .map((it) => ({
+        ...it,
+        title: maskNotificationText(it.title || ''),
+        text: maskNotificationText(it.text || ''),
+      }));
     return {
-      items: items
-        .filter((it) => it && typeof it.postedAt === 'number')
-        .slice(0, MAX_NOTIFICATIONS),
+      items: deduped.slice(0, MAX_NOTIFICATIONS),
       accessGranted: !!r.accessGranted,
     };
   } catch (e) {
@@ -146,13 +162,16 @@ export async function clearPhoneNotifications(): Promise<void> {
 /** 遮蔽驗證碼與長數字串（卡號／帳號類）；一般金額、時間盡量保留 */
 export function maskNotificationText(s: string): string {
   if (!s) return '';
-  return s
-    .replace(
-      /(驗證碼|验证码|認證碼|认证码|otp|one[- ]?time (?:code|password)|verification code|security code)([^0-9]{0,12})([0-9]{4,8})/gi,
-      '$1$2******',
-    )
-    .replace(/[0-9][0-9 \-]{11,}[0-9]/g, '************')
-    .replace(/\b[0-9]{6}\b/g, '******');
+  return redactSecrets(
+    s
+      .replace(
+        /(驗證碼|验证码|認證碼|认证码|動態密碼|一次性密碼|otp|one[- ]?time (?:code|password)|verification code|security code|passcode|pin\s*碼)([^0-9A-Za-z]{0,12})([0-9A-Za-z]{4,8})/gi,
+        '$1$2******',
+      )
+      .replace(/(密碼|password|passwd)\s*(?:是|為|:|：|=)\s*\S+/gi, '$1 [已遮蔽]')
+      .replace(/[0-9][0-9 \-]{11,}[0-9]/g, '************')
+      .replace(/\b[0-9]{6}\b/g, '******'),
+  );
 }
 
 /** 重要規則：關鍵字命中標題／內容，或 App 名稱／package 命中清單（不分大小寫、子字串） */

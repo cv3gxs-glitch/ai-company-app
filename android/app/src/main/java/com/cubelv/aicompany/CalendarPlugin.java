@@ -115,10 +115,20 @@ public class CalendarPlugin extends Plugin {
             ContentUris.appendId(builder, toMs);
             String[] projection = new String[]{
                     "event_id", "title", "begin", "end", "allDay",
-                    "eventLocation", "description", "calendar_displayName"
+                    "eventLocation", "description", "calendar_displayName", "rrule"
             };
-            cursor = getContext().getContentResolver().query(
-                    builder.build(), projection, null, null, "begin ASC");
+            try {
+                cursor = getContext().getContentResolver().query(
+                        builder.build(), projection, null, null, "begin ASC");
+            } catch (Exception e) {
+                // 部分裝置 Instances 不支援 rrule 欄位：退回不帶 rrule 的查詢
+                String[] fallback = new String[]{
+                        "event_id", "title", "begin", "end", "allDay",
+                        "eventLocation", "description", "calendar_displayName"
+                };
+                cursor = getContext().getContentResolver().query(
+                        builder.build(), fallback, null, null, "begin ASC");
+            }
             if (cursor != null) {
                 int iId = cursor.getColumnIndex("event_id");
                 int iTitle = cursor.getColumnIndex("title");
@@ -128,9 +138,15 @@ public class CalendarPlugin extends Plugin {
                 int iLoc = cursor.getColumnIndex("eventLocation");
                 int iDesc = cursor.getColumnIndex("description");
                 int iCal = cursor.getColumnIndex("calendar_displayName");
+                int iRrule = cursor.getColumnIndex("rrule");
                 while (cursor.moveToNext() && events.length() < limit) {
                     JSObject ev = new JSObject();
                     ev.put("id", iId >= 0 ? String.valueOf(cursor.getLong(iId)) : "");
+                    if (iId >= 0) ev.put("eventId", String.valueOf(cursor.getLong(iId)));
+                    if (iRrule >= 0 && !cursor.isNull(iRrule)) {
+                        String rrule = cursor.getString(iRrule);
+                        if (rrule != null && !rrule.isEmpty()) ev.put("rrule", rrule);
+                    }
                     ev.put("title", iTitle >= 0 && !cursor.isNull(iTitle) ? cursor.getString(iTitle) : "");
                     ev.put("begin", iBegin >= 0 ? cursor.getLong(iBegin) : 0L);
                     ev.put("end", iEnd >= 0 ? cursor.getLong(iEnd) : 0L);

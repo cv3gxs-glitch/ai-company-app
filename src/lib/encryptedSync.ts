@@ -31,10 +31,10 @@
 //   （只留最近一份），設定頁可還原。
 // - 沒有核准層（使用者一貫要求）：按了就做，錯誤用診斷紀錄＋清楚訊息。
 
-import { recordDiag, recordError } from './diagnostics';
+import { recordDiag, recordError, redactSecrets } from './diagnostics';
 import {
   listMemoryEntries,
-  normalizeMemoryKey,
+  memoryIdentityKey,
   replaceMemoryEntries,
   type MemoryEntry,
 } from './memoryProfile';
@@ -45,30 +45,48 @@ import {
   BRIEFING_KINDS,
   loadBriefingConfigs,
   saveBriefingConfig,
+  syncAllBriefingSchedules,
   type BriefingConfig,
   type BriefingKind,
 } from './briefing';
-import { loadNightlyConfig, saveNightlyConfig } from './nightly';
+import { loadNightlyConfig, saveNightlyConfig, syncNightlySchedule } from './nightly';
 import {
   loadNotificationConfig,
   saveNotificationConfig,
   type NotificationConfig,
 } from './notifications';
 import { loadCloudScriptRepo, parseRepoSlug, saveCloudScriptRepo } from './cloudScript';
-import { loadCeoRepo, loadGhConn } from './ceoStore';
+import { loadCeoRepo, loadGhConn, rehydrateCeo } from './ceoStore';
 import { loadKeys, saveKeys, type KeyEntry } from './store';
 import { Preferences } from '@capacitor/preferences';
 import {
-  BACKUP_LOCAL_KEYS,
   BACKUP_SIZE_WARN_BYTES,
   gunzipToText,
   gzipText,
+  isBackupLocalKey,
   isBackupPrefKey,
   mergePrefValue,
   planPrefRestore,
-  SYNC_PASSPHRASE_PREF_KEY,
+  stableStringify,
   stripMediaFromPrefValue,
+  stripVolatileForFingerprint,
+  SYNC_PASSPHRASE_PREF_KEY,
 } from './backupCore';
+import {
+  applyTombstones,
+  loadTombstones,
+  mergeTombstones,
+  saveTombstones,
+  TOMBSTONE_STORE_KEY,
+  type Tombstone,
+} from './tombstoneCore';
+import { dedupeKeyEntries } from './keyDedupeCore';
+import { pausePersist } from './persistGuard';
+import { clearCeoMemoryCache } from './ceoMemory';
+import { clearModelMemoryCache } from './modelMemory';
+import { rehydrateChat } from './chatStore';
+import { rehydrateBrowser } from './browserStore';
+import { initLocale } from './i18n';
 
 export const SYNC_FORMAT = 'ai-company-sync';
 export const SYNC_ENVELOPE_VERSION = 1;
@@ -115,6 +133,8 @@ export interface SyncPayload {
   local?: Record<string, string>;
   /** 打包時剝除的大型媒體本體筆數 */
   strippedMedia?: number;
+  /** 刪除墓碑（v0.50.89）：刪掉的金鑰／記憶／目標／技能／排程／對話不要在別台復活 */
+  tombstones?: Tombstone[];
 }
 
 export interface SyncEnvelope {
@@ -155,6 +175,8 @@ export const DEFAULT_SYNC_CONFIG: SyncConfig = {
 };
 
 export type SyncErrorCode =
+  | 'apply-failed'
+  | 'backup-save-failed'
   | 'weak-passphrase'
   | 'no-passphrase'
   | 'wrong-passphrase'
@@ -310,26 +332,112 @@ export interface SyncBackup {
   payload: SyncPayload;
 }
 
-export function loadSyncBackup(): SyncBackup | null {
+export interface SyncBackupMeta {
+  at: number;
+  direction: SyncBackup['direction'];
+  encrypted: boolean;
+  structuredOnly: boolean;
+}
+
+interface StoredSyncBackup {
+  at: number;
+  direction: SyncBackup['direction'];
+  /** v0.50.89 起加密信封（與遠端同步檔同一把密碼）；舊版是明文 payload */
+  envelope?: SyncEnvelope;
+  payload?: SyncPayload;
+  structuredOnly?: boolean;
+}
+
+function readStoredBackup(): StoredSyncBackup | null {
   try {
     const raw = localStorage.getItem(BACKUP_KEY);
     if (!raw) return null;
-    const p = JSON.parse(raw) as SyncBackup;
-    if (!p || typeof p.at !== 'number' || !p.payload || typeof p.payload !== 'object') return null;
+    const p = JSON.parse(raw) as StoredSyncBackup;
+    if (!p || typeof p.at !== 'number' || (!p.envelope && !p.payload)) return null;
     return p;
   } catch {
     return null;
   }
 }
 
-function saveSyncBackup(direction: SyncBackup['direction'], payload: SyncPayload): boolean {
+/** 備份槽中繼資料（UI 顯示用，不解密） */
+export function loadSyncBackupMeta(): SyncBackupMeta | null {
+  const stored = readStoredBackup();
+  if (!stored) return null;
+  return {
+    at: stored.at,
+    direction: stored.direction,
+    encrypted: !!stored.envelope,
+    structuredOnly: !!stored.structuredOnly,
+  };
+}
+
+/** 讀本機備份（加密的用目前密碼解；舊明文備份相容讀取，下次存檔改加密） */
+export async function loadSyncBackup(): Promise<SyncBackup | null> {
+  const stored = readStoredBackup();
+  if (!stored) return null;
+  if (stored.payload) {
+    return { at: stored.at, direction: stored.direction, payload: normalizePayload(stored.payload) };
+  }
+  const passphrase = sessionPassphrase || (await loadStoredPassphrase());
+  if (!passphrase) {
+    throw new SyncError('no-passphrase', '本機備份是加密的，請先輸入同步密碼再還原備份。');
+  }
+  const payload = await decryptSyncEnvelope(stored.envelope, passphrase);
+  return { at: stored.at, direction: stored.direction, payload };
+}
+
+/**
+ * 存本機備份槽：有密碼就用同一把密碼加密（明文金鑰／對話不落地）；
+ * 沒密碼只存結構化欄位（記憶／目標／技能／排程／設定，不含 prefs／金鑰）。
+ * 回傳是否存成功——失敗時呼叫端必須中止覆寫。
+ */
+async function saveSyncBackup(
+  direction: SyncBackup['direction'],
+  payload: SyncPayload,
+): Promise<boolean> {
   try {
-    const backup: SyncBackup = { at: Date.now(), direction, payload };
-    localStorage.setItem(BACKUP_KEY, JSON.stringify(backup));
+    const passphrase = sessionPassphrase || (await loadStoredPassphrase());
+    let stored: StoredSyncBackup;
+    if (passphrase && passphrase.length >= SYNC_MIN_PASSPHRASE) {
+      stored = {
+        at: Date.now(),
+        direction,
+        envelope: await encryptSyncPayload(payload, passphrase),
+      };
+    } else {
+      const { prefs: _p, local: _l, keys: _k, ...structured } = payload;
+      stored = { at: Date.now(), direction, payload: structured, structuredOnly: true };
+    }
+    localStorage.setItem(BACKUP_KEY, JSON.stringify(stored));
     return true;
   } catch {
     return false;
   }
+}
+
+// ---------------------------------------------------------------------------
+// 同步 mutex：上傳／下載／還原備份／套用同一時間只跑一個，避免互相覆寫
+// ---------------------------------------------------------------------------
+
+let syncBusy = false;
+let syncChain: Promise<unknown> = Promise.resolve();
+
+export function isSyncBusy(): boolean {
+  return syncBusy;
+}
+
+async function withSyncMutex<T>(fn: () => Promise<T>): Promise<T> {
+  const run = syncChain.then(async () => {
+    syncBusy = true;
+    try {
+      return await fn();
+    } finally {
+      syncBusy = false;
+    }
+  });
+  syncChain = run.catch(() => undefined);
+  return run;
 }
 
 // ---------------------------------------------------------------------------
@@ -365,7 +473,11 @@ async function snapshotPrefs(
           if (value === null || value === undefined) return;
           const stripped = stripMediaFromPrefValue(value);
           strippedMedia += stripped.stripped;
-          prefs[key] = stripped.value;
+          // ceoMemory／modelMemory 筆記可能混入祕密，進包前再遮蔽一次
+          prefs[key] =
+            key === 'ai_company_ceo_memory_v1' || key === 'ai_company_model_memory_v1'
+              ? redactSecrets(stripped.value)
+              : stripped.value;
         } catch {
           /* 單一 key 讀不到就略過 */
         }
@@ -380,7 +492,10 @@ async function snapshotPrefs(
 function snapshotLocal(): Record<string, string> {
   const local: Record<string, string> = {};
   try {
-    for (const key of BACKUP_LOCAL_KEYS) {
+    // 白名單註冊表掃描（含拖曳排序前綴）；沒登記的新 key 不進包
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (!key || !isBackupLocalKey(key)) continue;
       const value = localStorage.getItem(key);
       if (value !== null) local[key] = stripMediaFromPrefValue(value).value;
     }
@@ -407,6 +522,7 @@ export async function buildSyncPayload(includeKeys: boolean, now: number = Date.
       cloudScriptRepo: await loadCloudScriptRepo(),
     },
   };
+  payload.tombstones = loadTombstones(now);
   if (includeKeys) payload.keys = await loadKeys();
   const snap = await snapshotPrefs(includeKeys);
   payload.prefs = snap.prefs;
@@ -427,75 +543,261 @@ function countsOf(p: SyncPayload): SyncResult['counts'] {
 
 export type RestoreMode = 'merge' | 'overwrite';
 
+/** 還原後重建內建排程＋清 cache＋rehydrate 全部 in-memory store */
+async function rehydrateAllStores(): Promise<void> {
+  clearCeoMemoryCache();
+  clearModelMemoryCache();
+  try {
+    syncAllBriefingSchedules();
+  } catch {
+    /* ignore */
+  }
+  try {
+    syncNightlySchedule();
+  } catch {
+    /* ignore */
+  }
+  try {
+    const scout = await import('./providerScout');
+    scout.syncScoutSchedule();
+  } catch {
+    /* ignore */
+  }
+  await Promise.allSettled([rehydrateChat(), rehydrateCeo(), initLocale()]);
+  try {
+    rehydrateBrowser();
+  } catch {
+    /* ignore */
+  }
+  try {
+    const { syncNativeSchedules } = await import('./scheduleNative');
+    await syncNativeSchedules();
+  } catch {
+    /* ignore */
+  }
+  try {
+    window.dispatchEvent(new CustomEvent('ai-company:sync-applied'));
+  } catch {
+    /* 非瀏覽器環境忽略 */
+  }
+}
+
 /**
- * 把 payload 套回本機。merge（預設）：逐筆與本機現況合併（最新勝），
- * 設定以備份為準，金鑰依 id 合併。overwrite：結構化資料與 prefs 快照
- * 整包取代本機（備份沒有的本機 key 會刪）。呼叫端負責先存備份。
+ * 把 payload 套回本機（內部版，呼叫端已持有 sync mutex）。
+ * merge：逐筆與本機現況合併（最新勝＋墓碑），設定以備份為準。
+ * overwrite：備份範圍內整包取代（prefs／local 白名單 key 備份沒有的刪掉、
+ * 空值照寫；金鑰只有備份有帶才取代，沒帶不動本機金鑰）。
+ * 套用前完整驗證；任一寫入失敗就用套用前快照 rollback 並拋出失敗報告。
+ * 套用期間暫停 in-memory persist，結束後 rehydrate 全部 store，
+ * 舊狀態不會把還原結果蓋回去。
  */
-export async function applySyncPayload(
+async function applySyncPayloadInner(
   payload: SyncPayload,
   mode: RestoreMode = 'merge',
 ): Promise<SyncResult['counts']> {
-  const local = await buildSyncPayload(!!payload.keys);
-  const merged = mode === 'overwrite' ? payload : mergeSyncPayloads(local, payload, 'remote');
-  // 先套 prefs／local 快照（設定、對話、排序釘選…），再套結構化欄位，
-  // 讓結構化欄位（記憶／目標／技能／排程／金鑰）成為最終值。
-  if (merged.prefs) {
-    const plan = planPrefRestore(local.prefs ?? {}, merged.prefs, mode === 'overwrite' ? 'replace' : 'merge', !!payload.keys);
-    for (const key of plan.remove) {
-      try { await Preferences.remove({ key }); } catch { /* ignore */ }
-    }
-    for (const [key, value] of Object.entries(plan.set)) {
-      try { await Preferences.set({ key, value }); } catch { /* ignore */ }
-    }
-  }
-  if (merged.local) {
+  const validated = validateSyncPayload(payload);
+  const resume = pausePersist();
+  try {
+    const local = await buildSyncPayload(true);
+    const merged =
+      mode === 'overwrite'
+        ? {
+            ...validated,
+            tombstones: mergeTombstones(validated.tombstones, []),
+            ...(validated.keys ? { keys: dedupeKeyEntries(validated.keys).keys } : {}),
+          }
+        : mergeSyncPayloads(local, validated, 'remote');
+    const failures: string[] = [];
+    const note = (label: string, ok: boolean) => {
+      if (!ok) failures.push(label);
+    };
     try {
-      for (const key of BACKUP_LOCAL_KEYS) {
-        const remoteVal = merged.local[key];
-        if (remoteVal === undefined) continue;
+      // 先套 prefs／local 快照，再套結構化欄位（結構化成為最終值）
+      if (merged.prefs || mode === 'overwrite') {
+        const includeKeys = !!validated.keys;
+        const plan =
+          mode === 'overwrite'
+            ? planPrefRestore(local.prefs ?? {}, merged.prefs ?? {}, 'replace', includeKeys)
+            : {
+                // merged 已是合併結果：直接寫差異，不再與本機重合併（遠端 winner 不被翻盤）
+                set: Object.fromEntries(
+                  Object.entries(merged.prefs ?? {}).filter(
+                    ([k, v]) => isBackupPrefKey(k, includeKeys) && (local.prefs ?? {})[k] !== v,
+                  ),
+                ),
+                remove: [] as string[],
+              };
+        for (const key of plan.remove) {
+          try {
+            await Preferences.remove({ key });
+          } catch {
+            note('刪除設定 ' + key, false);
+          }
+        }
+        for (const [key, value] of Object.entries(plan.set)) {
+          try {
+            await Preferences.set({ key, value });
+          } catch {
+            note('寫入設定 ' + key, false);
+          }
+        }
+      }
+      // local 快照：merge 寫合併差異；overwrite 刪掉備份沒有的白名單 key
+      try {
+        const mergedLocal = merged.local ?? {};
         if (mode === 'overwrite') {
-          localStorage.setItem(key, remoteVal);
-        } else {
-          const mergedVal = mergePrefValue(key, local.local?.[key], remoteVal);
-          if (mergedVal !== undefined) localStorage.setItem(key, mergedVal);
+          const localKeys: string[] = [];
+          for (let i = 0; i < localStorage.length; i++) {
+            const k = localStorage.key(i);
+            if (k && isBackupLocalKey(k) && k !== TOMBSTONE_STORE_KEY) localKeys.push(k);
+          }
+          for (const key of localKeys) {
+            if (!(key in mergedLocal)) localStorage.removeItem(key);
+          }
+        }
+        for (const [key, value] of Object.entries(mergedLocal)) {
+          if (!isBackupLocalKey(key) || key === TOMBSTONE_STORE_KEY) continue;
+          if (local.local?.[key] !== value) localStorage.setItem(key, value);
+        }
+      } catch {
+        note('寫入本機快照', false);
+      }
+      // 墓碑：merge 聯集、overwrite 以備份為準
+      note(
+        '寫入刪除墓碑',
+        saveTombstones(
+          mode === 'overwrite'
+            ? (merged.tombstones ?? [])
+            : mergeTombstones(local.tombstones, merged.tombstones),
+        ),
+      );
+      note('寫入長期記憶', replaceMemoryEntries(merged.memory));
+      note('寫入目標', replaceGoals(merged.goals));
+      note('寫入技能', replaceSkills(merged.skills));
+      note(
+        '寫入排程',
+        replaceSchedules(
+          merged.schedules.map((s) => ({
+            ...s,
+            nextFireAt: null,
+            fireCount: 0,
+            builtin: undefined,
+          })),
+        ),
+      );
+      for (const kind of BRIEFING_KINDS) {
+        saveBriefingConfig(merged.settings.briefings[kind], kind);
+      }
+      saveNightlyConfig({
+        ...merged.settings.nightly,
+        lastRunAt: loadNightlyConfig().lastRunAt,
+        lastRunForDate: loadNightlyConfig().lastRunForDate,
+      });
+      saveNotificationConfig(merged.settings.notifications);
+      await saveCloudScriptRepo(merged.settings.cloudScriptRepo || '');
+      if (merged.keys) note('寫入金鑰', await saveKeys(merged.keys));
+      // 設定類寫入驗證（save 函式吞錯誤時靠讀回比對發現）
+      const briefingNow = loadBriefingConfigs();
+      for (const kind of BRIEFING_KINDS) {
+        const want = merged.settings.briefings[kind];
+        const got = briefingNow[kind];
+        if (got.enabled !== want.enabled || got.hour !== want.hour || got.minute !== want.minute) {
+          note('寫入簡報設定', false);
+        }
+      }
+    } catch (e) {
+      failures.push(e instanceof Error ? e.message : String(e));
+    }
+    if (failures.length) {
+      // rollback：用套用前快照整包覆寫回去（金鑰快照有帶，一併還原）
+      let rollbackOk = true;
+      try {
+        await applySyncPayloadRollback(local);
+      } catch {
+        rollbackOk = false;
+      }
+      throw new SyncError(
+        'apply-failed',
+        '還原套用失敗：' + failures.slice(0, 5).join('；') +
+          (rollbackOk
+            ? '。已自動回復到還原前的狀態。'
+            : '。自動回復也失敗，可用「還原備份」回復到覆寫前的本機備份。'),
+      );
+    }
+    await rehydrateAllStores();
+    return countsOf(merged);
+  } finally {
+    resume();
+  }
+}
+
+/** rollback 專用：直接覆寫快照，不再驗證／不再遞迴 rollback */
+async function applySyncPayloadRollback(snapshot: SyncPayload): Promise<void> {
+  const resume = pausePersist();
+  try {
+    const plan = planPrefRestore({}, snapshot.prefs ?? {}, 'replace', true);
+    // 先刪白名單現有 key 再寫快照，避免殘留
+    try {
+      const { keys } = await Preferences.keys();
+      for (const key of keys || []) {
+        if (isBackupPrefKey(key, true) && !(key in (snapshot.prefs ?? {}))) {
+          await Preferences.remove({ key });
         }
       }
     } catch {
       /* ignore */
     }
+    for (const [key, value] of Object.entries(plan.set)) {
+      await Preferences.set({ key, value });
+    }
+    for (const [key, value] of Object.entries(snapshot.local ?? {})) {
+      if (isBackupLocalKey(key) && key !== TOMBSTONE_STORE_KEY) {
+        localStorage.setItem(key, value);
+      }
+    }
+    saveTombstones(snapshot.tombstones ?? []);
+    replaceMemoryEntries(snapshot.memory);
+    replaceGoals(snapshot.goals);
+    replaceSkills(snapshot.skills);
+    replaceSchedules(
+      snapshot.schedules.map((s) => ({ ...s, nextFireAt: null, fireCount: 0, builtin: undefined })),
+    );
+    for (const kind of BRIEFING_KINDS) saveBriefingConfig(snapshot.settings.briefings[kind], kind);
+    saveNightlyConfig({ ...snapshot.settings.nightly, lastRunAt: loadNightlyConfig().lastRunAt });
+    saveNotificationConfig(snapshot.settings.notifications);
+    await saveCloudScriptRepo(snapshot.settings.cloudScriptRepo || '');
+    if (snapshot.keys) await saveKeys(snapshot.keys);
+    await rehydrateAllStores();
+  } finally {
+    resume();
   }
-  replaceMemoryEntries(merged.memory);
-  replaceGoals(merged.goals);
-  replaceSkills(merged.skills);
-  replaceSchedules(
-    merged.schedules.map((s) => ({
-      ...s,
-      nextFireAt: null,
-      fireCount: 0,
-      builtin: undefined,
-    })),
-  );
-  for (const kind of BRIEFING_KINDS) {
-    saveBriefingConfig(merged.settings.briefings[kind], kind);
-  }
-  saveNightlyConfig({ ...merged.settings.nightly, lastRunAt: loadNightlyConfig().lastRunAt });
-  saveNotificationConfig(merged.settings.notifications);
-  await saveCloudScriptRepo(merged.settings.cloudScriptRepo || '');
-  if (merged.keys) await saveKeys(merged.keys);
-  return countsOf(merged);
 }
 
-/** 還原上次備份（與本機合併、設定以備份為準）；還原前的本機包會變成新備份。 */
+/** 把 payload 套回本機（公開版：走 sync mutex，避免與上傳／下載同時跑） */
+export async function applySyncPayload(
+  payload: SyncPayload,
+  mode: RestoreMode = 'merge',
+): Promise<SyncResult['counts']> {
+  return withSyncMutex(() => applySyncPayloadInner(payload, mode));
+}
+
+/** 還原上次備份（與本機合併、設定以備份為準）；還原前的本機包會變成新備份，存失敗就中止。 */
 export async function restoreSyncBackup(): Promise<SyncResult['counts']> {
-  const backup = loadSyncBackup();
-  if (!backup) throw new SyncError('no-remote-file', '還沒有同步備份可以還原。');
-  const local = await buildSyncPayload(!!backup.payload.keys);
-  saveSyncBackup('restore', local);
-  const counts = await applySyncPayload(backup.payload);
-  const cfg = loadSyncConfig();
-  saveSyncConfig({ ...cfg, lastFingerprint: syncFingerprint(await buildSyncPayload(cfg.includeKeys)) });
-  return counts;
+  return withSyncMutex(async () => {
+    const backup = await loadSyncBackup();
+    if (!backup) throw new SyncError('no-remote-file', '還沒有同步備份可以還原。');
+    const local = await buildSyncPayload(!!backup.payload.keys);
+    if (!(await saveSyncBackup('restore', local))) {
+      throw new SyncError(
+        'backup-save-failed',
+        '還原前的本機備份存不進去（手機空間可能不足），為避免資料遺失，這次沒有還原。',
+      );
+    }
+    const counts = await applySyncPayloadInner(backup.payload);
+    const cfg = loadSyncConfig();
+    saveSyncConfig({ ...cfg, lastFingerprint: syncFingerprint(await buildSyncPayload(cfg.includeKeys)) });
+    return counts;
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -507,10 +809,11 @@ function mergeItems<T>(
   remote: T[],
   keysOf: (item: T) => string[],
   tsOf: (item: T) => number,
+  preferRemoteOnTie: boolean,
 ): T[] {
   const out: T[] = [];
   const indexByKey = new Map<string, number>();
-  const place = (item: T, replaceIfNewer: boolean) => {
+  const place = (item: T, isRemote: boolean) => {
     const keys = keysOf(item).filter(Boolean);
     let idx = -1;
     for (const k of keys) {
@@ -523,81 +826,143 @@ function mergeItems<T>(
     if (idx < 0) {
       idx = out.length;
       out.push(item);
-    } else if (replaceIfNewer && tsOf(item) > tsOf(out[idx])) {
-      out[idx] = item;
+    } else {
+      const curTs = tsOf(out[idx]);
+      const nextTs = tsOf(item);
+      if (nextTs > curTs || (nextTs === curTs && isRemote === preferRemoteOnTie)) {
+        out[idx] = item;
+      }
     }
     for (const k of keys) indexByKey.set(k, idx);
   };
-  for (const item of local) place(item, true);
+  for (const item of local) place(item, false);
   for (const item of remote) place(item, true);
   return out;
 }
 
 /**
  * 合併兩包：記憶／目標／技能／排程逐筆最新勝（同 id 或同主題／標題／名稱
- * 視為同一筆，跨裝置各自建立的同主題不會變兩筆）；設定以 settingsSource
- * 那邊為準；金鑰兩邊都有才合併（同 id 以 settingsSource 邊為準），
- * 只有一邊有就用那邊的（上傳時呼叫端會先依開關決定要不要帶）。
+ * 視為同一筆，identity 不帶 status——完成與進行中是同一筆的狀態變化）；
+ * 刪除墓碑勝過舊條目；設定以 settingsSource 那邊為準；
+ * 金鑰以 updatedAt 最新勝（同時間 settingsSource 勝）並在合併後 dedupe；
+ * prefs／local 逐 key 以 settingsSource 為 preferred 合併（空值清空照傳播）。
  */
 export function mergeSyncPayloads(
   local: SyncPayload,
   remote: SyncPayload,
   settingsSource: 'local' | 'remote',
 ): SyncPayload {
-  const memory = mergeItems(
-    local.memory,
-    remote.memory,
-    (e) => ['id:' + e.id, 'subj:' + e.category + ':' + e.status + ':' + normalizeMemoryKey(e.subject)],
+  const preferRemote = settingsSource === 'remote';
+  const tombstones = mergeTombstones(local.tombstones, remote.tombstones);
+  const memory = applyTombstones(
+    mergeItems(
+      local.memory,
+      remote.memory,
+      (e) => ['id:' + e.id, 'subj:' + memoryIdentityKey(e.category, e.subject, e.text)],
+      (e) => e.updatedAt || e.createdAt || 0,
+      preferRemote,
+    ),
+    tombstones,
+    'memory',
+    (e) => e.id,
     (e) => e.updatedAt || e.createdAt || 0,
+    (e) => memoryIdentityKey(e.category, e.subject, e.text),
   );
-  const goals = mergeItems(
-    local.goals,
-    remote.goals,
-    (g) => ['id:' + g.id, 'title:' + (g.status === 'done' ? 'done' : 'open') + ':' + normalizeGoalTitle(g.title)],
+  const goals = applyTombstones(
+    mergeItems(
+      local.goals,
+      remote.goals,
+      (g) => ['id:' + g.id, 'title:' + normalizeGoalTitle(g.title)],
+      (g) => g.updatedAt || g.createdAt || 0,
+      preferRemote,
+    ),
+    tombstones,
+    'goal',
+    (g) => g.id,
     (g) => g.updatedAt || g.createdAt || 0,
+    (g) => normalizeGoalTitle(g.title),
   );
-  const skills = mergeItems(
-    local.skills,
-    remote.skills,
-    (s) => ['id:' + s.id, 'name:' + normalizeSkillName(s.name)],
+  const skillByIdentity = new Map<string, SkillRecord[]>();
+  for (const s of [...local.skills, ...remote.skills]) {
+    const k = normalizeSkillName(s.name);
+    skillByIdentity.set(k, [...(skillByIdentity.get(k) ?? []), s]);
+  }
+  const skills = applyTombstones(
+    mergeItems(
+      local.skills,
+      remote.skills,
+      (s) => ['id:' + s.id, 'name:' + normalizeSkillName(s.name)],
+      (s) => s.updatedAt || s.createdAt || 0,
+      preferRemote,
+    ),
+    tombstones,
+    'skill',
+    (s) => s.id,
     (s) => s.updatedAt || s.createdAt || 0,
-  );
-  const schedules = mergeItems(
-    local.schedules,
-    remote.schedules,
-    (s) => ['id:' + s.id],
+    (s) => normalizeSkillName(s.name),
+  ).map((winner) => {
+    // 技能內容以最新勝，但使用次數／最後使用取兩邊 max、建立時間取 min
+    const all = skillByIdentity.get(normalizeSkillName(winner.name)) ?? [winner];
+    return {
+      ...winner,
+      usageCount: Math.max(...all.map((s) => s.usageCount || 0)),
+      lastUsedAt: Math.max(...all.map((s) => s.lastUsedAt || 0)) || undefined,
+      createdAt: Math.min(...all.map((s) => s.createdAt || winner.createdAt)),
+    };
+  });
+  const schedules = applyTombstones(
+    mergeItems(
+      local.schedules,
+      remote.schedules,
+      (s) => ['id:' + s.id],
+      (s) => s.updatedAt || s.createdAt || 0,
+      preferRemote,
+    ),
+    tombstones,
+    'schedule',
+    (s) => s.id,
     (s) => s.updatedAt || s.createdAt || 0,
   );
   let keys: KeyEntry[] | undefined;
   if (local.keys || remote.keys) {
-    const byId = new Map<string, KeyEntry>();
-    const first = settingsSource === 'local' ? remote.keys : local.keys;
-    const winner = settingsSource === 'local' ? local.keys : remote.keys;
-    for (const k of first ?? []) byId.set(k.id, k);
-    for (const k of winner ?? []) byId.set(k.id, k);
-    keys = [...byId.values()];
+    const mergedKeys = mergeItems(
+      local.keys ?? [],
+      remote.keys ?? [],
+      (k) => ['id:' + k.id],
+      (k) => k.updatedAt || k.createdAt || 0,
+      preferRemote,
+    );
+    const alive = applyTombstones(
+      mergedKeys,
+      tombstones,
+      'key',
+      (k) => k.id,
+      (k) => k.updatedAt || k.createdAt || 0,
+    );
+    keys = dedupeKeyEntries(alive).keys;
   }
-  // prefs／local 快照：逐 key 合併（陣列聯集、物件逐欄位、純量以 settingsSource 邊為準）
-  let prefs: Record<string, string> | undefined;
-  if (local.prefs || remote.prefs) {
-    const winner = settingsSource === 'local' ? local.prefs : remote.prefs;
-    const loser = settingsSource === 'local' ? remote.prefs : local.prefs;
-    prefs = { ...(loser ?? {}) };
+  const mergeSnap = (
+    localSnap: Record<string, string> | undefined,
+    remoteSnap: Record<string, string> | undefined,
+  ): Record<string, string> | undefined => {
+    if (!localSnap && !remoteSnap) return undefined;
+    const winner = settingsSource === 'local' ? localSnap : remoteSnap;
+    const loser = settingsSource === 'local' ? remoteSnap : localSnap;
+    const out: Record<string, string> = { ...(loser ?? {}) };
     for (const [key, winnerVal] of Object.entries(winner ?? {})) {
-      const mergedVal = mergePrefValue(key, winnerVal, prefs[key]);
-      prefs[key] = mergedVal !== undefined ? mergedVal : winnerVal;
+      const mergedVal = mergePrefValue(key, winnerVal, out[key], tombstones);
+      out[key] = mergedVal !== undefined ? mergedVal : winnerVal;
     }
-  }
-  let localSnap: Record<string, string> | undefined;
-  if (local.local || remote.local) {
-    const winner = settingsSource === 'local' ? local.local : remote.local;
-    const loser = settingsSource === 'local' ? remote.local : local.local;
-    localSnap = { ...(loser ?? {}) };
-    for (const [key, winnerVal] of Object.entries(winner ?? {})) {
-      const mergedVal = mergePrefValue(key, winnerVal, localSnap[key]);
-      localSnap[key] = mergedVal !== undefined ? mergedVal : winnerVal;
+    // loser 獨有的陣列 key 也要套墓碑（刪掉的對話不要從 loser 復活）
+    for (const key of Object.keys(out)) {
+      if (winner && key in winner) continue;
+      const filtered = mergePrefValue(key, undefined, out[key], tombstones);
+      if (filtered !== undefined) out[key] = filtered;
     }
-  }
+    return out;
+  };
+  const prefs = mergeSnap(local.prefs, remote.prefs);
+  const localSnap = mergeSnap(local.local, remote.local);
   return {
     version: SYNC_PAYLOAD_VERSION,
     exportedAt: Math.max(local.exportedAt || 0, remote.exportedAt || 0),
@@ -610,13 +975,25 @@ export function mergeSyncPayloads(
     ...(prefs ? { prefs } : {}),
     ...(localSnap ? { local: localSnap } : {}),
     strippedMedia: Math.max(local.strippedMedia ?? 0, remote.strippedMedia ?? 0),
+    tombstones,
   };
 }
 
-/** 內容指紋（FNV-1a 雜湊＋長度）：只用來偵測「有沒有變」，不是安全用途 */
+/**
+ * 內容指紋（FNV-1a 雜湊＋長度）：只用來偵測「有沒有變」，不是安全用途。
+ * 物件 key 遞迴排序（同內容不同順序指紋相同）、揮發欄位不計
+ * （exportedAt／lastSeenAt／排程觸發狀態／排程 updatedAt 等）。
+ */
 export function syncFingerprint(payload: SyncPayload): string {
   const { exportedAt: _ignored, ...rest } = payload;
-  const text = JSON.stringify(rest);
+  const normalized = {
+    ...rest,
+    schedules: (rest.schedules ?? []).map((s) => {
+      const { updatedAt: _u, ...keep } = s;
+      return keep;
+    }),
+  };
+  const text = stableStringify(stripVolatileForFingerprint(normalized));
   let h1 = 0x811c9dc5;
   let h2 = 0x01000193;
   for (let i = 0; i < text.length; i++) {
@@ -722,9 +1099,20 @@ function parseEnvelope(raw: unknown): SyncEnvelope {
   return e as SyncEnvelope;
 }
 
-function normalizePayload(raw: unknown): SyncPayload {
-  if (!raw || typeof raw !== 'object') {
-    throw new SyncError('bad-envelope', '解密後的同步內容格式不對。');
+const MEMORY_CATEGORIES_SET = new Set(['profile', 'preferences', 'people', 'commitments', 'decisions']);
+
+/**
+ * 完整驗證同步包（套用前）：結構化欄位逐筆檢查型別、設定形狀、
+ * prefs／local 只能是白名單 key 的字串值。任一不合法整包拒絕並回報，
+ * 不做部分套用。舊版缺欄位（prefs／local／keys／tombstones）視為沒有。
+ */
+export function validateSyncPayload(raw: unknown): SyncPayload {
+  const issues: string[] = [];
+  const fail = (msg: string) => {
+    if (issues.length < 8) issues.push(msg);
+  };
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new SyncError('bad-envelope', '解密後的同步內容格式不對（不是物件）。');
   }
   const p = raw as Partial<SyncPayload>;
   if (typeof p.version === 'number' && p.version > SYNC_PAYLOAD_VERSION) {
@@ -733,25 +1121,180 @@ function normalizePayload(raw: unknown): SyncPayload {
       '同步內容是較新版本（v' + p.version + '）產生的，請先把 App 更新到最新版再同步。',
     );
   }
-  const settings = (p.settings ?? {}) as Partial<SyncSettings>;
+  const isNum = (v: unknown) => typeof v === 'number' && Number.isFinite(v);
+  const checkArray = (name: string, v: unknown): unknown[] => {
+    if (v === undefined) return [];
+    if (!Array.isArray(v)) {
+      fail(name + ' 不是陣列');
+      return [];
+    }
+    return v;
+  };
+  const memory = checkArray('memory', p.memory);
+  memory.forEach((e, i) => {
+    const r = e as Record<string, unknown>;
+    if (!r || typeof r !== 'object' || typeof r.id !== 'string' || !r.id ||
+        !MEMORY_CATEGORIES_SET.has(String(r.category)) ||
+        typeof r.subject !== 'string' || typeof r.text !== 'string' || !r.text ||
+        !isNum(r.createdAt) || !isNum(r.updatedAt)) {
+      fail('memory[' + i + '] 欄位不完整');
+    }
+  });
+  const goals = checkArray('goals', p.goals);
+  goals.forEach((g, i) => {
+    const r = g as Record<string, unknown>;
+    if (!r || typeof r !== 'object' || typeof r.id !== 'string' || !r.id ||
+        typeof r.title !== 'string' || !r.title.trim() ||
+        !['active', 'done', 'paused'].includes(String(r.status)) ||
+        !Array.isArray(r.notes) || typeof r.nextStep !== 'string' ||
+        !isNum(r.createdAt) || !isNum(r.updatedAt)) {
+      fail('goals[' + i + '] 欄位不完整');
+    }
+  });
+  const skills = checkArray('skills', p.skills);
+  skills.forEach((s, i) => {
+    const r = s as Record<string, unknown>;
+    if (!r || typeof r !== 'object' || typeof r.id !== 'string' || !r.id ||
+        typeof r.name !== 'string' || !r.name.trim() ||
+        !Array.isArray(r.steps) || !r.steps.length ||
+        !isNum(r.createdAt) || !isNum(r.updatedAt)) {
+      fail('skills[' + i + '] 欄位不完整');
+    }
+  });
+  const schedules = checkArray('schedules', p.schedules);
+  schedules.forEach((s, i) => {
+    const r = s as Record<string, unknown>;
+    const rec = (r?.recurrence ?? {}) as Record<string, unknown>;
+    const recOk =
+      (rec.type === 'once' && isNum(rec.at)) ||
+      (rec.type === 'daily' && isNum(rec.hour) && isNum(rec.minute)) ||
+      (rec.type === 'weekly' && isNum(rec.weekday) && isNum(rec.hour) && isNum(rec.minute));
+    if (!r || typeof r !== 'object' || typeof r.id !== 'string' || !r.id ||
+        (r.kind !== 'reminder' && r.kind !== 'task') ||
+        typeof r.title !== 'string' || !recOk || typeof r.enabled !== 'boolean') {
+      fail('schedules[' + i + '] 欄位不完整');
+    }
+  });
+  let keys: KeyEntry[] | undefined;
+  if (p.keys !== undefined) {
+    if (!Array.isArray(p.keys)) {
+      fail('keys 不是陣列');
+    } else {
+      keys = p.keys;
+      keys.forEach((k, i) => {
+        const r = k as unknown as Record<string, unknown>;
+        if (!r || typeof r !== 'object' || typeof r.id !== 'string' || !r.id ||
+            typeof r.provider !== 'string' || typeof r.model !== 'string' ||
+            typeof r.apiKey !== 'string' || typeof r.baseUrl !== 'string') {
+          fail('keys[' + i + '] 欄位不完整');
+        }
+      });
+    }
+  }
+  const checkSnap = (
+    name: 'prefs' | 'local',
+    v: unknown,
+    allowed: (key: string) => boolean,
+  ): Record<string, string> | undefined => {
+    if (v === undefined) return undefined;
+    if (!v || typeof v !== 'object' || Array.isArray(v)) {
+      fail(name + ' 不是物件');
+      return undefined;
+    }
+    const out: Record<string, string> = {};
+    for (const [key, value] of Object.entries(v as Record<string, unknown>)) {
+      if (typeof value !== 'string') {
+        fail(name + '.' + key + ' 不是字串');
+        continue;
+      }
+      if (!allowed(key)) continue; // 非白名單 key 直接丟棄（token 等永不寫回）
+      out[key] = value;
+    }
+    return out;
+  };
+  const prefs = checkSnap('prefs', p.prefs, (k) => isBackupPrefKey(k, true));
+  const local = checkSnap('local', p.local, isBackupLocalKey);
+  let tombstones: Tombstone[] | undefined;
+  if (p.tombstones !== undefined) {
+    if (!Array.isArray(p.tombstones)) {
+      fail('tombstones 不是陣列');
+    } else {
+      tombstones = p.tombstones.filter((t) => {
+        const r = t as unknown as Record<string, unknown>;
+        return !!r && typeof r.kind === 'string' && typeof r.id === 'string' && isNum(r.deletedAt);
+      }) as Tombstone[];
+      if (tombstones.length !== p.tombstones.length) fail('tombstones 有不合法條目');
+    }
+  }
+  const settingsRaw = (p.settings ?? {}) as Partial<SyncSettings>;
+  if (p.settings !== undefined && (typeof p.settings !== 'object' || Array.isArray(p.settings))) {
+    fail('settings 不是物件');
+  }
+  const briefingsRaw = (settingsRaw.briefings ?? {}) as Record<string, unknown>;
+  const briefings = {} as Record<BriefingKind, BriefingConfig>;
+  for (const kind of BRIEFING_KINDS) {
+    const b = briefingsRaw[kind] as Partial<BriefingConfig> | undefined;
+    if (b !== undefined && (typeof b !== 'object' || b === null ||
+        typeof b.enabled !== 'boolean' || !isNum(b.hour) || !isNum(b.minute) ||
+        (b.hour as number) < 0 || (b.hour as number) > 23 ||
+        (b.minute as number) < 0 || (b.minute as number) > 59)) {
+      fail('settings.briefings.' + kind + ' 不合法');
+    }
+    briefings[kind] = b && typeof b === 'object'
+      ? { enabled: b.enabled === true, hour: Math.floor(b.hour ?? 8), minute: Math.floor(b.minute ?? 0) }
+      : loadBriefingConfigs()[kind];
+  }
+  const nightlyRaw = settingsRaw.nightly;
+  if (nightlyRaw !== undefined && (typeof nightlyRaw !== 'object' || nightlyRaw === null ||
+      typeof nightlyRaw.enabled !== 'boolean' || !isNum(nightlyRaw.hour) || !isNum(nightlyRaw.minute))) {
+    fail('settings.nightly 不合法');
+  }
+  const notifRaw = settingsRaw.notifications;
+  if (notifRaw !== undefined && (typeof notifRaw !== 'object' || notifRaw === null ||
+      typeof notifRaw.enabled !== 'boolean' ||
+      !Array.isArray(notifRaw.keywords) || !Array.isArray(notifRaw.apps))) {
+    fail('settings.notifications 不合法');
+  }
+  if (settingsRaw.cloudScriptRepo !== undefined && typeof settingsRaw.cloudScriptRepo !== 'string') {
+    fail('settings.cloudScriptRepo 不合法');
+  }
+  if (issues.length) {
+    throw new SyncError(
+      'bad-envelope',
+      '同步包驗證失敗，沒有套用任何資料：' + issues.join('；') + '。同步檔可能已損壞，請在另一台裝置重新上傳。',
+    );
+  }
   return {
     version: SYNC_PAYLOAD_VERSION,
     exportedAt: typeof p.exportedAt === 'number' ? p.exportedAt : 0,
-    memory: Array.isArray(p.memory) ? p.memory : [],
-    goals: Array.isArray(p.goals) ? p.goals : [],
-    skills: Array.isArray(p.skills) ? p.skills : [],
-    schedules: Array.isArray(p.schedules) ? p.schedules : [],
+    memory: memory as MemoryEntry[],
+    goals: goals as Goal[],
+    skills: skills as SkillRecord[],
+    schedules: schedules as SyncSchedule[],
     settings: {
-      briefings: settings.briefings ?? loadBriefingConfigs(),
-      nightly: settings.nightly ?? { enabled: true, hour: 3, minute: 0 },
-      notifications: settings.notifications ?? { enabled: true, keywords: [], apps: [] },
-      cloudScriptRepo: typeof settings.cloudScriptRepo === 'string' ? settings.cloudScriptRepo : '',
+      briefings,
+      nightly: nightlyRaw && typeof nightlyRaw === 'object'
+        ? { enabled: nightlyRaw.enabled === true, hour: Math.floor(nightlyRaw.hour), minute: Math.floor(nightlyRaw.minute) }
+        : { enabled: true, hour: 3, minute: 0 },
+      notifications: notifRaw && typeof notifRaw === 'object'
+        ? {
+            enabled: notifRaw.enabled !== false,
+            keywords: notifRaw.keywords.filter((x): x is string => typeof x === 'string'),
+            apps: notifRaw.apps.filter((x): x is string => typeof x === 'string'),
+          }
+        : { enabled: true, keywords: [], apps: [] },
+      cloudScriptRepo: typeof settingsRaw.cloudScriptRepo === 'string' ? settingsRaw.cloudScriptRepo : '',
     },
-    ...(Array.isArray(p.keys) ? { keys: p.keys } : {}),
-    ...(p.prefs && typeof p.prefs === 'object' ? { prefs: p.prefs as Record<string, string> } : {}),
-    ...(p.local && typeof p.local === 'object' ? { local: p.local as Record<string, string> } : {}),
+    ...(keys ? { keys } : {}),
+    ...(prefs ? { prefs } : {}),
+    ...(local ? { local } : {}),
     ...(typeof p.strippedMedia === 'number' ? { strippedMedia: p.strippedMedia } : {}),
+    ...(tombstones ? { tombstones } : {}),
   };
+}
+
+function normalizePayload(raw: unknown): SyncPayload {
+  return validateSyncPayload(raw);
 }
 
 export async function decryptSyncEnvelope(raw: unknown, passphrase: string): Promise<SyncPayload> {
@@ -935,56 +1478,72 @@ function finishSync(
  * 合併結果也會套回本機，讓兩邊收斂到同一份。
  */
 export async function uploadSync(): Promise<SyncResult> {
+  return withSyncMutex(uploadSyncInner);
+}
+
+async function uploadSyncInner(): Promise<SyncResult> {
   const cfg = loadSyncConfig();
   try {
     const passphrase = await requirePassphrase();
     const target = await resolveTarget(cfg);
     const repoPublic = await fetchRepoPublic(target);
     const local = await buildSyncPayload(cfg.includeKeys);
-    const remoteFile = await fetchRemoteFile(target);
     let merged = local;
     let backupSaved = false;
-    if (remoteFile) {
-      let remotePayload: SyncPayload;
-      try {
-        remotePayload = await decryptSyncEnvelope(JSON.parse(remoteFile.text) as unknown, passphrase);
-      } catch (e) {
-        if (e instanceof SyncError && e.code === 'wrong-passphrase') {
+    let remoteExisted = false;
+    let text = '';
+    // sha 衝突（別台裝置剛上傳）：重新下載遠端、重新合併再上傳，最多 3 次，
+    // 絕不用舊內容直接蓋掉別台的新資料
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const remoteFile = await fetchRemoteFile(target);
+      remoteExisted = !!remoteFile;
+      merged = local;
+      if (remoteFile) {
+        let remotePayload: SyncPayload;
+        try {
+          remotePayload = await decryptSyncEnvelope(JSON.parse(remoteFile.text) as unknown, passphrase);
+        } catch (e) {
+          if (e instanceof SyncError && e.code === 'wrong-passphrase') {
+            throw new SyncError(
+              'wrong-passphrase',
+              '遠端已有同步檔，但用目前密碼解不開（密碼與上傳時不同，或檔案損壞）。為避免蓋掉別台裝置的資料，這次沒有上傳；請確認密碼，或改用新的同步檔路徑。',
+            );
+          }
+          throw e;
+        }
+        backupSaved = await saveSyncBackup('upload', remotePayload);
+        if (!backupSaved) {
           throw new SyncError(
-            'wrong-passphrase',
-            '遠端已有同步檔，但用目前密碼解不開（密碼與上傳時不同，或檔案損壞）。為避免蓋掉別台裝置的資料，這次沒有上傳；請確認密碼，或改用新的同步檔路徑。',
+            'backup-save-failed',
+            '被覆蓋的遠端舊包備份存不進去（手機空間可能不足），為避免資料遺失，這次沒有上傳。',
           );
         }
-        throw e;
-      }
-      backupSaved = saveSyncBackup('upload', remotePayload);
-      merged = mergeSyncPayloads(local, remotePayload, 'local');
-      if (!cfg.includeKeys) {
-        delete merged.keys;
-        if (merged.prefs) {
-          merged.prefs = Object.fromEntries(
-            Object.entries(merged.prefs).filter(([k]) => isBackupPrefKey(k, false)),
-          );
+        merged = mergeSyncPayloads(local, remotePayload, 'local');
+        if (!cfg.includeKeys) {
+          delete merged.keys;
+          if (merged.prefs) {
+            merged.prefs = Object.fromEntries(
+              Object.entries(merged.prefs).filter(([k]) => isBackupPrefKey(k, false)),
+            );
+          }
         }
       }
-    }
-    merged.exportedAt = Date.now();
-    const envelope = await encryptSyncPayload(merged, passphrase);
-    const text = JSON.stringify(envelope, null, 2);
-    try {
-      await putRemoteFile(target, text, remoteFile?.sha ?? null);
-    } catch (e) {
-      // sha 衝突（別台裝置剛上傳）：重讀 sha 再試一次，內容不變
-      if (e instanceof SyncError && (e.status === 409 || e.status === 422)) {
-        const fresh = await fetchRemoteFile(target);
-        await putRemoteFile(target, text, fresh?.sha ?? null);
-      } else {
+      merged.exportedAt = Date.now();
+      const envelope = await encryptSyncPayload(merged, passphrase);
+      text = JSON.stringify(envelope, null, 2);
+      try {
+        await putRemoteFile(target, text, remoteFile?.sha ?? null);
+        break;
+      } catch (e) {
+        if (e instanceof SyncError && (e.status === 409 || e.status === 422) && attempt < 2) {
+          continue; // 重下載＋重合併
+        }
         throw e;
       }
     }
     // 合併結果套回本機（設定以本機為準所以不會被遠端設定蓋掉）；
     // 備份槽保留剛才存的「被覆蓋的遠端舊包」，不在這裡覆寫掉
-    await applySyncPayload({ ...merged, settings: local.settings });
+    await applySyncPayloadInner({ ...merged, settings: local.settings });
     const sizeBytes = new TextEncoder().encode(text).length;
     const at = finishSync(cfg, 'upload', syncFingerprint(await buildSyncPayload(cfg.includeKeys)), sizeBytes);
     recordDiag({
@@ -1006,7 +1565,7 @@ export async function uploadSync(): Promise<SyncResult> {
       sizeBytes,
       sizeWarn: sizeBytes > BACKUP_SIZE_WARN_BYTES,
       backupSaved,
-      remoteExisted: !!remoteFile,
+      remoteExisted,
     };
   } catch (e) {
     if (e instanceof SyncError && e.code === 'wrong-passphrase') {
@@ -1023,6 +1582,10 @@ export async function uploadSync(): Promise<SyncResult> {
  * 設定以遠端為準套用。金鑰若包裡有會一併合併進來。
  */
 export async function downloadSync(mode: RestoreMode = 'merge'): Promise<SyncResult> {
+  return withSyncMutex(() => downloadSyncInner(mode));
+}
+
+async function downloadSyncInner(mode: RestoreMode = 'merge'): Promise<SyncResult> {
   const cfg = loadSyncConfig();
   try {
     const passphrase = await requirePassphrase();
@@ -1045,8 +1608,14 @@ export async function downloadSync(mode: RestoreMode = 'merge'): Promise<SyncRes
       throw e;
     }
     const local = await buildSyncPayload(!!remotePayload.keys);
-    const backupSaved = saveSyncBackup('download', local);
-    const counts = await applySyncPayload(remotePayload, mode);
+    const backupSaved = await saveSyncBackup('download', local);
+    if (!backupSaved) {
+      throw new SyncError(
+        'backup-save-failed',
+        '還原前的本機備份存不進去（手機空間可能不足），為避免資料遺失，這次沒有還原。',
+      );
+    }
+    const counts = await applySyncPayloadInner(remotePayload, mode);
     const sizeBytes = new TextEncoder().encode(remoteFile.text).length;
     const at = finishSync(cfg, 'download', syncFingerprint(await buildSyncPayload(cfg.includeKeys)), sizeBytes);
     recordDiag({
@@ -1087,7 +1656,7 @@ let lastAutoAttemptAt = 0;
 
 /** 回傳 true 表示這次真的觸發了上傳（成功或失敗都算嘗試過） */
 export async function maybeAutoUploadSync(now: number = Date.now()): Promise<boolean> {
-  if (autoBusy) return false;
+  if (autoBusy || syncBusy) return false; // 手動同步進行中不插隊
   const cfg = loadSyncConfig();
   if (!cfg.autoUpload) return false;
   // v0.50.71：密碼存本機，App 重啟後自動上傳照常運作

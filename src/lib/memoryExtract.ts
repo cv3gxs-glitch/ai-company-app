@@ -9,16 +9,64 @@ import { isRoutableKey } from './paidModelCore';
 import { isCodingOnlyKey, isNonTextKey, keyPurposes, loadKeys, loadSettings, type KeyEntry } from './store';
 import { rankCandidates } from './modelRouter';
 import { modelStats, modelStatsKey } from './perf';
-import { recordDiag } from './diagnostics';
+import { recordDiag, redactSecrets } from './diagnostics';
+import { backupCorruptValue } from './storageCore';
 import { parseExtraction, upsertMemories } from './memoryProfile';
 
 const MIN_INTERVAL_MS = 60_000;
 const MAX_CONVO_CHARS = 4000;
 
+interface ExtractJob {
+  source: 'ceo' | 'chat';
+  userText: string;
+  assistantText: string;
+  at: number;
+}
+
+const PENDING_KEY = 'ai-company-memory-extract-pending-v1';
+const MAX_PENDING = 10;
+
 let inFlight = false;
 let lastRunAt = 0;
-let pending: { source: 'ceo' | 'chat'; userText: string; assistantText: string } | null = null;
+let pending: ExtractJob[] | null = null;
 let timer: ReturnType<typeof setTimeout> | null = null;
+
+/** pending queue 持久化（App 被殺也不遺失；文字先遮蔽祕密再落地） */
+function loadPending(): ExtractJob[] {
+  if (pending) return pending;
+  let raw: string | null = null;
+  try {
+    raw = localStorage.getItem(PENDING_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as unknown;
+      if (Array.isArray(parsed)) {
+        pending = parsed
+          .filter(
+            (j): j is ExtractJob =>
+              !!j && typeof j === 'object' &&
+              ((j as ExtractJob).source === 'ceo' || (j as ExtractJob).source === 'chat') &&
+              typeof (j as ExtractJob).userText === 'string',
+          )
+          .slice(-MAX_PENDING);
+        return pending;
+      }
+      backupCorruptValue(PENDING_KEY, raw);
+    }
+  } catch {
+    if (raw) backupCorruptValue(PENDING_KEY, raw);
+  }
+  pending = [];
+  return pending;
+}
+
+function savePending(): void {
+  try {
+    if (!pending || !pending.length) localStorage.removeItem(PENDING_KEY);
+    else localStorage.setItem(PENDING_KEY, JSON.stringify(pending.slice(-MAX_PENDING)));
+  } catch {
+    /* 存不下就只留記憶體 queue */
+  }
+}
 
 const EXTRACT_SYSTEM =
   '你是記憶萃取器。從一段使用者與 AI 的對話中，抽出值得長期記住、之後對話用得上的事實。\n' +
@@ -98,7 +146,8 @@ async function runExtraction(job: {
 }
 
 function pump(): void {
-  if (inFlight || !pending) return;
+  const queue = loadPending();
+  if (inFlight || !queue.length) return;
   const wait = lastRunAt + MIN_INTERVAL_MS - Date.now();
   if (wait > 0) {
     if (!timer) {
@@ -109,8 +158,8 @@ function pump(): void {
     }
     return;
   }
-  const job = pending;
-  pending = null;
+  const job = queue.shift() as ExtractJob;
+  savePending();
   inFlight = true;
   lastRunAt = Date.now();
   void runExtraction(job)
@@ -130,10 +179,16 @@ export function scheduleMemoryExtraction(
   assistantText: string,
 ): void {
   try {
-    const u = String(userText ?? '').trim();
-    const a = String(assistantText ?? '').trim();
+    const u = redactSecrets(String(userText ?? '').trim());
+    const a = redactSecrets(String(assistantText ?? '').trim());
     if (u.length < 8) return;
-    pending = { source, userText: u, assistantText: a };
+    const queue = loadPending();
+    // 同一句重複排入只留一筆；queue 滿了丟最舊的
+    if (!queue.some((j) => j.source === source && j.userText === u)) {
+      queue.push({ source, userText: u, assistantText: a, at: Date.now() });
+      while (queue.length > MAX_PENDING) queue.shift();
+      savePending();
+    }
     pump();
   } catch {
     /* 萃取排程失敗不影響主流程 */

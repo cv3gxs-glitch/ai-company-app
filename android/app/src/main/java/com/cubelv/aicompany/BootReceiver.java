@@ -17,6 +17,10 @@ public class BootReceiver extends BroadcastReceiver {
             if (Intent.ACTION_BOOT_COMPLETED.equals(action)
                     || Intent.ACTION_MY_PACKAGE_REPLACED.equals(action)) {
                 ScheduleAlarms.rearmAll(context);
+            } else if (Intent.ACTION_TIMEZONE_CHANGED.equals(action)
+                    || Intent.ACTION_TIME_CHANGED.equals(action)) {
+                // 時區／系統時間變更：週期排程以新本地時間重算 triggerAt 再重註冊
+                ScheduleAlarms.rearmAll(context, true);
             }
         } catch (Exception ignored) {
         }

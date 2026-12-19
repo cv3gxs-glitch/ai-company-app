@@ -3,6 +3,10 @@
 // 存在這台手機的 Preferences 裡，不上傳到 GitHub。
 
 import { Preferences } from '@capacitor/preferences';
+import { redactSecrets } from './diagnostics';
+import { backupCorruptValue } from './storageCore';
+import { diffFieldTombstones, fieldTombstoneId, recordTombstone } from './tombstoneCore';
+import { isPersistPaused } from './persistGuard';
 
 export interface ProjectMap {
   /** 這個 App 是做什麼的（一兩句） */
@@ -78,24 +82,26 @@ function normalize(key: string, raw: Partial<RepoMemory> | undefined): RepoMemor
   const m = raw || {};
   return {
     repo: key,
-    notes: Array.isArray(m.notes) ? m.notes.map((x) => String(x)).filter(Boolean) : [],
-    conventions: Array.isArray(m.conventions) ? m.conventions.map((x) => String(x)).filter(Boolean) : [],
-    history: Array.isArray(m.history) ? m.history.map((x) => String(x)).filter(Boolean) : [],
+    notes: Array.isArray(m.notes) ? m.notes.map((x) => clean(String(x))).filter(Boolean) : [],
+    conventions: Array.isArray(m.conventions) ? m.conventions.map((x) => clean(String(x))).filter(Boolean) : [],
+    history: Array.isArray(m.history) ? m.history.map((x) => clean(String(x))).filter(Boolean) : [],
     projectMap: normalizeMap(m.projectMap),
-    lastSummary: m.lastSummary,
-    stableSha: m.stableSha,
-    stableUrl: m.stableUrl,
+    lastSummary: m.lastSummary ? clean(m.lastSummary) : undefined,
+    stableSha: m.stableSha ? clean(m.stableSha) : undefined,
+    stableUrl: m.stableUrl ? redactSecrets(m.stableUrl) : undefined,
     updatedAt: m.updatedAt || Date.now(),
   };
 }
 
 async function loadAll(): Promise<Record<string, RepoMemory>> {
   if (cache) return cache;
+  let raw: string | null = null;
   try {
     const { value } = await Preferences.get({ key: STORAGE });
+    raw = value;
     if (value) {
       const parsed = JSON.parse(value);
-      if (parsed && typeof parsed === 'object') {
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
         const out: Record<string, RepoMemory> = {};
         for (const [k, v] of Object.entries(parsed)) {
           out[k] = normalize(k, v as Partial<RepoMemory>);
@@ -103,25 +109,51 @@ async function loadAll(): Promise<Record<string, RepoMemory>> {
         cache = out;
         return cache;
       }
+      backupCorruptValue(STORAGE, value);
     }
   } catch {
-    /* 壞掉就當空的 */
+    if (raw) backupCorruptValue(STORAGE, raw);
   }
   cache = {};
   return cache;
 }
 
-async function saveAll(all: Record<string, RepoMemory>): Promise<void> {
+async function saveAll(all: Record<string, RepoMemory>): Promise<boolean> {
+  const prev = cache;
   cache = all;
+  // 陣列欄位刪除記 field 墓碑；整個 repo 記憶被刪記欄位墓碑（合併不復活）
+  try {
+    if (prev) {
+      for (const [repo, oldMem] of Object.entries(prev)) {
+        const nextMem = all[repo];
+        if (!nextMem) {
+          recordTombstone('field', fieldTombstoneId(STORAGE, '', repo));
+          continue;
+        }
+        diffFieldTombstones(STORAGE, repo + '.notes', oldMem.notes, nextMem.notes);
+        diffFieldTombstones(STORAGE, repo + '.conventions', oldMem.conventions, nextMem.conventions);
+        diffFieldTombstones(STORAGE, repo + '.history', oldMem.history, nextMem.history);
+      }
+    }
+  } catch {
+    /* 墓碑失敗不擋存檔 */
+  }
+  if (isPersistPaused()) return true; // 同步套用中：還原結果為準，這次寫入丟棄
   try {
     await Preferences.set({ key: STORAGE, value: JSON.stringify(all) });
+    return true;
   } catch {
-    /* 存不下就算了 */
+    return false;
   }
 }
 
 function clean(text: string): string {
-  return String(text || '').replace(/\s+/g, ' ').trim().slice(0, MAX_TEXT);
+  return redactSecrets(String(text || '').replace(/\s+/g, ' ').trim()).slice(0, MAX_TEXT);
+}
+
+/** 同步還原後清 cache，下次讀取以還原後儲存為準（v0.50.89） */
+export function clearCeoMemoryCache(): void {
+  cache = null;
 }
 
 function keyOf(repo: string): string {

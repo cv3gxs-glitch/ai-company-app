@@ -8,6 +8,7 @@
 
 import { Preferences} from '@capacitor/preferences';
 import { recordDiag, recordError} from './diagnostics';
+import { backupCorruptValue } from './storageCore';
 import { chat} from './llm';
 import { isCodingOnlyKey, isNonTextKey, keyPurposes, loadKeys, loadSettings, saveKeys, PROVIDER_PRESETS, type KeyEntry} from './store';
 import { rankCandidates} from './modelRouter';
@@ -84,8 +85,9 @@ const REGISTRY_KEY = 'ai-company-provider-registry-v1';
 export const SCOUT_SCHEDULE_ID = 'provider-scout-weekly';
 
 export function loadScoutConfig(): ScoutConfig {
+let raw: string | null = null;
 try {
-const raw = localStorage.getItem(CONFIG_KEY);
+raw = localStorage.getItem(CONFIG_KEY);
 if (raw) {
 const p = JSON.parse(raw) as Partial<ScoutConfig>;
 return {
@@ -98,7 +100,7 @@ lastScoutAt: typeof p.lastScoutAt === 'number'? p.lastScoutAt: 0,
 };
 }
 } catch {
-/* 用預設 */
+if (raw) backupCorruptValue(CONFIG_KEY, raw);
 }
 return {...DEFAULT_SCOUT};
 }
@@ -147,8 +149,9 @@ return null;
 }
 
 export function loadRegistry(): ProviderCandidate[] {
+let raw: string | null = null;
 try {
-const raw = localStorage.getItem(REGISTRY_KEY);
+raw = localStorage.getItem(REGISTRY_KEY);
 if (raw) {
 const parsed = JSON.parse(raw) as ProviderCandidate[];
 if (Array.isArray(parsed)) {
@@ -157,9 +160,10 @@ const clean = sanitizeRegistry(parsed.filter((c) => c && c.id && c.name), Date.n
 if (JSON.stringify(clean)!== JSON.stringify(parsed)) saveRegistry(clean);
 return clean;
 }
+if (raw) backupCorruptValue(REGISTRY_KEY, raw);
 }
 } catch {
-/* 讀不到當空 */
+if (raw) backupCorruptValue(REGISTRY_KEY, raw);
 }
 return [];
 }
@@ -644,6 +648,7 @@ baseUrl: endpoint,
 accountId: '',
 apiKey,
 createdAt: Date.now(),
+updatedAt: Date.now(),
 vision: false,
 image: false,
 autoManaged: true,
@@ -662,7 +667,7 @@ if (synced.changed) nextKeys = synced.keys;
 } catch (e) {
 recordError('providerScout.syncAfterRegister', e, 'tool');
 }
-await saveKeys(nextKeys);
+await saveKeys(nextKeys, { mergeBase: keys });
 
 const list = loadRegistry();
 const idx = list.findIndex((c) => c.id === candidate!.id);

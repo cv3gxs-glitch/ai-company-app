@@ -8,6 +8,7 @@
 // 所以使用者在別處刪掉排程紀錄，下次開啟 App 也會自動補回（開關沒關的話）。
 
 import { recordDiag} from './diagnostics';
+import { backupCorruptValue } from './storageCore';
 import {
 formatEventLine,
 listCalendarEvents,
@@ -93,8 +94,9 @@ minute: Number.isFinite(minute) && minute >= 0 && minute <= 59? Math.floor(minut
 }
 
 export function loadBriefingConfigs(): Record<BriefingKind, BriefingConfig> {
+let raw: string | null = null;
 try {
-const raw = localStorage.getItem(STORE_KEY);
+raw = localStorage.getItem(STORE_KEY);
 if (raw) {
 const parsed = JSON.parse(raw) as Partial<Record<BriefingKind, unknown>>;
 return {
@@ -113,7 +115,7 @@ evening: {...DEFAULT_BRIEFINGS.evening},
 };
 }
 } catch {
-/* 讀不到就用預設 */
+if (raw) backupCorruptValue(STORE_KEY, raw);
 }
 return {
 morning: {...DEFAULT_BRIEFINGS.morning},

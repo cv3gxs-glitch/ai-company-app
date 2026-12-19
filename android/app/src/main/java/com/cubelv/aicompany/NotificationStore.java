@@ -56,7 +56,7 @@ public final class NotificationStore {
                     .putBoolean(KEY_ENABLED, enabled)
                     .putString(KEY_KEYWORDS, new JSONArray(keywords).toString())
                     .putString(KEY_APPS, new JSONArray(apps).toString())
-                    .apply();
+                    .commit();
         } catch (Exception ignored) {
         }
     }
@@ -91,7 +91,7 @@ public final class NotificationStore {
     }
 
     public static synchronized void clearItems(Context ctx) {
-        prefs(ctx).edit().remove(KEY_ITEMS).remove(KEY_ALERT_STATE).apply();
+        prefs(ctx).edit().remove(KEY_ITEMS).remove(KEY_ALERT_STATE).commit();
     }
 
     /**
@@ -100,22 +100,41 @@ public final class NotificationStore {
      */
     public static synchronized boolean addItem(Context ctx, String pkg, String appName,
                                                String title, String text, long postedAt) {
+        return addItem(ctx, pkg, appName, title, text, postedAt, null);
+    }
+
+    public static synchronized boolean addItem(Context ctx, String pkg, String appName,
+                                               String title, String text, long postedAt,
+                                               String sbnKey) {
         try {
             String maskedTitle = truncate(maskSensitive(title == null ? "" : title.trim()), 120);
             String maskedText = truncate(maskSensitive(text == null ? "" : text.trim()), 500);
             if (maskedTitle.isEmpty() && maskedText.isEmpty()) return false;
             JSONArray items = listItems(ctx);
+            // sbn key 去重：同一則通知更新（key 相同）就取代舊的，不重複存、不重複提醒
+            JSONArray kept = new JSONArray();
             for (int i = 0; i < items.length(); i++) {
                 JSONObject it = items.optJSONObject(i);
                 if (it == null) continue;
+                if (sbnKey != null && !sbnKey.isEmpty() && sbnKey.equals(it.optString("key"))) {
+                    if (pkg.equals(it.optString("package"))
+                            && maskedTitle.equals(it.optString("title"))
+                            && maskedText.equals(it.optString("text"))) {
+                        return false; // 內容沒變的更新，完全跳過
+                    }
+                    continue; // 內容變了：舊的移除，下面存新的
+                }
                 if (pkg.equals(it.optString("package"))
                         && maskedTitle.equals(it.optString("title"))
                         && maskedText.equals(it.optString("text"))
                         && Math.abs(postedAt - it.optLong("postedAt")) < 2L * 60 * 1000) {
                     return false;
                 }
+                kept.put(it);
             }
+            items = kept;
             JSONObject item = new JSONObject();
+            if (sbnKey != null && !sbnKey.isEmpty()) item.put("key", sbnKey);
             item.put("package", pkg);
             item.put("appName", appName == null || appName.isEmpty() ? pkg : appName);
             item.put("title", maskedTitle);
@@ -126,7 +145,7 @@ public final class NotificationStore {
             for (int i = 0; i < items.length() && next.length() < MAX_ITEMS; i++) {
                 next.put(items.get(i));
             }
-            prefs(ctx).edit().putString(KEY_ITEMS, next.toString()).apply();
+            prefs(ctx).edit().putString(KEY_ITEMS, next.toString()).commit();
             if (!matchesImportantRule(ctx, pkg, appName, maskedTitle, maskedText)) return false;
             return claimAlert(ctx, pkg, maskedTitle, maskedText, postedAt);
         } catch (Exception e) {
@@ -182,7 +201,7 @@ public final class NotificationStore {
                 if (k.startsWith("h_") && now - state.optLong(k, 0) >= DEDUPE_WINDOW_MS) stale.add(k);
             }
             for (String k : stale) state.remove(k);
-            prefs(ctx).edit().putString(KEY_ALERT_STATE, state.toString()).apply();
+            prefs(ctx).edit().putString(KEY_ALERT_STATE, state.toString()).commit();
             return true;
         } catch (Exception e) {
             return false;
@@ -222,7 +241,14 @@ public final class NotificationStore {
     }
 
     private static final Pattern CODE_NEAR_KEYWORD = Pattern.compile(
-            "(?i)(驗證碼|验证码|認證碼|认证码|otp|one[- ]?time (?:code|password)|verification code|security code)([^0-9]{0,12})([0-9]{4,8})");
+            "(?i)(驗證碼|验证码|認證碼|认证码|動態密碼|一次性密碼|otp|one[- ]?time (?:code|password)|verification code|security code|passcode|pin\\s*碼)([^0-9A-Za-z]{0,12})([0-9A-Za-z]{4,8})");
+    private static final Pattern PASSWORD_VALUE = Pattern.compile(
+            "(?i)(密碼|password|passwd)\\s*(?:是|為|:|：|=)\\s*\\S+");
+    private static final Pattern SECRET_JSON = Pattern.compile(
+            "(?i)(\"(?:api[_-]?key|access[_-]?token|token|password|secret)\"\\s*:\\s*)\"[^\"]*\"");
+    private static final Pattern SECRET_QUERY = Pattern.compile(
+            "(?i)([?&](?:key|api[_-]?key|access[_-]?token|token|password|secret|signature|sig)=)[^&#\\s\"']+");
+    private static final Pattern APP_PASSWORD = Pattern.compile("\\b[a-z]{4}(?: [a-z]{4}){3}\\b");
     private static final Pattern LONG_DIGITS = Pattern.compile("[0-9][0-9 \\-]{11,}[0-9]");
     private static final Pattern SIX_DIGITS = Pattern.compile("\\b[0-9]{6}\\b");
 
@@ -230,6 +256,10 @@ public final class NotificationStore {
     public static String maskSensitive(String s) {
         if (s == null || s.isEmpty()) return "";
         String out = CODE_NEAR_KEYWORD.matcher(s).replaceAll("$1$2******");
+        out = PASSWORD_VALUE.matcher(out).replaceAll("$1 [已遮蔽]");
+        out = SECRET_JSON.matcher(out).replaceAll("$1\"[已遮蔽]\"");
+        out = SECRET_QUERY.matcher(out).replaceAll("$1[已遮蔽]");
+        out = APP_PASSWORD.matcher(out).replaceAll("[已遮蔽]");
         out = LONG_DIGITS.matcher(out).replaceAll("************");
         out = SIX_DIGITS.matcher(out).replaceAll("******");
         return out;

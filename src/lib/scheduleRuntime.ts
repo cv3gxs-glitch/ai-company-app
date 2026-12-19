@@ -19,6 +19,7 @@ import {
   type ScheduleRecord,
 } from './scheduleStore';
 import {
+  ackPendingFires,
   drainPendingFires,
   hasNativeAlarms,
   launchScheduleId,
@@ -184,6 +185,7 @@ export async function initScheduleRuntime(): Promise<void> {
     // 先處理累積的觸發與錯過，再同步下一次鬧鐘
     const pending = await drainPendingFires();
     for (const fire of pending) await handleFire(fire);
+    await ackPendingFires(pending);
     const missed = collectMissedSchedules();
     for (const rec of missed) {
       // pending 已處理過的不要重複浮現
@@ -227,12 +229,6 @@ export async function initScheduleRuntime(): Promise<void> {
     } catch {
       /* 偵察排程同步失敗不影響其他排程 */
     }
-    try {
-      const scout = await import('./providerScout');
-      scout.syncScoutSchedule();
-    } catch {
-      /* 偵察排程同步失敗不影響其他排程 */
-    }
     await syncNativeSchedules();
     // 點通知進來：切到 CEO 分頁看提醒／任務
     const launchId = await launchScheduleId();
@@ -249,6 +245,7 @@ export async function initScheduleRuntime(): Promise<void> {
       void (async () => {
         const fires = await drainPendingFires();
         for (const fire of fires) await handleFire(fire);
+        await ackPendingFires(fires);
         tick();
         await syncNativeSchedules();
       })();

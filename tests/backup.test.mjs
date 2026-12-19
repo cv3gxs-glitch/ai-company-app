@@ -85,14 +85,20 @@ check('陣列型 pref 合併：聯集去重、同 id 取較新', () => {
   assert.equal(merged.find((m) => m.id === 'a').v, 'local');
 });
 
-check('物件型 pref 合併：本機有值優先、空的用備份補、巢狀合併', () => {
-  const local = JSON.stringify({ theme: 'dark', brainOrder: ['k1'], repo: { notes: ['n1'] } });
-  const remote = JSON.stringify({ theme: 'light', fontScale: 1.08, repo: { notes: ['n2'], summary: 's' } });
-  const merged = JSON.parse(mergePrefValue('ai_company_settings_v1', local, remote));
+check('物件型 pref 合併：preferred（操作來源）勝、缺欄用另一邊補、陣列不聯集', () => {
+  // mergePrefValue(key, preferred, other)：下載還原時 preferred=遠端、上傳時 preferred=本機
+  const preferred = JSON.stringify({ theme: 'dark', brainOrder: ['k1'], repo: { notes: ['n1'] } });
+  const other = JSON.stringify({ theme: 'light', fontScale: 1.08, repo: { notes: ['n2'], summary: 's' } });
+  const merged = JSON.parse(mergePrefValue('ai_company_settings_v1', preferred, other));
   assert.equal(merged.theme, 'dark');
   assert.equal(merged.fontScale, 1.08);
-  assert.deepEqual(merged.repo.notes.sort(), ['n1', 'n2']);
+  // 設定類陣列以 preferred 為準（刪除才同步得出去），不再聯集復活
+  assert.deepEqual(merged.repo.notes, ['n1']);
   assert.equal(merged.repo.summary, 's');
+  // preferred 空陣列＝明確清空，勝過 other
+  const cleared = JSON.parse(mergePrefValue('ai_company_settings_v1',
+    JSON.stringify({ brainOrder: [] }), JSON.stringify({ brainOrder: ['k1'] })));
+  assert.deepEqual(cleared.brainOrder, []);
 });
 
 check('還原計畫 merge：只寫有變的、token 不寫回', () => {
@@ -105,7 +111,9 @@ check('還原計畫 merge：只寫有變的、token 不寫回', () => {
   const plan = planPrefRestore(local, remote, 'merge', true);
   assert.ok(!('ai_company_gh_token_v1' in plan.set));
   assert.ok('ai_company_keys_v1' in plan.set);
-  assert.equal(JSON.parse(plan.set.ai_company_settings_v1).theme, 'dark');
+  // 下載還原 merge：遠端（操作來源）勝，本機舊值不再蓋掉遠端
+  assert.equal(JSON.parse(plan.set.ai_company_settings_v1).theme, 'light');
+  assert.equal(JSON.parse(plan.set.ai_company_settings_v1).fontScale, 1.08);
   assert.deepEqual(plan.remove, []);
   // includeKeys=false 時金鑰不還原
   const plan2 = planPrefRestore(local, remote, 'merge', false);

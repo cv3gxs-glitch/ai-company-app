@@ -6,6 +6,7 @@
 import { Capacitor, registerPlugin, type PluginListenerHandle } from '@capacitor/core';
 import { recordDiag } from './diagnostics';
 import { listSchedules, type ScheduleRecord } from './scheduleStore';
+import { isPersistPaused } from './persistGuard';
 
 export interface NativeScheduleItem {
   id: string;
@@ -33,6 +34,7 @@ interface SchedulePlugin {
   syncSchedules(options: { items: NativeScheduleItem[] }): Promise<{ ok: boolean; exact: boolean }>;
   cancelSchedule(options: { id: string }): Promise<{ ok: boolean }>;
   getPendingFires(): Promise<{ fires: PendingFire[] }>;
+  ackPendingFires(options: { keys: string[] }): Promise<{ ok: boolean }>;
   clearPendingFires(): Promise<{ ok: boolean }>;
   getStatus(): Promise<{ exactAlarm: boolean; notifications: boolean; sdk: number }>;
   requestNotificationPermission(): Promise<{ ok: boolean }>;
@@ -84,7 +86,7 @@ function toNativeItem(rec: ScheduleRecord): NativeScheduleItem | null {
 
 /** 把目前所有啟用中的排程整批同步給原生端（原生端以此為準重設鬧鐘＋存檔供開機重註冊） */
 export async function syncNativeSchedules(): Promise<void> {
-  if (!isAndroidNative()) return;
+  if (!isAndroidNative() || isPersistPaused()) return;
   try {
     const items = listSchedules()
       .map(toNativeItem)
@@ -115,15 +117,31 @@ export async function cancelNativeSchedule(id: string): Promise<void> {
   }
 }
 
-/** 原生端累積的觸發事件（App 關著時觸發的），讀完即清 */
+/**
+ * 原生端累積的觸發事件（App 關著時觸發的）：先 peek 不清除，
+ * 處理成功後 ackPendingFires 才移除（處理中被殺掉下次還會再送）。
+ */
 export async function drainPendingFires(): Promise<PendingFire[]> {
   if (!isAndroidNative()) return [];
   try {
     const { fires } = await ScheduleNative.getPendingFires();
-    if (fires.length) await ScheduleNative.clearPendingFires();
     return Array.isArray(fires) ? fires : [];
   } catch {
     return [];
+  }
+}
+
+export function pendingFireKey(fire: PendingFire): string {
+  return fire.id + '@' + fire.firedAt;
+}
+
+/** 處理完的 pending fires 確認移除（未 ack 的保留，下次開啟重送） */
+export async function ackPendingFires(fires: PendingFire[]): Promise<void> {
+  if (!isAndroidNative() || !fires.length) return;
+  try {
+    await ScheduleNative.ackPendingFires({ keys: fires.map(pendingFireKey) });
+  } catch {
+    /* ack 失敗下次會重送，runtime 有 handledFireKeys 去重 */
   }
 }
 

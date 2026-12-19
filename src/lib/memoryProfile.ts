@@ -4,6 +4,13 @@
 // 沒有核准層：背景萃取（memoryExtract）直接寫入，使用者在設定頁可查看／刪除／清除。
 
 import { recordDiag, redactSecrets} from './diagnostics';
+import { backupCorruptValue } from './storageCore';
+import {
+clearTombstone,
+recordTombstone,
+recordTombstones,
+tombstoneHash,
+} from './tombstoneCore';
 
 export type MemoryCategory = 'profile' | 'preferences' | 'people' | 'commitments' | 'decisions';
 
@@ -45,6 +52,12 @@ return s
 .trim();
 }
 
+/** 記憶 identity（去重／合併／墓碑共用）：正規化後為空（純標點主題）就用原文 hash，避免全部撞同一鍵 */
+export function memoryIdentityKey(category: string, subject: string, text = ''): string {
+const norm = normalizeMemoryKey(subject);
+return category + ':' + (norm || 'hash:' + tombstoneHash(subject + '|' + text));
+}
+
 function isEntry(x: unknown): x is MemoryEntry {
 if (!x || typeof x!== 'object') return false;
 const r = x as Record<string, unknown>;
@@ -59,12 +72,14 @@ typeof r.text === 'string' &&
 }
 
 function load(): MemoryEntry[] {
+let raw: string | null = null;
 try {
-const raw = localStorage.getItem(STORE_KEY);
+raw = localStorage.getItem(STORE_KEY);
 if (!raw) return [];
 const parsed = JSON.parse(raw) as unknown;
 if (!Array.isArray(parsed)) {
-recordDiag({ category: 'parse', source: 'memoryProfile.load', message: '結構化記憶格式不是陣列，已忽略'});
+backupCorruptValue(STORE_KEY, raw);
+recordDiag({ category: 'parse', source: 'memoryProfile.load', message: '結構化記憶格式不是陣列，已備份 _corrupt 後忽略'});
 return [];
 }
 return parsed.filter(isEntry).map((e) => ({
@@ -78,16 +93,17 @@ status: e.status === 'done' || e.status === 'expired'? e.status: 'active',
 expiresAt: typeof e.expiresAt === 'number'? e.expiresAt: undefined,
 }));
 } catch (e) {
+if (raw) backupCorruptValue(STORE_KEY, raw);
 recordDiag({
 category: 'parse',
 source: 'memoryProfile.load',
-message: '結構化記憶讀取失敗，已忽略：' + (e instanceof Error? e.message: String(e)),
+message: '結構化記憶讀取失敗，已備份 _corrupt 後忽略：' + (e instanceof Error? e.message: String(e)),
 });
 return [];
 }
 }
 
-function save(entries: MemoryEntry[]): void {
+function save(entries: MemoryEntry[]): boolean {
 try {
 let out = entries;
 if (out.length > MAX_ENTRIES) {
@@ -106,8 +122,9 @@ out = [...out].sort((a, b) => a.updatedAt - b.updatedAt).slice(out.length - MAX_
 }
 }
 localStorage.setItem(STORE_KEY, JSON.stringify(out));
+return true;
 } catch {
-/* 存不下就算了，不能影響主流程 */
+return false;
 }
 }
 
@@ -157,13 +174,14 @@ if (!text) return null;
 if (!MEMORY_CATEGORIES.includes(input.category)) return null;
 const subject = redactSecrets(String(input.subject?? '').trim()).slice(0, MAX_SUBJECT) || text.slice(0, MAX_SUBJECT);
 const entries = refreshExpiry(load(), now);
-const key = normalizeMemoryKey(subject);
+const identity = memoryIdentityKey(input.category, subject, text);
 const textKey = normalizeMemoryKey(text);
 const existing = entries.find(
 (e) =>
 e.category === input.category &&
 e.status === 'active' &&
-(normalizeMemoryKey(e.subject) === key || normalizeMemoryKey(e.text) === textKey),
+(memoryIdentityKey(e.category, e.subject, e.text) === identity ||
+(textKey !== '' && normalizeMemoryKey(e.text) === textKey)),
 );
 if (existing) {
 existing.subject = subject;
@@ -174,7 +192,8 @@ if (input.category === 'commitments') {
 existing.expiresAt = input.expiresAt?? existing.expiresAt;
 existing.status = 'active';
 }
-save(entries);
+if (!save(entries)) return null;
+clearTombstone('memory', existing.id, identity, now);
 return existing;
 }
 const entry: MemoryEntry = {
@@ -189,7 +208,8 @@ expiresAt: input.category === 'commitments'? input.expiresAt: undefined,
 status: 'active',
 };
 entries.push(entry);
-save(entries);
+if (!save(entries)) return null;
+clearTombstone('memory', entry.id, identity, now);
 return entry;
 }
 
@@ -204,15 +224,23 @@ return n;
 
 export function removeMemoryEntry(id: string): boolean {
 const entries = load();
+const target = entries.find((e) => e.id === id);
 const next = entries.filter((e) => e.id!== id);
-if (next.length === entries.length) return false;
-save(next);
+if (!target || next.length === entries.length) return false;
+if (!save(next)) return false;
+recordTombstone('memory', id, memoryIdentityKey(target.category, target.subject, target.text));
 return true;
 }
 
 export function clearMemoryEntries(): void {
 try {
+const entries = load();
 localStorage.removeItem(STORE_KEY);
+recordTombstones(entries.map((e) => ({
+kind: 'memory' as const,
+id: e.id,
+identity: memoryIdentityKey(e.category, e.subject, e.text),
+})));
 } catch {
 /* ignore */
 }
@@ -225,8 +253,7 @@ const e = entries.find((x) => x.id === id);
 if (!e || e.category!== 'commitments') return false;
 e.status = 'done';
 e.updatedAt = Date.now();
-save(entries);
-return true;
+return save(entries);
 }
 
 const CATEGORY_LABEL: Record<MemoryCategory, string> = {
@@ -339,13 +366,32 @@ return out;
  * 整批取代記憶（v0.50.56 夜間整理用）：呼叫端先用純函式算好整理結果，
  * 這裡只做清洗（遮蔽、截斷、丟不合法）與存檔，不做去重判定。
  */
-export function replaceMemoryEntries(entries: MemoryEntry[]): number {
+export function replaceMemoryEntries(entries: MemoryEntry[]): boolean {
+  const before = load();
   const clean = entries.filter(isEntry).map((e) => ({
     ...e,
     subject: redactSecrets(e.subject).slice(0, MAX_SUBJECT),
     text: redactSecrets(e.text).slice(0, MAX_TEXT),
     status: e.status === 'done' || e.status === 'expired' ? e.status : ('active' as const),
   }));
-  save(clean);
-  return clean.length;
+  if (!save(clean)) return false;
+  const keptIds = new Set(clean.map((e) => e.id));
+  const keptIdentities = new Set(clean.map((e) => memoryIdentityKey(e.category, e.subject, e.text)));
+  recordTombstones(
+    before
+      .filter((e) => !keptIds.has(e.id))
+      .map((e) => ({
+        ...e,
+        identity: keptIdentities.has(memoryIdentityKey(e.category, e.subject, e.text))
+          ? undefined
+          : memoryIdentityKey(e.category, e.subject, e.text),
+      }))
+      .map((e) => e)
+      .map((e) => ({
+        kind: 'memory' as const,
+        id: e.id,
+        identity: e.identity,
+      })),
+  );
+  return true;
 }

@@ -2,6 +2,10 @@
 // 存在這台手機的 Preferences 裡，不上傳；每次模型呼叫與任務結果都會自動更新。
 
 import { Preferences } from '@capacitor/preferences';
+import { redactSecrets } from './diagnostics';
+import { backupCorruptValue } from './storageCore';
+import { diffFieldTombstones, fieldTombstoneId, recordTombstone, recordTombstones } from './tombstoneCore';
+import { isPersistPaused } from './persistGuard';
 
 export type ModelFailKind = 'too_large' | 'rate_limit' | 'auth' | 'empty' | 'context' | 'other';
 
@@ -75,7 +79,12 @@ export function modelIdentityOf(k: { provider?: string; model?: string; id?: str
 }
 
 function clean(text: string): string {
-  return String(text || '').replace(/\s+/g, ' ').trim().slice(0, MAX_TEXT);
+  return redactSecrets(String(text || '').replace(/\s+/g, ' ').trim()).slice(0, MAX_TEXT);
+}
+
+/** 同步還原後清 cache，下次讀取以還原後儲存為準（v0.50.89） */
+export function clearModelMemoryCache(): void {
+  cache = null;
 }
 
 function cleanList(list: unknown, max: number): string[] {
@@ -99,7 +108,7 @@ function normalize(key: string, raw: Partial<ModelMemory> | undefined): ModelMem
     key,
     provider: id.provider,
     model: id.model,
-    label: String(m.label || m.model || key),
+    label: clean(String(m.label || m.model || key)),
     maxRequestTokens:
       typeof m.maxRequestTokens === 'number' && m.maxRequestTokens > 0
         ? Math.round(m.maxRequestTokens)
@@ -142,11 +151,13 @@ function normalize(key: string, raw: Partial<ModelMemory> | undefined): ModelMem
 
 async function loadAll(): Promise<Record<string, ModelMemory>> {
   if (cache) return cache;
+  let raw: string | null = null;
   try {
     const { value } = await Preferences.get({ key: STORAGE });
+    raw = value;
     if (value) {
       const parsed = JSON.parse(value);
-      if (parsed && typeof parsed === 'object') {
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
         const out: Record<string, ModelMemory> = {};
         for (const [k, v] of Object.entries(parsed)) {
           out[k] = normalize(k, v as Partial<ModelMemory>);
@@ -154,20 +165,40 @@ async function loadAll(): Promise<Record<string, ModelMemory>> {
         cache = out;
         return cache;
       }
+      backupCorruptValue(STORAGE, value);
     }
   } catch {
-    /* 壞掉就當空的 */
+    if (raw) backupCorruptValue(STORAGE, raw);
   }
   cache = {};
   return cache;
 }
 
-async function saveAll(all: Record<string, ModelMemory>): Promise<void> {
+async function saveAll(all: Record<string, ModelMemory>): Promise<boolean> {
+  const prev = cache;
   cache = all;
   try {
-    await Preferences.set({ key: STORAGE, value: JSON.stringify(all) });
+    if (prev) {
+      for (const [key, oldMem] of Object.entries(prev)) {
+        const nextMem = all[key];
+        if (!nextMem) {
+          recordTombstone('field', fieldTombstoneId(STORAGE, '', key));
+          continue;
+        }
+        diffFieldTombstones(STORAGE, key + '.rules', oldMem.rules, nextMem.rules);
+        diffFieldTombstones(STORAGE, key + '.strengths', oldMem.strengths, nextMem.strengths);
+        diffFieldTombstones(STORAGE, key + '.weaknesses', oldMem.weaknesses, nextMem.weaknesses);
+      }
+    }
   } catch {
-    /* 存不下就算了 */
+    /* 墓碑失敗不擋存檔 */
+  }
+  if (isPersistPaused()) return true;
+  try {
+    await Preferences.set({ key: STORAGE, value: JSON.stringify(all) });
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -392,6 +423,10 @@ export async function updateModelMemoryTraits(
 
 export async function resetModelMemories(key?: string): Promise<void> {
   if (!key) {
+    const all = await loadAll();
+    recordTombstones(
+      Object.keys(all).map((k) => ({ kind: 'field' as const, id: fieldTombstoneId(STORAGE, '', k) })),
+    );
     await saveAll({});
     return;
   }

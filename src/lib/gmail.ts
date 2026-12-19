@@ -6,7 +6,7 @@
 
 import { registerPlugin } from '@capacitor/core';
 import { Preferences } from '@capacitor/preferences';
-import { recordDiag, recordError } from './diagnostics';
+import { recordDiag, redactSecrets } from './diagnostics';
 import { isAndroidNative } from './scheduleNative';
 import { createTaskRecord, transitionTask } from './taskMachine';
 
@@ -30,6 +30,9 @@ interface GmailNativeResult {
   ok: boolean;
   errorType?: GmailErrorType;
   error?: string;
+  /** 寄信逾時但可能已送出（不要重寄） */
+  possiblySent?: boolean;
+  messageId?: string;
 }
 
 interface GmailNativePlugin {
@@ -61,6 +64,7 @@ interface GmailNativePlugin {
     to: string;
     subject: string;
     body: string;
+    messageId: string;
   }): Promise<GmailNativeResult & { to?: string }>;
 }
 
@@ -124,10 +128,27 @@ export function gmailErrorText(errorType: GmailErrorType | undefined, error: str
   return 'Gmail 操作失敗' + detail + '。';
 }
 
-/** 把密碼字串從任何要顯示／記錄的文字裡剔除 */
+/** 把密碼字串從任何要顯示／記錄的文字裡剔除（含四組四碼的空白形式） */
 export function scrubPassword(text: string, password: string): string {
-  if (!password) return text;
-  return text.split(password).join('******');
+  let out = String(text ?? '');
+  const clean = normalizeAppPassword(password);
+  if (clean) {
+    out = out.split(clean).join('******');
+    if (clean.length === 16) {
+      const spaced = [0, 4, 8, 12].map((i) => clean.slice(i, i + 4)).join(' ');
+      out = out.split(spaced).join('******');
+    }
+  }
+  return redactSecrets(out);
+}
+
+/** 產生 Message-ID（寄信冪等追蹤用；逾時可能已寄出時靠它查寄件備份） */
+export function makeMessageId(email: string): string {
+  const domain = (email.split('@')[1] || 'ai-company.local').trim() || 'ai-company.local';
+  return (
+    '<ai-company-' + Date.now().toString(36) + '-' +
+    Math.random().toString(36).slice(2, 10) + '@' + domain + '>'
+  );
 }
 
 export interface GmailSearchArgs {
@@ -181,8 +202,12 @@ export async function testGmailConnection(creds: GmailCredentials): Promise<{ ok
       message: gmailErrorText(r.errorType, scrubPassword(r.error ?? '', normalizeAppPassword(creds.appPassword))),
     };
   } catch (e) {
-    recordError('gmail.test', e, 'tool');
-    return { ok: false, message: '測試連線失敗：' + (e instanceof Error ? e.message : String(e)).slice(0, 200) };
+    const msg = scrubPassword(
+      e instanceof Error ? e.message : String(e),
+      normalizeAppPassword(creds.appPassword),
+    );
+    recordDiag({ category: 'tool', source: 'gmail.test', message: '測試連線失敗：' + msg.slice(0, 200) });
+    return { ok: false, message: '測試連線失敗：' + msg.slice(0, 200) };
   }
 }
 
@@ -210,16 +235,18 @@ export async function toolSearchEmail(args: Record<string, unknown>): Promise<st
       (it) =>
         '- [uid ' + it.uid + '] ' + new Date(it.date).toLocaleString() +
         (it.unread ? '（未讀）' : '') +
-        '｜' + it.from + '｜' + it.subject +
-        (it.snippet ? '\n  ' + it.snippet : ''),
+        '｜' + scrubPassword(it.from, creds.appPassword) +
+        '｜' + scrubPassword(it.subject, creds.appPassword) +
+        (it.snippet ? '\n  ' + scrubPassword(it.snippet, creds.appPassword) : ''),
     );
     return (
       '找到 ' + (r.total ?? items.length) + ' 封，顯示最新 ' + items.length +
       ' 封（用 read_email 帶 uid 讀全文）：\n' + lines.join('\n')
     );
   } catch (e) {
-    recordError('gmail.search', e, 'tool');
-    return 'Gmail 搜尋失敗：' + scrubPassword(e instanceof Error ? e.message : String(e), creds.appPassword).slice(0, 200);
+    const msg = scrubPassword(e instanceof Error ? e.message : String(e), creds.appPassword);
+    recordDiag({ category: 'tool', source: 'gmail.search', message: 'Gmail 搜尋失敗：' + msg.slice(0, 200) });
+    return 'Gmail 搜尋失敗：' + msg.slice(0, 200);
   }
 }
 
@@ -240,22 +267,24 @@ export async function toolReadEmail(args: Record<string, unknown>): Promise<stri
       });
       return gmailErrorText(r.errorType, scrubPassword(r.error ?? '', creds.appPassword));
     }
+    const scrub = (v: string) => scrubPassword(v, creds.appPassword);
     const parts = [
-      '寄件者：' + (r.from ?? ''),
-      '收件者：' + (r.to ?? ''),
-      '主旨：' + (r.subject ?? ''),
+      '寄件者：' + scrub(r.from ?? ''),
+      '收件者：' + scrub(r.to ?? ''),
+      '主旨：' + scrub(r.subject ?? ''),
       '日期：' + (r.date ? new Date(r.date).toLocaleString() : ''),
       '',
-      r.body ?? '(無內文)',
+      scrub(r.body ?? '(無內文)'),
     ];
     if (r.truncated) parts.push('', '（內文過長，已截斷顯示前 8000 字）');
     if (r.attachments && r.attachments.length) {
-      parts.push('', '附件（只列檔名，未下載）：' + r.attachments.join('、'));
+      parts.push('', '附件（只列檔名，未下載）：' + scrub(r.attachments.join('、')));
     }
     return parts.join('\n');
   } catch (e) {
-    recordError('gmail.read', e, 'tool');
-    return 'Gmail 讀信失敗：' + scrubPassword(e instanceof Error ? e.message : String(e), creds.appPassword).slice(0, 200);
+    const msg = scrubPassword(e instanceof Error ? e.message : String(e), creds.appPassword);
+    recordDiag({ category: 'tool', source: 'gmail.read', message: 'Gmail 讀信失敗：' + msg.slice(0, 200) });
+    return 'Gmail 讀信失敗：' + msg.slice(0, 200);
   }
 }
 
@@ -272,7 +301,10 @@ export async function toolSendEmail(args: Record<string, unknown>): Promise<stri
   if (!subject && !body.trim()) return '主旨與內文不能同時空白。';
 
   const taskId = 'email-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
-  createTaskRecord({ id: taskId, kind: 'email', label: '寄信給 ' + to + '：' + subject.slice(0, 60) });
+  const messageId = makeMessageId(creds.email);
+  const safeTo = scrubPassword(to, creds.appPassword);
+  const safeSubject = scrubPassword(subject, creds.appPassword);
+  createTaskRecord({ id: taskId, kind: 'email', label: '寄信給 ' + safeTo + '：' + safeSubject.slice(0, 60) });
   transitionTask(taskId, 'running');
   try {
     const r = await GmailNative.send({
@@ -281,14 +313,22 @@ export async function toolSendEmail(args: Record<string, unknown>): Promise<stri
       to,
       subject,
       body,
+      messageId,
     });
     if (!r.ok) {
-      const msg = gmailErrorText(r.errorType, scrubPassword(r.error ?? '', creds.appPassword));
+      const base = gmailErrorText(r.errorType, scrubPassword(r.error ?? '', creds.appPassword));
+      const msg = r.possiblySent
+        ? '寄信逾時，這封信可能已經寄出，請不要重寄（避免對方收到兩封）。' +
+          'Message-ID：' + messageId + '，可到 Gmail 寄件備份確認。原始錯誤：' + base
+        : base;
       transitionTask(taskId, 'failed', { error: msg, errorCategory: 'tool' });
       recordDiag({
         category: 'tool',
         source: 'gmail.send',
-        message: '寄信失敗 to=' + to + '（' + (r.errorType ?? 'other') + '）：' + scrubPassword(r.error ?? '', creds.appPassword),
+        message:
+          '寄信' + (r.possiblySent ? '可能已寄出（逾時）' : '失敗') +
+          ' to=' + safeTo + ' messageId=' + messageId +
+          '（' + (r.errorType ?? 'other') + '）：' + scrubPassword(r.error ?? '', creds.appPassword),
       });
       return msg;
     }
@@ -296,13 +336,13 @@ export async function toolSendEmail(args: Record<string, unknown>): Promise<stri
     recordDiag({
       category: 'tool',
       source: 'gmail.send',
-      message: '已寄信 to=' + to + ' subject=' + subject.slice(0, 80),
+      message: '已寄信 to=' + safeTo + ' subject=' + safeSubject.slice(0, 80) + ' messageId=' + messageId,
     });
-    return '已寄出：收件人 ' + to + '，主旨「' + (subject || '(無主旨)') + '」。';
+    return '已寄出：收件人 ' + safeTo + '，主旨「' + (safeSubject || '(無主旨)') + '」。';
   } catch (e) {
     const msg = scrubPassword(e instanceof Error ? e.message : String(e), creds.appPassword);
     transitionTask(taskId, 'failed', { error: msg, errorCategory: 'tool' });
-    recordError('gmail.send', new Error(msg), 'tool');
+    recordDiag({ category: 'tool', source: 'gmail.send', message: '寄信失敗：' + msg.slice(0, 200) });
     return '寄信失敗：' + msg.slice(0, 200);
   }
 }
@@ -336,7 +376,14 @@ export async function searchGmailRaw(
     if (!r.ok) {
       return { items: [], error: gmailErrorText(r.errorType, scrubPassword(r.error ?? '', creds.appPassword)) };
     }
-    return { items: r.items ?? [] };
+    return {
+      items: (r.items ?? []).map((it) => ({
+        ...it,
+        from: scrubPassword(it.from, creds.appPassword),
+        subject: scrubPassword(it.subject, creds.appPassword),
+        snippet: scrubPassword(it.snippet, creds.appPassword),
+      })),
+    };
   } catch (e) {
     return { items: [], error: scrubPassword(e instanceof Error ? e.message : String(e), creds.appPassword).slice(0, 200) };
   }
@@ -354,10 +401,10 @@ export async function readGmailRaw(uid: number): Promise<{ message?: GmailRawMes
     return {
       message: {
         uid,
-        from: r.from ?? '',
-        subject: r.subject ?? '',
+        from: scrubPassword(r.from ?? '', creds.appPassword),
+        subject: scrubPassword(r.subject ?? '', creds.appPassword),
         date: r.date ?? 0,
-        body: r.body ?? '',
+        body: scrubPassword(r.body ?? '', creds.appPassword),
       },
     };
   } catch (e) {

@@ -14,6 +14,7 @@
 // 同一天只跑一次（以排程觸發日的本地日期去重，手動「立即整理」不受限）。
 
 import { listDiag, recordDiag, type DiagEntry} from './diagnostics';
+import { backupCorruptValue } from './storageCore';
 import {
 listMemoryEntries,
 normalizeMemoryKey,
@@ -46,14 +47,17 @@ hour: number;
 minute: number;
 /** 上次成功整理時間（epoch ms），沒跑過為 0 */
 lastRunAt: number;
+/** 上次整理對應的排程日期（本地 YYYY-M-D，去重用；手動整理不寫） */
+lastRunForDate?: string;
 }
 
 /** 預設開啟：整理是本機輕量工作，半夜跑不打擾；使用者可在設定頁關閉 */
 export const DEFAULT_NIGHTLY: NightlyConfig = { enabled: true, hour: 3, minute: 0, lastRunAt: 0};
 
 export function loadNightlyConfig(): NightlyConfig {
+let raw: string | null = null;
 try {
-const raw = localStorage.getItem(CONFIG_KEY);
+raw = localStorage.getItem(CONFIG_KEY);
 if (!raw) return {...DEFAULT_NIGHTLY};
 const parsed = JSON.parse(raw) as Partial<NightlyConfig>;
 const hour = Number(parsed.hour);
@@ -63,8 +67,10 @@ enabled: parsed.enabled!== false,
 hour: Number.isFinite(hour) && hour >= 0 && hour <= 23? Math.floor(hour): 3,
 minute: Number.isFinite(minute) && minute >= 0 && minute <= 59? Math.floor(minute): 0,
 lastRunAt: typeof parsed.lastRunAt === 'number' && parsed.lastRunAt > 0? parsed.lastRunAt: 0,
+lastRunForDate: typeof parsed.lastRunForDate === 'string'? parsed.lastRunForDate: undefined,
 };
 } catch {
+if (raw) backupCorruptValue(CONFIG_KEY, raw);
 return {...DEFAULT_NIGHTLY};
 }
 }
@@ -83,6 +89,7 @@ enabled: cfg.enabled === true,
 hour: Math.min(23, Math.max(0, Math.floor(cfg.hour) || 0)),
 minute: Math.min(59, Math.max(0, Math.floor(cfg.minute) || 0)),
 lastRunAt: cfg.lastRunAt > 0? cfg.lastRunAt: loadNightlyConfig().lastRunAt,
+lastRunForDate: cfg.lastRunForDate ?? loadNightlyConfig().lastRunForDate,
 };
 persistConfig(clean);
 syncNightlySchedule(clean);
@@ -311,13 +318,15 @@ surfaced: boolean;
 }
 
 export function loadNightlyReport(): NightlyReport | null {
+let raw: string | null = null;
 try {
-const raw = localStorage.getItem(REPORT_KEY);
+raw = localStorage.getItem(REPORT_KEY);
 if (!raw) return null;
 const parsed = JSON.parse(raw) as Partial<NightlyReport>;
 if (typeof parsed.at!== 'number' || typeof parsed.text!== 'string' ||!parsed.text) return null;
 return { at: parsed.at, text: parsed.text, surfaced: parsed.surfaced === true};
 } catch {
+if (raw) backupCorruptValue(REPORT_KEY, raw);
 return null;
 }
 }
@@ -432,7 +441,13 @@ manual = false,
 ): Promise<string | null> {
 if (running) return null;
 const cfg = loadNightlyConfig();
-if (!manual && cfg.lastRunAt && localDateKey(cfg.lastRunAt) === localDateKey(firedAt)) {
+// 關閉夜間整理時排程觸發／補跑都不跑（手動「立即整理」不受限）
+if (!manual && !cfg.enabled) return null;
+// 以排程日期去重（整理跨午夜完成也不會同一排程日跑兩次）
+if (!manual && cfg.lastRunForDate === localDateKey(firedAt)) {
+return null;
+}
+if (!manual && !cfg.lastRunForDate && cfg.lastRunAt && localDateKey(cfg.lastRunAt) === localDateKey(firedAt)) {
 return null;
 }
 running = true;
@@ -471,11 +486,11 @@ force: true,
 protectedIds,
 });
 let currentKeys = syncResult.keys;
-if (syncResult.changed) await saveKeys(currentKeys);
+if (syncResult.changed) await saveKeys(currentKeys, { mergeBase: syncKeys });
 modelSyncLine = '模型自動迭代：新增 ' + syncResult.added.length + '、移除 ' + syncResult.removed.length + '、晉升 ' + syncResult.promoted.length + (syncResult.errors.length ? '、失敗 ' + syncResult.errors.length + ' 家' : '');
 try {
 const probe = await runCapabilityProbes(currentKeys, { protectedIds, now });
-if (probe.changed) await saveKeys(probe.keys);
+if (probe.changed) await saveKeys(probe.keys, { mergeBase: currentKeys });
 if (!probe.skipped) {
 learningLines.push(
 '模型能力探測：探 ' + probe.probed + ' 顆' +
@@ -523,7 +538,7 @@ recordSaved,
 recordNote,
 });
 saveNightlyReport({ at: now, text: report, surfaced: false});
-persistConfig({...loadNightlyConfig(), lastRunAt: now});
+persistConfig({...loadNightlyConfig(), lastRunAt: now, ...(manual? {}: { lastRunForDate: localDateKey(firedAt)})});
 transitionTask(taskRecordId, 'succeeded', {
 step:
 '記憶 ' + stats.before + ' → ' + stats.after + ' 條，報告已存（晨報／早上開 App 浮現）',

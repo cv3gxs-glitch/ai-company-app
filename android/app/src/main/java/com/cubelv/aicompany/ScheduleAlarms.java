@@ -7,6 +7,7 @@ import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.net.Uri;
 import android.os.Build;
 
 import androidx.core.app.NotificationCompat;
@@ -36,6 +37,9 @@ public final class ScheduleAlarms {
     static final String EXTRA_TEXT = "schedule_text";
     static final String EXTRA_TRIGGER = "schedule_trigger";
 
+    /** 所有 prefs 讀寫與鬧鐘同步共用同一把鎖，避免觸發／同步／ack 互相覆寫 */
+    static final Object LOCK = new Object();
+
     private ScheduleAlarms() {
     }
 
@@ -54,7 +58,8 @@ public final class ScheduleAlarms {
 
     static void saveItems(Context ctx, JSONArray items) {
         try {
-            prefs(ctx).edit().putString(KEY_ITEMS, items.toString()).apply();
+            // commit：程序被殺前也要落地，開機重註冊才不會復活已取消的排程
+            prefs(ctx).edit().putString(KEY_ITEMS, items.toString()).commit();
         } catch (Exception ignored) {
         }
     }
@@ -76,6 +81,9 @@ public final class ScheduleAlarms {
     private static PendingIntent alarmIntent(Context ctx, JSONObject item) {
         Intent i = new Intent(ctx, ScheduleReceiver.class);
         i.setAction("com.cubelv.aicompany.SCHEDULE_FIRE");
+        // data URI 納入 PendingIntent identity：不同排程 id 即使 requestCode
+        // hash 碰撞也不會互相覆蓋／取消到別人的鬧鐘
+        i.setData(Uri.parse("aicompany://schedule/" + Uri.encode(item.optString("id"))));
         i.putExtra(EXTRA_ID, item.optString("id"));
         i.putExtra(EXTRA_KIND, item.optString("kind", "reminder"));
         i.putExtra(EXTRA_TITLE, item.optString("title"));
@@ -135,6 +143,12 @@ public final class ScheduleAlarms {
      * 逐筆設定新鬧鐘並存檔供開機重註冊。回傳是否全部精確。
      */
     static boolean syncAll(Context ctx, JSONArray items) {
+        synchronized (LOCK) {
+            return syncAllLocked(ctx, items);
+        }
+    }
+
+    private static boolean syncAllLocked(Context ctx, JSONArray items) {
         JSONArray old = loadItems(ctx);
         java.util.HashSet<String> keep = new java.util.HashSet<>();
         for (int i = 0; i < items.length(); i++) {
@@ -194,6 +208,12 @@ public final class ScheduleAlarms {
 
     /** 觸發後推進：更新存檔裡該筆的 triggerAt 並重設鬧鐘；once 則移除 */
     static void advanceAfterFire(Context ctx, String id, long firedAt) {
+        synchronized (LOCK) {
+            advanceAfterFireLocked(ctx, id, firedAt);
+        }
+    }
+
+    private static void advanceAfterFireLocked(Context ctx, String id, long firedAt) {
         JSONArray items = loadItems(ctx);
         JSONArray next = new JSONArray();
         for (int i = 0; i < items.length(); i++) {
@@ -216,8 +236,22 @@ public final class ScheduleAlarms {
         saveItems(ctx, next);
     }
 
-    /** 開機／更新後重註冊：未來的照設；已過去的週期型推進並記一筆 missed，once 記 missed 後移除 */
     static void rearmAll(Context ctx) {
+        rearmAll(ctx, false);
+    }
+
+    /**
+     * 開機／更新／時區或系統時間變更後重註冊：未來的照設；已過去的週期型推進並記
+     * 一筆 missed，once 記 missed 後移除。recomputeRecurring（時區／時間變更）時
+     * 週期型的 triggerAt 以新本地時間重算（牆上時鐘語意不變）。
+     */
+    static void rearmAll(Context ctx, boolean recomputeRecurring) {
+        synchronized (LOCK) {
+            rearmAllLocked(ctx, recomputeRecurring);
+        }
+    }
+
+    private static void rearmAllLocked(Context ctx, boolean recomputeRecurring) {
         JSONArray items = loadItems(ctx);
         JSONArray next = new JSONArray();
         long now = System.currentTimeMillis();
@@ -226,6 +260,15 @@ public final class ScheduleAlarms {
             if (it == null) continue;
             long triggerAt = it.optLong("triggerAt");
             if (triggerAt > now) {
+                if (recomputeRecurring) {
+                    long nxt = nextRecurrence(it, now);
+                    if (nxt > 0) {
+                        try {
+                            it.put("triggerAt", nxt);
+                        } catch (Exception ignored) {
+                        }
+                    }
+                }
                 arm(ctx, it);
                 next.put(it);
                 continue;
@@ -248,6 +291,13 @@ public final class ScheduleAlarms {
 
     static void appendPending(Context ctx, String id, String kind, String title, String text,
                               long firedAt, boolean missed) {
+        synchronized (LOCK) {
+            appendPendingLocked(ctx, id, kind, title, text, firedAt, missed);
+        }
+    }
+
+    private static void appendPendingLocked(Context ctx, String id, String kind, String title,
+                                            String text, long firedAt, boolean missed) {
         try {
             JSONArray pending = new JSONArray(prefs(ctx).getString(KEY_PENDING, "[]"));
             JSONObject fire = new JSONObject();
@@ -263,8 +313,40 @@ public final class ScheduleAlarms {
             for (int i = Math.max(0, pending.length() - 50); i < pending.length(); i++) {
                 trimmed.put(pending.optJSONObject(i));
             }
-            prefs(ctx).edit().putString(KEY_PENDING, trimmed.toString()).apply();
+            prefs(ctx).edit().putString(KEY_PENDING, trimmed.toString()).commit();
         } catch (Exception ignored) {
+        }
+    }
+
+    /** JS 處理完 pending fires 後 ack：只移除已確認的，未 ack 的保留重送 */
+    static void ackPending(Context ctx, java.util.Set<String> keys) {
+        synchronized (LOCK) {
+            try {
+                JSONArray pending = new JSONArray(prefs(ctx).getString(KEY_PENDING, "[]"));
+                JSONArray next = new JSONArray();
+                for (int i = 0; i < pending.length(); i++) {
+                    JSONObject fire = pending.optJSONObject(i);
+                    if (fire == null) continue;
+                    String key = fire.optString("id") + "@" + fire.optLong("firedAt");
+                    if (!keys.contains(key)) next.put(fire);
+                }
+                prefs(ctx).edit().putString(KEY_PENDING, next.toString()).commit();
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    /** 取消單筆：disarm＋移除存檔副本（原子，避免開機重註冊復活） */
+    static void cancelAndRemove(Context ctx, String id) {
+        synchronized (LOCK) {
+            disarm(ctx, id);
+            JSONArray items = loadItems(ctx);
+            JSONArray next = new JSONArray();
+            for (int i = 0; i < items.length(); i++) {
+                JSONObject it = items.optJSONObject(i);
+                if (it != null && !id.equals(it.optString("id"))) next.put(it);
+            }
+            saveItems(ctx, next);
         }
     }
 
@@ -288,6 +370,7 @@ public final class ScheduleAlarms {
             ensureChannel(ctx);
             Intent open = new Intent(ctx, MainActivity.class);
             open.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            open.setData(Uri.parse("aicompany://schedule-open/" + Uri.encode(id)));
             open.putExtra(EXTRA_ID, id);
             int flags = PendingIntent.FLAG_UPDATE_CURRENT;
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) flags |= PendingIntent.FLAG_IMMUTABLE;
@@ -306,7 +389,7 @@ public final class ScheduleAlarms {
                     .build();
             NotificationManager nm =
                     (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
-            if (nm != null) nm.notify(requestCode(id) + 2, n);
+            if (nm != null) nm.notify(id.hashCode(), n);
         } catch (Exception ignored) {
         }
     }

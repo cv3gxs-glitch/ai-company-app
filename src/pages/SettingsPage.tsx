@@ -123,7 +123,7 @@ import {
   clearSyncSetup,
   hasStoredPassphrase,
   downloadSync,
-  loadSyncBackup,
+  loadSyncBackupMeta,
   loadSyncConfig,
   restoreSyncBackup,
   saveSyncConfig,
@@ -712,6 +712,11 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
     setNotifCfg(loadNotificationConfig());
     void loadCloudScriptRepo().then((v) => setCloudRepoDraft(v));
     void loadKeys().then((k) => onChange(k));
+    void loadGmailCredentials().then((c) => {
+      setGmailEmail(c.email);
+      setGmailPassword(c.appPassword);
+    });
+    void loadFinmind().then((v) => setFinmind(v));
     setGoalVersion((v) => v + 1);
     setMemVersion((v) => v + 1);
     setSkillVersion((v) => v + 1);
@@ -763,12 +768,18 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
             '\n' +
             t('backup_done_extra', { p: r.prefsCount, size: sizeText }) +
             (r.sizeWarn ? '\n' + t('backup_size_warn', { size: sizeText, n: r.strippedMedia }) : '') +
+            '\n' + t(r.backupSaved ? 'sync_backup_saved' : 'sync_backup_not_saved') +
             (r.repoPublic ? '\n' + t('sync_public_warn') : ''),
         );
         setOverwriteConfirm(false);
         refreshAfterSync();
       })
-      .catch((e: unknown) => setSyncMsg(e instanceof Error ? e.message : String(e)))
+      .catch((e: unknown) =>
+        setSyncMsg(
+          (e instanceof Error ? e.message : String(e)) +
+            (loadSyncBackupMeta() ? '\n' + t('sync_rollback_offer') : ''),
+        ),
+      )
       .finally(() => setSyncBusy(false));
   }
 
@@ -1969,7 +1980,7 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
             <p className="muted" style={{ marginTop: 4, fontSize: 13 }}>{t('sync_include_keys_warn')}</p>
             {(() => {
               void syncVersion;
-              const backup = loadSyncBackup();
+              const backup = loadSyncBackupMeta();
               if (!backup) return null;
               return (
                 <div className="row wrap" style={{ marginTop: 6, gap: 6 }}>

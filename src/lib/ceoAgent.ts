@@ -1270,7 +1270,7 @@ async function isolatePaidKey(key: KeyEntry, reason: string): Promise<void> {
       changed = true;
       return { ...k, paidIsolated: true, paidReason: reason, paidWarning: undefined, quarantine: false };
     });
-    if (changed) await saveKeys(next);
+    if (changed) await saveKeys(next, { mergeBase: all });
   } catch { /* 持久化失敗不擋任務；本次已用 deadKeys 排除 */ }
 }
 

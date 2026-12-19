@@ -39,7 +39,7 @@ public class AppNotificationListenerService extends NotificationListenerService 
             String text = textCs == null ? "" : textCs.toString();
             if (title.trim().isEmpty() && text.trim().isEmpty()) return;
             String appName = appLabel(pkg);
-            boolean alert = NotificationStore.addItem(this, pkg, appName, title, text, sbn.getPostTime());
+            boolean alert = NotificationStore.addItem(this, pkg, appName, title, text, sbn.getPostTime(), sbn.getKey());
             if (alert) {
                 NotificationStore.postImportantAlert(this, appName,
                         NotificationStore.maskSensitive(title.trim()),

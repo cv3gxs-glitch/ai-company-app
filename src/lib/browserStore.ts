@@ -2,6 +2,8 @@ import { useSyncExternalStore } from 'react';
 import { isNative } from './native';
 import { t } from './i18n';
 import { recordError } from './diagnostics';
+import { isPersistPaused } from './persistGuard';
+import { backupCorruptValue } from './storageCore';
 import {
   SITES,
   WebAI,
@@ -73,11 +75,15 @@ function blankAnswers(): Record<WebSite, Answer> {
 }
 
 function loadSaved(): Round[] {
+  let raw: string | null = null;
   try {
-    const raw = localStorage.getItem(STORE_KEY);
+    raw = localStorage.getItem(STORE_KEY);
     if (!raw) return [];
     const o = JSON.parse(raw) as { rounds?: Round[] };
-    if (!Array.isArray(o.rounds)) return [];
+    if (!Array.isArray(o.rounds)) {
+      backupCorruptValue(STORE_KEY, raw);
+      return [];
+    }
     // 分頁換過（DeepSeek、Meta AI 都拿掉了）：舊分頁的答案直接丟掉，缺的補成空白
     return o.rounds.map((r) => {
       const answers = {
@@ -98,9 +104,22 @@ function loadSaved(): Round[] {
       return { ...r, answers };
     });
   } catch (e) {
+    if (raw) backupCorruptValue(STORE_KEY, raw);
     recordError('browserStore.load', e, 'parse');
     return [];
   }
+}
+
+/** 同步還原後重新讀取輪次（保留執行中輪次，v0.50.89） */
+export function rehydrateBrowser(): void {
+  const restored = loadSaved();
+  if (!state.busy) {
+    set({ rounds: restored });
+    return;
+  }
+  const restoredIds = new Set(restored.map((r) => r.id));
+  const inflight = state.rounds.filter((r) => !restoredIds.has(r.id));
+  set({ rounds: [...restored, ...inflight] });
 }
 
 let state: BrowserState = { rounds: loadSaved(), busy: false, attach: null };
@@ -117,6 +136,7 @@ function set(patch: Partial<BrowserState>): void {
 }
 
 function persist(): void {
+  if (isPersistPaused()) return;
   try {
     // 圖片只是這次開著能看：base64 存進手機的暫存會很快爆掉，整個列表都會變慢
     const slim = state.rounds.slice(-40).map((r) => ({

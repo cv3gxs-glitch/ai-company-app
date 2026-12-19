@@ -7,6 +7,8 @@
 // 重複的時刻（秋令 1:30）取第一次，行為與系統鬧鐘相近。
 
 import { recordDiag, redactSecrets } from './diagnostics';
+import { backupCorruptValue } from './storageCore';
+import { clearTombstone, recordTombstone, recordTombstones } from './tombstoneCore';
 
 export type ScheduleKind = 'reminder' | 'task';
 
@@ -98,12 +100,14 @@ function isRecord(x: unknown): x is ScheduleRecord {
 }
 
 function load(): ScheduleRecord[] {
+  let raw: string | null = null;
   try {
-    const raw = localStorage.getItem(STORE_KEY);
+    raw = localStorage.getItem(STORE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw) as unknown;
     if (!Array.isArray(parsed)) {
-      recordDiag({ category: 'parse', source: 'scheduleStore.load', message: '排程紀錄格式不是陣列，已忽略' });
+      backupCorruptValue(STORE_KEY, raw);
+      recordDiag({ category: 'parse', source: 'scheduleStore.load', message: '排程紀錄格式不是陣列，已備份 _corrupt 後忽略' });
       return [];
     }
     return parsed.filter(isRecord).map((r) => ({
@@ -125,22 +129,34 @@ function load(): ScheduleRecord[] {
           : undefined,
     }));
   } catch (e) {
+    if (raw) backupCorruptValue(STORE_KEY, raw);
     recordDiag({
       category: 'parse',
       source: 'scheduleStore.load',
-      message: '排程紀錄讀取失敗，已忽略：' + (e instanceof Error ? e.message : String(e)),
+      message: '排程紀錄讀取失敗，已備份 _corrupt 後忽略：' + (e instanceof Error ? e.message : String(e)),
     });
     return [];
   }
 }
 
-function save(records: ScheduleRecord[]): void {
+function save(records: ScheduleRecord[]): boolean {
+  // 上限保護內建排程：先保留全部 builtin，再留最新的非內建到上限
+  let out = records;
+  if (out.length > MAX_RECORDS) {
+    const builtin = out.filter((r) => r.builtin);
+    const rest = out.filter((r) => !r.builtin);
+    const keepRest = Math.max(0, MAX_RECORDS - builtin.length);
+    const keptIds = new Set([...builtin, ...rest.slice(rest.length - keepRest)].map((r) => r.id));
+    out = out.filter((r) => keptIds.has(r.id));
+  }
+  let ok = true;
   try {
-    localStorage.setItem(STORE_KEY, JSON.stringify(records.slice(-MAX_RECORDS)));
+    localStorage.setItem(STORE_KEY, JSON.stringify(out));
   } catch {
-    /* 存不下就算了，不能影響主流程 */
+    ok = false;
   }
   emitChanged();
+  return ok;
 }
 
 /**
@@ -227,7 +243,8 @@ export function addSchedule(input: ScheduleInput, now: number = Date.now()): Sch
   };
   const records = load();
   records.push(rec);
-  save(records);
+  if (!save(records)) return null;
+  clearTombstone('schedule', rec.id, undefined, now);
   return rec;
 }
 
@@ -243,7 +260,10 @@ export function upsertScheduleWithId(
   const records = load();
   const existing = records.find((r) => r.id === id);
   if (!input) {
-    if (existing) save(records.filter((r) => r.id !== id));
+    if (existing) {
+      save(records.filter((r) => r.id !== id));
+      if (!existing.builtin) recordTombstone('schedule', id);
+    }
     return null;
   }
   const nextFireAt = computeNextFire(input.recurrence, now);
@@ -262,15 +282,18 @@ export function upsertScheduleWithId(
     builtin: input.builtin,
     updatedAt: now,
   };
-  save([...records.filter((r) => r.id !== id), rec]);
+  if (!save([...records.filter((r) => r.id !== id), rec])) return null;
+  clearTombstone('schedule', id, undefined, now);
   return rec;
 }
 
 export function removeSchedule(id: string): boolean {
   const records = load();
+  const target = records.find((r) => r.id === id);
   const next = records.filter((r) => r.id !== id);
-  if (next.length === records.length) return false;
-  save(next);
+  if (!target || next.length === records.length) return false;
+  if (!save(next)) return false;
+  if (!target.builtin) recordTombstone('schedule', id);
   return true;
 }
 
@@ -297,6 +320,7 @@ export function markScheduleFired(id: string, firedAt: number, missed = false): 
   if (!rec) return null;
   rec.lastFiredAt = firedAt;
   rec.fireCount += 1;
+  rec.updatedAt = Math.max(Date.now(), firedAt, rec.updatedAt ?? 0);
   if (missed) rec.lastMissedAt = firedAt;
   rec.nextFireAt = computeNextFire(rec.recurrence, Math.max(firedAt, Date.now()));
   if (rec.nextFireAt === null) rec.enabled = false;
@@ -329,6 +353,7 @@ export function collectMissedSchedules(now: number = Date.now(), graceMs = 90_00
       rec.lastMissedAt = dueAt;
       rec.lastFiredAt = dueAt;
       rec.fireCount += 1;
+      rec.updatedAt = Math.max(now, rec.updatedAt ?? 0);
       rec.nextFireAt = computeNextFire(rec.recurrence, now);
       if (rec.nextFireAt === null) rec.enabled = false;
       missed.push({ ...rec, lastMissedAt: dueAt });
@@ -398,20 +423,24 @@ export function parseOnceTime(v: unknown): number | null {
   if (!s) return null;
   const local = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})[ T](\d{1,2}):(\d{2})(?::(\d{2}))?$/);
   if (local) {
-    const d = new Date(
-      Number(local[1]),
-      Number(local[2]) - 1,
-      Number(local[3]),
-      Number(local[4]),
-      Number(local[5]),
-      Number(local[6] ?? 0),
-    );
-    return Number.isNaN(d.getTime()) ? null : d.getTime();
+    const [y, mo, da, h, mi, se] = [
+      Number(local[1]), Number(local[2]), Number(local[3]),
+      Number(local[4]), Number(local[5]), Number(local[6] ?? 0),
+    ];
+    const d = new Date(y, mo - 1, da, h, mi, se);
+    // 日期有效性：2026-02-30／25:00 這類會被 Date 正規化，逐欄比對擋掉
+    if (
+      d.getFullYear() !== y || d.getMonth() !== mo - 1 || d.getDate() !== da ||
+      d.getHours() !== h || d.getMinutes() !== mi || d.getSeconds() !== se
+    ) return null;
+    return d.getTime();
   }
   const dateOnly = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
   if (dateOnly) {
-    const d = new Date(Number(dateOnly[1]), Number(dateOnly[2]) - 1, Number(dateOnly[3]), 9, 0, 0);
-    return Number.isNaN(d.getTime()) ? null : d.getTime();
+    const [y, mo, da] = [Number(dateOnly[1]), Number(dateOnly[2]), Number(dateOnly[3])];
+    const d = new Date(y, mo - 1, da, 9, 0, 0);
+    if (d.getFullYear() !== y || d.getMonth() !== mo - 1 || d.getDate() !== da) return null;
+    return d.getTime();
   }
   const parsed = Date.parse(s);
   return Number.isNaN(parsed) ? null : parsed;
@@ -456,8 +485,9 @@ export function parseScheduleArgs(
  * 整批取代「非內建」排程（v0.50.57 跨裝置同步還原用）：內建排程（簡報／夜間整理）
  * 由設定重建、保留本機現況；還原的排程重算 nextFireAt，一次性已過期就停用保留。
  */
-export function replaceSchedules(records: ScheduleRecord[], now: number = Date.now()): number {
-  const builtin = load().filter((r) => r.builtin);
+export function replaceSchedules(records: ScheduleRecord[], now: number = Date.now()): boolean {
+  const before = load();
+  const builtin = before.filter((r) => r.builtin);
   const clean = records
     .filter(isRecord)
     .filter((r) => !r.builtin)
@@ -475,6 +505,12 @@ export function replaceSchedules(records: ScheduleRecord[], now: number = Date.n
         builtin: undefined,
       } satisfies ScheduleRecord;
     });
-  save([...builtin, ...clean]);
-  return clean.length;
+  if (!save([...builtin, ...clean])) return false;
+  const keptIds = new Set(clean.map((r) => r.id));
+  recordTombstones(
+    before
+      .filter((r) => !r.builtin && !keptIds.has(r.id))
+      .map((r) => ({ kind: 'schedule' as const, id: r.id })),
+  );
+  return true;
 }

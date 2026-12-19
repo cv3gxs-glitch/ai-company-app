@@ -7,6 +7,7 @@
 
 import { classifyError, type AppErrorCategory } from './appError';
 import { recordDiag, redactSecrets } from './diagnostics';
+import { backupCorruptValue } from './storageCore';
 
 export type TaskKind = 'ceo' | 'chat' | 'roundtable' | 'build' | 'script' | 'email';
 
@@ -92,12 +93,14 @@ function isRecord(x: unknown): x is TaskRecord {
 }
 
 function load(): TaskRecord[] {
+  let raw: string | null = null;
   try {
-    const raw = localStorage.getItem(STORE_KEY);
+    raw = localStorage.getItem(STORE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw) as unknown;
     if (!Array.isArray(parsed)) {
-      recordDiag({ category: 'parse', source: 'taskMachine.load', message: '任務紀錄格式不是陣列，已忽略' });
+      backupCorruptValue(STORE_KEY, raw);
+      recordDiag({ category: 'parse', source: 'taskMachine.load', message: '任務紀錄格式不是陣列，已備份 _corrupt 後忽略' });
       return [];
     }
     return parsed.filter(isRecord).map((r) => ({
@@ -108,7 +111,7 @@ function load(): TaskRecord[] {
       updatedAt: Number(r.updatedAt) || Date.now(),
     }));
   } catch (e) {
-    // 損壞的紀錄不能讓 App 開不起來；記一筆診斷後當作沒有紀錄
+    if (raw) backupCorruptValue(STORE_KEY, raw);
     recordDiag({
       category: 'parse',
       source: 'taskMachine.load',
@@ -118,7 +121,7 @@ function load(): TaskRecord[] {
   }
 }
 
-function save(records: TaskRecord[]): void {
+function save(records: TaskRecord[]): boolean {
   try {
     let out = records;
     if (out.length > MAX_RECORDS) {
@@ -135,8 +138,9 @@ function save(records: TaskRecord[]): void {
       if (out.length > MAX_RECORDS) out = out.slice(out.length - MAX_RECORDS);
     }
     localStorage.setItem(STORE_KEY, JSON.stringify(out));
+    return true;
   } catch {
-    /* 存不下就算了，任務紀錄不能影響主流程 */
+    return false;
   }
 }
 

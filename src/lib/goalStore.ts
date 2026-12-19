@@ -5,6 +5,8 @@
 // 回傳既有那筆讓呼叫端改用 update_goal 補進度。沒有核准層。
 
 import { recordDiag, redactSecrets} from './diagnostics';
+import { backupCorruptValue } from './storageCore';
+import { clearTombstone, recordTombstone, recordTombstones } from './tombstoneCore';
 
 export type GoalStatus = 'active' | 'done' | 'paused';
 
@@ -64,26 +66,29 @@ completedAt: status === 'done' && typeof g.completedAt === 'number'? g.completed
 }
 
 function load(): Goal[] {
+let raw: string | null = null;
 try {
-const raw = localStorage.getItem(STORE_KEY);
+raw = localStorage.getItem(STORE_KEY);
 if (!raw) return [];
 const parsed = JSON.parse(raw) as unknown;
 if (!Array.isArray(parsed)) {
-recordDiag({ category: 'parse', source: 'goalStore.load', message: '目標紀錄格式不是陣列，已忽略'});
+backupCorruptValue(STORE_KEY, raw);
+recordDiag({ category: 'parse', source: 'goalStore.load', message: '目標紀錄格式不是陣列，已備份 _corrupt 後忽略'});
 return [];
 }
 return parsed.filter(isGoal).map(cleanGoal);
 } catch (e) {
+if (raw) backupCorruptValue(STORE_KEY, raw);
 recordDiag({
 category: 'parse',
 source: 'goalStore.load',
-message: '目標紀錄讀取失敗，已忽略：' + (e instanceof Error? e.message: String(e)),
+message: '目標紀錄讀取失敗，已備份 _corrupt 後忽略：' + (e instanceof Error? e.message: String(e)),
 });
 return [];
 }
 }
 
-function save(goals: Goal[]): void {
+function save(goals: Goal[]): boolean {
 try {
 let out = goals;
 if (out.length > MAX_GOALS) {
@@ -100,8 +105,9 @@ out = [...out].sort((a, b) => a.updatedAt - b.updatedAt).slice(out.length - MAX_
 }
 }
 localStorage.setItem(STORE_KEY, JSON.stringify(out));
+return true;
 } catch {
-/* 存不下就算了，不能影響主流程 */
+return false;
 }
 }
 
@@ -172,7 +178,8 @@ if (note) existing.notes = [...existing.notes, { at: now, text: note}].slice(-MA
 const next = redactSecrets(String(input.nextStep?? '').trim()).slice(0, MAX_NEXT);
 if (next) existing.nextStep = next;
 existing.updatedAt = now;
-save(goals);
+if (!save(goals)) return null;
+clearTombstone('goal', existing.id, normalizeGoalTitle(title), now);
 return { goal: existing, deduped: true};
 }
 const note = redactSecrets(String(input.note?? '').trim()).slice(0, MAX_NOTE);
@@ -186,7 +193,8 @@ createdAt: now,
 updatedAt: now,
 };
 goals.push(goal);
-save(goals);
+if (!save(goals)) return null;
+clearTombstone('goal', goal.id, normalizeGoalTitle(title), now);
 return { goal, deduped: false};
 }
 
@@ -226,15 +234,17 @@ const goals = load();
 const idx = goals.findIndex((g) => g.id === id);
 if (idx < 0) return null;
 goals[idx] = applyGoalPatch(goals[idx], patch, now);
-save(goals);
+if (!save(goals)) return null;
 return goals[idx];
 }
 
 export function removeGoal(id: string): boolean {
 const goals = load();
+const target = goals.find((g) => g.id === id);
 const next = goals.filter((g) => g.id!== id);
-if (next.length === goals.length) return false;
-save(next);
+if (!target || next.length === goals.length) return false;
+if (!save(next)) return false;
+recordTombstone('goal', id, normalizeGoalTitle(target.title));
 return true;
 }
 
@@ -276,8 +286,22 @@ return lines.length > 1? lines.join('\n'): '';
 }
 
 /** 整批取代目標（v0.50.57 跨裝置同步還原用）：清洗後存檔，不做去重判定（合併在 encryptedSync）。 */
-export function replaceGoals(goals: Goal[]): number {
+export function replaceGoals(goals: Goal[]): boolean {
+  const before = load();
   const clean = goals.filter(isGoal).map(cleanGoal);
-  save(clean);
-  return clean.length;
+  if (!save(clean)) return false;
+  const keptIds = new Set(clean.map((g) => g.id));
+  const keptTitles = new Set(clean.map((g) => normalizeGoalTitle(g.title)));
+  recordTombstones(
+    before
+      .filter((g) => !keptIds.has(g.id))
+      .map((g) => ({
+        kind: 'goal' as const,
+        id: g.id,
+        identity: keptTitles.has(normalizeGoalTitle(g.title))
+          ? undefined
+          : normalizeGoalTitle(g.title),
+      })),
+  );
+  return true;
 }

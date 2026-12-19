@@ -11,6 +11,10 @@ import { isAndroidNative } from './scheduleNative';
 
 export interface CalendarEvent {
   id: string;
+  /** 原生 event_id（重複事件每一場相同，id 欄位同值；新版原生另外回傳） */
+  eventId?: string;
+  /** 重複規則（原生回傳時才有） */
+  rrule?: string;
   title: string;
   /** epoch ms；全天事件為 UTC 午夜 */
   begin: number;
@@ -109,20 +113,36 @@ export function parseEventTime(v: unknown): ParsedEventTime | null {
   if (!s) return null;
   const dateOnly = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
   if (dateOnly) {
-    const ms = Date.UTC(Number(dateOnly[1]), Number(dateOnly[2]) - 1, Number(dateOnly[3]));
-    return Number.isNaN(ms) ? null : { ms, dateOnly: true };
+    const [y, mo, da] = [Number(dateOnly[1]), Number(dateOnly[2]), Number(dateOnly[3])];
+    const ms = Date.UTC(y, mo - 1, da);
+    const check = new Date(ms);
+    // 日期有效性：2026-02-30 會被正規化成 3 月，逐欄比對擋掉
+    if (check.getUTCFullYear() !== y || check.getUTCMonth() !== mo - 1 || check.getUTCDate() !== da) {
+      return null;
+    }
+    return { ms, dateOnly: true };
   }
   const local = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})[ T](\d{1,2}):(\d{2})(?::(\d{2}))?$/);
   if (local) {
-    const d = new Date(
-      Number(local[1]),
-      Number(local[2]) - 1,
-      Number(local[3]),
-      Number(local[4]),
-      Number(local[5]),
-      Number(local[6] ?? 0),
-    );
-    return Number.isNaN(d.getTime()) ? null : { ms: d.getTime(), dateOnly: false };
+    const [y, mo, da, h, mi, se] = [
+      Number(local[1]), Number(local[2]), Number(local[3]),
+      Number(local[4]), Number(local[5]), Number(local[6] ?? 0),
+    ];
+    const d = new Date(y, mo - 1, da, h, mi, se);
+    if (
+      d.getFullYear() !== y || d.getMonth() !== mo - 1 || d.getDate() !== da ||
+      d.getHours() !== h || d.getMinutes() !== mi || d.getSeconds() !== se
+    ) return null;
+    return { ms: d.getTime(), dateOnly: false };
+  }
+  // ISO 字串先驗證日期欄位有效性（Date.parse 對 2026-02-30 的行為各引擎不一）
+  const isoDate = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (isoDate) {
+    const [y, mo, da] = [Number(isoDate[1]), Number(isoDate[2]), Number(isoDate[3])];
+    const check = new Date(Date.UTC(y, mo - 1, da));
+    if (check.getUTCFullYear() !== y || check.getUTCMonth() !== mo - 1 || check.getUTCDate() !== da) {
+      return null;
+    }
   }
   const parsed = Date.parse(s);
   return Number.isNaN(parsed) ? null : { ms: parsed, dateOnly: false };
@@ -327,20 +347,46 @@ function normalizeTitle(s: string): string {
   return s.trim().toLowerCase().replace(/\s+/g, ' ');
 }
 
-/** 完全重複：同標題（正規化）＋同起訖＋同全天屬性 */
+/**
+ * 完全重複：同標題（正規化）＋同起訖＋同全天屬性；
+ * 建立重複事件時還要 rrule 相同（或既有事件本身就是重複事件的某一場，
+ * 以 event_id 判定同一事件只算一次），避免把單次事件誤判成重複事件已存在、
+ * 或同一重複事件被建兩次。
+ */
 export function findExactDuplicate(
   events: CalendarEvent[],
   ev: ParsedCreateEvent,
 ): CalendarEvent | null {
-  return (
-    events.find(
-      (e) =>
-        e.allDay === ev.allDay &&
-        e.begin === ev.begin &&
-        e.end === ev.end &&
-        normalizeTitle(e.title) === normalizeTitle(ev.title),
-    ) || null
+  const matches = events.filter(
+    (e) =>
+      e.allDay === ev.allDay &&
+      e.begin === ev.begin &&
+      e.end === ev.end &&
+      normalizeTitle(e.title) === normalizeTitle(ev.title),
   );
+  if (!matches.length) return null;
+  if (!ev.rrule) return matches[0];
+  return (
+    matches.find((e) => (e.rrule || '').toUpperCase() === ev.rrule.toUpperCase()) ||
+    // 原生沒回 rrule 時：同 event_id 的多場展開代表既有的是重複事件，視為已存在
+    matches.find(
+      (e) =>
+        e.eventId &&
+        events.some((other) => other !== e && other.eventId === e.eventId),
+    ) ||
+    null
+  );
+}
+
+/** 展開清單去重：同 event_id＋同起訖的場次只留一筆（Instances 偶爾重複回傳） */
+export function dedupeCalendarEvents(events: CalendarEvent[]): CalendarEvent[] {
+  const seen = new Set<string>();
+  return events.filter((e) => {
+    const key = (e.eventId || e.id) + '|' + e.begin + '|' + e.end;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
 }
 
 function hhmm(d: Date): string {
@@ -412,9 +458,11 @@ export async function listCalendarEvents(
       if (res.error === 'permission') return { status: 'no-permission' };
       return { status: 'error', message: res.error || 'unknown' };
     }
-    const events = (Array.isArray(res.events) ? res.events : [])
-      .filter((e) => e && typeof e.begin === 'number')
-      .sort((x, y) => x.begin - y.begin);
+    const events = dedupeCalendarEvents(
+      (Array.isArray(res.events) ? res.events : []).filter(
+        (e) => e && typeof e.begin === 'number',
+      ),
+    ).sort((x, y) => x.begin - y.begin);
     return { status: 'ok', events };
   } catch (e) {
     recordDiag({
