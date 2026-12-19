@@ -23,7 +23,9 @@ import {
 } from './modelSyncCore';
 import { entryGroupKey } from './keyDedupeCore';
 import { loadVerifyStore, verifyGateOf, verifyKeyOf } from './modelVerifyCore';
-import { pruneIneligibleEntries } from './modelEligibilityCore';
+import { pruneIneligibleEntries, trimChallengerQueue } from './modelEligibilityCore';
+import { activeTombstoneKeys, addTombstones } from './modelTombstoneCore';
+import { providerVerifyIssues } from './modelVerify';
 
 export {
   discoveredScore,
@@ -49,6 +51,8 @@ export interface ModelSyncState {
   errors: string[];
   /** v0.50.102 進口閘門略過計數（原因→顆數，不加進清單） */
   skippedCounts?: Record<string, number>;
+  /** v0.50.103 每家供應商失敗原因（billing/prepay/429/金鑰），同步彙總顯示 */
+  providerIssues?: string[];
 }
 
 const STATE_KEY = 'ai-company-model-sync-v1';
@@ -69,12 +73,13 @@ export function loadModelSyncState(): ModelSyncState {
         promoted: Array.isArray(p.promoted) ? p.promoted : [],
         errors: Array.isArray(p.errors) ? p.errors : [],
         skippedCounts: p.skippedCounts && typeof p.skippedCounts === 'object' ? p.skippedCounts : {},
+        providerIssues: Array.isArray(p.providerIssues) ? p.providerIssues : [],
       };
     }
   } catch {
     if (raw) backupCorruptValue(STATE_KEY, raw);
   }
-  return { lastSyncAt: 0, added: [], removed: [], demoted: [], promoted: [], paidIsolated: [], errors: [], skippedCounts: {} };
+  return { lastSyncAt: 0, added: [], removed: [], demoted: [], promoted: [], paidIsolated: [], errors: [], skippedCounts: {}, providerIssues: [] };
 }
 
 function saveModelSyncState(s: ModelSyncState): void {
@@ -142,6 +147,17 @@ function applyVerifyPaid(keys: KeyEntry[]): KeyEntry[] {
   );
 }
 
+/** 垃圾清理＋挑戰者佇列上限＋墓碑（v0.50.103）：不能用的刪除不再出現 */
+function pruneAndTrim(keys: KeyEntry[], protectedIds: Set<string>, now: number): KeyEntry[] {
+  const pruned = pruneIneligibleEntries(keys, protectedIds);
+  const trimmed = trimChallengerQueue(pruned.keys, protectedIds, loadVerifyStore().byKey, now);
+  const gone = [...pruned.removed, ...trimmed.removed];
+  if (gone.length) {
+    addTombstones(gone.map((r) => ({ provider: r.provider, model: r.model, reason: r.reason })), now);
+  }
+  return trimmed.keys;
+}
+
 let syncChain: Promise<unknown> = Promise.resolve();
 export function syncModels(keys: KeyEntry[], opts: SyncOptions = {}): Promise<SyncResult> {
   // 同步 mutex（v0.50.92）：App 啟動/夜間/手動/偵察並發時排隊，不互相覆寫
@@ -154,13 +170,13 @@ async function syncModelsInner(keys: KeyEntry[], opts: SyncOptions = {}): Promis
   const prev = loadModelSyncState();
   if (!opts.force && prev.lastSyncAt && now - prev.lastSyncAt < MODEL_SYNC_THROTTLE_MS) {
     // 節流期間不抓清單，但菁英名單重分類照跑（冪等，啟動即精簡）
-    const prunedKeys = pruneIneligibleEntries(keys, opts.protectedIds ?? new Set()).keys;
+    const prunedKeys = pruneAndTrim(keys, opts.protectedIds ?? new Set(), now);
     const rostered = applyEliteRoster(applyVerifyPaid(prunedKeys), opts.protectedIds ?? new Set(), await rosterStats(prunedKeys), rosterGateOpts());
     return { ...prev, keys: rostered.keys, changed: JSON.stringify(rostered.keys) !== JSON.stringify(keys), skipped: true };
   }
   const fetchFn = opts.fetchFn ?? fetch;
   const protectedIds = opts.protectedIds ?? new Set<string>();
-  let next = pruneIneligibleEntries(dedupeKeyEntries(keys, protectedIds).keys, protectedIds).keys;
+  let next = pruneAndTrim(dedupeKeyEntries(keys, protectedIds).keys, protectedIds, now);
   const skippedCounts: Record<string, number> = {};
   const added: string[] = [];
   const removed: string[] = [];
@@ -226,13 +242,23 @@ async function syncModelsInner(keys: KeyEntry[], opts: SyncOptions = {}): Promis
         canon !== 'custom'
           ? PROVIDER_PRESETS[canon as Exclude<ProviderId, 'custom'>]
           : undefined;
-      const merged = mergeDiscovered(next, source, discovered, now, protectedIds, preset, { truncated });
+      const tombKeys = activeTombstoneKeys(now);
+      const tombstonedModels = new Set(
+        [...tombKeys].filter((k) => k.startsWith(canon + ':')).map((k) => k.slice(canon.length + 1)),
+      );
+      const merged = mergeDiscovered(next, source, discovered, now, protectedIds, preset, { truncated, tombstonedModels });
       next = merged.keys;
       added.push(...merged.added.map((m) => canon + ':' + m));
       removed.push(...merged.removed.map((m) => canon + ':' + m));
       demoted.push(...merged.demoted.map((m) => canon + ':' + m));
       paidIsolated.push(...merged.paidIsolated.map((m) => canon + ':' + m));
       for (const sk of merged.skipped) skippedCounts[sk.reason] = (skippedCounts[sk.reason] ?? 0) + 1;
+      addTombstones(
+        merged.skipped
+          .filter((sk) => sk.reason === 'paid' || sk.reason === 'incompatible')
+          .map((sk) => ({ provider: canon, model: sk.model, reason: sk.detail })),
+        now,
+      );
       syncSucceeded += 1;
     } catch (e) {
       errors.push(source.provider + '：' + (e instanceof Error ? e.message : String(e)).slice(0, 80));
@@ -317,6 +343,7 @@ async function syncModelsInner(keys: KeyEntry[], opts: SyncOptions = {}): Promis
     /* 記憶讀不到就不晉升 */
   }
 
+  next = pruneAndTrim(next, protectedIds, now);
   const roster = applyEliteRoster(applyVerifyPaid(next), protectedIds, await rosterStats(next), rosterGateOpts());
   next = roster.keys;
   // 全部來源都失敗時不更新 lastSyncAt，節流不擋下次重試
@@ -324,6 +351,7 @@ async function syncModelsInner(keys: KeyEntry[], opts: SyncOptions = {}): Promis
   const state: ModelSyncState = {
     lastSyncAt: allFailed ? prev.lastSyncAt : now,
     added, removed, demoted, promoted, paidIsolated, errors, skippedCounts,
+    providerIssues: providerVerifyIssues(next),
   };
   saveModelSyncState(state);
   if (added.length || removed.length || demoted.length || promoted.length || paidIsolated.length || errors.length) {
@@ -332,7 +360,8 @@ async function syncModelsInner(keys: KeyEntry[], opts: SyncOptions = {}): Promis
       source: 'model-sync',
       message:
         `模型自動迭代：新增 ${added.length}、移除 ${removed.length}、降權 ${demoted.length}、付費隔離 ${paidIsolated.length}、略過 ${Object.values(skippedCounts).reduce((a, b) => a + b, 0)}（${Object.entries(skippedCounts).map(([r, n]) => r + ' ' + n).join('、') || '無'}）、` +
-        `晉升 ${promoted.length}、失敗 ${errors.length}；菁英名單主力 ${roster.active}、備援 ${roster.reserve}、付費隔離 ${roster.paid}` +
+        `晉升 ${promoted.length}、失敗 ${errors.length}；可用主力 ${roster.active}（隱藏挑戰者 ${roster.reserve}）` +
+        (state.providerIssues?.length ? '；供應商問題 ' + state.providerIssues.join('；') : '') +
         (added.length ? '；新模型 ' + added.slice(0, 6).join('、') : '') +
         (removed.length ? '；移除 ' + removed.slice(0, 6).join('、') : ''),
       meta: { added: added.length, removed: removed.length, errors: errors.length },

@@ -13,7 +13,7 @@ export interface DiscoveredModel {
   free?: boolean;
 }
 
-export const MAX_AUTO_PER_PROVIDER = 30; // 含備援庫；主力上限 6 由 eliteRosterCore 管
+export const MAX_AUTO_PER_PROVIDER = 12; // 主力≤6＋隱藏挑戰者≤6（v0.50.103，不再囤備援庫）
 export const MISS_LIMIT = 3;
 
 // ---------------------------------------------------------------------------
@@ -163,7 +163,7 @@ export function discoveredScore(provider: string, m: DiscoveredModel): number {
   if (m.free) score += 50;
   const id = m.id.toLowerCase();
   if (/flash|mini|lite|turbo|instant|haiku|small/.test(id)) score += 8;
-  if (/pro|opus|sonnet|large|120b|235b|405b/.test(id)) score += 6;
+  if (/opus|sonnet|large|120b|235b|405b/.test(id)) score += 6; // pro/ultra 推定付費，不加分
   if (/preview|experimental|beta|alpha/.test(id)) score -= 15;
   if (/20\d\d[-_]?\d\d/.test(id)) score += 4; // 帶日期的新版次
   return score;
@@ -192,7 +192,7 @@ export function mergeDiscovered(
   now: number,
   protectedIds: Set<string> = new Set(),
   preset?: { name: string; model: string },
-  opts: { truncated?: boolean } = {},
+  opts: { truncated?: boolean; tombstonedModels?: Set<string> } = {},
 ): MergeResult {
   const added: string[] = [];
   const removed: string[] = [];
@@ -280,6 +280,10 @@ export function mergeDiscovered(
     .sort((a, b) => b.score - a.score);
   const candidates: typeof scored = [];
   for (const x of scored) {
+    if (opts.tombstonedModels?.has(x.m.id)) {
+      skipped.push({ model: x.m.id, reason: 'tombstone', detail: '墓碑未到期（先前實測不通過/推定付費），不重新加入' });
+      continue;
+    }
     if (!x.intake.add) {
       skipped.push({ model: x.m.id, reason: x.intake.reason as SkipReason, detail: x.intake.detail });
       continue;

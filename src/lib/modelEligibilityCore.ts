@@ -15,7 +15,7 @@ import { isIncompatibleModelName, verifyGateOf, verifyKeyOf, type VerifyRecord }
 import { entryGroupKey } from './keyDedupeCore.ts';
 import type { KeyEntry } from './store.ts';
 
-export type SkipReason = 'paid' | 'unknown-free' | 'non-text' | 'incompatible' | 'specialist-cap' | 'no-slot';
+export type SkipReason = 'paid' | 'unknown-free' | 'non-text' | 'incompatible' | 'specialist-cap' | 'no-slot' | 'tombstone';
 export type SpecialistKind = 'coding' | 'vision' | 'light';
 
 export interface IntakeVerdict {
@@ -58,6 +58,17 @@ export function intakeVerdict(provider: string, model: string, freeFlag?: boolea
 
 export const MAX_SPECIALIST_PER_PROVIDER = 2;
 
+/** 主力/工人定義（v0.50.103 使用者定案）：主力＝chat/general 一般模型；
+ *  工人＝專家能力模型（coding/vision/翻譯/light），只派專長、永不當
+ *  大腦/一般路由。大腦是主力中工具呼叫最強的子集（brainTierCore）。 */
+export function isWorkerModel(k: { provider: string; model: string; vision?: boolean }): boolean {
+  return specialistKindOf(purposesForModel(k.provider, k.model, k.vision)) !== null;
+}
+export function isGeneralModel(k: { provider: string; model: string; vision?: boolean }): boolean {
+  const tags = purposesForModel(k.provider, k.model, k.vision);
+  return tags.includes('chat') || tags.includes('general');
+}
+
 /** 既有條目是否為自動加入的不合格垃圾（遷移清理用）；手動/釘選不算 */
 export function isAutoJunkEntry(k: KeyEntry, protectedIds: Set<string> = new Set()): boolean {
   if (!k.autoManaged || k.manualModel || protectedIds.has(k.id)) return false;
@@ -75,7 +86,7 @@ export function isAutoJunkEntry(k: KeyEntry, protectedIds: Set<string> = new Set
 
 export interface PruneJunkResult {
   keys: KeyEntry[];
-  removed: Array<{ id: string; label: string; reason: string }>;
+  removed: Array<{ id: string; label: string; reason: string; provider: string; model: string }>;
   /** 超過專家上限被移除的自動專家（每家每類留最新 2 顆） */
   specialistTrimmed: string[];
 }
@@ -95,6 +106,7 @@ export function pruneIneligibleEntries(
       id: k.id,
       label: k.label || k.model,
       reason: k.paidIsolated ? '自動加入的非免費模型' : '非文字/不相容/無免費證據',
+      provider: k.provider, model: k.model,
     });
     return false;
   });
@@ -119,7 +131,7 @@ export function pruneIneligibleEntries(
     for (const k of sorted.slice(MAX_SPECIALIST_PER_PROVIDER)) {
       trimIds.add(k.id);
       specialistTrimmed.push(k.provider + ':' + k.model);
-      removed.push({ id: k.id, label: k.label || k.model, reason: '專家池超額（每家每類留最新 2 顆）' });
+      removed.push({ id: k.id, label: k.label || k.model, reason: '專家池超額（每家每類留最新 2 顆）', provider: k.provider, model: k.model });
     }
   }
   if (trimIds.size) next = next.filter((k) => !trimIds.has(k.id));
@@ -215,4 +227,69 @@ export function eligibleTextKeys(
   // 保持原順序
   const order = new Map(keys.map((k, i) => [k.id, i]));
   return out.sort((a, b) => (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0));
+}
+
+// ---------------------------------------------------------------------------
+// 隱藏挑戰者佇列（v0.50.103）：廢除可見備援/付費隔離。清單只顯示
+// 已驗證可用者；未驗證者是內部挑戰者，每家上限小、盡快驗證，
+// 通過且贏得名額才出現，失敗/超額直接刪除＋墓碑，不再出現。
+// ---------------------------------------------------------------------------
+export const MAX_CHALLENGER_PER_PROVIDER = 6;
+
+/** 挑戰者優先序分數：一般用途、新版 flash 優先驗證（Gemini 死鎖修復） */
+export function challengerScore(k: KeyEntry): number {
+  const purposes = purposesForModel(k.provider, k.model, k.vision);
+  let score = purposes.length * 10;
+  const id = (k.model || '').toLowerCase();
+  if (purposes.includes('general') || purposes.includes('chat')) score += 30;
+  if (/flash/.test(id)) score += 20;
+  if (/preview|experimental|beta/.test(id)) score -= 15;
+  return score;
+}
+
+export interface ChallengerTrimResult {
+  keys: KeyEntry[];
+  removed: Array<{ id: string; label: string; reason: string; provider: string; model: string }>;
+}
+
+/**
+ * 既有備援/隔離遷移：每家只留最好的 MAX_CHALLENGER 顆未驗證挑戰者
+ * （盡快驗證），其餘自動條目刪除（呼叫端記墓碑）。已驗證主力、
+ * 手動/釘選不動。驗證已定案失敗（paid/incompatible/timeout）的
+ * 自動條目直接刪除，不等佇列。
+ */
+export function trimChallengerQueue(
+  keys: KeyEntry[],
+  protectedIds: Set<string> = new Set(),
+  byKey: Record<string, VerifyRecord> = {},
+  now: number = Date.now(),
+): ChallengerTrimResult {
+  const removed: ChallengerTrimResult['removed'] = [];
+  const drop = new Set<string>();
+  const challengersByGroup = new Map<string, KeyEntry[]>();
+  for (const k of keys) {
+    if (!k.autoManaged || k.manualModel || protectedIds.has(k.id) || !k.model?.trim()) continue;
+    const rec = byKey[verifyKeyOf(k.provider, k.model)];
+    if (verifyGateOf(rec, now) === 'active') continue; // 已驗證可用，留
+    if (rec && (rec.status === 'paid' || rec.status === 'incompatible' || rec.status === 'timeout')) {
+      drop.add(k.id);
+      removed.push({ id: k.id, label: k.label || k.model, reason: '實測不通過（' + rec.status + '），刪除', provider: k.provider, model: k.model });
+      continue;
+    }
+    const gk = entryGroupKey(k);
+    const list = challengersByGroup.get(gk) || [];
+    list.push(k);
+    challengersByGroup.set(gk, list);
+  }
+  for (const list of challengersByGroup.values()) {
+    if (list.length <= MAX_CHALLENGER_PER_PROVIDER) continue;
+    const sorted = [...list].sort(
+      (a, b) => challengerScore(b) - challengerScore(a) || compareVersions(b.model, a.model),
+    );
+    for (const k of sorted.slice(MAX_CHALLENGER_PER_PROVIDER)) {
+      drop.add(k.id);
+      removed.push({ id: k.id, label: k.label || k.model, reason: '挑戰者佇列超額，未晉升刪除', provider: k.provider, model: k.model });
+    }
+  }
+  return { keys: drop.size ? keys.filter((k) => !drop.has(k.id)) : keys, removed };
 }

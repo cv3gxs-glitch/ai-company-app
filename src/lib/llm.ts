@@ -1,6 +1,7 @@
 import type { KeyEntry } from './store';
 import { paidIsolatedMessage } from './paidModelCore';
 import { classifyVerifyError, recordVerifyOutcome } from './modelVerifyCore';
+import { freeEvidenceOf } from './paidModelCore';
 import { makeAbortError } from './appError';
 import { modelStatsKey, recordModelLatency, recordModelOutcome, recordPerf } from './perf';
 import { recordError } from './diagnostics';
@@ -762,9 +763,10 @@ export async function chat(
       // 免費實測驗證學習（v0.50.98）：真實使用成功＝已驗證免費可用；
       // 端點不相容 400／付費牆／金鑰錯誤／無內容逾時持久化，之後路由自動避開
       try {
-        if (succeeded) {
+        if (succeeded && freeEvidenceOf(entry.provider, entry.model) !== 'none') {
+          // 實測成功≠免費（v0.50.103）：Pro/高階無免費證據者不標已驗證
           recordVerifyOutcome(entry.provider, entry.model, {
-            status: 'verified', latencyMs: Math.round(ms), detail: '真實使用成功，已驗證免費可用', source: 'real',
+            status: 'verified', latencyMs: Math.round(ms), detail: '真實使用成功，實測可用＋免費證據', source: 'real',
           });
         } else if (!opts.signal?.aborted && lastErrorText) {
           const verdict = classifyVerifyError(lastErrorText, lastErrorStatus);
