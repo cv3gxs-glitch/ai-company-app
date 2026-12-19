@@ -25,8 +25,10 @@ import { VIDEO_GEN_ENABLED } from './lib/features';
 import { initScheduleRuntime } from './lib/scheduleRuntime';
 import { maybeAutoUploadSync } from './lib/encryptedSync';
 import { syncModels } from './lib/modelSync';
-import { runModelVerification } from './lib/modelVerify';
 import { protectedIdsFor } from './lib/paidModelCore';
+import { runModelVerification } from './lib/modelVerify';
+import { loadVerifyStore } from './lib/modelVerifyCore';
+import { pruneBrainOrder } from './lib/brainOrderCore';
 import { cleanupLegacyDriveCredentials, migrateProjectMemoryToLongTerm } from './lib/legacyCleanup';
 
 type Tab = 'chat' | 'ceo' | 'roundtable' | 'local' | 'browser' | 'records' | 'settings' | 'build';
@@ -197,23 +199,39 @@ export default function App() {
       recordPerf('冷啟動', typeof performance !== 'undefined' ? performance.now() : 0);
       // 模型自動迭代（v0.50.66）：開 App 時節流同步各 provider 模型清單，
       // 新模型自動加入隔離試用、消失的降權；不擋啟動，失敗保留內建清單。
-      void syncModels(k, {
-        protectedIds: protectedIdsFor(k, s.ceoCodingModel),
-      })
-        .then(async (r) => {
-          const base = r.changed ? r.keys : k;
-          if (r.changed) {
-            setKeys(r.keys);
-            void saveKeys(r.keys, { mergeBase: k }).catch(() => undefined);
+      void (async () => {
+        // 同步 → 驗證到期模型 → 重算菁英名單 → 修剪 brainOrder（v0.50.99）：
+        // 清單跟著驗證結果走，舊清單裡的專家/不合格者在啟動時就被移除
+        // （一次性遷移，之後每次同步/驗證都維持），不擋啟動、失敗保留現況。
+        const protectedIds = protectedIdsFor(k, s.ceoCodingModel);
+        const r1 = await syncModels(k, { protectedIds });
+        let cur = r1.changed ? r1.keys : k;
+        const v = await runModelVerification(cur, {});
+        if (v.changed) cur = v.keys;
+        const r2 = await syncModels(cur, { protectedIds });
+        if (r2.changed) cur = r2.keys;
+        if (cur !== k) {
+          setKeys(cur);
+          await saveKeys(cur, { mergeBase: k }).catch(() => undefined);
+        }
+        const pruned = pruneBrainOrder(s.brainOrder ?? [], cur, loadVerifyStore().byKey);
+        if (pruned.changed) {
+          const nextSettings = { ...s, brainOrder: pruned.order };
+          setSettings(nextSettings);
+          await saveSettings(nextSettings).catch(() => undefined);
+          if (pruned.removed.length) {
+            recordDiag({
+              category: 'tool',
+              source: 'brain-order-prune',
+              message:
+                `自動挑模型清單跟著驗證更新：已移除 ${pruned.removed.length} 顆不合資格（` +
+                pruned.removed.slice(0, 8).map((x) => `${x.label}：${x.reason}`).join('、') +
+                `），新加入 ${pruned.appended.length} 顆`,
+              meta: { removed: pruned.removed.length, appended: pruned.appended.length },
+            });
           }
-          // 免費實測驗證（v0.50.98）：同步後只測新/未驗證/到期者，節流省額度
-          const v = await runModelVerification(base, {});
-          if (v.changed) {
-            setKeys(v.keys);
-            void saveKeys(v.keys, { mergeBase: base }).catch(() => undefined);
-          }
-        })
-        .catch(() => undefined);
+        }
+      })().catch(() => undefined);
     }).catch((e: unknown) => {
       // 穩定性：啟動讀取任一步失敗也不能白屏卡死——用預設設定先進 App，
       // 使用者至少能進設定頁檢查／重填；失敗原因進診斷紀錄。

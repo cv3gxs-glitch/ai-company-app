@@ -189,6 +189,12 @@ export function purposesForModel(
   // 看圖專家（command-a-vision／*-vl／llava，v0.50.98）：只做看圖，
   // 永遠不當大腦、不進一般 CEO 迴圈/聊天/規劃（曾被當大腦用）
   if (isVisionSpecialistName(m)) return ['vision'];
+  // 翻譯/aya/OCR 專家（v0.50.99）：只做輕量工人子任務，不進一般聊天/規劃/
+  // 大腦清單。command-a-translate 也要在 command 家族分支之前攔下，
+  // 否則拿到 general 標籤漏進「自動挑模型」清單（截圖實例）。
+  if (/(translat|nllb|seamless|madlad|opus-mt|m2m100|ocr|paddle|trocr|donut|layoutlm)/.test(m) || /(^|[-_/])aya($|[-_/])/.test(m)) {
+    return ['light'];
+  }
   if (/^command[-_]/.test(m) || m === 'command') {
     const tags: ModelPurposeTag[] = ['chat', 'general', 'planning', 'light', 'roundtable'];
     if (vision === true) tags.push('vision');

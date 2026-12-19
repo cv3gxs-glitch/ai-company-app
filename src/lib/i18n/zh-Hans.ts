@@ -1100,6 +1100,7 @@ export const zhHans: Record<string, string> = {
   model_verify_progress: "验证中 {done}/{total}：{label}",
   model_verify_note: "实测每颗主力模型真的免费用得起来：小请求逐颗打，已验证才进主力与大脑，未验证先放备援；付费墙直接隔离、端点不兼容排除、太慢降备援。同步后与每周自动重验。",
   model_verify_summary: "已验证免费 {v} · 付费隔离 {p} · 不兼容 {i} · 超时 {t} · 密钥错误 {a} · 未验证 {u}",
+  model_verify_pruned: "已从清单移除 {n} 颗不合资格",
   badge_verified: "已验证免费",
   badge_incompatible: "不兼容",
   badge_timeout: "超时降备援",

@@ -1100,6 +1100,7 @@ export const id: Record<string, string> = {
   model_verify_progress: "Memverifikasi {done}/{total}: {label}",
   model_verify_note: "Menguji langsung setiap model utama dengan permintaan kecil: hanya yang terverifikasi gratis masuk utama dan otak; belum terverifikasi jadi cadangan, berbayar diisolasi, tidak kompatibel dikeluarkan, lambat diturunkan. Otomatis setelah sinkron dan mingguan.",
   model_verify_summary: "Terverifikasi gratis {v} · Berbayar diisolasi {p} · Tidak kompatibel {i} · Timeout {t} · Error auth {a} · Belum terverifikasi {u}",
+  model_verify_pruned: "Menghapus {n} yang tidak memenuhi syarat dari daftar",
   badge_verified: "terverifikasi gratis",
   badge_incompatible: "tidak kompatibel",
   badge_timeout: "timeout, cadangan",

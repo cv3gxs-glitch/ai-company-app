@@ -142,6 +142,9 @@ import { splitSeries } from '../lib/modelSeriesCore';
 import { loadModelSyncState, syncModels, type ModelSyncState } from '../lib/modelSync';
 import { protectedIdsFor } from '../lib/paidModelCore';
 import { loadVerifyStore, runModelVerification, summarizeVerify, verifyRecordFor } from '../lib/modelVerify';
+import { pruneBrainOrder, providerRosterCounts } from '../lib/brainOrderCore';
+import { verifyGateOf, verifyKeyOf } from '../lib/modelVerifyCore';
+import { recordDiag } from '../lib/diagnostics';
 import {
   clearCautionNotes,
   deleteCautionNote,
@@ -562,6 +565,33 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
       setHealthVersion((v) => v + 1);
     }
   }
+  /**
+   * 驗證/同步後清單跟上（v0.50.99）：重算菁英名單（節流同步只重分類）
+   * ＋修剪 brainOrder（移除專家/不合格、新驗證通過 append），回傳移除數。
+   */
+  async function refreshListAfterVerify(baseKeys: KeyEntry[]): Promise<{ keys: KeyEntry[]; removed: number }> {
+    const r = await syncModels(baseKeys, {
+      protectedIds: protectedIdsFor(baseKeys, settings.ceoCodingModel),
+    });
+    const nextKeys = r.changed ? r.keys : baseKeys;
+    if (r.changed) await persist(nextKeys, baseKeys);
+    const pruned = pruneBrainOrder(settings.brainOrder ?? [], nextKeys, loadVerifyStore().byKey);
+    if (pruned.changed) {
+      await patchSettings({ brainOrder: pruned.order });
+      if (pruned.removed.length) {
+        recordDiag({
+          category: 'tool',
+          source: 'brain-order-prune',
+          message:
+            `自動挑模型清單跟著驗證更新：已移除 ${pruned.removed.length} 顆不合資格（` +
+            pruned.removed.slice(0, 8).map((x) => `${x.label}：${x.reason}`).join('、') +
+            `），新加入 ${pruned.appended.length} 顆`,
+          meta: { removed: pruned.removed.length, appended: pruned.appended.length },
+        });
+      }
+    }
+    return { keys: nextKeys, removed: pruned.removed.length };
+  }
   async function runModelSync() {
     if (modelSyncBusy) return;
     setModelSyncBusy(true);
@@ -575,6 +605,7 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
       // 同步後自動驗證新/未驗證模型（v0.50.98，節流）
       const v = await runModelVerification(r.changed ? r.keys : keys, {});
       if (v.changed) await persist(v.keys, r.changed ? r.keys : keys);
+      await refreshListAfterVerify(v.keys);
       setVerifyVersion((x) => x + 1);
     } catch { /* 同步失敗保留現況 */ } finally {
       setModelSyncBusy(false);
@@ -595,10 +626,13 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
           setVerifyMsg(t('model_verify_progress', { done: String(done), total: String(total), label: line.label || line.model })),
       });
       if (r.changed) await persist(r.keys, keys);
-      setVerifyMsg(t('model_verify_summary', {
-        v: String(r.summary.verified), p: String(r.summary.paid), i: String(r.summary.incompatible),
-        t: String(r.summary.timeout), a: String(r.summary.auth), u: String(r.summary.unverified),
-      }));
+      const refreshed = await refreshListAfterVerify(r.keys);
+      setVerifyMsg(
+        t('model_verify_summary', {
+          v: String(r.summary.verified), p: String(r.summary.paid), i: String(r.summary.incompatible),
+          t: String(r.summary.timeout), a: String(r.summary.auth), u: String(r.summary.unverified),
+        }) + (refreshed.removed ? ' · ' + t('model_verify_pruned', { n: String(refreshed.removed) }) : ''),
+      );
     } catch (e) {
       setVerifyMsg(e instanceof Error ? e.message : String(e));
     } finally {
@@ -2705,7 +2739,7 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
               onClick={() => toggleModelCard('prov:' + prov.id)}
             >
               <span className="settings-card-title">
-                {prov.label} · {t('models_roster_counts', { a: group.filter((k) => !k.paidIsolated && k.roster !== 'reserve').length, r: group.filter((k) => k.roster === 'reserve').length, p: group.filter((k) => k.paidIsolated).length })}
+                {prov.label} · {(() => { void verifyVersion; const c = providerRosterCounts(group, loadVerifyStore().byKey); return t('models_roster_counts', { a: c.active, r: c.reserve, p: c.paid }); })()}
               </span>
               <span className="muted" style={{ fontSize: 13 }}>
                 {groupHasKey ? t('key_filled') : t('key_empty')}
@@ -2714,9 +2748,18 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
             </button>
             {groupOpen
               ? (() => {
-                  const paid = group.filter((k) => k.paidIsolated);
-                  const reservePool = group.filter((k) => !k.paidIsolated && k.roster === 'reserve');
-                  const { newest, older } = splitSeries(group.filter((k) => !k.paidIsolated && k.roster !== 'reserve'));
+                  // 與計數同一口徑（v0.50.99）：主力只列已驗證主力，付費含驗證發現，
+                  // 其餘（未驗證/備援/不相容）進備援區，不再灌水主力清單
+                  const verifyByKey = loadVerifyStore().byKey;
+                  const isPaidCounted = (k: KeyEntry) =>
+                    !!k.paidIsolated || verifyByKey[verifyKeyOf(k.provider, k.model)]?.status === 'paid';
+                  const isActiveVerified = (k: KeyEntry) =>
+                    !isPaidCounted(k) &&
+                    k.roster === 'active' &&
+                    verifyGateOf(verifyByKey[verifyKeyOf(k.provider, k.model)]) === 'active';
+                  const paid = group.filter(isPaidCounted);
+                  const reservePool = group.filter((k) => !isPaidCounted(k) && !isActiveVerified(k));
+                  const { newest, older } = splitSeries(group.filter(isActiveVerified));
                   const paidOpen = !!modelOpen['paid:' + prov.id];
                   const olderOpen = !!modelOpen['older:' + prov.id];
                   const reserveOpen = !!modelOpen['reserve:' + prov.id];
@@ -3025,6 +3068,7 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
             <div className="row" key={b.id} style={{ padding: '6px 0' }}>
               <div className="grow">
                 {i + 1}. {b.label}
+                {b.verified ? <span className="muted"> · {t('badge_verified')}</span> : null}
               </div>
               <button className="ghost small" disabled={i === 0} onClick={() => moveBrain(b.id, -1)}>
                 ↑

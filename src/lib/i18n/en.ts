@@ -1100,6 +1100,7 @@ export const en: Record<string, string> = {
   model_verify_progress: "Verifying {done}/{total}: {label}",
   model_verify_note: "Live-tests every active model with a tiny request: only verified-free models join the active roster and brain tier; unverified stay in reserve, paywalls are isolated, incompatible endpoints excluded, slow ones demoted. Re-runs after sync and weekly.",
   model_verify_summary: "Verified free {v} · Paid isolated {p} · Incompatible {i} · Timeout {t} · Auth error {a} · Unverified {u}",
+  model_verify_pruned: "Removed {n} ineligible from the list",
   badge_verified: "verified free",
   badge_incompatible: "incompatible",
   badge_timeout: "timeout, reserve",

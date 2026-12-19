@@ -1100,6 +1100,7 @@ export const ko: Record<string, string> = {
   model_verify_progress: "검증 중 {done}/{total}: {label}",
   model_verify_note: "주력 모델마다 작은 요청으로 실측합니다. 검증된 무료만 주력과 두뇌에 들어가고, 미검증은 예비, 유료는 격리, 비호환은 제외, 느린 것은 강등. 동기화 후와 매주 자동 재검증.",
   model_verify_summary: "검증된 무료 {v} · 유료 격리 {p} · 비호환 {i} · 시간 초과 {t} · 인증 오류 {a} · 미검증 {u}",
+  model_verify_pruned: "자격 미달 {n}개를 목록에서 제거",
   badge_verified: "검증된 무료",
   badge_incompatible: "비호환",
   badge_timeout: "시간 초과 예비",

@@ -2,6 +2,9 @@ import { keyVision, type AppSettings, type KeyEntry } from './store';
 import { isRoutableKey, paidIsolatedMessage } from './paidModelCore';
 import { rankKeys, routableTextKeys } from './routeCandidate';
 import type { LocalModelId } from './native';
+import { isBrainOrderEligible } from './brainOrderCore';
+import { loadVerifyStore } from './modelVerifyCore';
+import { capabilityPriorForModel } from './modelRouter';
 
 /** 這次要交給誰回答 */
 export type Brain =
@@ -238,10 +241,40 @@ export function codingScore(k: KeyEntry): number {
 }
 
 /** 設定頁的排序清單：照實際的大腦優先順序顯示，地端也在其中可上下調整 */
-export function brainList(keys: KeyEntry[], settings: AppSettings): Array<{ id: string; label: string }> {
-  return orderedBrainItems(keys, settings, undefined, false, true).map((it) =>
-    it.kind === 'local'
-      ? { id: 'local', label: '地端 · Gemma 4 E2B' }
-      : { id: it.id, label: '雲端 · ' + (it.key?.label || it.key?.model || '') },
-  );
+export function brainList(
+  keys: KeyEntry[],
+  settings: AppSettings,
+): Array<{ id: string; label: string; verified: boolean }> {
+  // 清單跟著驗證結果走（v0.50.99）：只顯示已驗證免費的主力一般模型＋地端；
+  // 翻譯/aya/vision/舊版/未驗證不再出現在「自動挑模型」清單裡。
+  // 手動排序只決定合資格者先後，新驗證通過者依能力分排在後面。
+  const byKey = loadVerifyStore().byKey;
+  const order = settings.brainOrder ?? [];
+  const eligible = keys
+    .filter((k) => isBrainOrderEligible(k, byKey))
+    .sort((a, b) => {
+      const ia = order.indexOf(a.id);
+      const ib = order.indexOf(b.id);
+      if (ia >= 0 || ib >= 0) {
+        if (ia < 0) return 1;
+        if (ib < 0) return -1;
+        return ia - ib;
+      }
+      return capabilityPriorForModel(b.provider, b.model) - capabilityPriorForModel(a.provider, a.model);
+    });
+  const out: Array<{ id: string; label: string; verified: boolean }> = eligible.map((k) => ({
+    id: k.id,
+    label: '雲端 · ' + (k.label || k.model || ''),
+    verified: true,
+  }));
+  const localIdx = order.indexOf('local');
+  const localItem = { id: 'local', label: '地端 · Gemma 4 E2B', verified: false };
+  if (localIdx >= 0) {
+    // 地端位置照手動排序裡它前面有幾顆合資格雲端
+    const before = order.slice(0, localIdx).filter((id) => eligible.some((k) => k.id === id)).length;
+    out.splice(Math.min(before, out.length), 0, localItem);
+  } else {
+    out.push(localItem);
+  }
+  return out;
 }

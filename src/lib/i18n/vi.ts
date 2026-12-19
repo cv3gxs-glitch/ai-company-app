@@ -1100,6 +1100,7 @@ export const vi: Record<string, string> = {
   model_verify_progress: "Đang kiểm chứng {done}/{total}: {label}",
   model_verify_note: "Thử thật từng mô hình chính bằng yêu cầu nhỏ: chỉ mô hình đã xác minh miễn phí mới vào chính và não; chưa xác minh ở dự bị, trả phí bị cách ly, không tương thích bị loại, chậm bị hạ cấp. Tự kiểm lại sau đồng bộ và hằng tuần.",
   model_verify_summary: "Đã xác minh miễn phí {v} · Trả phí cách ly {p} · Không tương thích {i} · Hết giờ {t} · Lỗi khóa {a} · Chưa xác minh {u}",
+  model_verify_pruned: "Đã xóa {n} mục không đủ điều kiện khỏi danh sách",
   badge_verified: "đã xác minh miễn phí",
   badge_incompatible: "không tương thích",
   badge_timeout: "hết giờ, dự bị",

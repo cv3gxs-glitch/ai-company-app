@@ -3,7 +3,7 @@
 // 結果寫入 modelVerifyCore 儲存；付費牆直接把條目付費隔離（回傳更新後
 // keys，呼叫端持久化）。手動「立即驗證全部模型」全測；自動（同步後/夜間）
 // 只測到期者（新模型/未驗證/滿一週），節流不燒額度。
-import { isNonTextKey, type KeyEntry } from './store';
+import { isNonTextKey, keyPurposes, type KeyEntry } from './store';
 import { isRoutableKey } from './paidModelCore';
 import { recordDiag } from './diagnostics';
 import {
@@ -74,10 +74,14 @@ export function runModelVerification(
 async function runInner(keys: KeyEntry[], opts: VerifyOptions): Promise<VerifyRunResult> {
   const now = opts.now ?? Date.now();
   const store = loadVerifyStore();
-  // 主力清單：未付費隔離、文字模型、roster 不是備援；同 provider+model 只測一次
+  // 驗證對象（v0.50.99）：未付費隔離的一般用途文字模型，含備援庫裡
+  // 未驗證者——主力只給已驗證者，若只測主力，未驗證者永遠升不上去（死鎖）。
+  // 專家（翻譯/aya/vision/coding，purposes 無 chat/general）不測、不進清單。
   const byModel = new Map<string, KeyEntry>();
   for (const k of keys) {
-    if (!isRoutableKey(k) || isNonTextKey(k) || k.roster === 'reserve') continue;
+    if (!isRoutableKey(k) || isNonTextKey(k)) continue;
+    const tags = keyPurposes(k);
+    if (!tags.includes('chat') && !tags.includes('general')) continue;
     const id = verifyKeyOf(k.provider, k.model);
     if (!byModel.has(id)) byModel.set(id, k);
   }

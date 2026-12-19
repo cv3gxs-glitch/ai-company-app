@@ -22,6 +22,7 @@ import {
   shouldPromote,
 } from './modelSyncCore';
 import { entryGroupKey } from './keyDedupeCore';
+import { loadVerifyStore, verifyGateOf, verifyKeyOf } from './modelVerifyCore';
 
 export {
   discoveredScore,
@@ -119,6 +120,24 @@ async function rosterStats(keys: KeyEntry[]): Promise<Map<string, RosterStats>> 
   return map;
 }
 
+/** 菁英名單驗證閘門（v0.50.99）：主力只給已驗證免費者，清單跟著驗證走 */
+function rosterGateOpts() {
+  const byKey = loadVerifyStore().byKey;
+  return {
+    gateOf: (k: KeyEntry) => verifyGateOf(byKey[verifyKeyOf(k.provider, k.model)]),
+  };
+}
+
+/** 驗證發現的付費牆寫回條目（v0.50.99）：付費隔離計數誠實，含驗證發現者 */
+function applyVerifyPaid(keys: KeyEntry[]): KeyEntry[] {
+  const byKey = loadVerifyStore().byKey;
+  return keys.map((k) =>
+    !k.paidIsolated && byKey[verifyKeyOf(k.provider, k.model)]?.status === 'paid'
+      ? { ...k, paidIsolated: true, paidReason: '實測驗證回付費牆', quarantine: false, roster: undefined, rosterReason: undefined }
+      : k,
+  );
+}
+
 let syncChain: Promise<unknown> = Promise.resolve();
 export function syncModels(keys: KeyEntry[], opts: SyncOptions = {}): Promise<SyncResult> {
   // 同步 mutex（v0.50.92）：App 啟動/夜間/手動/偵察並發時排隊，不互相覆寫
@@ -131,7 +150,7 @@ async function syncModelsInner(keys: KeyEntry[], opts: SyncOptions = {}): Promis
   const prev = loadModelSyncState();
   if (!opts.force && prev.lastSyncAt && now - prev.lastSyncAt < MODEL_SYNC_THROTTLE_MS) {
     // 節流期間不抓清單，但菁英名單重分類照跑（冪等，啟動即精簡）
-    const rostered = applyEliteRoster(keys, opts.protectedIds ?? new Set(), await rosterStats(keys));
+    const rostered = applyEliteRoster(applyVerifyPaid(keys), opts.protectedIds ?? new Set(), await rosterStats(keys), rosterGateOpts());
     return { ...prev, keys: rostered.keys, changed: JSON.stringify(rostered.keys) !== JSON.stringify(keys), skipped: true };
   }
   const fetchFn = opts.fetchFn ?? fetch;
@@ -231,7 +250,7 @@ async function syncModelsInner(keys: KeyEntry[], opts: SyncOptions = {}): Promis
   // 探測隔離試用模型（免費的才試）：小請求成功會寫進模型記憶，下面晉升判定就看得到
   const probeLimit = opts.probeLimit ?? 2;
   if (probeLimit > 0) {
-    next = applyEliteRoster(next, protectedIds, await rosterStats(next)).keys;
+    next = applyEliteRoster(applyVerifyPaid(next), protectedIds, await rosterStats(next), rosterGateOpts()).keys;
     // 備援庫隔離模型也要探測（低頻輪替），否則永遠晉升不了（死鎖）：
     // 主力隔離優先，備援隔離每顆至少間隔 7 天、依 lastProbeAt 最舊先探
     const quarantined = next
@@ -282,7 +301,7 @@ async function syncModelsInner(keys: KeyEntry[], opts: SyncOptions = {}): Promis
     /* 記憶讀不到就不晉升 */
   }
 
-  const roster = applyEliteRoster(next, protectedIds, await rosterStats(next));
+  const roster = applyEliteRoster(applyVerifyPaid(next), protectedIds, await rosterStats(next), rosterGateOpts());
   next = roster.keys;
   // 全部來源都失敗時不更新 lastSyncAt，節流不擋下次重試
   const allFailed = sources.size > 0 && syncSucceeded === 0;

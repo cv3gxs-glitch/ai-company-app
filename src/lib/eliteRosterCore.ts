@@ -5,7 +5,10 @@
 //   主力全不可用（冷卻/失敗）時才作最後 fallback（modelRouter 處理）。
 // - 同一基礎模型跨供應商只留最好的 2 家 active，其餘備援。
 // - 變體（instruct/chat/量化 fp8/int4…）合併算一顆，留最好的。
-// - 手動/釘選永遠 active，不受上限。
+// - 手動/釘選優先 active，但算在每家 6 顆上限內（v0.50.99：截圖主力 9/7
+//   就是保護條目繞過上限）；超過上限的釘選降備援並註明原因。
+// - 驗證閘門（v0.50.99，gateOf 提供時）：只有已驗證免費（gate=active）
+//   能當主力；未驗證/逾時/不相容/金鑰錯誤一律備援，清單跟著驗證結果走。
 // - 新模型（quarantine）是挑戰者：用途槽位空/弱或同系列更新版才進主力試用，
 //   否則直接備援；晉升後重算，贏不過現任就回備援。
 import { capabilityPriorForModel, purposesForModel, type ModelPurposeTag } from './modelRouter.ts';
@@ -81,10 +84,16 @@ function isProtected(k: KeyEntry, protectedIds: Set<string>): boolean {
  * 重算菁英名單（冪等）。statsById 以 entry id 為鍵。
  * paidIsolated 與非文字模型不參與（付費隔離維持原狀）。
  */
+export interface EliteRosterOptions {
+  /** 實測驗證閘門：active=已驗證免費；reserve=未驗證/逾時；blocked=不相容/金鑰/付費 */
+  gateOf?: (k: KeyEntry) => 'active' | 'reserve' | 'blocked';
+}
+
 export function applyEliteRoster(
   keys: KeyEntry[],
   protectedIds: Set<string> = new Set(),
   statsById: Map<string, RosterStats> = new Map(),
+  opts: EliteRosterOptions = {},
 ): RosterResult {
   const pool = keys.filter(
     (k) => k.model?.trim() && !k.paidIsolated && purposesForModel(k.provider, k.model, k.vision ?? visionForModel(k.provider, k.model) ?? undefined).length > 0,
@@ -200,6 +209,51 @@ export function applyEliteRoster(
     for (const k of remaining) {
       if (!reserveReason.has(k.id)) {
         reserveReason.set(k.id, k.quarantine ? '挑戰未勝出，進備援庫' : '超出每家主力上限（6）');
+      }
+    }
+  }
+
+  // 4) 驗證閘門（v0.50.99）：未驗證免費可用者不當主力（備援 fallback 仍在，
+  //    不死鎖）；不相容/金鑰錯誤同樣降備援並註明，路由層另有硬擋。
+  if (opts.gateOf) {
+    for (const k of pool) {
+      if (!activeIds.has(k.id)) continue;
+      const gate = opts.gateOf(k);
+      if (gate !== 'active') {
+        activeIds.delete(k.id);
+        reserveReason.set(
+          k.id,
+          gate === 'blocked' ? '驗證不通過（不相容/金鑰/付費）' : '尚未驗證免費可用',
+        );
+      }
+    }
+  }
+  // 5) 每家上限硬執行（v0.50.99）：保護條目（手動/釘選）也算在 6 顆內。
+  //    超額先降未保護的最低分，再降保護的最低分，原因寫清楚。
+  {
+    const activeByGroup = new Map<string, KeyEntry[]>();
+    for (const k of pool) {
+      if (!activeIds.has(k.id)) continue;
+      const g = entryGroupKey(k);
+      const list = activeByGroup.get(g) || [];
+      list.push(k);
+      activeByGroup.set(g, list);
+    }
+    for (const list of activeByGroup.values()) {
+      if (list.length <= MAX_ACTIVE_PER_PROVIDER) continue;
+      const demoteOrder = [...list].sort(
+        (a, b) =>
+          Number(isProtected(a, protectedIds)) - Number(isProtected(b, protectedIds)) ||
+          scoreOf(a) - scoreOf(b),
+      );
+      for (const k of demoteOrder.slice(0, list.length - MAX_ACTIVE_PER_PROVIDER)) {
+        activeIds.delete(k.id);
+        reserveReason.set(
+          k.id,
+          isProtected(k, protectedIds)
+            ? '釘選超過每家主力上限（6），降備援'
+            : '超出每家主力上限（6）',
+        );
       }
     }
   }

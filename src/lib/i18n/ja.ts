@@ -1100,6 +1100,7 @@ export const ja: Record<string, string> = {
   model_verify_progress: "検証中 {done}/{total}：{label}",
   model_verify_note: "主力モデル全てに小さなリクエストを送って実測します。検証済み無料のみ主力と大脳に入り、未検証は予備、課金は隔離、非互換は除外、遅いものは降格。同期後と毎週自動再検証。",
   model_verify_summary: "検証済み無料 {v} · 課金隔離 {p} · 非互換 {i} · タイムアウト {t} · 認証エラー {a} · 未検証 {u}",
+  model_verify_pruned: "対象外 {n} 件をリストから削除",
   badge_verified: "検証済み無料",
   badge_incompatible: "非互換",
   badge_timeout: "タイムアウト予備",

@@ -1100,6 +1100,7 @@ export const zhHant: Record<string, string> = {
   model_verify_progress: "驗證中 {done}/{total}：{label}",
   model_verify_note: "實測每顆主力模型真的免費用得起來：小請求逐顆打，已驗證才進主力與大腦，未驗證先放備援；付費牆直接隔離、端點不相容排除、太慢降備援。同步後與每週自動重驗。",
   model_verify_summary: "已驗證免費 {v} · 付費隔離 {p} · 不相容 {i} · 逾時 {t} · 金鑰錯誤 {a} · 未驗證 {u}",
+  model_verify_pruned: "已從清單移除 {n} 顆不合資格",
   badge_verified: "已驗證免費",
   badge_incompatible: "不相容",
   badge_timeout: "逾時降備援",
