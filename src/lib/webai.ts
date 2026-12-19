@@ -36,6 +36,7 @@ export interface SiteState {
   url: string;
   ready: boolean;
   loggedIn: boolean;
+  loginWall?: boolean;
 }
 
 /** 網站自己對話清單裡的一段（標題、網址） */

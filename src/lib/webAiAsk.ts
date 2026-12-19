@@ -2,6 +2,7 @@
 // 決策（速度 vs 品質）在 webAiCore.decideWebAi；這裡只執行與記錄。
 import { isNative} from './native';
 import { parseWebAiHandoff} from './webAiBgCore';
+import { decideLoginAction} from './webAiLoginCore';
 import { askBrowserAndWait, ensureBrowserInit} from './browserStore';
 import { WebAI, SITES} from './webai';
 import { recordDiag} from './diagnostics';
@@ -126,12 +127,20 @@ releaseReservation();
 return { decision, text: '網頁版 AI 只能在手機 App 裡用（需要登入狀態的 WebView）。'};
 }
 
-// 登入檢查：沒登入就打開該站交接使用者，任務暫停等回覆（同 browse_web 模式）
+// 登入檢查（v0.50.105）：頁面未載入不算未登入。等載入重試、
+// 近期登入過直接送，只有明確登入牆才交接。
 ensureBrowserInit();
+const LOGIN_KEY='ai_company_webai_login_v1';
+const loadLogin=():Record<string,number>=>{try{return JSON.parse(localStorage.getItem(LOGIN_KEY)||'{}')}catch{return{}}};
+const markLogin=()=>{try{const m=loadLogin();m[site]=Date.now();localStorage.setItem(LOGIN_KEY,JSON.stringify(m))}catch{}};
 try {
-const st = await WebAI.state();
-const info = st.sites[site];
-if (info &&!info.loggedIn) {
+await WebAI.prepare({site}).catch(()=>undefined);
+for(let attempt=0;attempt<5;attempt++){
+const st=await WebAI.state();
+const info=st.sites[site];
+const action=decideLoginAction(info,loadLogin()[site]||0,Date.now(),attempt);
+if(action==='proceed'){if(info?.loggedIn)markLogin();break;}
+if(action==='wait-retry'){await new Promise((res)=>setTimeout(res,2000));continue;}
 releaseReservation();
 await WebAI.show({ site}).catch(() => undefined);
 return {
@@ -166,6 +175,7 @@ throw e;
 }
 if (opts.signal?.aborted) { releaseReservation(); throw new Error('已取消'); }
 const ok = r.ok && r.text.trim().length > 0;
+if(ok)markLogin();
 const handoffEarly = ok ? null : parseWebAiHandoff(r.error);
 if (!handoffEarly) {
 saveWebAiStats(recordWebAiResult(loadWebAiStats(), site, ok, r.latencyMs, Date.now()));

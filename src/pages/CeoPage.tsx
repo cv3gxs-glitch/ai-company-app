@@ -1097,9 +1097,7 @@ export default function CeoPage({ keys, settings }: Props) {
                 : task.repo
                   ? ' · 修改既有 repo：' + task.repo
                   : ''
-              : task.repo
-                ? ' · ' + task.repo
-                : ''}
+              : ''}
           </div>
           {usageText || (task.kind === 'app' && task.attempts > 0) ? (
             <div className="muted" style={{ marginTop: 2, fontSize: 12 }}>
