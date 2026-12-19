@@ -283,7 +283,7 @@ public class CalendarPlugin extends Plugin {
                 return;
             }
             if (rrule != null && !rrule.isEmpty()
-                    && !rrule.matches("(?i)FREQ=(DAILY|WEEKLY|MONTHLY|YEARLY|HOURLY|MINUTELY)(;[A-Z]+=[A-Za-z0-9,\-+]+)*")) {
+                    && !rrule.matches("(?i)FREQ=(DAILY|WEEKLY|MONTHLY|YEARLY|HOURLY|MINUTELY)(;[A-Z]+=[A-Za-z0-9,\\-+]+)*")) {
                 ret.put("ok", false);
                 ret.put("error", "invalid_rrule");
                 call.resolve(ret);
