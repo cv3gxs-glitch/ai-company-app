@@ -178,7 +178,6 @@ public class VideoGenService extends Service {
     }
 
     @Override
-    @Override
     public void onTimeout(int startId, int fgsType) {
         try {
             SdVideoEngine.cancel();
