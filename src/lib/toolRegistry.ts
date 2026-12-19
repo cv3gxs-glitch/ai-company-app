@@ -104,7 +104,8 @@ export const TOOL_DEFS: ToolDef[] = [
   { name: "generate_video", group: 4, owner: 'tools', promptLine: "- generate_video：用地端 Wan 模型生無聲短片，參數 {\"prompt\":\"畫面描述\"}", heavyLocal: true, videoOnly: true },
   { name: "image_to_video", group: 4, owner: 'tools', promptLine: "- image_to_video：把一張圖做成短片，參數 {\"from_artifact\":\"圖片產物\",\"prompt\":\"動態描述\",\"motion\":\"subtle|push|strong\",\"seconds\":4}", heavyLocal: true, videoOnly: true },
   { name: "live_translate", group: 4, owner: 'tools', promptLine: "- live_translate：開始／停止即時聽譯，參數 {\"action\":\"start|stop\",\"from\":\"auto\",\"to\":\"zh-Hant\"}" },
-  { name: "meeting_summary", group: 4, owner: 'tools', promptLine: "- meeting_summary：選一個音檔轉文字並摘要（會跳系統選檔畫面），不用參數", heavyLocal: true },
+  { name: "meeting_summary", group: 4, owner: 'tools', promptLine: "- meeting_summary：選一個音檔轉文字並摘要（會跳系統選檔畫面），參數 {\"diarize\":true 分講者（預設開，需講者分離模型）,\"num_speakers\":0 自動判斷人數（知道幾個人就填）}", heavyLocal: true },
+  { name: "speaker_voiceprint", group: 4, owner: 'tools', promptLine: "- speaker_voiceprint：管理已註冊聲紋（會議分講者時自動認人），參數 {\"action\":\"list|delete|rename|enroll\",\"id\":\"list 查到的 id\",\"name\":\"新名字\"}；enroll 不能代錄，會告訴使用者去哪裡錄", heavyLocal: true },
   { name: "download_model", group: 4, owner: 'tools', promptLine: "- download_model：下載缺少的地端模型（很花時間、檔案很大，計畫經核准才用），參數 {\"id\":\"模型代號，例如 gemma4e2b\"}" },
   { name: "scout_providers", group: 4, owner: 'tools', promptLine: "- scout_providers：搜尋新的免費 AI API 供應商並評估（免費額度、是否免綁卡、OpenAI 相容），結果列進設定頁候選清單等使用者決定；參數 {\"action\":\"run|list\"}，run 立即搜尋、list 只看目前候選。使用者問有沒有新的免費模型/供應商時用這個", actionLabel: "正在搜尋免費 API 供應商…" },
   { name: "register_provider", group: 4, owner: 'tools', promptLine: "- register_provider：幫使用者申請一家偵察員找到的免費 API 供應商（用使用者自己的信箱註冊、讀 Gmail 驗證信、建 API key 並自動填入設定、隔離試用），參數 {\"name\":\"供應商名稱或候選 id\"}。界線：每家只申請一個帳號、需要綁信用卡的不申請、captcha/簡訊驗證會交接使用者親自處理。使用者明確說要申請某家才呼叫，不要自己決定申請", planBlockedWrite: true, actionLabel: "正在申請免費 API 供應商…" },
@@ -259,6 +260,7 @@ const TOOL_INTENT_MAP: Record<string, ToolIntentGroup[]> = {
   image_to_video: ['media'],
   live_translate: ['media'],
   meeting_summary: ['media', 'research'],
+  speaker_voiceprint: ['media', 'system'],
   // research
   ask_model: ['research', 'code'],
   local_chat: ['research'],

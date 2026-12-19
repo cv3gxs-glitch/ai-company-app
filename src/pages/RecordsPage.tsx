@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Browser } from '@capacitor/browser';
 import { Share } from '@capacitor/share';
-import { isNative, LocalModel, type TranscriptLine, type TranscriptRecord } from '../lib/native';
+import { isNative, LocalModel, type SpeakerInfo, type TranscriptLine, type TranscriptRecord } from '../lib/native';
 import { t } from '../lib/i18n';
 import {
   artifactSummary,
@@ -34,7 +34,17 @@ export default function RecordsPage() {
   const [openId, setOpenId] = useState('');
   const [lines, setLines] = useState<TranscriptLine[]>([]);
   /** 打開的那一筆的摘要（會議摘要才有）與原始資料 */
-  const [openDoc, setOpenDoc] = useState<{ summary?: string; kind?: string; name?: string; status?: string }>({});
+  const [openDoc, setOpenDoc] = useState<{
+    summary?: string;
+    kind?: string;
+    name?: string;
+    status?: string;
+    speakers?: SpeakerInfo[];
+    diarizeNote?: string;
+  }>({});
+  /** 正在改名的講者編號與輸入值 */
+  const [renameSpeaker, setRenameSpeaker] = useState<number | null>(null);
+  const [renameText, setRenameText] = useState('');
   /** 會議摘要面板：選音檔開始跑 */
   const [meetingOpen, setMeetingOpen] = useState(false);
   const [msg, setMsg] = useState('');
@@ -85,9 +95,19 @@ export default function RecordsPage() {
         kind?: string;
         name?: string;
         status?: string;
+        speakers?: SpeakerInfo[];
+        diarizeNote?: string;
       };
       setLines(data.lines ?? []);
-      setOpenDoc({ summary: data.summary, kind: data.kind, name: data.name, status: data.status });
+      setRenameSpeaker(null);
+      setOpenDoc({
+        summary: data.summary,
+        kind: data.kind,
+        name: data.name,
+        status: data.status,
+        speakers: data.speakers,
+        diarizeNote: data.diarizeNote,
+      });
       setOpenId(id);
     } catch {
       setErr(t('records_load_fail'));
@@ -106,6 +126,24 @@ export default function RecordsPage() {
       setErr(t('records_export_fail'));
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function saveSpeakerName(recordId: string, speaker: number) {
+    const name = renameText.trim();
+    if (!name) return;
+    try {
+      const r = await LocalModel.recordsRenameSpeaker({ id: recordId, speaker, name });
+      if (!r.ok) throw new Error('rename failed');
+      setLines((prev) => prev.map((l) => (l.speaker === speaker ? { ...l, speakerName: name } : l)));
+      setOpenDoc((prev) => ({
+        ...prev,
+        speakers: prev.speakers?.map((sp) => (sp.speaker === speaker ? { ...sp, name } : sp)),
+      }));
+      setRenameSpeaker(null);
+      void load();
+    } catch {
+      setErr(t('records_load_fail'));
     }
   }
 
@@ -293,6 +331,7 @@ export default function RecordsPage() {
                   {r.status === 'running' ? ' · ' + t('summary_running') : ''}
                   {r.status === 'error' ? ' · ' + t('summary_fail') : ''}
                   {r.status === 'cancelled' ? ' · ' + t('summary_cancel') : ''}
+                  {r.speakerNames ? ' · ' + r.speakerNames : ''}
                 </div>
               ) : (
                 <div className="muted rec-sub">
@@ -323,11 +362,58 @@ export default function RecordsPage() {
                   </div>
                 </div>
               ) : null}
+              {openDoc.speakers && openDoc.speakers.length > 0 ? (
+                <div style={{ marginBottom: 8 }}>
+                  <div className="muted" style={{ fontSize: 12, marginBottom: 4 }}>
+                    {t('records_speakers')}
+                  </div>
+                  <div className="row" style={{ flexWrap: 'wrap', gap: 6 }}>
+                    {openDoc.speakers.map((sp) =>
+                      renameSpeaker === sp.speaker ? (
+                        <span className="row" key={sp.speaker} style={{ gap: 4 }}>
+                          <input
+                            value={renameText}
+                            onChange={(e) => setRenameText(e.target.value)}
+                            style={{ width: 110 }}
+                            autoFocus
+                          />
+                          <button className="primary small" onClick={() => void saveSpeakerName(r.id, sp.speaker)}>
+                            {t('speaker_save')}
+                          </button>
+                          <button className="ghost small" onClick={() => setRenameSpeaker(null)}>
+                            {t('cancel')}
+                          </button>
+                        </span>
+                      ) : (
+                        <button
+                          key={sp.speaker}
+                          className="ghost small"
+                          title={t('speaker_rename')}
+                          onClick={() => {
+                            setRenameSpeaker(sp.speaker);
+                            setRenameText(sp.name);
+                          }}
+                        >
+                          {sp.name}
+                          {sp.seconds ? ` ${Math.floor(Math.round(sp.seconds) / 60)}:${String(Math.round(sp.seconds) % 60).padStart(2, '0')}` : ''}
+                        </button>
+                      ),
+                    )}
+                  </div>
+                </div>
+              ) : openDoc.diarizeNote ? (
+                <div className="muted" style={{ fontSize: 12, marginBottom: 8 }}>
+                  {openDoc.diarizeNote}
+                </div>
+              ) : null}
               {lines.map((l, i) => (
                 <div className="rec-line" key={i}>
                   <span className="rec-time">{clock(l.t)}</span>
                   <div className="grow">
-                    <div>{l.text}</div>
+                    <div>
+                      {l.speakerName ? <strong>{l.speakerName}：</strong> : null}
+                      {l.text}
+                    </div>
                     {l.tr && l.tr !== l.text ? <div className="muted">{l.tr}</div> : null}
                   </div>
                 </div>

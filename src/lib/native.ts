@@ -154,6 +154,31 @@ export interface TranscriptLine {
   t: number;
   text: string;
   tr: string;
+  /** 講者分離後才有：結束時間（毫秒） */
+  endMs?: number;
+  /** 講者編號（cluster id） */
+  speaker?: number;
+  /** 顯示名（聲紋對到就是註冊名，否則 講者1…；可在紀錄頁改） */
+  speakerName?: string;
+}
+
+/** 一場會議裡的一位講者 */
+export interface SpeakerInfo {
+  speaker: number;
+  name: string;
+  /** 對到的已註冊聲紋 id（沒對到就沒有） */
+  enrolledId?: string;
+  seconds?: number;
+  segments?: number;
+  centroid?: number[];
+}
+
+/** 已註冊聲紋（不含向量） */
+export interface EnrolledSpeaker {
+  id: string;
+  name: string;
+  dim: number;
+  createdAt: number;
 }
 
 export interface TranscriptRecord {
@@ -173,6 +198,11 @@ export interface TranscriptRecord {
   summary?: string;
   status?: 'running' | 'done' | 'error' | 'cancelled' | string;
   durationMs?: number;
+  /** 講者分離後的人數與名字（清單用） */
+  speakerCount?: number;
+  speakerNames?: string;
+  /** 沒分講者時的原因（模型沒下載／太長／失敗） */
+  diarizeNote?: string;
 }
 
 /** 會議摘要：進度與結果 */
@@ -196,6 +226,11 @@ export interface MeetingSummaryStatus {
   svReady: boolean;
   /** Gemma 4 E2B 在不在 */
   llmReady: boolean;
+  /** 講者分離模型在不在 */
+  speakerReady?: boolean;
+  diarized?: boolean;
+  speakerNote?: string;
+  speakers?: SpeakerInfo[];
 }
 
 export interface LiveLine {
@@ -482,9 +517,17 @@ export interface LocalModelPlugin {
   /** 原生端目前的生成狀態：是否在跑、開始時間、最後階段與步數 */
   videoRunState(): Promise<{ busy: boolean; startedAt: number; stage: number; step: number; run: string }>;
   /** 會議摘要：選一個音檔（上限 300MB）就開始轉文字與摘要，背景服務跑完 */
-  summaryPick(): Promise<{ ok: boolean; name?: string; size?: number }>;
+  summaryPick(options?: { diarize?: boolean; numSpeakers?: number }): Promise<{ ok: boolean; name?: string; size?: number }>;
   summaryStatus(): Promise<MeetingSummaryStatus>;
   summaryCancel(): Promise<{ ok: boolean }>;
+  /** 講者分離模型狀態＋已註冊聲紋 */
+  speakerStatus(): Promise<{ ready: boolean; enrolled: EnrolledSpeaker[] }>;
+  /** 註冊聲紋：16 kHz 單聲道 16-bit PCM base64，同名更新 */
+  speakerEnroll(options: { name: string; pcm: string }): Promise<{ ok: boolean; id: string; name: string; dim: number }>;
+  speakerDelete(options: { id: string }): Promise<{ ok: boolean }>;
+  speakerRename(options: { id: string; name: string }): Promise<{ ok: boolean }>;
+  /** 改一筆紀錄裡某位講者的名字 */
+  recordsRenameSpeaker(options: { id: string; speaker: number; name: string }): Promise<{ ok: boolean }>;
   recordsList(): Promise<{ records: TranscriptRecord[] }>;
   recordsGet(options: { id: string }): Promise<{ json: string }>;
   recordsDelete(options: { id: string }): Promise<{ ok: boolean }>;

@@ -7,10 +7,16 @@ import android.media.MediaFormat;
 import android.net.Uri;
 import android.util.Log;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
+
 import java.io.File;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * 會議摘要：音檔 → SenseVoice 分段轉文字 → 地端 Gemma 整理成三段式摘要。
@@ -27,6 +33,9 @@ public final class MeetingSummaryEngine {
     private static final int BLOCK_CHARS = 3200;
     /** 摘要時一次讀進來的字數上限（E2B 的上下文不大） */
     private static final int FINAL_CHARS = 6500;
+    /** 講者分離要整段音訊在記憶體裡：上限 45 分鐘（16 kHz float 約 173 MB），
+     *  超過就退回一般逐字稿並在紀錄裡註明，不硬撐到被系統砍掉 */
+    private static final int DIARIZE_CAP_SAMPLES = 45 * 60 * TARGET_RATE;
 
     private static final String SYS = "你是專業的會議紀錄整理者。只根據使用者提供的內容整理，"
             + "不要編造、不要補充沒提到的資訊。一律用繁體中文輸出。";
@@ -53,6 +62,11 @@ public final class MeetingSummaryEngine {
     private SenseVoiceEngine sv;
     private LocalLlm llm;
     private long durationMs;
+    private volatile boolean diarizeWanted = true;
+    private volatile int numSpeakers = -1;
+    private volatile String speakerNote = "";
+    private volatile String speakersJson = "[]";
+    private volatile boolean diarized = false;
 
     private MeetingSummaryEngine(Context ctx) {
         this.ctx = ctx;
@@ -88,8 +102,26 @@ public final class MeetingSummaryEngine {
         return summary;
     }
 
+    public String speakerNote() {
+        return speakerNote;
+    }
+
+    public String speakersJson() {
+        return speakersJson;
+    }
+
+    public boolean diarized() {
+        return diarized;
+    }
+
     /** 開始處理：音檔、顯示用的檔名。已經有一份在跑就先擋下來。 */
     public synchronized void start(String uri, String name, long knownDurationMs) {
+        start(uri, name, knownDurationMs, true, -1);
+    }
+
+    /** diarize＝要不要分講者（模型沒下載會自動退回一般逐字稿）；numSpeakers ≤0＝自動判斷人數 */
+    public synchronized void start(String uri, String name, long knownDurationMs,
+                                   boolean diarize, int speakers) {
         if (isRunning()) throw new IllegalStateException("已經有一份會議摘要在處理");
         final String id = TranscriptStore.newId();
         recordId = id;
@@ -99,9 +131,21 @@ public final class MeetingSummaryEngine {
         error = "";
         summary = "";
         cancel = false;
+        diarizeWanted = diarize;
+        numSpeakers = speakers;
+        speakerNote = "";
+        speakersJson = "[]";
+        diarized = false;
         durationMs = Math.max(0, knownDurationMs);
         final String fileName = name == null || name.trim().isEmpty() ? "音檔" : name.trim();
         store.beginMeeting(id, fileName, durationMs);
+        if (diarize && !SpeakerEngine.readyIn(ctx)) {
+            speakerNote = "講者分離模型還沒下載，這次不分講者（到「地端模型」下載後就會自動分）";
+            store.setSpeakers(id, new JSONArray(), speakerNote);
+        } else if (diarize && durationMs > (long) DIARIZE_CAP_SAMPLES * 1000L / TARGET_RATE) {
+            speakerNote = "音檔超過 45 分鐘，這次不分講者";
+            store.setSpeakers(id, new JSONArray(), speakerNote);
+        }
         worker = new Thread(() -> run(uri, id, fileName), "meeting-summary");
         worker.start();
     }
@@ -170,6 +214,7 @@ public final class MeetingSummaryEngine {
     }
 
     private void closeModels() {
+        SpeakerEngine.closeShared();
         if (sv != null) {
             try {
                 sv.close();
@@ -267,7 +312,11 @@ public final class MeetingSummaryEngine {
         seg.finish();
     }
 
-    /** 把解碼出來的 PCM 混成單聲道、重採樣成 16 kHz，滿 30 秒就丟給 SenseVoice */
+    /**
+     * 把解碼出來的 PCM 混成單聲道、重採樣成 16 kHz。
+     * 分講者模式：整段先累積起來，解完再分離＋逐段轉文字；
+     * 一般模式（或超過 45 分鐘上限）：滿 30 秒就丟給 SenseVoice，邊解邊轉。
+     */
     private final class Segmenter {
         private final String id;
         private final StringBuilder transcript;
@@ -280,10 +329,17 @@ public final class MeetingSummaryEngine {
         private double pos = 0;
         private long segStartMs = 0;
         private double processedSec = 0;
+        private final boolean diarizeMode;
+        private float[] pcm;
+        private int pcmLen = 0;
+        private boolean overflow = false;
 
         Segmenter(String id, StringBuilder transcript) {
             this.id = id;
             this.transcript = transcript;
+            this.diarizeMode = diarizeWanted && SpeakerEngine.readyIn(ctx)
+                    && !(durationMs > (long) DIARIZE_CAP_SAMPLES * 1000L / TARGET_RATE);
+            if (diarizeMode) pcm = new float[TARGET_RATE * 60];
         }
 
         void feed(short[] data, int n, MediaFormat f, long totalMs) {
@@ -302,7 +358,6 @@ public final class MeetingSummaryEngine {
                 pos = 0;
                 frameLen = 0;
             }
-            // 混成單聲道
             int framesToAdd = n / ch;
             if (frameLen + framesToAdd + 2 > frames.length) {
                 float[] bigger = new float[Math.max(frames.length * 2, frameLen + framesToAdd + 2)];
@@ -314,15 +369,13 @@ public final class MeetingSummaryEngine {
                 for (int c = 0; c < ch; c++) sum += data[i + c] / 32768f;
                 frames[frameLen++] = sum / ch;
             }
-            // 線性插值重採樣到 16 kHz
             double step = srcRate / (double) TARGET_RATE;
             while (pos + 1 < frameLen) {
                 int i0 = (int) pos;
                 float frac = (float) (pos - i0);
                 float v = frames[i0] * (1 - frac) + frames[i0 + 1] * frac;
-                seg[segLen++] = (short) Math.max(-32768, Math.min(32767, Math.round(v * 32768f)));
+                accept(v);
                 processedSec += 1.0 / TARGET_RATE;
-                if (segLen >= seg.length) flush();
                 pos += step;
             }
             int drop = (int) pos;
@@ -332,9 +385,36 @@ public final class MeetingSummaryEngine {
                 pos -= drop;
             }
             if (totalMs > 0) {
-                int pct = 2 + (int) Math.min(54, processedSec * 1000.0 * 54.0 / totalMs);
-                if (pct > percent) report("transcribing", pct, "轉成文字… " + clock(processedSec));
+                int cap = diarizeMode && !overflow ? 30 : 54;
+                int pct = 2 + (int) Math.min(cap - 2, processedSec * 1000.0 * (cap - 2) / totalMs);
+                if (pct > percent) {
+                    report("transcribing", pct,
+                            (diarizeMode && !overflow ? "讀取音檔… " : "轉成文字… ") + clock(processedSec));
+                }
             }
+        }
+
+        private void accept(float v) {
+            if (diarizeMode && !overflow) {
+                if (pcmLen >= pcm.length) {
+                    pcm = Arrays.copyOf(pcm, Math.min(DIARIZE_CAP_SAMPLES,
+                            Math.max(pcm.length + pcm.length / 2, pcmLen + TARGET_RATE)));
+                }
+                pcm[pcmLen++] = v;
+                if (pcmLen >= DIARIZE_CAP_SAMPLES) {
+                    // 超過上限：已累積的先用一般方式轉掉，後面邊解邊轉，不分講者
+                    overflow = true;
+                    speakerNote = "音檔超過 45 分鐘，這次不分講者";
+                    store.setSpeakers(id, new JSONArray(), speakerNote);
+                    report("transcribing", 32, "音檔很長，改用一般逐字稿…");
+                    transcribeBuffered(pcm, pcmLen);
+                    pcm = null;
+                    pcmLen = 0;
+                }
+                return;
+            }
+            seg[segLen++] = (short) Math.max(-32768, Math.min(32767, Math.round(v * 32768f)));
+            if (segLen >= seg.length) flush();
         }
 
         void flush() {
@@ -347,8 +427,7 @@ public final class MeetingSummaryEngine {
                 return;
             }
             try {
-                SenseVoiceEngine e = engine();
-                String text = e.transcribe(seg, segLen);
+                String text = engine().transcribe(seg, segLen);
                 if (text != null && !text.trim().isEmpty()) {
                     String t = text.trim();
                     if (transcript.length() > 0) transcript.append('\n');
@@ -362,8 +441,165 @@ public final class MeetingSummaryEngine {
             segLen = 0;
         }
 
+        /** 已累積的整段 PCM 用 30 秒一塊轉成一般逐字稿（fallback 用） */
+        private void transcribeBuffered(float[] audio, int len) {
+            short[] chunk = new short[TARGET_RATE * SEGMENT_SECONDS];
+            long startMs = segStartMs;
+            for (int off = 0; off < len && !cancel; off += chunk.length) {
+                int n = Math.min(chunk.length, len - off);
+                if (n < TARGET_RATE / 2 && off > 0) break;
+                for (int i = 0; i < n; i++) {
+                    chunk[i] = (short) Math.max(-32768,
+                            Math.min(32767, Math.round(audio[off + i] * 32768f)));
+                }
+                try {
+                    String text = engine().transcribe(chunk, n);
+                    if (text != null && !text.trim().isEmpty()) {
+                        String t = text.trim();
+                        if (transcript.length() > 0) transcript.append('\n');
+                        transcript.append(t);
+                        store.appendSegment(id, t, startMs + (long) off * 1000L / TARGET_RATE);
+                    }
+                } catch (Exception ex) {
+                    Log.w(TAG, "buffered segment failed: " + ex.getMessage());
+                }
+            }
+            segStartMs = startMs + (long) len * 1000L / TARGET_RATE;
+        }
+
         void finish() {
+            if (diarizeMode && !overflow && pcmLen > 0 && !cancel) {
+                float[] audio = Arrays.copyOf(pcm, pcmLen);
+                int len = pcmLen;
+                pcm = null;
+                pcmLen = 0;
+                try {
+                    diarizeAndTranscribe(audio, len);
+                    return;
+                } catch (Throwable t) {
+                    if (cancel) return;
+                    Log.w(TAG, "diarize failed, fallback: " + t.getMessage());
+                    speakerNote = "講者分離沒成功，這次用一般逐字稿";
+                    store.setSpeakers(id, new JSONArray(), speakerNote);
+                    SpeakerEngine.closeShared();
+                    segStartMs = 0;
+                    transcribeBuffered(audio, len);
+                    return;
+                }
+            }
             flush();
+        }
+
+        /** 分講者 → 每位講者算 centroid 對聲紋 → 逐段轉文字（每段 ≤30 秒切塊） */
+        private void diarizeAndTranscribe(float[] audio, int len) throws Exception {
+            double totalSec = len / (double) TARGET_RATE;
+            report("transcribing", 32, "分辨講者…");
+            SpeakerEngine sp = SpeakerEngine.get(ctx);
+            List<SpeakerCore.Seg> raw = sp.diarize(audio, numSpeakers);
+            if (cancel) return;
+            List<SpeakerCore.Seg> segs = SpeakerCore.mergeSegments(raw, totalSec, 0.8, 0.4, 0.15);
+            if (segs.isEmpty()) throw new Exception("沒有分出講者片段");
+            List<Integer> order = SpeakerCore.speakerOrder(segs);
+
+            // 每位講者：最長的 3 段（各取最多 10 秒）抽聲紋，加權平均成 centroid
+            Map<Integer, float[]> centroids = new HashMap<>();
+            for (int speaker : order) {
+                List<SpeakerCore.Seg> mine = new ArrayList<>();
+                for (SpeakerCore.Seg s : segs) if (s.speaker == speaker) mine.add(s);
+                mine.sort((a, b) -> Double.compare(b.dur(), a.dur()));
+                List<float[]> vecs = new ArrayList<>();
+                List<Double> weights = new ArrayList<>();
+                for (int i = 0; i < Math.min(3, mine.size()); i++) {
+                    SpeakerCore.Seg s = mine.get(i);
+                    if (s.dur() < 0.8) continue;
+                    int a = (int) (s.start * TARGET_RATE);
+                    int b = Math.min(len, a + 10 * TARGET_RATE);
+                    if (b - a < 8000) continue;
+                    try {
+                        float[] emb = sp.embedding(Arrays.copyOfRange(audio, a, b));
+                        if (emb != null) {
+                            vecs.add(emb);
+                            weights.add(Math.min(10.0, s.dur()));
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+                float[] c = SpeakerCore.centroid(vecs, weights);
+                if (c != null) centroids.put(speaker, c);
+            }
+            // 分離與聲紋都算完了，先放掉引擎，記憶體留給轉文字與摘要
+            SpeakerEngine.closeShared();
+            if (cancel) return;
+
+            // 對已註冊聲紋：對到就用那個名字，沒對到 講者1、講者2…
+            List<SpeakerStore.Enrolled> enrolled = new SpeakerStore(ctx).list();
+            List<float[]> centroidList = new ArrayList<>();
+            for (int speaker : order) centroidList.add(centroids.get(speaker));
+            List<float[]> enrolledVecs = new ArrayList<>();
+            for (SpeakerStore.Enrolled e : enrolled) enrolledVecs.add(e.embedding);
+            int[] match = SpeakerCore.matchEnrolled(centroidList, enrolledVecs,
+                    SpeakerEngine.MATCH_THRESHOLD);
+            Map<Integer, String> names = new HashMap<>();
+            JSONArray speakersArr = new JSONArray();
+            for (int i = 0; i < order.size(); i++) {
+                int speaker = order.get(i);
+                String name = match[i] >= 0 ? enrolled.get(match[i]).name : "講者" + (i + 1);
+                names.put(speaker, name);
+                double seconds = 0;
+                int count = 0;
+                for (SpeakerCore.Seg s : segs) {
+                    if (s.speaker == speaker) { seconds += s.dur(); count++; }
+                }
+                JSONObject o = new JSONObject();
+                o.put("speaker", speaker);
+                o.put("name", name);
+                if (match[i] >= 0) o.put("enrolledId", enrolled.get(match[i]).id);
+                o.put("seconds", Math.round(seconds * 10) / 10.0);
+                o.put("segments", count);
+                float[] c = centroids.get(speaker);
+                if (c != null) {
+                    JSONArray arr = new JSONArray();
+                    for (float v : c) arr.put((double) v);
+                    o.put("centroid", arr);
+                }
+                speakersArr.put(o);
+            }
+            speakersJson = speakersArr.toString();
+            diarized = true;
+            store.setSpeakers(id, speakersArr, "");
+
+            report("transcribing", 35, "逐段轉文字…（" + order.size() + " 位講者）");
+            short[] chunk = new short[TARGET_RATE * SEGMENT_SECONDS];
+            for (int i = 0; i < segs.size() && !cancel; i++) {
+                SpeakerCore.Seg s = segs.get(i);
+                int a = Math.max(0, (int) (s.start * TARGET_RATE));
+                int b = Math.min(len, (int) (s.end * TARGET_RATE));
+                for (int off = a; off < b && !cancel; off += chunk.length) {
+                    int n = Math.min(chunk.length, b - off);
+                    if (n < TARGET_RATE / 4) break;
+                    for (int j = 0; j < n; j++) {
+                        chunk[j] = (short) Math.max(-32768,
+                                Math.min(32767, Math.round(audio[off + j] * 32768f)));
+                    }
+                    try {
+                        String text = engine().transcribe(chunk, n);
+                        if (text != null && !text.trim().isEmpty()) {
+                            String t = text.trim();
+                            String name = names.getOrDefault(s.speaker, "講者");
+                            if (transcript.length() > 0) transcript.append('\n');
+                            transcript.append(name).append("：").append(t);
+                            store.appendSpeakerSegment(id, t,
+                                    (long) off * 1000L / TARGET_RATE,
+                                    (long) (off + n) * 1000L / TARGET_RATE,
+                                    s.speaker, name);
+                        }
+                    } catch (Exception ex) {
+                        Log.w(TAG, "speaker segment failed: " + ex.getMessage());
+                    }
+                }
+                int pct = 35 + (int) (20.0 * (i + 1) / segs.size());
+                report("transcribing", pct, "逐段轉文字… " + clock(s.end));
+            }
         }
     }
 
@@ -429,7 +665,7 @@ public final class MeetingSummaryEngine {
         String out = ask("下面是一場會議的內容整理。請用繁體中文寫成會議摘要，固定三段，"
                 + "標題照下面寫：\n"
                 + "一句話結論：用一句話講這場會議最重要的結論。\n"
-                + "重點：用「- 」列 3～7 條，依重要性排序，保留人名、數字與決議。\n"
+                + "重點：用「- 」列 3～7 條，依重要性排序，保留人名、數字與決議；內容有講者名字時寫出是誰的意見或承諾。\n"
                 + "待辦事項：用「- 」列每一件要做的事，有提到負責人或期限就寫在後面；沒有就寫「無」。\n"
                 + "只輸出這三段，不要其他開場白。\n\n" + material);
         if (out == null || out.trim().isEmpty()) {

@@ -2,6 +2,7 @@
 // 包成 CEO 代理人可以呼叫的函式，並支援產物代號讓上一步的結果直接帶進下一步。
 
 import { isNative, LocalModel } from './native';
+import { speakerStatsLine } from './speakerCore';
 import { sleep, stripDataUrl } from './util';
 import { chat } from './llm';
 import { isCodingOnlyKey, keyImage, keyPurposes, keyVision, loadFinmind, type AppSettings, type KeyEntry } from './store';
@@ -311,7 +312,7 @@ export async function runCeoTool(
       source: 'ceo.tool.unknown',
       message: '未知或非 ceoTools 的工具被呼叫：' + name,
     });
-    return { text: '不認得的工具：' + name };
+  return { text: '不認得的工具：' + name };
   }
   try {
     if (isHeavyLocalCall(name, args || {})) {
@@ -1358,7 +1359,10 @@ async function runCeoToolInner(
     ctx.stage('請選擇要摘要的音檔…');
     let picked: { ok: boolean; name?: string };
     try {
-      picked = await LocalModel.summaryPick();
+      picked = await LocalModel.summaryPick({
+        diarize: a.diarize === undefined ? true : !!a.diarize,
+        numSpeakers: Number(a.num_speakers) > 0 ? Number(a.num_speakers) : -1,
+      });
     } catch (e) {
       return { text: '選檔失敗：' + (e instanceof Error ? e.message : String(e)) };
     }
@@ -1381,10 +1385,59 @@ async function runCeoToolInner(
     }
     if (st.state === 'done') {
       const art = addArtifact(ctx, 'text', st.summary || '', '會議摘要：' + (picked.name || ''));
-      return { text: '會議摘要完成：\n' + (st.summary || '（沒有摘要內容）') + artNote(art) };
+      const stats = (st.speakers ?? []).map((sp) => ({
+        speaker: sp.speaker,
+        name: sp.name,
+        seconds: sp.seconds ?? 0,
+        lines: sp.segments ?? 0,
+      }));
+      const who = stats.length
+        ? '\n講者：' + speakerStatsLine(stats) + '（逐字稿已標講者，可在紀錄頁改名）'
+        : st.speakerNote
+          ? '\n（' + st.speakerNote + '）'
+          : '';
+      return { text: '會議摘要完成：\n' + (st.summary || '（沒有摘要內容）') + who + artNote(art) };
     }
     return { text: '會議摘要沒有完成（' + st.state + '）' + (st.error ? '：' + st.error : '') };
   }
+
+  // ---- 聲紋管理 ----
+  if (name === 'speaker_voiceprint') {
+    if (!isNative()) return { text: '聲紋只有手機 App 裡能用。' };
+    const action = String(a.action ?? 'list');
+    try {
+      if (action === 'enroll') {
+        return {
+          text: '註冊聲紋要本人錄音，我不能代錄：請到「地端模型」頁展開「講者分離 · Speaker」卡，錄 5～15 秒（或選音檔）按註冊；之後會議摘要會自動認出這個人。',
+        };
+      }
+      const st = await LocalModel.speakerStatus();
+      if (action === 'list') {
+        if (!st.ready) return { text: '講者分離模型還沒下載（地端模型頁，約 33 MB），下載後才能註冊聲紋與分講者。' };
+        if (!st.enrolled.length) return { text: '還沒有註冊聲紋。到「地端模型」頁展開「講者分離 · Speaker」卡錄一段就能註冊。' };
+        return {
+          text: '已註冊聲紋：\n' + st.enrolled.map((e) => `- ${e.name}（id: ${e.id}）`).join('\n'),
+        };
+      }
+      const id = String(a.id ?? '').trim();
+      const target = st.enrolled.find((e) => e.id === id || e.name === id);
+      if (!target) return { text: '找不到這個聲紋，先用 action:"list" 看清單。' };
+      if (action === 'delete') {
+        const r = await LocalModel.speakerDelete({ id: target.id });
+        return { text: r.ok ? `已刪除「${target.name}」的聲紋。` : '刪除失敗。' };
+      }
+      if (action === 'rename') {
+        const newName = String(a.name ?? '').trim();
+        if (!newName) return { text: '缺少新名字（name）。' };
+        const r = await LocalModel.speakerRename({ id: target.id, name: newName });
+        return { text: r.ok ? `聲紋已改名為「${newName}」（之後的會議會用新名字）。` : '改名失敗。' };
+      }
+      return { text: 'action 只能是 list／delete／rename／enroll。' };
+    } catch (e) {
+      return { text: '聲紋操作失敗：' + (e instanceof Error ? e.message : String(e)) };
+    }
+  }
+
 
   return { text: '不認得的工具：' + name };
 }

@@ -284,6 +284,16 @@ public class LocalModelPlugin extends Plugin {
                             "https://cdn.cubelv.com/uploads/6a46f1f3013d79e6f40868/6b1c0cf9784626fd5dbe5e54.txt",
                             315894L)
             }),
+            // 講者分離＋聲紋：pyannote segmentation 切段、CAM++ 抽聲紋（sherpa-onnx）
+            new BundleDef("speaker", "講者分離＋聲紋（中英）", "講者分離（地端）", new FileDef[]{
+                    new FileDef("segmentation-3.0.onnx",
+                            "https://huggingface.co/no1s-aip-hf/speaker-diarization-onnx/resolve/main/segmentation-3.0.onnx",
+                            5992913L),
+                    new FileDef("campplus_sv_zh_en_16k-common_advanced.onnx",
+                            "https://huggingface.co/no1s-aip-hf/speaker-diarization-onnx/resolve/main/campplus_sv_zh_en_16k-common_advanced.onnx",
+                            28281165L,
+                            "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx")
+            }),
             // 聲音克隆：整包 zip（encoder／decoder／聲碼器／詞表），下載完解到 models/zipvoice/
             new BundleDef("zipvoice", "ZipVoice 聲音克隆（中英）", "模仿聲音（地端）", new FileDef[]{
                     new FileDef("zipvoice.zip",
@@ -1750,6 +1760,12 @@ public class LocalModelPlugin extends Plugin {
     @PluginMethod
     public void clearAllModels(PluginCall call) {
         long freed = 0;
+        // 先放掉引擎再刪檔，不然檔案被占用刪不掉
+        SpeakerEngine.closeShared();
+        if (sensevoice != null) {
+            sensevoice.close();
+            sensevoice = null;
+        }
         File[] files = modelDir().listFiles();
         if (files != null) {
             for (File f : files) {
@@ -1757,10 +1773,6 @@ public class LocalModelPlugin extends Plugin {
                 if (f.isDirectory()) deleteDir(f);
                 else f.delete();
             }
-        }
-        if (sensevoice != null) {
-            sensevoice.close();
-            sensevoice = null;
         }
         if (voiceClone != null) {
             voiceClone.close();
@@ -2662,6 +2674,13 @@ public class LocalModelPlugin extends Plugin {
             ppocr.close();
             ppocr = null;
         }
+        if ("sensevoice".equals(id) && sensevoice != null) {
+            sensevoice.close();
+            sensevoice = null;
+        }
+        if ("speaker".equals(id)) {
+            SpeakerEngine.closeShared();
+        }
         if ("zipvoice".equals(id) && voiceClone != null) {
             // 先放掉引擎，資料夾才刪得掉
             voiceClone.close();
@@ -2828,6 +2847,7 @@ public class LocalModelPlugin extends Plugin {
      * 手機同時掛兩顆模型很容易被系統直接砍掉，畫面看起來就是「按下去整個消失」。
      */
     private void releaseHeavyForListen() {
+        SpeakerEngine.closeShared();
         try {
             llm.close();
         } catch (Throwable ignored) {
@@ -3657,12 +3677,25 @@ public class LocalModelPlugin extends Plugin {
         ret.put("summary", e.summary());
         ret.put("svReady", senseVoiceReady());
         ret.put("llmReady", llmReady(DEFAULT_LLM));
+        ret.put("speakerReady", SpeakerEngine.readyIn(getContext()));
+        ret.put("diarized", e.diarized());
+        ret.put("speakerNote", e.speakerNote());
+        try {
+            ret.put("speakers", new JSArray(e.speakersJson()));
+        } catch (Exception ignored) {
+            ret.put("speakers", new JSArray());
+        }
         call.resolve(ret);
     }
+
+    private volatile boolean pendingSummaryDiarize = true;
+    private volatile int pendingSummarySpeakers = -1;
 
     /** 選一個音檔就開始跑：轉文字與摘要都在背景服務做完，切 App 也不中斷 */
     @PluginMethod
     public void summaryPick(final PluginCall call) {
+        pendingSummaryDiarize = call.getBoolean("diarize", true);
+        pendingSummarySpeakers = call.getInt("numSpeakers", -1);
         if (!senseVoiceReady()) {
             call.reject("先到「地端模型」下載 SenseVoice（音檔轉文字要用）");
             return;
@@ -3722,7 +3755,8 @@ public class LocalModelPlugin extends Plugin {
             // 先放掉 App 自己開著的模型，記憶體留給轉文字與摘要
             releaseHeavyForListen();
             // 交給前景服務：切到別的 App、關螢幕都照樣跑完
-            MeetingSummaryService.start(getContext(), uri.toString(), name, 0);
+            MeetingSummaryService.start(getContext(), uri.toString(), name, 0,
+                    pendingSummaryDiarize, pendingSummarySpeakers);
             JSObject ret = new JSObject();
             ret.put("ok", true);
             ret.put("name", name);
@@ -3738,6 +3772,88 @@ public class LocalModelPlugin extends Plugin {
         MeetingSummaryEngine.get(getContext()).cancel();
         JSObject ret = new JSObject();
         ret.put("ok", true);
+        call.resolve(ret);
+    }
+
+    /* ------------------------------------------------- 講者分離＋聲紋 */
+
+    /** 講者分離模型在不在、已註冊聲紋清單（不含向量本身） */
+    @PluginMethod
+    public void speakerStatus(PluginCall call) {
+        JSObject ret = new JSObject();
+        ret.put("ready", SpeakerEngine.readyIn(getContext()));
+        JSArray arr = new JSArray();
+        for (SpeakerStore.Enrolled e : new SpeakerStore(getContext()).list()) {
+            JSObject o = new JSObject();
+            o.put("id", e.id);
+            o.put("name", e.name);
+            o.put("dim", e.embedding == null ? 0 : e.embedding.length);
+            o.put("createdAt", e.createdAt);
+            arr.put(o);
+        }
+        ret.put("enrolled", arr);
+        call.resolve(ret);
+    }
+
+    /** 註冊聲紋：16 kHz 單聲道 16-bit PCM（base64），3 秒以上比較準；同名更新 */
+    @PluginMethod
+    public void speakerEnroll(final PluginCall call) {
+        final String name = call.getString("name", "我");
+        final String pcmB64 = call.getString("pcm", "");
+        if (pcmB64 == null || pcmB64.isEmpty()) {
+            call.reject("沒有收到錄音");
+            return;
+        }
+        if (!SpeakerEngine.readyIn(getContext())) {
+            call.reject("先到「地端模型」下載講者分離模型");
+            return;
+        }
+        new Thread(() -> {
+            try {
+                byte[] bytes = Base64.decode(pcmB64, Base64.DEFAULT);
+                int n = bytes.length / 2;
+                if (n < 16000 * 2) throw new Exception("錄音太短，至少講 3 秒");
+                float[] pcm = new float[n];
+                for (int i = 0; i < n; i++) {
+                    int v = (bytes[i * 2] & 0xff) | (bytes[i * 2 + 1] << 8);
+                    pcm[i] = v / 32768f;
+                }
+                float[] emb = SpeakerEngine.get(getContext()).embedding(pcm);
+                if (emb == null) throw new Exception("這段錄音抽不出聲紋，換一段清楚一點的試試");
+                SpeakerStore.Enrolled e = new SpeakerStore(getContext()).upsert(name, emb);
+                JSObject ret = new JSObject();
+                ret.put("ok", true);
+                ret.put("id", e.id);
+                ret.put("name", e.name);
+                ret.put("dim", emb.length);
+                call.resolve(ret);
+            } catch (Throwable t) {
+                call.reject(t.getMessage() == null ? "註冊聲紋失敗" : t.getMessage());
+            }
+        }).start();
+    }
+
+    @PluginMethod
+    public void speakerDelete(PluginCall call) {
+        JSObject ret = new JSObject();
+        ret.put("ok", new SpeakerStore(getContext()).delete(call.getString("id", "")));
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void speakerRename(PluginCall call) {
+        JSObject ret = new JSObject();
+        ret.put("ok", new SpeakerStore(getContext())
+                .rename(call.getString("id", ""), call.getString("name", "")));
+        call.resolve(ret);
+    }
+
+    /** 改某一筆紀錄裡某位講者的名字（逐字稿與匯出一起更新） */
+    @PluginMethod
+    public void recordsRenameSpeaker(PluginCall call) {
+        JSObject ret = new JSObject();
+        ret.put("ok", transcripts().renameSpeaker(
+                call.getString("id", ""), call.getInt("speaker", -1), call.getString("name", "")));
         call.resolve(ret);
     }
 
@@ -4091,6 +4207,10 @@ public class LocalModelPlugin extends Plugin {
             try { sensevoice.close(); } catch (Throwable ignored) {}
             sensevoice = null;
             closed.add("即時聽打");
+        }
+        if (!"speaker".equals(keep)) {
+            SpeakerEngine.closeShared();
+            closed.add("講者分離");
         }
         try { rag.close(); } catch (Throwable ignored) {}
         if (!"iris".equals(keep)) {

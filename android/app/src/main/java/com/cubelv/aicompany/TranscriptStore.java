@@ -134,6 +134,79 @@ final class TranscriptStore {
         }
     }
 
+    /** 講者分離後的一段：帶講者編號、顯示名與結束時間 */
+    synchronized void appendSpeakerSegment(String id, String text, long startMs, long endMs,
+                                           int speaker, String speakerName) {
+        try {
+            File f = fileOf(id);
+            if (!f.exists()) return;
+            JSONObject o = new JSONObject(read(f));
+            JSONArray lines = o.optJSONArray("lines");
+            if (lines == null) lines = new JSONArray();
+            JSONObject line = new JSONObject();
+            line.put("t", Math.max(0, startMs));
+            line.put("endMs", Math.max(0, endMs));
+            line.put("text", text == null ? "" : text);
+            line.put("tr", "");
+            line.put("speaker", speaker);
+            line.put("speakerName", speakerName == null ? "" : speakerName);
+            lines.put(line);
+            o.put("lines", lines);
+            write(f, o.toString());
+        } catch (Exception ignored) {
+        }
+    }
+
+    /** 講者清單（編號、名字、秒數、centroid）與分離備註，存進紀錄 */
+    synchronized void setSpeakers(String id, JSONArray speakers, String note) {
+        try {
+            File f = fileOf(id);
+            if (!f.exists()) return;
+            JSONObject o = new JSONObject(read(f));
+            if (speakers != null) o.put("speakers", speakers);
+            o.put("diarizeNote", note == null ? "" : note);
+            write(f, o.toString());
+        } catch (Exception ignored) {
+        }
+    }
+
+    /** 改講者名字：speakers 清單與每一行一起更新（匯出也跟著新名字） */
+    synchronized boolean renameSpeaker(String id, int speaker, String name) {
+        String clean = name == null ? "" : name.trim();
+        if (clean.isEmpty()) return false;
+        try {
+            File f = fileOf(id);
+            if (!f.exists()) return false;
+            JSONObject o = new JSONObject(read(f));
+            boolean found = false;
+            JSONArray speakers = o.optJSONArray("speakers");
+            if (speakers != null) {
+                for (int i = 0; i < speakers.length(); i++) {
+                    JSONObject sp = speakers.optJSONObject(i);
+                    if (sp != null && sp.optInt("speaker", -1) == speaker) {
+                        sp.put("name", clean);
+                        found = true;
+                    }
+                }
+            }
+            JSONArray lines = o.optJSONArray("lines");
+            if (lines != null) {
+                for (int i = 0; i < lines.length(); i++) {
+                    JSONObject l = lines.optJSONObject(i);
+                    if (l != null && l.has("speaker") && l.optInt("speaker", -1) == speaker) {
+                        l.put("speakerName", clean);
+                        found = true;
+                    }
+                }
+            }
+            if (!found) return false;
+            write(f, o.toString());
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
     synchronized void setSummary(String id, String summary) {
         try {
             File f = fileOf(id);
@@ -192,6 +265,19 @@ final class TranscriptStore {
                     if (first != null) preview = first.optString("text");
                 }
                 row.put("preview", preview);
+                JSONArray speakers = o.optJSONArray("speakers");
+                row.put("speakerCount", speakers == null ? 0 : speakers.length());
+                StringBuilder names = new StringBuilder();
+                if (speakers != null) {
+                    for (int i = 0; i < speakers.length(); i++) {
+                        JSONObject sp = speakers.optJSONObject(i);
+                        if (sp == null) continue;
+                        if (names.length() > 0) names.append("、");
+                        names.append(sp.optString("name"));
+                    }
+                }
+                row.put("speakerNames", names.toString());
+                row.put("diarizeNote", o.optString("diarizeNote"));
                 out.put(row);
             } catch (Exception ignored) {
             }
@@ -246,6 +332,8 @@ final class TranscriptStore {
             sb.append(from.isEmpty() ? "自動" : from).append(" → ")
                     .append(to.isEmpty() ? "不翻譯" : to).append('\n');
         }
+        String note = o.optString("diarizeNote");
+        if (!note.isEmpty()) sb.append(note).append('\n');
         sb.append('\n');
         String summary = o.optString("summary");
         if (!summary.isEmpty()) {
@@ -257,7 +345,10 @@ final class TranscriptStore {
             if (l == null) continue;
             String text = l.optString("text");
             String tr = l.optString("tr");
-            sb.append('[').append(clock(l.optLong("t"))).append("] ").append(text).append('\n');
+            String who = l.optString("speakerName");
+            sb.append('[').append(clock(l.optLong("t"))).append("] ");
+            if (!who.isEmpty()) sb.append(who).append("：");
+            sb.append(text).append('\n');
             if (!tr.isEmpty()) sb.append("    ").append(tr).append('\n');
         }
         return sb.toString();
@@ -271,8 +362,11 @@ final class TranscriptStore {
             if (l == null) continue;
             long start = Math.max(0, l.optLong("t"));
             long end;
+            long knownEnd = l.optLong("endMs", 0);
             JSONObject next = i + 1 < lines.length() ? lines.optJSONObject(i + 1) : null;
-            if (next != null) {
+            if (knownEnd > start) {
+                end = Math.max(start + 800, knownEnd);
+            } else if (next != null) {
                 end = Math.max(start + 800, next.optLong("t"));
             } else {
                 String text = l.optString("text");
@@ -282,6 +376,8 @@ final class TranscriptStore {
             String tr = l.optString("tr");
             sb.append(idx++).append('\n');
             sb.append(srtTime(start)).append(" --> ").append(srtTime(end)).append('\n');
+            String who = l.optString("speakerName");
+            if (!who.isEmpty()) sb.append(who).append("：");
             sb.append(text).append('\n');
             if (!tr.isEmpty()) sb.append(tr).append('\n');
             sb.append('\n');

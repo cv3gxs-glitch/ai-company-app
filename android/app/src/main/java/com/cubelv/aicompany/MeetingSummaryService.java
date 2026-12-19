@@ -56,12 +56,21 @@ public class MeetingSummaryService extends Service {
     private static volatile String pendingUri = "";
     private static volatile String pendingName = "";
     private static volatile long pendingDuration = 0;
+    private static volatile boolean pendingDiarize = true;
+    private static volatile int pendingSpeakers = -1;
 
     public static synchronized void start(Context ctx, String uri, String name, long durationMs) {
+        start(ctx, uri, name, durationMs, true, -1);
+    }
+
+    public static synchronized void start(Context ctx, String uri, String name, long durationMs,
+                                          boolean diarize, int numSpeakers) {
         if (running) return;
         pendingUri = uri == null ? "" : uri;
         pendingName = name == null ? "" : name;
         pendingDuration = Math.max(0, durationMs);
+        pendingDiarize = diarize;
+        pendingSpeakers = numSpeakers;
         title = "會議摘要：" + (pendingName.isEmpty() ? "音檔" : pendingName);
         if (title.length() > 40) title = title.substring(0, 40) + "…";
         text = "準備中…";
@@ -82,7 +91,7 @@ public class MeetingSummaryService extends Service {
             // 起不來就直接在行程內跑；wakelock 留著，finish() 放掉
             desired = false;
             running = true;
-            MeetingSummaryEngine.get(ctx).start(pendingUri, pendingName, pendingDuration);
+            MeetingSummaryEngine.get(ctx).start(pendingUri, pendingName, pendingDuration, pendingDiarize, pendingSpeakers);
             pendingUri = "";
         }
     }
@@ -215,7 +224,7 @@ public class MeetingSummaryService extends Service {
         pendingUri = "";
         if (uri != null && !uri.isEmpty()) {
             try {
-                MeetingSummaryEngine.get(this).start(uri, name, dur);
+                MeetingSummaryEngine.get(this).start(uri, name, dur, pendingDiarize, pendingSpeakers);
             } catch (Throwable t) {
                 finish(this, "會議摘要失敗", t.getMessage() == null ? "無法開始處理" : t.getMessage());
             }

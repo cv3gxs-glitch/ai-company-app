@@ -17,6 +17,14 @@ export default function MeetingSummaryPanel({ onOpenRecords, onFinished }: Props
   const [st, setSt] = useState<MeetingSummaryStatus | null>(null);
   const [err, setErr] = useState('');
   const [picking, setPicking] = useState(false);
+  /** 分講者：預設開（模型沒下載時原生會自動退回一般逐字稿），記住選擇 */
+  const [diarize, setDiarize] = useState(() => {
+    try {
+      return localStorage.getItem('summary.diarize') !== '0';
+    } catch {
+      return true;
+    }
+  });
   const timer = useRef<number | null>(null);
 
   const refresh = useCallback(async () => {
@@ -51,7 +59,7 @@ export default function MeetingSummaryPanel({ onOpenRecords, onFinished }: Props
     setErr('');
     setPicking(true);
     try {
-      await LocalModel.summaryPick();
+      await LocalModel.summaryPick({ diarize });
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
     } finally {
@@ -120,6 +128,15 @@ export default function MeetingSummaryPanel({ onOpenRecords, onFinished }: Props
           <div className="muted" style={{ fontSize: 12, marginBottom: 6 }}>
             {t('summary_done')}
           </div>
+          {st?.speakers && st.speakers.length > 0 ? (
+            <div className="muted" style={{ fontSize: 12, marginBottom: 6 }}>
+              {t('summary_speakers', { names: st.speakers.map((x) => x.name).join('、') })}
+            </div>
+          ) : st?.speakerNote ? (
+            <div className="muted" style={{ fontSize: 12, marginBottom: 6 }}>
+              {st.speakerNote}
+            </div>
+          ) : null}
           <div style={{ whiteSpace: 'pre-wrap', lineHeight: 1.65 }}>{st?.summary}</div>
           <div className="row" style={{ marginTop: 10, flexWrap: 'wrap' }}>
             {onOpenRecords ? (
@@ -150,6 +167,26 @@ export default function MeetingSummaryPanel({ onOpenRecords, onFinished }: Props
           {err ? (
             <div className="err" style={{ marginTop: 8 }}>
               {err}
+            </div>
+          ) : null}
+          <label className="row" style={{ marginTop: 10, gap: 8, alignItems: 'center', fontSize: 13 }}>
+            <input
+              type="checkbox"
+              checked={diarize}
+              onChange={(e) => {
+                setDiarize(e.target.checked);
+                try {
+                  localStorage.setItem('summary.diarize', e.target.checked ? '1' : '0');
+                } catch {
+                  /* 存不進去只影響這次 */
+                }
+              }}
+            />
+            <span>{t('summary_diarize')}</span>
+          </label>
+          {diarize && st && st.speakerReady === false ? (
+            <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
+              {t('summary_diarize_need')}
             </div>
           ) : null}
           <div className="row" style={{ marginTop: 10 }}>
