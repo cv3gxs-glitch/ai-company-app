@@ -18,6 +18,35 @@ const FREE_TIER_PROVIDERS = new Set([
 /** 沒有免費 API 層的供應商：清單模型一律付費隔離（手動指定例外，見呼叫端） */
 const PAID_ONLY_PROVIDERS = new Set(['openai', 'anthropic', 'deepseek', 'xai']);
 
+/** 驗證兩道門（v0.50.103）：Gate1 免費證據（價格0/:free/免費層名單/
+ *  已知免費供應商的 flash-lite-small 階）先過，才准 Gate2 實測探測；
+ *  探測本身可能扣費，無證據者永遠不探測。
+ *  高階型號（pro/premium/ultra/max/opus）：推定付費，除非明確免費證據。
+ *  Agnes agnes-3.0-pro 這類在免費層供應商清單裡出現，不代表免費可用；
+ *  實測打得通也可能是在燒付費額度，探測成功不算免費證據。 */
+export function isPremiumTierName(model: string): boolean {
+  const id = (model || '').toLowerCase();
+  return /(^|[-_/])(pro|premium|ultra|max|opus)($|[-_/])/.test(id);
+}
+
+export type FreeEvidence = 'price-zero' | 'free-marker' | 'free-tier' | 'none';
+
+/** 免費證據類型（誠實標示用）：價格0／免費標記／免費層名單／無 */
+export function freeEvidenceOf(provider: string, model: string, freeFlag?: boolean): FreeEvidence {
+  const p = (provider || '').toLowerCase();
+  const id = (model || '').toLowerCase();
+  if (freeFlag === true) return 'price-zero';
+  if (hasFreeMarker(id)) return 'free-marker';
+  if (isPremiumTierName(id)) return 'none'; // 高階型號：免費層名單不算證據
+  if (p === 'gemini') return /flash/.test(id) ? 'free-tier' : 'none';
+  if (FREE_TIER_PROVIDERS.has(p)) return 'free-tier';
+  return 'none';
+}
+
+export function freeEvidenceLabel(ev: FreeEvidence): string {
+  return ev === 'price-zero' ? '價格0' : ev === 'free-marker' ? '免費標記' : ev === 'free-tier' ? '免費層名單' : '無免費證據';
+}
+
 /** 型號本身標明免費的型態（任何供應商都算免費證據） */
 export function hasFreeMarker(model: string): boolean {
   const id = (model || '').toLowerCase();
@@ -37,6 +66,7 @@ export function classifyDiscoveredModel(
   const id = (model || '').toLowerCase();
   if (freeFlag === false) return { verdict: 'paid', reason: '清單價格大於 0' };
   if (freeFlag === true || hasFreeMarker(id)) return { verdict: 'free', reason: '標明免費' };
+  if (isPremiumTierName(id)) return { verdict: 'paid', reason: 'Pro/高階型號無明確免費證據，推定付費' };
   if (PAID_ONLY_PROVIDERS.has(p)) return { verdict: 'paid', reason: '此供應商無免費 API 層' };
   if (p === 'gemini') {
     // Gemini 免費層只涵蓋 flash 系；pro 系在免費層不可用或極受限，直接隔離不試
