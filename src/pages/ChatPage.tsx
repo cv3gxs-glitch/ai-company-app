@@ -1,5 +1,6 @@
 import { useDragOrder } from '../lib/useDragOrder';
 import { useDictation } from '../lib/useDictation';
+import { useNativeListener } from '../lib/useNativeListener';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Capacitor } from '@capacitor/core';
 import { Browser } from '@capacitor/browser';
@@ -23,7 +24,11 @@ import {
   stopChat,
   useChatState,
 } from '../lib/chatStore';
-import { pickBrain } from '../lib/brains';
+import { brainChain, pickBrain } from '../lib/brains';
+import { estimatePromptTokens } from '../lib/modelRouter';
+import { eligibleKeys } from '../lib/routeCandidate';
+import { isRoutableKey } from '../lib/paidModelCore';
+import { isNonTextKey } from '../lib/store';
 import { route, type ToolName } from '../lib/router';
 import { isNative, LocalModel, nativeDiagnose, type LlmStateEvent, type LlmStatus } from '../lib/native';
 import { isCodingOnlyKey, keyImage, type AppSettings, type KeyEntry } from '../lib/store';
@@ -106,7 +111,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
   const [toolsOpen, setToolsOpen] = useState(false);
   const chatToolsDrag = useDragOrder('chat_tools', ['attach', 'live', 'meeting', 'speak', 'ocr', 'rag', 'genCloud', 'genLocal', 'devVideo', 'devAnim', 'upscale', 'searchImage', 'web', 'trash']);
   const [online, setOnline] = useState(typeof navigator === 'undefined' ? true : navigator.onLine !== false);
-  const { listening, micAvail, toggleMic, stopMic: stopMicDict } = useDictation(input, setInput, (m) => setToolErr(m));
+  const { listening, micAvail, toggleMic } = useDictation(input, setInput, (m) => setToolErr(m));
   const [llmMsg, setLlmMsg] = useState('');
   const [choice, setChoice] = useState('');
   const [localStat, setLocalStat] = useState<LlmStatus>({ ready: false, loaded: false, bytes: 0 });
@@ -271,9 +276,11 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
 
   const imageKey = useMemo(
     () =>
-      keys.find((k) => k.id === settings.imageKeyId && !isCodingOnlyKey(k)) ??
-      keys.find((k) => k.apiKey && keyImage(k) && !isCodingOnlyKey(k)) ??
-      keys.find((k) => k.apiKey && !isCodingOnlyKey(k)) ??
+      // 付費隔離/非文字/寫程式專用不自動拿來生圖；指定那顆也要通過
+      keys.find(
+        (k) => k.id === settings.imageKeyId && isRoutableKey(k) && keyImage(k) && !isCodingOnlyKey(k),
+      ) ??
+      keys.find((k) => isRoutableKey(k) && keyImage(k) && !isCodingOnlyKey(k) && !isNonTextKey(k)) ??
       null,
     [keys, settings.imageKeyId],
   );
@@ -289,8 +296,8 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
   // 介面語系換了，就把最近 20 則訊息翻成新語系；翻過的存起來，切回來不用再翻
   useEffect(() => {
     if (locale === 'zh-Hant') return;
-    const entry = keys.find((k) => k.apiKey && k.baseUrl && k.model);
-    if (!entry) return;
+    const entries = eligibleKeys(keys, { kind: 'light', estimatedPromptTokens: 1500, reservedOutputTokens: 1200 }, { speedFirst: true, brainOrder: settings.brainOrder ?? [] }).slice(0, 3);
+    if (!entries.length) return;
     const pending = state.messages.filter((m) => m.text && !m.tr?.[locale]).slice(-20);
     if (pending.length === 0) return;
     let alive = true;
@@ -299,16 +306,27 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
         if (!alive) return;
         const key = m.id + ':' + locale;
         if (translatingRef.current.has(key)) continue;
+        if (translatingRef.current.size > 100) translatingRef.current.clear();
         translatingRef.current.add(key);
         try {
-          const r = await chat(entry, [{ role: 'user', content: m.text }], {
+          let r: Awaited<ReturnType<typeof chat>> | null = null;
+          let lastErr: unknown = null;
+          for (const entry of entries) {
+            try {
+              r = await chat(entry, [{ role: 'user', content: m.text }], {
             systemPrompt:
               'Translate the user text into ' +
               localeName(locale) +
               '. Keep numbers, names and [網1]-style source tags as they are. Output only the translation, no explanation.',
-            temperature: 0.2,
-            maxTokens: 1200,
-          });
+                temperature: 0.2,
+                maxTokens: 1200,
+              });
+              break;
+            } catch (e) {
+              lastErr = e;
+            }
+          }
+          if (!r) throw lastErr instanceof Error ? lastErr : new Error('translate failed');
           if (alive && r.text.trim()) setMessageTranslation(m.id, locale, r.text.trim());
         } catch {
           // 這則翻不動就保留原文，不打斷其他則
@@ -333,18 +351,11 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
     };
   }, []);
 
-  useEffect(() => {
-    if (!isNative()) return;
-    let h: { remove: () => void } | null = null;
-    void LocalModel.addListener('llmState', (d: LlmStateEvent) => {
-      setLlmMsg(d.message || '');
-    }).then((handle) => {
-      h = handle;
-    });
-    return () => {
-      h?.remove();
-    };
-  }, []);
+  useNativeListener<LlmStateEvent>(
+    isNative(),
+    (handler) => LocalModel.addListener('llmState', handler),
+    (d) => setLlmMsg(d.message || ''),
+  );
 
   // 朗讀唸完（或失敗）就把「停止」按鈕收回來
   useEffect(() => {
@@ -702,16 +713,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
     }
   }
 
-  function onHandleClick() {
-    if (swiped.current) {
-      swiped.current = false;
-      return;
-    }
-    if (!toolsOpen) toolsDelayRef.current = 8000;
-    setToolsOpen((v) => !v);
-  }
-
-  /** 開始即時聽譯：直接開，不再叫使用者跑去別的分頁 */
+    /** 開始即時聽譯：直接開，不再叫使用者跑去別的分頁 */
   async function startListening(): Promise<void> {
     setToolErr('');
     if (!isNative()) {
@@ -1201,13 +1203,22 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
       pushNote((k?.label ?? '') + ' · ' + t('web_offline_cloud'), [], [], t('auto_pick_model'));
       return;
     }
-    const pick = pickBrain({
+    const estimatedPromptTokens =
+      estimatePromptTokens(
+        state.messages.slice(-10).map((m) => ({ role: m.role, content: m.text })),
+        settings.systemPrompt,
+        images.length,
+      ) + estimatePromptTokens(r.text) + 800;
+    const pickOpts = {
       keys,
       settings,
       online,
       needsImage: images.length > 0,
       manual: manualBrain,
-    });
+      estimatedPromptTokens,
+    };
+    const pick = pickBrain(pickOpts);
+    const chain = brainChain(pickOpts);
     if (!pick.brain) {
       pushNote(pick.reason, [], [], t('auto_pick_model'));
       return;
@@ -1231,6 +1242,12 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
       }
     }
     await sendMessage(pick.brain, settings, {
+      fallbackKeys:
+        pick.brain.kind === 'cloud'
+          ? chain
+              .filter((b): b is { kind: 'cloud'; key: KeyEntry } => b.kind === 'cloud' && b.key.id !== (pick.brain as { key: KeyEntry }).key.id)
+              .map((b) => b.key)
+          : [],
       text: r.text,
       images,
       useWeb,
@@ -1526,124 +1543,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
    * 後端在原生層閃退時 App 會直接被系統關掉，所以上面那輪的結果會先寫進對話，
    * 重開後「上次崩潰紀錄」會把引擎停在哪一段一起貼回來。
    */
-  async function runBackendCompare() {
-    if (!needProLocal()) return;
-    if (!isNative()) {
-      setToolErr(t('tool_native_only'));
-      return;
-    }
-    try {
-      const models = await LocalModel.listModels();
-      const m = models.models.find((x) => x.id === 'wan13b');
-      if (!m || !m.downloaded) {
-        setToolErr(t('video_need_model'));
-        return;
-      }
-    } catch {
-      setToolErr(t('video_need_model'));
-      return;
-    }
-    const prompt = input.trim() || '一隻小狗在草地上跑';
-    const run = await wanRunConfig('wan13b');
-    const backendChoice = run.backend;
-    const threads = run.threads;
-    const attn = run.attn;
-    const env = run.env;
-    // 預設只跑「選的後端」；要 CPU 基準時在地端模型頁把開關打開
-    const compareCpu = (await getModelSetting('wan13b', 'compareCpu', '關')) === '開';
-    const chosen = { label: backendLabel(backendChoice), backend: backendOf(backendChoice), env };
-    const runs = compareCpu ? [{ label: 'CPU', backend: 'cpu', env: '' }, chosen] : [chosen];
-    const n = runs.length;
-    setToolErr('');
-    setToolBusy('video');
-    videoGen('video');
-    setStopping(false);
-    stoppingRef.current = false;
-    pushNote(
-      '開始後端對照：' + runs.map((r, i) => '第 ' + (i + 1) + '/' + n + ' 輪 · ' + r.label).join('、')
-        + '\n每輪 320×192、17 幀、4 步；' + (compareCpu ? '兩輪都跑完才結束。' : '跑完這一輪就結束。')
-        + '要中止按右上角的停止。',
-      [],
-      [],
-      'NPU 診斷',
-    );
-    for (let i = 0; i < runs.length; i++) {
-      const run = runs[i];
-      compareRef.current = { i: i + 1, n, label: run.label };
-      if (activeVideoGen) activeVideoGen.cmp = compareRef.current;
-      // 每輪開始先留一則：換頁或重掛時，對話裡還看得到跑到哪一輪
-      pushNote('▶ 第 ' + (i + 1) + '/' + n + ' 輪 · ' + run.label + '：開始（320×192、17 幀、4 步）', [], [], 'NPU 診斷');
-      setToolMsg('第 ' + (i + 1) + '/' + n + ' 輪 · ' + run.label + '：讀取模型…');
-      setToolMsgAt(Date.now());
-      const cmpLogId = 'v_' + Date.now().toString(36) + '_' + Math.floor(Math.random() * 1e4).toString(36);
-      await addVideoLog({
-        id: cmpLogId,
-        at: Date.now(),
-        updatedAt: Date.now(),
-        kind: '後端對照 · ' + run.label,
-        backend: run.label,
-        size: '320×192',
-        frames: 17,
-        steps: 4,
-        ok: false,
-        status: 'running',
-        stage: '準備中',
-        seconds: 0,
-        message: '進行中…',
-      });
-      try {
-        const r = await LocalModel.generateVideo({
-          prompt,
-          width: 320,
-          height: 192,
-          frames: 17,
-          fps: 16,
-          steps: 4,
-          cfg: 6,
-          backend: run.backend,
-          threads,
-          attn,
-          env: run.env,
-          // 對照要的是「這個後端本身」的結果，不能自動退回 CPU
-          fallback: false,
-        });
-        pushNote(
-          '✅ 第 ' + (i + 1) + '/' + n + ' 輪 · ' + run.label + '：完成，花了 ' + Math.round(r.seconds) + ' 秒。'
-            + (r.message ? '\n' + r.message : ''),
-          [],
-          [],
-          'NPU 診斷',
-        );
-        await updateVideoLog(cmpLogId, {
-          updatedAt: Date.now(),
-          ok: true,
-          status: 'done',
-          stage: '',
-          seconds: r.seconds,
-          message: (r.message || '') + phaseText(r.phaseMs),
-        });
-      } catch (e) {
-        const msg = e instanceof Error ? e.message : String(e);
-        pushNote('❌ 第 ' + (i + 1) + '/' + n + ' 輪 · ' + run.label + '：失敗 — ' + msg, [], [], 'NPU 診斷');
-        await updateVideoLog(cmpLogId, {
-          updatedAt: Date.now(),
-          ok: false,
-          status: 'failed',
-          stage: '',
-          message: msg,
-        });
-      }
-    }
-    compareRef.current = null;
-    activeVideoGen = null;
-    setToolErr('後端對照跑完了，結果在對話裡');
-    setToolBusy('');
-    setStopping(false);
-    stoppingRef.current = false;
-    setToolMsg('');
-  }
-
-  /** 圖片動畫：按「動畫」選一張圖（封面、照片），圖進附件預覽，打字按送出開始。 */
+    /** 圖片動畫：按「動畫」選一張圖（封面、照片），圖進附件預覽，打字按送出開始。 */
   async function onPickAnim(e: React.ChangeEvent<HTMLInputElement>) {
     const f = e.target.files?.[0];
     e.target.value = '';
@@ -1780,113 +1680,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
    * 圖片動畫的快速測試：已經選好圖、按 ⚡ 時走這條。
    * 320×192、17 幀（4 的倍數加 1）、4 步，幾十秒就知道 NPU 跑不跑得動 VACE。
    */
-  async function runAnimQuick(src: string) {
-    if (!needProLocal()) return;
-    try {
-      const models = await LocalModel.listModels();
-      const m = models.models.find((x) => x.id === 'wanvace');
-      if (!m || !m.downloaded) {
-        setToolErr('還沒有下載「圖片動畫」模型，請到地端模型頁下載');
-        return;
-      }
-    } catch {
-      setToolErr('查不到模型清單，稍後再試');
-      return;
-    }
-    const p = input.trim() || '畫面輕輕動起來';
-    const run = await wanRunConfig('wanvace');
-    const backendChoice = run.backend;
-    const threads = run.threads;
-    const attn = run.attn;
-    const env = run.env;
-    const b64 = src.includes(',') ? src.slice(src.indexOf(',') + 1) : src;
-    setToolErr('');
-    setToolBusy('anim');
-    videoGen('anim');
-    setToolMsg('⚡ 圖片動畫快速測試：320×192、17 幀、4 步 · ' + backendLabel(backendChoice));
-    setToolMsgAt(Date.now());
-    pushUser(p, [src]);
-    const quickLogId = 'v_' + Date.now().toString(36) + '_' + Math.floor(Math.random() * 1e4).toString(36);
-    await addVideoLog({
-      id: quickLogId,
-      at: Date.now(),
-      updatedAt: Date.now(),
-      kind: '圖片動畫快速測試',
-      backend: backendLabel(backendChoice),
-      size: '320×192',
-      frames: 17,
-      steps: 4,
-      ok: false,
-      status: 'running',
-      stage: '準備中',
-      seconds: 0,
-      message: '進行中…',
-    });
-    try {
-      const r = await LocalModel.generateImageVideo({
-        imageBase64: b64,
-        prompt: p,
-        width: 320,
-        height: 192,
-        fps: 16,
-        // 1 秒 × 16fps → 17 幀，符合 VAE 時間軸 4 倍壓縮的 4n+1
-        seconds: 1,
-        steps: 4,
-        motion: 'subtle',
-        loop: false,
-        backend: backendOf(backendChoice),
-        threads,
-        attn,
-        env,
-      });
-      const out = Capacitor.convertFileSrc(r.path);
-      await updateVideoLog(quickLogId, {
-        updatedAt: Date.now(),
-        backend: backendActualLabel(r.backend, backendChoice),
-        ok: true,
-        status: 'done',
-        stage: '',
-        seconds: r.seconds,
-        message: (r.message || '') + phaseText(r.phaseMs),
-      });
-      pushNote(
-        '⚡ 圖片動畫快速測試完成（' + backendLabel(backendChoice) + '）：花了 ' + Math.round(r.seconds) + ' 秒。',
-        [],
-        [],
-        'NPU 診斷',
-        [out],
-      );
-      setPendingImages([]);
-      setAnimMode(false);
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      let tail = '';
-      try {
-        const eLog = await LocalModel.videoEngineLog({ maxBytes: 16384 });
-        tail = (eLog?.text || '').split('\n').filter(Boolean).slice(-6).join('\n');
-      } catch { /* 取不到引擎日誌不影響錯誤回報 */ }
-      const cancelled = /已取消/.test(msg);
-      await updateVideoLog(quickLogId, {
-        updatedAt: Date.now(),
-        backend: backendLabel(backendChoice),
-        ok: false,
-        status: cancelled ? 'stopped' : 'failed',
-        stage: '',
-        message: cancelled ? '已停止生成' : msg,
-        detail: tail || undefined,
-      });
-      if (cancelled) setToolErr('已停止生成');
-      else setToolErr('圖片動畫快速測試失敗：' + msg);
-    } finally {
-      activeVideoGen = null;
-      setToolBusy('');
-      setToolMsg('');
-      setStopping(false);
-      stoppingRef.current = false;
-    }
-  }
-
-  /** 影片的「儲存／分享」：交給系統的分享面板，可以存到相簿或傳出去 */
+    /** 影片的「儲存／分享」：交給系統的分享面板，可以存到相簿或傳出去 */
   async function onShareVideo(url: string) {
     setToolErr('');
     try {
@@ -2184,7 +1978,7 @@ export default function ChatPage({ keys, settings, pro, dev }: Props) {
           <div className="row" style={{ marginBottom: 8, flexWrap: 'wrap' }}>
             <span className="badge ok">{t('live_listening')}</span>
             <button
-              className={'ghost small' + (liveSpeak ? ' on' : '')}
+              className={'ghost small' + (liveSpeak ? ' on' : '')} aria-pressed={liveSpeak}
               onClick={() => setLiveSpeak((v) => !v)}
             >
               {liveSpeak ? '🔊 ' : '🔈 '}

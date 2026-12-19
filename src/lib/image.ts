@@ -28,11 +28,6 @@ export function readImageDataUrl(file: File, maxSide = 1024, quality = 0.85): Pr
 }
 
 /** 同一個檔案讀成純 base64（不含 data: 開頭），給原生外掛用。 */
-export async function readImageBase64(file: File, maxSide = 768): Promise<string> {
-  const dataUrl = await readImageDataUrl(file, maxSide);
-  return dataUrl.slice(dataUrl.indexOf(',') + 1);
-}
-
 /** 圖片以外的檔案（PDF、文字、音訊、影片…）原樣讀成 data URL。 */
 export function readFileDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {

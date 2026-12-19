@@ -226,14 +226,6 @@ export async function listModelMemories(): Promise<ModelMemory[]> {
   return Object.values(all).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
 }
 
-export async function getModelMemory(
-  k: { id?: string; provider?: string; model?: string; label?: string },
-): Promise<ModelMemory | null> {
-  const id = modelIdentityOf(k);
-  const all = await loadAll();
-  return all[id.key] || null;
-}
-
 export async function recordModelSuccess(
   k: { id?: string; provider?: string; model?: string; label?: string },
   info: { requestTokens?: number; responseTokens?: number; task?: string; durationMs?: number } = {},

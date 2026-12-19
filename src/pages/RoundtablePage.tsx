@@ -13,13 +13,15 @@ import { t, useLocale } from '../lib/i18n';
 import { copyText } from '../lib/save';
 import { registerArtifact } from '../lib/artifactBus';
 import { recordError } from '../lib/diagnostics';
-import { capabilityPriorForModel, diversifyRanked, rankCandidates } from '../lib/modelRouter';
+import { capabilityPriorForModel, diversifyRanked } from '../lib/modelRouter';
+import { modelStats, modelStatsKey } from '../lib/perf';
+import { rankKeys } from '../lib/routeCandidate';
 import {
   assignRoles, classifyTopic, presetLenses, quickLenses, rolePayload,
   type RoundtablePreset,
 } from '../lib/roundtableLensCore';
-import { modelStats, modelStatsKey } from '../lib/perf';
 import { codingScore } from '../lib/brains';
+import { useNativeListener } from '../lib/useNativeListener';
 import {
   cancelTaskRecord,
   failTaskRecord,
@@ -176,19 +178,15 @@ export default function RoundtablePage({ keys, pro, onNeedPro }: Props) {
     void loadHistory();
   }, [loadHistory]);
 
-  useEffect(() => {
-    let handle: { remove: () => Promise<void> } | null = null;
-    void LocalModel.addListener('roundtableProgress', (d) => {
+  useNativeListener<RoundtableTask>(
+    true,
+    (handler) => LocalModel.addListener('roundtableProgress', handler),
+    (d) => {
       syncRoundtableTask(d);
       setTask((prev) => (prev && prev.id !== d.id ? prev : d));
       setRunning(d.state !== 'done' && d.state !== 'failed' && d.state !== 'cancelled');
-    }).then((h) => {
-      handle = h;
-    });
-    return () => {
-      void handle?.remove();
-    };
-  }, []);
+    },
+  );
 
   // 沒收到事件時（切回 App、別人開的任務）用輪詢補
   useEffect(() => {
@@ -256,26 +254,13 @@ export default function RoundtablePage({ keys, pro, onNeedPro }: Props) {
    */
   function routedOrder(list: KeyEntry[]): KeyEntry[] {
     if (manualOrder || list.length < 2) return list;
-    const ranked = diversifyRanked(
-      rankCandidates(
-        list.map((k, i) => ({
-          id: k.id,
-          provider: k.provider,
-          model: k.model,
-          label: k.label,
-          priority: i,
-          codingScore: codingScore(k),
-          reserve: k.roster === 'reserve',
-          paidIsolated: !!k.paidIsolated,
-          quarantine: !!k.quarantine || !!k.demoted,
-          stats: modelStats(modelStatsKey(k.provider, k.model), k.label || k.model),
-        })),
-        { kind: 'roundtable' },
-        { speedFirst: true },
-      ),
-    );
+    const ranked = rankKeys(list, { kind: 'roundtable' }, {
+      speedFirst: true,
+      prefiltered: true,
+      codingScoreOf: codingScore,
+    });
     const byId = new Map(list.map((k) => [k.id, k]));
-    const sorted = ranked
+    const sorted = diversifyRanked(ranked.map((x) => x.ranked))
       .map((r) => byId.get(r.candidate.id))
       .filter((k): k is KeyEntry => !!k);
     for (const k of list) if (!sorted.includes(k)) sorted.push(k);
@@ -447,7 +432,6 @@ export default function RoundtablePage({ keys, pro, onNeedPro }: Props) {
   const turns: RoundtableTurn[] = task?.turns ?? [];
   /** 共同資訊卡只顯示內容：來源編號、來源名稱與日期都不進畫面 */
   const cardText = task?.research ? (task.research.card || cleanCard(task.research.text)) : '';
-  const meta = task?.meta;
   const verdictText = trans?.verdict || task?.verdict || '';
   const wordCount = verdictText.replace(/\s/g, '').length;
   const liveStates = new Set(['queued', 'research', 'independent', 'debate', 'reevaluate', 'verdict']);

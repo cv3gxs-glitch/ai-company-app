@@ -204,10 +204,6 @@ export const ALERT_DEDUPE_WINDOW_MS = 30 * 60 * 1000;
 export const ALERT_MIN_INTERVAL_MS = 60 * 1000;
 export const ALERT_MAX_PER_HOUR = 6;
 
-export function alertHash(item: Pick<PhoneNotification, 'package' | 'title' | 'text'>): string {
-  return item.package + '|' + item.title + '|' + item.text;
-}
-
 /** 去重＋節流判定（純函式版；原生端 claimAlert 同規則）。通過回傳新狀態，否則 null */
 export function claimAlert(state: AlertState, hash: string, now: number): AlertState | null {
   const lastSame = state.hashes[hash] ?? 0;

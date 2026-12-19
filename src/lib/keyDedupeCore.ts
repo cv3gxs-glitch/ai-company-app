@@ -26,12 +26,28 @@ export interface DedupeEntry {
   paidIsolated?: boolean;
   paidReason?: string;
   paidWarning?: boolean;
+  roster?: 'active' | 'reserve';
+  rosterReason?: string;
+  lastProbeAt?: number;
 }
 
 /** 同一家供應商的 provider id 正規化（cohereCode 是 Cohere 的寫程式模型入口） */
 export function canonicalProviderId(provider: string): string {
-  if (provider === 'cohereCode') return 'cohere';
-  return provider;
+  const p = (provider || '').trim();
+  if (p === 'cohereCode' || p.toLowerCase() === 'coherecode') return 'cohere';
+  return p.toLowerCase();
+}
+
+/** 金鑰雜湊（分組鍵不嵌明文金鑰，避免進 log/診斷外洩） */
+export function keyHash(apiKey: string): string {
+  const text = (apiKey || '').trim();
+  let h1 = 0x811c9dc5;
+  let h2 = 5381;
+  for (let i = 0; i < text.length; i++) {
+    h1 = Math.imul(h1 ^ text.charCodeAt(i), 0x01000193);
+    h2 = (Math.imul(h2, 33) ^ text.charCodeAt(i)) | 0;
+  }
+  return (h1 >>> 0).toString(36) + '.' + (h2 >>> 0).toString(36) + '.' + text.length;
 }
 
 export function normalizeEndpoint(baseUrl: string): string {
@@ -42,8 +58,8 @@ export function normalizeEndpoint(baseUrl: string): string {
 export function entryGroupKey(k: DedupeEntry): string {
   return [
     canonicalProviderId(k.provider),
-    normalizeEndpoint(k.baseUrl),
-    (k.apiKey || '').trim(),
+    normalizeEndpoint(k.baseUrl) || (k.accountId ? 'acct:' + k.accountId.trim() : ''),
+    keyHash(k.apiKey || ''),
   ].join('|');
 }
 
@@ -106,8 +122,9 @@ export function dedupeKeyEntries<T extends DedupeEntry>(
       paidIsolated: winner.paidIsolated || loser.paidIsolated || undefined,
       paidReason: winner.paidReason || loser.paidReason,
       paidWarning: winner.paidWarning || loser.paidWarning || undefined,
-      vision: winner.vision || loser.vision,
-      image: winner.image || loser.image,
+      vision: winner.vision ?? loser.vision,
+      image: winner.image ?? loser.image,
+      lastProbeAt: Math.max(winner.lastProbeAt || 0, loser.lastProbeAt || 0) || undefined,
       createdAt: Math.min(winner.createdAt || loser.createdAt, loser.createdAt || winner.createdAt),
       updatedAt: Math.max(winner.updatedAt || 0, loser.updatedAt || 0) || undefined,
       discoveredAt: winner.discoveredAt ?? loser.discoveredAt,

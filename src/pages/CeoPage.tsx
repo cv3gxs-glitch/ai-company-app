@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Capacitor } from '@capacitor/core';
+import { sleep } from '../lib/util';
 import { Browser } from '@capacitor/browser';
 import { Share } from '@capacitor/share';
 import { Icon } from '../components/icons';
@@ -15,7 +15,7 @@ import { getCommitDetail, getRepo, setRepoVisibility, type GhCommitDetail } from
 import { extractTextFromFile, isRichDocFile } from '../lib/extractText';
 import { getModelNumber, getModelSetting } from '../lib/modelPrefs';
 import { copyText, saveImage, shareAudio } from '../lib/save';
-import { shareReportFile } from '../lib/reportStore';
+import { downloadReportFile, shareReportFile } from '../lib/reportStore';
 import { displaySrc, toDataUrl } from '../lib/mediaStore';
 import { pushBackHandler } from '../lib/backHandler';
 import { isCodingOnlyKey, type AppSettings, type KeyEntry } from '../lib/store';
@@ -81,10 +81,6 @@ interface DiffState {
   commitUrl: string;
 }
 
-function sleepMs(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
 /** 從任務記錄的 repo（owner/名稱）拆出兩段；格式不對回 null */
 function parseRepoFull(full: string | undefined): { owner: string; repo: string } | null {
   const s = (full || '').trim();
@@ -105,7 +101,7 @@ async function restoreRepoPrivateNow(token: string, owner: string, repo: string)
     } catch {
       /* 再試一次 */
     }
-    if (attempt < 3) await sleepMs(attempt * 1000);
+    if (attempt < 3) await sleep(attempt * 1000);
   }
   try {
     const info = await getRepo(token, owner, repo);
@@ -299,6 +295,8 @@ export default function CeoPage({ keys, settings }: Props) {
   const curGroup = state.groups[cur.index] || state.groups[0];
   const curQueue = state.queue.filter((q) => !q.groupId || q.groupId === state.activeGroupId);
   const [input, setInput] = useState('');
+  const [reportOpenId, setReportOpenId] = useState('');
+  const [reportMsg, setReportMsg] = useState<Record<string, string>>({});
   const [pendingImages, setPendingImages] = useState<string[]>([]);
   const [pendingDocs, setPendingDocs] = useState<PendingDoc[]>([]);
   const [apk, setApk] = useState<Record<string, ApkState>>({});
@@ -836,16 +834,7 @@ export default function CeoPage({ keys, settings }: Props) {
     }
   }
 
-  function onHandleClick() {
-    if (swiped.current) {
-      swiped.current = false;
-      return;
-    }
-    if (!toolsOpen) toolsDelayRef.current = 8000;
-    setToolsOpen((v) => !v);
-  }
-
-  async function onPickFile(e: React.ChangeEvent<HTMLInputElement>): Promise<void> {
+    async function onPickFile(e: React.ChangeEvent<HTMLInputElement>): Promise<void> {
     const files = Array.from(e.target.files || []);
     e.target.value = '';
     const nextImages: string[] = [];
@@ -992,7 +981,7 @@ export default function CeoPage({ keys, settings }: Props) {
           madePublic = true;
           let isPublic = false;
           for (let i = 0; i < 12; i++) {
-            await sleepMs(800);
+            await sleep(800);
             try {
               const g = await getRepo(token, parts.owner, parts.repo);
               if (!g.private) {
@@ -1837,16 +1826,22 @@ export default function CeoPage({ keys, settings }: Props) {
                   <div className="art-card-actions report-card-actions">
                     <button
                       className="art-btn"
-                      onClick={() =>
-                        void shareReportFile({ ...m.report!, markdown: m.text }).catch(() => undefined)
-                      }
+                      aria-expanded={reportOpenId === m.id}
+                      onClick={() => setReportOpenId(reportOpenId === m.id ? '' : m.id)}
                     >
-                      {t('report_open')}
+                      {reportOpenId === m.id ? t('collapse') : t('report_open')}
                     </button>
                     <button
                       className="art-btn"
                       onClick={() =>
-                        void shareReportFile({ ...m.report!, markdown: m.text }).catch(() => undefined)
+                        void downloadReportFile({ ...m.report!, markdown: m.text })
+                          .then((note) => setReportMsg((prev) => ({ ...prev, [m.id]: note })))
+                          .catch((e) =>
+                            setReportMsg((prev) => ({
+                              ...prev,
+                              [m.id]: e instanceof Error ? e.message : String(e),
+                            })),
+                          )
                       }
                     >
                       {t('report_download')}
@@ -1854,12 +1849,32 @@ export default function CeoPage({ keys, settings }: Props) {
                     <button
                       className="art-btn"
                       onClick={() =>
-                        void shareReportFile({ ...m.report!, markdown: m.text }).catch(() => undefined)
+                        void shareReportFile({ ...m.report!, markdown: m.text })
+                          .then((note) =>
+                            note ? setReportMsg((prev) => ({ ...prev, [m.id]: note })) : undefined,
+                          )
+                          .catch((e) => {
+                            if (e instanceof Error && e.name === 'AbortError') return;
+                            setReportMsg((prev) => ({
+                              ...prev,
+                              [m.id]: e instanceof Error ? e.message : String(e),
+                            }));
+                          })
                       }
                     >
                       {t('report_share')}
                     </button>
                   </div>
+                  {reportMsg[m.id] ? (
+                    <div className="muted" role="status" aria-live="polite" style={{ fontSize: 12.5 }}>
+                      {reportMsg[m.id]}
+                    </div>
+                  ) : null}
+                  {reportOpenId === m.id ? (
+                    <div className="msg-text md" style={{ marginTop: 8 }}>
+                      <Markdown text={m.text} artifactSource="ceo" />
+                    </div>
+                  ) : null}
                 </div>
               ) : null}
               <div className="cite">{fmtAgo(m.at)}</div>

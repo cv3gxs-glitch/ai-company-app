@@ -20,6 +20,7 @@ import { scheduleMemoryExtraction } from './memoryExtract';
 import { isPersistPaused } from './persistGuard';
 import { backupCorruptValue } from './storageCore';
 import { recordTombstone, recordTombstones } from './tombstoneCore';
+import { makeId as makeUtilId, stripDataUrl } from './util';
 
 export interface ChatMsg {
   id: string;
@@ -60,6 +61,7 @@ export interface ChatState {
 
 const STORAGE = 'ai_company_chat_v1';
 const MAX_STORED = 80;
+const MAX_MESSAGES = 200;
 
 let state: ChatState = {
   messages: [],
@@ -82,14 +84,23 @@ function emit(): void {
   for (const l of listeners) l();
 }
 
-function set(patch: Partial<ChatState>): void {
-  state = { ...state, ...patch };
+function setState(patch: Partial<ChatState>): void {
+  const next = { ...patch };
+  if (next.messages && next.messages.length > MAX_MESSAGES) {
+    next.messages = next.messages.slice(-MAX_MESSAGES);
+  }
+  state = { ...state, ...next };
   emit();
 }
 
+const set = setState;
+
 function makeId(): string {
-  return 'm_' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+  return makeUtilId('m_');
 }
+
+/** 目前這一輪的 id：clear/stop/新一輪都會讓舊輪失效，舊結果不准蓋新畫面 */
+let activeTurnId = 0;
 
 export function subscribeChat(cb: () => void): () => void {
   listeners.add(cb);
@@ -104,23 +115,30 @@ export function useChatState(): ChatState {
   return useSyncExternalStore(subscribeChat, getChatState, getChatState);
 }
 
-async function persist(): Promise<void> {
-  if (isPersistPaused()) return; // 同步還原中：舊 in-memory 狀態不可蓋回還原結果
-  const write = async (messages: ChatMsg[]) => {
-    await Preferences.set({ key: STORAGE, value: JSON.stringify(messages) });
-  };
-  try {
-    await write(state.messages.slice(-MAX_STORED));
-    if (state.saveError) set({ saveError: '' });
-  } catch {
-    // 太大或空間不足：先試著只留最近 20 則，再不行的話把提示亮出來，至少不要整個畫面崩掉
+let persistChain: Promise<void> = Promise.resolve();
+let persistQueued = false;
+function persist(): Promise<void> {
+  if (persistQueued) return persistChain; // 已排隊：執行時讀最新 state，自動合併
+  persistQueued = true;
+  persistChain = persistChain.then(async () => {
+    persistQueued = false;
+    if (isPersistPaused()) return;
+    const write = async (messages: ChatMsg[]) => {
+      await Preferences.set({ key: STORAGE, value: JSON.stringify(messages) });
+    };
     try {
-      await write(state.messages.slice(-20));
-      set({ saveError: '對話紀錄太長，只存下最近 20 則。' });
+      await write(state.messages.slice(-MAX_STORED));
+      if (state.saveError) set({ saveError: '' });
     } catch {
-      set({ saveError: '對話紀錄存不進去（手機空間可能不足），關掉 App 後這次的對話會不見。' });
+      try {
+        await write(state.messages.slice(-20));
+        set({ saveError: '對話紀錄太長，只存下最近 20 則。' });
+      } catch {
+        set({ saveError: '對話紀錄存不進去（手機空間可能不足），關掉 App 後這次的對話會不見。' });
+      }
     }
-  }
+  });
+  return persistChain;
 }
 
 /** 把訊息裡的 dataURL 圖片／影片／語音搬到 App 資料夾，改存檔案網址，之後就不會愈存愈大 */
@@ -220,10 +238,6 @@ export async function rehydrateChat(): Promise<void> {
   await hydrateChat();
 }
 
-export function setSelectedKey(id: string): void {
-  set({ selectedKeyId: id });
-}
-
 /** 記下某一則訊息翻成某個語系的結果；之後切回這個語系直接顯示。 */
 export function setMessageTranslation(id: string, lang: string, text: string): void {
   const messages = state.messages.map((m) =>
@@ -283,6 +297,7 @@ export function pushLiveLine(text: string, translation: string): void {
 }
 
 export function clearChat(): void {
+  activeTurnId += 1;
   abort?.abort();
   abort = null;
   recordTombstones(state.messages.map((m) => ({ kind: 'conversation' as const, id: m.id })));
@@ -299,6 +314,7 @@ export function deleteMessage(id: string): void {
 }
 
 export function stopChat(): void {
+  activeTurnId += 1;
   abort?.abort();
   abort = null;
   localStopped = true;
@@ -307,9 +323,20 @@ export function stopChat(): void {
 }
 
 /** 把一段文字送進手機的紀錄索引（沒下載模型時什麼都不做） */
+const recentIndexed = new Map<string, number>();
 function indexLine(text: string, source: string): void {
-  if (!isNative() || !text.trim()) return;
-  void LocalModel.ragAdd({ text: text.slice(0, 4000), source }).catch(() => undefined);
+  const trimmed = text.trim();
+  if (!isNative() || trimmed.length < 8) return;
+  const key = source + ':' + trimmed.slice(0, 200);
+  const now = Date.now();
+  if (now - (recentIndexed.get(key) ?? 0) < 60_000) return; // 同內容一分鐘內不重複索引
+  recentIndexed.set(key, now);
+  while (recentIndexed.size > 100) {
+    const oldest = recentIndexed.keys().next().value;
+    if (oldest === undefined) break;
+    recentIndexed.delete(oldest);
+  }
+  void LocalModel.ragAdd({ text: trimmed.slice(0, 4000), source }).catch(() => undefined);
 }
 
 /** 問手機裡的紀錄：找最相關的幾段（向量比對） */
@@ -413,12 +440,8 @@ export interface SendOptions {
   /** 本機生圖、影片模型下載好了沒（沒好就不要讓模型叫它） */
   localImageReady?: boolean;
   videoReady?: boolean;
-}
-
-/** 把 dataURL 的頭拿掉，原生端只要純 base64 */
-function stripDataUrl(s: string): string {
-  const i = s.indexOf(',');
-  return i >= 0 ? s.slice(i + 1) : s;
+  /** 第一顆雲端失敗（未串流出字）時依序換的備援金鑰 */
+  fallbackKeys?: KeyEntry[];
 }
 
 function buildSystem(settings: AppSettings, sources: SearchHit[], query = '', stockCard = ''): string {
@@ -457,11 +480,16 @@ function buildSystem(settings: AppSettings, sources: SearchHit[], query = '', st
 export async function sendMessage(brain: Brain | null, settings: AppSettings, opts: SendOptions): Promise<void> {
   const text = opts.text.trim();
   if (!text || state.busy) return;
+  const turnId = ++activeTurnId;
+  const isCurrent = () => turnId === activeTurnId;
+  const set = (patch: Partial<ChatState>) => {
+    if (isCurrent()) setState(patch);
+  };
   const turnStartedAt = Date.now();
   // 串流渲染節流（強化階段 5）：約 50ms 合併一次，trailing flush 補畫最後一段；
   // finishTask 時 flush 後 cancel，保證結束／取消後不會有舊文字被畫回來。
   const streamThrottle = createStreamThrottle<{ text: string; tps: number; stage?: string }>((d) =>
-    set(d.stage !== undefined ? { streaming: d.text, tps: d.tps, stage: d.stage } : { streaming: d.text, tps: d.tps }),
+    isCurrent() && setState(d.stage !== undefined ? { streaming: d.text, tps: d.tps, stage: d.stage } : { streaming: d.text, tps: d.tps }),
   );
   const images = opts.images ?? [];
 
@@ -621,7 +649,7 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
             setLive: (on) => set({ liveActive: on }),
             signal,
           });
-          pushNote(res.text, res.images ?? [], res.sources ?? [], res.via, res.videos ?? []);
+          if (isCurrent()) pushNote(res.text, res.images ?? [], res.sources ?? [], res.via, res.videos ?? []);
           finishTask(signal.aborted ? 'cancelled' : 'succeeded');
           set({ busy: false, stage: '', streaming: '', tps });
           await persist();
@@ -666,8 +694,12 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
     return;
   }
 
-  const entry: KeyEntry = brain.key;
-
+  const entries: KeyEntry[] = [brain.key, ...(opts.fallbackKeys ?? [])]
+    .filter((k, i, arr) => arr.findIndex((x) => x.id === k.id) === i)
+    .slice(0, 3);
+  for (let attemptIdx = 0; attemptIdx < entries.length; attemptIdx++) {
+  const entry: KeyEntry = entries[attemptIdx];
+  let streamedAny = false;
   try {
     let sources: SearchHit[] = [];
     // 台股問題自動抓 FinMind 數據卡（v0.50.78），偵測不到或抓失敗不擋回答
@@ -715,7 +747,7 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
           for (const call of t.toolCalls.slice(0, 1)) {
             set({ stage: '執行 ' + call.name + '…' });
             const res = await runTool(call.name, call.args, ctx);
-            pushNote(res.text, res.images ?? [], res.sources ?? [], res.via, res.videos ?? []);
+            if (isCurrent()) pushNote(res.text, res.images ?? [], res.sources ?? [], res.via, res.videos ?? []);
           }
           finishTask(signal.aborted ? 'cancelled' : 'succeeded');
           set({ busy: false, stage: '', streaming: '', tps: 0 });
@@ -753,6 +785,7 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
       taskKind: 'chat',
       reasoningEffort: settings.routingPreference === 'speed' ? 'low' : undefined,
       onDelta: (acc, tps) => {
+        streamedAny = true;
         const now = Date.now();
         if (!firstDeltaAt) {
           firstDeltaAt = now;
@@ -784,15 +817,28 @@ export async function sendMessage(brain: Brain | null, settings: AppSettings, op
     await persist();
     indexLine(res.text, 'chat');
     scheduleMemoryExtraction('chat', text, res.text);
+    if (isCurrent()) abort = null;
+    return;
   } catch (e) {
-    if (signal.aborted || isAbortError(e)) {
+    if (signal.aborted || isAbortError(e) || !isCurrent()) {
       finishTask('cancelled');
       set({ busy: false, stage: '', streaming: '' });
+      if (isCurrent()) abort = null;
       return;
+    }
+    // 還沒串流出字就失敗：換下一顆備援金鑰（已出字不換，避免兩段答案拼在一起）
+    if (!streamedAny && attemptIdx < entries.length - 1) {
+      set({
+        stage: (entry.label || entry.model) + ' 失敗，改用 ' + (entries[attemptIdx + 1].label || entries[attemptIdx + 1].model) + '…',
+        streaming: '',
+        tps: 0,
+      });
+      continue;
     }
     finishTask('failed', e);
     set({ busy: false, stage: '', streaming: '', error: e instanceof Error ? e.message : t('call_failed') });
-  } finally {
-    abort = null;
+    if (isCurrent()) abort = null;
+    return;
+  }
   }
 }

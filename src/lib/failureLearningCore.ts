@@ -530,7 +530,3 @@ if (!provider &&!model) return undefined;
 return loadHealthStore().byKey[(provider || '') + ':' + (model || '')];
 }
 
-export function healthScoreFor(provider?: string, model?: string): number | null {
-const r = healthRecordFor(provider, model);
-return r && typeof r.score === 'number'? r.score: null;
-}

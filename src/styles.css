@@ -70,7 +70,7 @@ body {
 /* 分頁列收起後，最底下留一條細線，點一下或往上滑就叫回來 */
 .tabbar-handle {
   display: none; position: fixed; left: 50%; transform: translateX(-50%);
-  bottom: 0; width: 140px; height: 12px; z-index: 21;
+  bottom: 0; width: 160px; height: 28px; z-index: 21;
   background: transparent; border: 0; padding: 0;
   align-items: center; justify-content: center;
   touch-action: none; -webkit-user-select: none; user-select: none;
@@ -95,7 +95,7 @@ body {
 .app-icon .d { fill: none; stroke: var(--primary); stroke-width: 1.25; stroke-linecap: round; stroke-linejoin: round; }
 .app-icon .ms { fill: currentColor; stroke: none; }
 .app-icon .ds { fill: var(--primary); stroke: none; }
-.card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 12px; }
+.card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 12px; overflow-wrap: break-word; }
 .card h3 { margin: 0 0 6px; font-size: 14px; font-weight: 600; }
 .muted { color: var(--muted); font-size: 12px; }
 .center { text-align: center; }
@@ -125,7 +125,6 @@ label { font-size: 12px; color: var(--muted); display: block; margin-bottom: 4px
 .grow { flex: 1; min-width: 0; }
 /* 手機版面（360–430px）：設定/紀錄卡片內的 row 一律可換行，
    輸入框不再 width:100% 擠壓標籤（曾造成中文標籤一字一行） */
-.card { overflow-wrap: break-word; }
 .card .row { flex-wrap: wrap; }
 .row > .grow { flex: 1 1 140px; min-width: 0; }
 .row > input, .row > select, .row > textarea {
@@ -193,7 +192,6 @@ label { font-size: 12px; color: var(--muted); display: block; margin-bottom: 4px
 .badge.ok { color: var(--ok); border-color: var(--ok); }
 .badge.bad { color: var(--danger); border-color: var(--danger); }
 .link { word-break: break-all; }
-.fav-body { margin-top: 6px; font-size: 13px; white-space: pre-wrap; color: var(--fg); }
 
 /* ---- 對談頁 ---- */
 .chat-wrap { display: flex; flex-direction: column; padding-bottom: 168px; }
@@ -212,7 +210,7 @@ label { font-size: 12px; color: var(--muted); display: block; margin-bottom: 4px
   white-space: nowrap;
 }
 .chat-top .tps:empty { display: none; }
-.chat-top .top-left { flex: 1 1 0; min-width: 0; display: flex; align-items: center; gap: 8px; }
+.chat-top .top-left { flex: 1 1 0; min-width: 0; display: flex; align-items: center; gap: 8px; position: relative; }
 .ceo-live-wrap { display: flex; flex-direction: column; align-items: flex-start; padding: 1px 2px 3px; }
 .ceo-thinking-msg {
   display: flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%;
@@ -267,7 +265,6 @@ label { font-size: 12px; color: var(--muted); display: block; margin-bottom: 4px
 .chat-top .top-left .chat-head select { flex: 1 1 0; min-width: 0; width: auto; }
 .chat-top .top-left .bar-collapsed { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .drag-active [data-drag-id] { transition: transform .12s ease; }
-.chat-top .top-left { position: relative; }
 .chat-top .top-left .bar-collapsed.model-toggle {
   flex: 1 1 0; min-width: 0; max-width: 100%; display: flex; align-items: center; gap: 6px;
   border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; font-size: 13px;
@@ -387,11 +384,8 @@ label { font-size: 12px; color: var(--muted); display: block; margin-bottom: 4px
 .art-bar-value { flex: 0 0 auto; font-size: 12.5px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .art-section { margin: 0 0 6px; }
 .art-section-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; background: transparent; border: 0; padding: 10px 2px 6px; font-family: inherit; color: inherit; text-align: left; cursor: pointer; }
-.art-section-head.lv1 .art-section-title { font-size: 17px; font-weight: 600; }
-.art-section-head.lv2 .art-section-title { font-size: 15.5px; font-weight: 600; }
 .art-section-title { min-width: 0; word-break: break-word; }
 .art-section-arrow { flex: 0 0 auto; color: var(--muted); font-size: 13px; }
-.msg-images { display: flex; flex-direction: column; gap: 6px; margin-bottom: 6px; }
 .msg-image { position: relative; }
 .msg-image img { width: 100%; border-radius: 10px; display: block; background: #fff; }
 .imgbtn {
@@ -406,7 +400,6 @@ label { font-size: 12px; color: var(--muted); display: block; margin-bottom: 4px
 }
 .msg.user .msg-actions button { color: rgba(255,255,255,.82); }
 .cite { margin-top: 8px; font-size: 11.5px; color: var(--muted); }
-.sources { margin-top: 8px; border-top: 1px dashed var(--border); padding-top: 6px; }
 .source { font-size: 12px; color: var(--muted); margin-top: 2px; }
 .panel { margin: 0 12px; }
 .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-top: 10px; }
@@ -536,19 +529,11 @@ label { font-size: 12px; color: var(--muted); display: block; margin-bottom: 4px
   display: flex; flex-direction: column; gap: 6px;
 }
 .group-title { margin: 12px 2px 0; font-size: 12px; font-weight: 600; color: var(--muted); letter-spacing: .04em; }
-
-/* 模型列展開、模型細項設定、工具列收起 */
-.head-open { margin: 8px 12px 0; }
 .model-settings {
   margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--border);
   display: flex; flex-direction: column; gap: 8px;
 }
 .bar-collapsed {
-  align-self: flex-start; background: transparent; color: var(--muted);
-  border: 1px dashed var(--border); border-radius: 999px;
-  padding: 4px 12px; font-size: 12px; font-family: inherit;
-}
-.tool-collapsed {
   align-self: flex-start; background: transparent; color: var(--muted);
   border: 1px dashed var(--border); border-radius: 999px;
   padding: 4px 12px; font-size: 12px; font-family: inherit;
@@ -569,24 +554,6 @@ button.source {
   text-decoration: underline; text-underline-offset: 2px;
 }
 .src-host { display: block; color: var(--muted); text-decoration: none; font-size: 11px; }
-
-/* 工具列收合：收起來只剩一條線，沒有任何文字 */
-.tools-handle {
-  position: relative;
-  height: 5px; display: flex; align-items: center; justify-content: center;
-  cursor: pointer; touch-action: none; -webkit-user-select: none; user-select: none;
-}
-/* 看得到的只有 5px 那條線；手指的感應區往上多留一點，不然按不到 */
-.tools-handle::before {
-  content: '';
-  position: absolute; left: 0; right: 0; top: -14px; height: 26px;
-}
-.tools-handle::after {
-  content: '';
-  display: block; width: 40px; height: 3px; border-radius: 999px;
-  background: var(--border);
-}
-.tools-handle:active::after { background: var(--muted); }
 
 /* 瀏覽器頁：三個網路 AI */
 .sites {
@@ -611,24 +578,6 @@ button.source {
 .guide h3 { margin-bottom: 6px; }
 .guide p { margin: 6px 0 0; line-height: 1.7; }
 
-/* 輸入框左邊的「＋」與選單 */
-.plus-btn {
-  flex: 0 0 auto; width: 42px; height: 42px; border-radius: 999px;
-  background: var(--card); color: var(--fg); border: 1px solid var(--border);
-  font-size: 20px; line-height: 1; font-family: inherit; padding: 0;
-}
-.plus-btn:active { background: var(--border); }
-.plus-menu { margin: 0 12px; display: flex; flex-direction: column; gap: 2px; }
-.plus-item {
-  display: flex; align-items: center; gap: 10px; text-align: left;
-  background: transparent; border: 0; padding: 10px 4px; font-family: inherit;
-  color: var(--fg); font-size: 14px; border-bottom: 1px solid var(--border);
-}
-.plus-item:last-child { border-bottom: 0; }
-.plus-item span:last-child { display: flex; flex-direction: column; gap: 2px; }
-.plus-item em { font-style: normal; font-size: 11.5px; color: var(--muted); }
-.plus-ico { font-size: 18px; width: 24px; text-align: center; }
-
 /* 設定面板與三家登入狀態 */
 .panel-sheet { margin: 0 12px; }
 .site-row { padding: 8px 0; border-bottom: 1px solid var(--border); }
@@ -641,11 +590,6 @@ button.source {
 
 /* 設定裡的診斷結果 */
 .diag { margin-top: 10px; border-top: 1px solid var(--border); padding-top: 8px; }
-.diag-body {
-  margin: 6px 0 0; padding: 8px; border-radius: 8px; background: var(--card);
-  font-size: 11px; line-height: 1.5; white-space: pre-wrap; word-break: break-all;
-  color: var(--muted); max-height: 180px; overflow: auto;
-}
 
 /* 選單與面板現在放在底部輸入區裡，往上長；對話再長也一定看得見 */
 .composer > .card,
@@ -690,11 +634,6 @@ button.source {
   max-height: 88vh;
   overflow-y: auto;
 }
-.chat-top {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
 .tps {
   font-size: 12px;
   color: var(--muted);
@@ -714,39 +653,6 @@ button.source {
   border-radius: 12px;
   display: block;
   background: #111;
-}
-
-/* 即時聽翻譯 */
-.live-now {
-  margin-top: 12px;
-  padding: 10px 12px;
-  border-radius: 10px;
-  background: var(--card, rgba(127, 127, 127, 0.08));
-}
-.live-now-dst {
-  font-size: 19px;
-  font-weight: 600;
-  line-height: 1.45;
-}
-.live-lines {
-  margin-top: 10px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  max-height: 46vh;
-  overflow-y: auto;
-}
-.live-line {
-  border-left: 3px solid var(--primary);
-  padding: 4px 0 4px 8px;
-}
-.live-src {
-  font-size: 13px;
-  opacity: 0.72;
-}
-.live-dst {
-  font-size: 16px;
-  line-height: 1.45;
 }
 
 /* 這則回覆用哪個能力 */
@@ -806,28 +712,11 @@ button.source {
 .rt-bar { height: 6px; border-radius: 3px; background: var(--border); overflow: hidden; }
 .rt-bar > div { height: 100%; background: var(--primary); transition: width .3s ease; }
 .rt-pre { white-space: pre-wrap; word-break: break-word; font-size: 14px; }
-.rt-facts { display: flex; flex-direction: column; gap: 6px; }
-.rt-fact { display: flex; gap: 8px; align-items: flex-start; font-size: 14px; padding: 6px 0; border-bottom: 1px solid var(--border); }
-.rt-fact:last-child { border-bottom: 0; }
-.rt-fact .muted { flex-shrink: 0; font-size: 12px; }
 .rt-history { display: flex; flex-direction: column; }
 .rt-history-row { display: flex; align-items: center; gap: 6px; border-bottom: 1px solid var(--border); }
 .rt-history-row:last-child { border-bottom: 0; }
 .rt-history-main { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 2px; background: transparent; border: 0; color: inherit; text-align: left; padding: 10px 0; }
 .rt-verdict { border: 1px solid var(--primary); }
-
-/* 輸入列旁的「唸出來」：唸的就是輸入框裡的字 */
-.speak-btn {
-  flex: 0 0 auto;
-  font-size: 18px;
-  line-height: 1;
-  padding: 8px 10px;
-  border-radius: 10px;
-}
-.speak-btn.on {
-  background: var(--primary);
-  color: #fff;
-}
 /* 圓桌參考資料：預設收起，summary 一眼看出可以點 */
 .rt-refs summary {
   display: flex;
@@ -847,30 +736,6 @@ button.source {
 .rt-refs[open] summary::before {
   content: '▾';
 }
-.rt-urls {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-/* 圖片動畫：選好封面後出現在工具列上方的設定列 */
-.anim-panel {
-  display: flex; gap: 10px; align-items: flex-start;
-  padding: 8px 10px; margin-bottom: 6px;
-  background: var(--card); border: 1px solid var(--border); border-radius: 12px;
-}
-.anim-thumb { width: 64px; height: 64px; object-fit: cover; border-radius: 8px; flex: 0 0 auto; }
-.anim-body { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
-.anim-row { display: flex; gap: 6px; flex-wrap: nowrap; overflow-x: auto; }
-.anim-row::-webkit-scrollbar { height: 0; }
-.chip {
-  flex: 0 0 auto; height: 30px; padding: 0 10px;
-  background: var(--card); color: var(--fg);
-  border: 1px solid var(--border); border-radius: 999px;
-  font-family: inherit; font-size: 12px; line-height: 1;
-}
-.chip.on, .chip.go { background: var(--primary); color: var(--primary-fg); border-color: var(--primary); }
-.chip:disabled { opacity: 0.5; }
 
 /* ---- 0.49.0：CEO 麥克風、佇列、變更視窗、HTML 預覽 ---- */
 .tool.mic-on {
@@ -907,11 +772,6 @@ button.source {
   white-space: pre;
   background: var(--bg-soft, rgba(127, 127, 127, 0.08));
   border-radius: 6px;
-}
-.mem-row {
-  padding: 6px 8px;
-  border: 1px solid var(--border, #ddd);
-  border-radius: 8px;
 }
 .html-preview-overlay {
   position: fixed;
@@ -961,3 +821,11 @@ button.source {
 }
 
 .report-card{margin-top:10px;padding-bottom:10px}.report-card-loc{padding:8px 12px 0;font-size:12.5px;color:var(--muted);overflow-wrap:anywhere}.report-card-actions{padding:8px 12px 0;margin-left:0}
+
+/* v0.50.92：切換鈕啟用態、提示文字、分頁紅點、鍵盤焦點 */
+.ghost.on { background: var(--primary); color: var(--primary-fg, #fff); border-color: var(--primary); }
+.hint { color: var(--muted); font-size: 13px; line-height: 1.5; }
+.tab-dot { position: absolute; top: 0; right: 2px; width: 8px; height: 8px; border-radius: 50%; }
+.tab-dot.busy { background: var(--primary); }
+.tab-dot.unread { background: var(--danger, #dc2626); }
+:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }

@@ -5,6 +5,7 @@
 // 回傳既有那筆讓呼叫端改用 update_goal 補進度。沒有核准層。
 
 import { recordDiag, redactSecrets} from './diagnostics';
+import { makeId as makeUtilId } from './util';
 import { backupCorruptValue } from './storageCore';
 import { clearTombstone, recordTombstone, recordTombstones } from './tombstoneCore';
 
@@ -129,10 +130,6 @@ return [];
 }
 }
 
-export function getGoal(id: string): Goal | null {
-return load().find((g) => g.id === id) || null;
-}
-
 /** 依 id 或標題關鍵字找（update_goal 讓模型用標題也能指） */
 export function findGoal(query: string): Goal | null {
 const q = String(query?? '').trim();
@@ -145,12 +142,6 @@ goals.find((g) => normalizeGoalTitle(g.title) === key) ||
 goals.find((g) => g.title.includes(q)) ||
 null
 );
-}
-
-let idSeq = 0;
-function makeId(): string {
-idSeq += 1;
-return 'goal-' + Date.now().toString(36) + '-' + idSeq.toString(36) + Math.floor(Math.random() * 1296).toString(36);
 }
 
 export interface CreateGoalResult {
@@ -184,7 +175,7 @@ return { goal: existing, deduped: true};
 }
 const note = redactSecrets(String(input.note?? '').trim()).slice(0, MAX_NOTE);
 const goal: Goal = {
-id: makeId(),
+id: makeUtilId('goal-'),
 title,
 status: 'active',
 notes: note? [{ at: now, text: note}]: [],

@@ -122,10 +122,3 @@ export function splitSeries<T extends { provider?: string; model?: string }>(ent
   older.sort((a, b) => compareVersions(b.model, a.model));
   return { newest, older };
 }
-
-export function isOlderVersion<T extends { provider?: string; model?: string }>(
-  entry: T,
-  all: T[],
-): boolean {
-  return splitSeries(all).older.includes(entry);
-}

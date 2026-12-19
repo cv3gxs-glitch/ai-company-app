@@ -91,14 +91,14 @@ check('dedupe：手動合併不解除付費隔離', () => {
 // 每個自動入口都必須走單一可路由規則（原始碼回歸防線：
 // 這些模組有副作用無法在 Node 直接載入，用來源檢查守住入口不漏）
 const ENTRY_SOURCES = [
-  ['平行子代理 assignKeys', 'src/lib/parallel.ts', /isRoutableKey\(k\)/],
-  ['偵察員 pickLightKeys', 'src/lib/providerScout.ts', /isRoutableKey\(k\)/],
-  ['記憶萃取 pickLightKeys', 'src/lib/memoryExtract.ts', /isRoutableKey\(k\)/],
+  ['平行子代理 assignKeys', 'src/lib/parallel.ts', /routableTextKeys\(ctx\.keys\)/],
+  ['偵察員 pickLightKeys', 'src/lib/providerScout.ts', /eligibleKeys\(keys/],
+  ['記憶萃取 pickLightKeys', 'src/lib/memoryExtract.ts', /eligibleKeys\(/],
   ['能力探測 probe', 'src/lib/failureLearning.ts', /isRoutableKey\(k\)/],
-  ['聊天大腦 brains', 'src/lib/brains.ts', /isRoutableKey\(k\)/],
+  ['聊天大腦 brains', 'src/lib/brains.ts', /routableTextKeys\(keys\)/],
   ['聊天手動付費誠實訊息', 'src/lib/brains.ts', /paidIsolatedMessage\(key\)/],
   ['對話生圖 fallback', 'src/lib/tools.ts', /isRoutableKey\(k\)/],
-  ['CEO 生圖/翻譯/圓桌', 'src/lib/ceoTools.ts', /isRoutableKey\(k\)/],
+  ['CEO 生圖/翻譯/圓桌', 'src/lib/ceoTools.ts', /routableTextKeys\(keys\)/],
   ['生圖直連防線', 'src/lib/web.ts', /paidIsolated/],
   ['圓桌頁送出', 'src/pages/RoundtablePage.tsx', /isRoutableKey\(k\)/],
   ['CEO usableKeys', 'src/lib/ceoAgent.ts', /routableKeys\(keys\)/],

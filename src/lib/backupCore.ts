@@ -69,10 +69,6 @@ export const BACKUP_PREF_REGISTRY: Record<string, { secret?: boolean }> = {
 /** 登記過的 secret 前綴（免費 API 偵察員幫使用者註冊時產生的帳號密碼） */
 export const BACKUP_SECRET_PREFIXES = ['scout_provider_password_'];
 
-export const BACKUP_SECRET_KEYS = new Set(
-  Object.entries(BACKUP_PREF_REGISTRY).filter(([, v]) => v.secret).map(([k]) => k),
-);
-
 /**
  * 這個 Preferences key 能不能進備份包：白名單註冊表決定，
  * 沒登記的新 key 一律不進（v0.50.89 起不再用 ai_company_ 前綴放行）。
@@ -106,8 +102,6 @@ export const BACKUP_LOCAL_REGISTRY: Record<string, { secret?: boolean }> = {
 
 /** 登記過的 localStorage 前綴（拖曳排序） */
 export const BACKUP_LOCAL_PREFIXES = ['ai_company_drag_order_v1_'];
-
-export const BACKUP_LOCAL_KEYS = Object.keys(BACKUP_LOCAL_REGISTRY);
 
 export function isBackupLocalKey(key: string): boolean {
   if (!key || key.endsWith('_corrupt') || key.endsWith('_bak')) return false;
@@ -204,14 +198,6 @@ function parseJson<T>(raw: string | undefined, fallback: T): T {
   } catch {
     return fallback;
   }
-}
-
-function isNonEmpty(v: unknown): boolean {
-  if (v === null || v === undefined) return false;
-  if (typeof v === 'string') return v.trim().length > 0;
-  if (Array.isArray(v)) return v.length > 0;
-  if (typeof v === 'object') return Object.keys(v as object).length > 0;
-  return true;
 }
 
 /** 陣列型 pref key 對應的墓碑種類（刪除傳播用） */

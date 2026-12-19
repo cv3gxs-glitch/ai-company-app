@@ -1,6 +1,6 @@
 import { Capacitor } from '@capacitor/core';
 import { Directory, Filesystem } from '@capacitor/filesystem';
-import { registerArtifact, type ArtifactKind } from './artifactBus';
+import { listArtifacts, registerArtifact, type ArtifactKind } from './artifactBus';
 
 /**
  * 對話裡的圖片、語音、影片不要用 base64 dataURL 整包塞進 Preferences
@@ -28,6 +28,9 @@ export async function persistDataUrl(dataUrl: string, baseName = 'media'): Promi
   if (!Capacitor.isNativePlatform()) return dataUrl;
   const m = /^data:([^;]+);base64,(.*)$/s.exec(dataUrl);
   if (!m) return dataUrl;
+  // 單檔上限 25MB：超過不落檔、不登記（保留 dataURL 顯示，不無限吃空間）
+  if (m[2].length > 34_000_000) return dataUrl;
+  void cleanupOrphanMedia();
   try {
     const fileName =
       baseName + '-' + Date.now() + '-' + Math.random().toString(36).slice(2, 7) + '.' + extFor(m[1]);
@@ -106,5 +109,42 @@ export async function toDataUrl(src: string): Promise<string> {
     });
   } catch {
     return src;
+  }
+}
+
+let lastOrphanCleanup = 0;
+/**
+ * 孤兒清理（安全版）：只看 App 自己的 media/reports 目錄，
+ * 只刪超過 30 天、且產物索引沒引用的檔案，每次最多 20 個、一天最多跑一次。
+ */
+async function cleanupOrphanMedia(): Promise<void> {
+  const now = Date.now();
+  if (now - lastOrphanCleanup < 86_400_000) return;
+  lastOrphanCleanup = now;
+  try {
+    const referenced = new Set(
+      listArtifacts({ limit: 500 }).map((a) => a.locator.split('/').pop() || ''),
+    );
+    let deleted = 0;
+    for (const dir of ['AI智能公司/media', 'AI智能公司/reports']) {
+      if (deleted >= 20) break;
+      const listing = await Filesystem.readdir({ path: dir, directory: Directory.Data }).catch(
+        () => null,
+      );
+      if (!listing) continue;
+      for (const file of listing.files) {
+        if (deleted >= 20) break;
+        if (file.type !== 'file' || referenced.has(file.name)) continue;
+        const mtime = typeof file.mtime === 'number' ? file.mtime : 0;
+        if (!mtime || now - mtime < 30 * 86_400_000) continue;
+        await Filesystem.deleteFile({ path: dir + '/' + file.name, directory: Directory.Data })
+          .then(() => {
+            deleted += 1;
+          })
+          .catch(() => undefined);
+      }
+    }
+  } catch {
+    /* 清理失敗不影響使用 */
   }
 }

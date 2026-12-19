@@ -21,8 +21,6 @@ export interface ImageHit {
 }
 
 export interface WebToolSettings {
-  /** 生圖來源：auto＝有金鑰就用金鑰、沒有就用免費服務 */
-  imageSource: 'free' | 'key' | 'auto';
   imageKeyId: string;
   searchSource: 'free' | 'key';
   googleKey: string;
@@ -30,12 +28,27 @@ export interface WebToolSettings {
 }
 
 export const DEFAULT_WEB_SETTINGS: WebToolSettings = {
-  imageSource: 'auto',
   imageKeyId: '',
   searchSource: 'free',
   googleKey: '',
   googleCx: '',
 };
+
+interface GoogleCseItem {
+  title?: unknown;
+  snippet?: unknown;
+  link?: unknown;
+  displayLink?: unknown;
+}
+interface DdgImageRow {
+  thumbnail?: unknown;
+  image?: unknown;
+  title?: unknown;
+  source?: unknown;
+}
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return !!v && typeof v === 'object';
+}
 
 const UA =
   'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36';
@@ -179,9 +192,10 @@ async function googleCse(q: string, key: string, cx: string, max: number, images
       '&q=' + encodeURIComponent(q);
     const res = await fetch(url, { signal });
     if (!res.ok) return [];
-    const data = await res.json();
-    const items = Array.isArray(data?.items) ? data.items : [];
-    return items.map((it: any) => ({
+    const data: unknown = await res.json();
+    const items: GoogleCseItem[] =
+      isRecord(data) && Array.isArray(data.items) ? (data.items as GoogleCseItem[]) : [];
+    return items.map((it) => ({
       title: String(it.title || ''),
       snippet: String(it.snippet || ''),
       url: String(it.link || ''),
@@ -256,12 +270,13 @@ export async function imageSearch(q: string, settings: WebToolSettings, signal?:
       { signal: sig, headers: { 'User-Agent': UA, Accept: 'application/json', Referer: 'https://duckduckgo.com/' } },
     );
     if (!res.ok) return [];
-    const data = await res.json();
-    const rows = Array.isArray(data?.results) ? data.results : [];
+    const data: unknown = await res.json();
+    const rows: DdgImageRow[] =
+      isRecord(data) && Array.isArray(data.results) ? (data.results as DdgImageRow[]) : [];
     return rows
-      .filter((r: any) => r?.thumbnail && r?.image)
+      .filter((r) => typeof r?.thumbnail === 'string' && typeof r?.image === 'string')
       .slice(0, 24)
-      .map((r: any) => ({
+      .map((r) => ({
         thumb: String(r.thumbnail),
         full: String(r.image),
         title: String(r.title || ''),

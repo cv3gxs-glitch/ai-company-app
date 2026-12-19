@@ -17,29 +17,4 @@ export function backupCorruptValue(key: string, raw: string): boolean {
 }
 
 /** 讀 localStorage JSON 陣列；損壞／非陣列先備份 _corrupt 再回 [] */
-export function loadJsonArray(key: string): unknown[] {
-  let raw: string | null = null;
-  try {
-    raw = localStorage.getItem(key);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw) as unknown;
-    if (!Array.isArray(parsed)) {
-      backupCorruptValue(key, raw);
-      return [];
-    }
-    return parsed;
-  } catch {
-    if (raw) backupCorruptValue(key, raw);
-    return [];
-  }
-}
-
 /** 寫 localStorage，回傳是否成功 */
-export function saveJsonValue(key: string, value: unknown): boolean {
-  try {
-    localStorage.setItem(key, JSON.stringify(value));
-    return true;
-  } catch {
-    return false;
-  }
-}

@@ -13,28 +13,6 @@ export interface CapabilityEntry {
   heavy?: boolean;
 }
 
-export const CAPABILITY_CATALOG: CapabilityEntry[] = [
-  { id: 'cloud_chat', name: '雲端模型聊天／推理', category: 'cloud', description: '所有已設定金鑰的模型（寫程式、規劃、分析、看圖）' },
-  { id: 'cloud_image', name: '雲端生圖', category: 'cloud', description: '用有生圖能力的金鑰生成圖片' },
-  { id: 'local_llm', name: '地端 Gemma 4 E2B', category: 'local', description: '離線文字問答與看圖，可當圓桌成員' },
-  { id: 'local_image', name: '地端 iris-3b 生圖', category: 'local', description: '完全離線生圖（768×768）' },
-  { id: 'local_upscale', name: '地端 4x-UltraSharp', category: 'local', description: '把圖片放大 4 倍' },
-  { id: 'local_ocr', name: '地端 OCR（PP-OCRv5／ML Kit）', category: 'local', description: '辨識圖片裡的文字' },
-  { id: 'local_translate', name: '離線翻譯', category: 'local', description: '文字翻譯成指定語言，不用連網' },
-  { id: 'local_tts', name: '語音合成', category: 'local', description: '系統 TTS 朗讀或存成語音檔' },
-  { id: 'local_voiceclone', name: 'ZipVoice 聲音克隆', category: 'local', description: '用使用者設定的參考聲音念文字' },
-  { id: 'local_video', name: '地端 Wan 2.1 生影片', category: 'local', description: '文字生成無聲短片（很慢）', heavy: true },
-  { id: 'local_imagevideo', name: '地端圖片動畫 VACE', category: 'local', description: '把一張圖變成短片（很慢）', heavy: true },
-  { id: 'local_live', name: 'SenseVoice 即時聽譯', category: 'local', description: '麥克風收音即時轉文字與翻譯' },
-  { id: 'local_summary', name: '會議摘要', category: 'local', description: '選音檔轉文字並用地端模型摘要（很慢）', heavy: true },
-  { id: 'local_rag', name: '紀錄語意搜尋（EmbeddingGemma）', category: 'local', description: '搜尋與新增 App 內的紀錄' },
-  { id: 'local_manage', name: '地端模型管理', category: 'local', description: '查下載狀態、可用模型、下載缺少的模型', heavy: true },
-  { id: 'web_search', name: '上網搜尋與讀網頁', category: 'tool', description: '查即時資料、抓網頁正文、找圖片' },
-  { id: 'ask_model', name: '指定模型回答／交叉檢查', category: 'cloud', description: '叫某一顆雲端或地端模型回答子問題或檢查答案' },
-  { id: 'roundtable', name: '多 AI 圓桌討論', category: 'tool', description: '多顆模型＋資料研究一起討論出結論', heavy: true },
-  { id: 'artifacts', name: '產物串接', category: 'tool', description: '上一步生成的圖、音訊、文字可帶進下一個工具' },
-];
-
 export interface CapSnapshot {
   native: boolean;
   online: boolean;

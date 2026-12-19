@@ -5,9 +5,10 @@ import { PLANNING_ANGLES } from './roundtableLensCore';
 import { chat, pumpLlmTimers, type ChatMessage } from './llm';
 import { codingScore } from './brains';
 import { unzipSync } from 'fflate';
-import { isCodingOnlyKey, isNonTextKey, keyPurposes, keyVision, type AppSettings, type KeyEntry } from './store';
+import { isCodingOnlyKey, isNonTextKey, type AppSettings, type KeyEntry } from './store';
 import { modelStats, modelStatsKey, recordPerf } from './perf';
-import { capabilityPriorForModel, diversifyRanked, estimatePromptTokens, rankCandidates, softCapTokens, tpmBudgetFor } from './modelRouter';
+import { capabilityPriorForModel, diversifyRanked, estimatePromptTokens, softCapTokens, tpmBudgetFor } from './modelRouter';
+import { rankKeys, toRouteCandidate } from './routeCandidate';
 import { recordDiag, recordError } from './diagnostics';
 import { formatMemoryPrompt } from './memoryProfile';
 import { formatSkillsPrompt } from './skillStore';
@@ -45,7 +46,6 @@ import {
   PLAN_ALLOWED_TOOL_NAMES,
   PLAN_BLOCKED_WRITE_TOOL_NAMES,
   TOOL_INTENT_LABELS,
-  TOOL_NAMES,
   getToolDef,
   isToolLoaded,
   selectToolGroups,
@@ -100,10 +100,8 @@ import { formatCapabilitySnapshot, snapshotCapabilities } from './ceoCapabilitie
 import { addRepoHistory, addRepoNote, formatProjectMap, formatRepoMemory, getRepoMemory, rememberRepoSummary, updateRepoProjectMap, type ProjectMap } from './ceoMemory';
 import {
   formatModelMemoryPrompt,
-  getModelMemory,
   listModelMemories,
   modelCompileStats,
-  modelIdentityOf,
   modelMemoryKey,
   parseTooLargeError,
   recordModelCompileResult,
@@ -152,8 +150,6 @@ import {
   type CeoRequirementCheck,
   type CeoVerification,
   type CeoPlan,
-  type CeoPlanOption,
-  type CeoPlanStep,
   type CeoTask,
   type CeoTaskKind,
 } from './ceoStore';
@@ -234,7 +230,6 @@ import {
   type ImportantKind,
   type VerificationBadge,
 } from './verifierCore';
-import { healthRecordFor } from './failureLearningCore';
 import {
   ensureSourceAppendix,
   extractSources,
@@ -596,27 +591,15 @@ async function runCrossModelVerification(
     const cooldowns = await currentCooldowns();
     const order = ctx.settings.brainOrder ?? [];
     const ranked = rankVerifierCandidates(
-      usable.map((k, i) => {
-        const stats = modelStats(modelStatsKey(k.provider, k.model), k.label || k.model);
-        const health = healthRecordFor(k.provider, k.model);
-        return {
-          id: k.id,
-          provider: k.provider,
-          model: k.model,
-          label: k.label,
-          vision: keyVision(k),
-          purposes: keyPurposes(k),
-          reserve: k.roster === 'reserve',
-          paidIsolated: !!k.paidIsolated,
-        quarantine: !!k.quarantine || !!k.demoted || !!health?.demoted,
-          healthScore: health?.score ?? null,
+      usable.map((k, i) =>
+        toRouteCandidate(k, {
           priority: order.indexOf(k.id) < 0 ? 1000 + i : order.indexOf(k.id),
           capabilityScore:
             capabilityPriorForModel(k.provider, k.model) +
             memoryRankAdjust(memories[modelMemoryKey(k)], false),
-          stats: { ...stats, cooldownUntil: cooldowns[k.id] || null },
-        };
-      }),
+          cooldownUntil: cooldowns[k.id] || null,
+        }),
+      ),
       { provider: authorKey?.provider, id: ctx.activeModelKeyId || authorKey?.id },
       { estimatedPromptTokens: estimatePromptTokens(input, verifierSystemPrompt()) },
     );
@@ -974,13 +957,13 @@ async function maybePlanningRoundtable(ctx: RunCtx, intentMode: CeoIntentMode): 
     }
     // 既有圓桌 infra：輕量排序＋供應商多樣性重排，挑前 2–3 顆不同模型
     const ordered = autoOrderedKeys(ctx.keys, ctx.settings, 'light', memories);
-    const ranked = rankCandidates(
-      ordered.map((k, i) => ({ id: k.id, provider: k.provider, model: k.model, label: k.label, purposes: keyPurposes(k), priority: i, quarantine: !!k.quarantine || !!k.demoted, reserve: k.roster === 'reserve' })),
+    const ranked = rankKeys(
+      ordered,
       { kind: 'roundtable', estimatedPromptTokens: estimatePromptTokens(ctx.task.requirement.slice(0, 3000)), reservedOutputTokens: 500 },
-      { ordering: 'priority' },
-    );
+      { ordering: 'priority', prefiltered: true },
+    ).filter((x) => x.ranked.eligible);
     const byId = new Map(ordered.map((k) => [k.id, k]));
-    const panel = diversifyRanked(ranked)
+    const panel = diversifyRanked(ranked.map((x) => x.ranked))
       .map((r) => byId.get(r.candidate.id))
       .filter((k): k is KeyEntry => !!k)
       .slice(0, ROUNDTABLE_MAX_PANEL);
@@ -1188,49 +1171,45 @@ function autoOrderedKeys(
         ? settings.ceoCodingModel.slice(4)
         : ''
       : '';
-  const ranked = rankCandidates(
-    usable.map((k) => {
-      const mem = memOf(k);
-      const stats = modelStats(modelStatsKey(k.provider, k.model), k.label || k.model);
-      return {
-        id: k.id,
-        provider: k.provider,
-        model: k.model,
-        label: k.label,
-        vision: keyVision(k),
-        purposes: keyPurposes(k),
-        reserve: k.roster === 'reserve',
-        paidIsolated: !!k.paidIsolated,
-        quarantine: !!k.quarantine || !!k.demoted,
-        priority: idx(k),
-        pinned: !!prefId && k.id === prefId,
-        capabilityScore:
-          purpose === 'general'
-            ? capabilityPriorForModel(k.provider, k.model) + memoryRankAdjust(mem, false)
-            : codingScore(k) + memoryRankAdjust(mem, true),
-        compileRank: purpose === 'coding' ? modelCompileStats(mem).rank : undefined,
-        fallbackLatencyMs: 5000 + idx(k) * 120 + staticLightScore(k) * 50,
-        stats: {
-          // light 實測延遲以模型記憶為準（跨 session），其餘用 perf 即時統計
+  const ranked = rankKeys(
+    usable,
+    { kind: purpose, estimatedPromptTokens: budgetOpts.estimatedPromptTokens, reservedOutputTokens: budgetOpts.reservedOutputTokens },
+    {
+      prefiltered: true,
+      brainOrder: order,
+      pinnedId: prefId || undefined,
+      capabilityScoreOf: (k) =>
+        purpose === 'general'
+          ? capabilityPriorForModel(k.provider, k.model) + memoryRankAdjust(memOf(k), false)
+          : codingScore(k) + memoryRankAdjust(memOf(k), true),
+      compileRankOf: (k) => (purpose === 'coding' ? modelCompileStats(memOf(k)).rank : undefined),
+      fallbackLatencyOf: (k) => 5000 + idx(k) * 120 + staticLightScore(k) * 50,
+      statsOf: (k) => {
+        const mem = memOf(k);
+        const stats = modelStats(modelStatsKey(k.provider, k.model), k.label || k.model);
+        return {
           samples: purpose === 'light' ? mem?.latencySamples || 0 : stats.samples,
           avgLatencyMs: purpose === 'light' ? mem?.avgLatencyMs ?? null : stats.avgLatencyMs,
           successRate: stats.successRate,
-          // 冷卻不在這層排序（游標/輪替需完整清單），由 orderedCandidates 統一避開
           cooldownUntil: null,
-        },
-      };
-    }),
-    { kind: purpose, estimatedPromptTokens: budgetOpts.estimatedPromptTokens, reservedOutputTokens: budgetOpts.reservedOutputTokens },
-    purpose === 'light'
-      ? { ordering: 'latency', exactLatency: true }
-      : purpose === 'general'
-        ? order.length > 0
-          ? { ordering: 'priority' }
-          : { preference: settings.routingPreference ?? 'balanced' }
-        : { ordering: 'capability' },
+        };
+      },
+      ...(purpose === 'light'
+        ? { ordering: 'latency' as const, exactLatency: true }
+        : purpose === 'general'
+          ? order.length > 0
+            ? { ordering: 'priority' as const }
+            : { preference: settings.routingPreference ?? 'balanced' }
+          : { ordering: 'capability' as const }),
+    },
   );
-  const byId = new Map(usable.map((k) => [k.id, k]));
-  return ranked.map((r) => byId.get(r.candidate.id)).filter((k): k is KeyEntry => !!k);
+  const list = ranked.map((x) => x.key);
+  // 釘選的免費寫程式模型排第一（付費釘選已被 usable 擋下，initTaskModelOffset 會誠實說明）
+  if (prefId) {
+    const i = list.findIndex((k) => k.id === prefId);
+    if (i > 0) list.unshift(list.splice(i, 1)[0]);
+  }
+  return list;
 }
 
 function memoryMapOf(list: ModelMemory[]): Record<string, ModelMemory> {
@@ -1291,7 +1270,6 @@ function orderedCandidates(
   memories: Record<string, ModelMemory> = {},
   budgetOpts: { estimatedPromptTokens?: number; reservedOutputTokens?: number } = {},
 ): KeyEntry[] {
-  const usable = usableKeys(keys);
   const lockedId = lockedChoiceKeyId(choice);
   if (lockedId) {
     // 使用者手動指定就只用那一顆：覆蓋用途標籤與 TPM 預算，不排序、不輪替。
@@ -1307,33 +1285,20 @@ function orderedCandidates(
   }
   // 看圖優先＋冷卻避開交給統一 ModelRouter 判定；fallback 語意不變：
   // 不看圖的仍保留在後面備援；有未冷卻者就剔除冷卻中，全部冷卻則全保留。
-  const ranked = rankCandidates(
-    list.map((k, i) => ({
-      id: k.id,
-      provider: k.provider,
-      model: k.model,
-      label: k.label,
-      vision: keyVision(k),
-      purposes: keyPurposes(k),
-      reserve: k.roster === 'reserve',
-      paidIsolated: !!k.paidIsolated,
-        quarantine: !!k.quarantine || !!k.demoted,
-      priority: i,
-      stats: { cooldownUntil: cooldowns[k.id] || null },
-    })),
+  const ranked = rankKeys(
+    list,
     { kind: purpose, needsVision: needVision, estimatedPromptTokens: budgetOpts.estimatedPromptTokens, reservedOutputTokens: budgetOpts.reservedOutputTokens },
-    { ordering: 'priority' },
+    { ordering: 'priority', prefiltered: true, cooldowns },
   );
-  const byId = new Map(list.map((k) => [k.id, k]));
   const ordered = ranked
     .slice()
     .sort(
       (a, b) =>
-        Number(b.eligible) - Number(a.eligible) ||
-        Number(a.visionMismatch) - Number(b.visionMismatch) ||
-        a.candidate.priority! - b.candidate.priority!,
+        Number(b.ranked.eligible) - Number(a.ranked.eligible) ||
+        Number(a.ranked.visionMismatch) - Number(b.ranked.visionMismatch) ||
+        (a.ranked.candidate.priority ?? 0) - (b.ranked.candidate.priority ?? 0),
     )
-    .map((r) => ({ key: byId.get(r.candidate.id)!, inCooldown: r.inCooldown }));
+    .map((x) => ({ key: x.key, inCooldown: x.ranked.inCooldown }));
   const available = ordered.filter((o) => !o.inCooldown);
   return (available.length > 0 ? available : ordered).map((o) => o.key);
 }
@@ -1395,6 +1360,13 @@ async function initTaskModelOffset(
     memories = memoryMapOf(await listModelMemories());
   } catch {
     memories = {};
+  }
+  // 釘選到付費隔離模型：不試用（batch1 規則），誠實說明並改用免費模型
+  if ((purpose === 'coding' || purpose === 'planning') && (settings.ceoCodingModel || '').startsWith('key:')) {
+    const pinned = keys.find((k) => k.id === settings.ceoCodingModel.slice(4));
+    if (pinned?.paidIsolated) {
+      logTask(taskId, 'model', paidIsolatedMessage(pinned) + ' 本次改用免費模型。');
+    }
   }
   // 先記住排序起點（memory 會影響排序），之後 callModel 也照同一份記憶排
   const list = autoOrderedKeys(keys, settings, purpose, memories);
@@ -2019,12 +1991,6 @@ function earlierDigest(limit = 40): string {
 
 function prependHistory(ctx: RunCtx, history: ChatMessage[]): void {
   if (history.length > 0) ctx.messages.push(...history);
-}
-
-function historyToText(history: ChatMessage[]): string {
-  return history
-    .map((m) => (m.role === 'user' ? '使用者：' : '助理：') + (typeof m.content === 'string' ? m.content : ''))
-    .join('\n\n');
 }
 
 // ---------------------------------------------------------------------------

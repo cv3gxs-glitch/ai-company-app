@@ -28,14 +28,19 @@ export async function saveReportArtifact(input: {
   taskId?: string;
 }): Promise<SavedReport> {
   const title = input.title || 'CEO 報告';
-  const fileName = reportFileName(title, input.markdown);
+  // 檔案上限 2MB：超過截斷並在檔尾明說，不無限長
+  const markdown =
+    input.markdown.length > 2_000_000
+      ? input.markdown.slice(0, 2_000_000) + '\n\n（報告超過 2MB，檔案已截斷；完整內容在對話裡）'
+      : input.markdown;
+  const fileName = reportFileName(title, markdown);
   let uri: string | undefined;
   let location = '紀錄（RAG）與產物索引';
   if (Capacitor.isNativePlatform()) {
     try {
       const written = await Filesystem.writeFile({
         path: 'AI智能公司/reports/' + fileName,
-        data: input.markdown,
+        data: markdown,
         directory: Directory.Data,
         recursive: true,
         encoding: Encoding.UTF8,
@@ -81,7 +86,7 @@ export async function saveReportArtifact(input: {
     label: title,
     locatorType: uri ? 'file' : 'storage-ref',
     locator: uri || 'report:ceo:' + fileName,
-    sizeBytes: input.markdown.length,
+    sizeBytes: markdown.length,
     mime: 'text/markdown',
   });
   return {
@@ -94,24 +99,50 @@ export async function saveReportArtifact(input: {
   };
 }
 
-/** 開啟／下載／分享報告檔：原生開系統分享面板（可存到檔案或傳出去），網頁直接下載 */
-export async function shareReportFile(report: {
-  title: string;
-  fileName: string;
-  uri?: string;
-  markdown?: string;
-}): Promise<void> {
-  if (Capacitor.isNativePlatform() && report.uri) {
+type ReportFileInput = { title: string; fileName: string; uri?: string; markdown?: string };
+
+function downloadBlob(report: ReportFileInput): void {
+  if (!report.markdown) throw new Error('報告內容不在手邊，無法下載');
+  const blob = new Blob([report.markdown], { type: 'text/markdown;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = report.fileName;
+  a.click();
+  window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+}
+
+/** 下載：原生寫到文件資料夾並回傳位置；網頁觸發瀏覽器下載 */
+export async function downloadReportFile(report: ReportFileInput): Promise<string> {
+  if (Capacitor.isNativePlatform()) {
+    if (!report.markdown) throw new Error('報告內容不在手邊，無法下載');
+    await Filesystem.writeFile({
+      path: 'AI智能公司/reports/' + report.fileName,
+      data: report.markdown,
+      directory: Directory.Documents,
+      recursive: true,
+      encoding: Encoding.UTF8,
+    });
+    return '已存到文件/AI智能公司/reports/' + report.fileName;
+  }
+  downloadBlob(report);
+  return '已開始下載 ' + report.fileName;
+}
+
+/** 分享：原生開系統分享面板；網頁用 Web Share，沒有就誠實改下載並說明 */
+export async function shareReportFile(report: ReportFileInput): Promise<string> {
+  if (Capacitor.isNativePlatform()) {
+    if (!report.uri) throw new Error('報告檔案不存在，無法分享（可改用下載）');
     await Share.share({ title: report.title, files: [report.uri], dialogTitle: report.title });
-    return;
+    return '';
   }
-  if (report.markdown) {
-    const blob = new Blob([report.markdown], { type: 'text/markdown;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = report.fileName;
-    a.click();
-    window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+  const nav = navigator as Navigator & {
+    share?: (data: { title?: string; text?: string }) => Promise<void>;
+  };
+  if (nav.share && report.markdown) {
+    await nav.share({ title: report.title, text: report.markdown.slice(0, 100000) });
+    return '';
   }
+  downloadBlob(report);
+  return '這個瀏覽器不支援分享，已改為下載 ' + report.fileName;
 }

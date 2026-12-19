@@ -4,6 +4,7 @@
 // 沒有核准層：背景萃取（memoryExtract）直接寫入，使用者在設定頁可查看／刪除／清除。
 
 import { recordDiag, redactSecrets} from './diagnostics';
+import { makeId as makeUtilId } from './util';
 import { backupCorruptValue } from './storageCore';
 import {
 clearTombstone,
@@ -149,12 +150,6 @@ return [];
 }
 }
 
-let idSeq = 0;
-function makeId(): string {
-idSeq += 1;
-return 'mem-' + Date.now().toString(36) + '-' + idSeq.toString(36) + Math.floor(Math.random() * 1296).toString(36);
-}
-
 export interface MemoryInput {
 category: MemoryCategory;
 subject: string;
@@ -197,7 +192,7 @@ clearTombstone('memory', existing.id, identity, now);
 return existing;
 }
 const entry: MemoryEntry = {
-id: makeId(),
+id: makeUtilId('mem-'),
 category: input.category,
 subject,
 text,

@@ -46,12 +46,6 @@ export function compileErrorDigest(log: string): string[] {
   return out;
 }
 
-export function fingerprintOf(log: string): string {
-  const lines = log.split('\n').map((l) => l.trim());
-  const key = lines.filter((l) => /error|failed|exception|unresolved/i.test(l)).slice(-8).join(' | ');
-  return (key || lines.slice(-8).join(' | ')).slice(0, 500);
-}
-
 /** 編譯錯誤分類：billing/infra 不要自動修程式，code 才修 */
 export type BuildErrorKind = 'billing' | 'infra' | 'signing' | 'code' | 'unknown';
 export function classifyBuildError(log: string): BuildErrorKind {

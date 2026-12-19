@@ -113,6 +113,3 @@ export function formatVideoLogEntry(e: VideoLogEntry): string {
   return when + ' · ' + e.kind + ' · ' + e.backend + ' · ' + e.size + '、' + e.frames + ' 幀、' + e.steps + ' 步 · ' + result;
 }
 
-export function isVideoLogBusy(e: VideoLogEntry): boolean {
-  return (e.status || (e.ok ? 'done' : 'failed')) === 'running';
-}

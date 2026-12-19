@@ -10,7 +10,8 @@
 //   否則直接備援；晉升後重算，贏不過現任就回備援。
 import { capabilityPriorForModel, purposesForModel, type ModelPurposeTag } from './modelRouter.ts';
 import { compareVersions, seriesKey } from './modelSeriesCore.ts';
-import { canonicalProviderId } from './keyDedupeCore.ts';
+import { entryGroupKey } from './keyDedupeCore.ts';
+import { visionForModel } from './modelRouter.ts';
 import type { KeyEntry } from './store.ts';
 
 export const MAX_ACTIVE_PER_PROVIDER = 6;
@@ -66,7 +67,7 @@ export function rosterScore(k: KeyEntry, stats?: RosterStats): number {
   if (typeof stats?.healthScore === 'number') score += (stats.healthScore - 50) / 5;
   if (k.quarantine) score -= 12; // 挑戰者要明顯更好才擠掉現任
   if (k.demoted) score -= 25;
-  score += Math.min(10, purposesForModel(k.provider, k.model, k.vision).length * 2);
+  score += Math.min(10, purposesForModel(k.provider, k.model, k.vision ?? visionForModel(k.provider, k.model) ?? undefined).length * 2);
   return score;
 }
 
@@ -86,7 +87,7 @@ export function applyEliteRoster(
   statsById: Map<string, RosterStats> = new Map(),
 ): RosterResult {
   const pool = keys.filter(
-    (k) => k.model?.trim() && !k.paidIsolated && purposesForModel(k.provider, k.model, k.vision).length > 0,
+    (k) => k.model?.trim() && !k.paidIsolated && purposesForModel(k.provider, k.model, k.vision ?? visionForModel(k.provider, k.model) ?? undefined).length > 0,
   );
   const scoreOf = (k: KeyEntry) => rosterScore(k, statsById.get(k.id));
   const reserveReason = new Map<string, string>();
@@ -97,7 +98,7 @@ export function applyEliteRoster(
   // 1) 變體合併：同供應商＋同基礎模型只留最好一顆候選，其餘備援
   const variantGroups = new Map<string, KeyEntry[]>();
   for (const k of pool) {
-    const key = canonicalProviderId(k.provider) + '|' + baseModelKey(k.model);
+    const key = entryGroupKey(k) + '|' + baseModelKey(k.model);
     const list = variantGroups.get(key) || [];
     list.push(k);
     variantGroups.set(key, list);
@@ -121,7 +122,7 @@ export function applyEliteRoster(
   }
   const crossWinners: KeyEntry[] = [];
   for (const list of baseGroups.values()) {
-    const providers = new Set(list.map((k) => canonicalProviderId(k.provider)));
+    const providers = new Set(list.map((k) => entryGroupKey(k)));
     if (providers.size <= MAX_PROVIDERS_PER_BASE_MODEL) {
       crossWinners.push(...list);
       continue;
@@ -129,7 +130,7 @@ export function applyEliteRoster(
     const sorted = [...list].sort((a, b) => scoreOf(b) - scoreOf(a));
     const keptProviders = new Set<string>();
     for (const k of sorted) {
-      const prov = canonicalProviderId(k.provider);
+      const prov = entryGroupKey(k);
       if (activeIds.has(k.id) || keptProviders.has(prov) || keptProviders.size < MAX_PROVIDERS_PER_BASE_MODEL) {
         keptProviders.add(prov);
         crossWinners.push(k);
@@ -143,13 +144,17 @@ export function applyEliteRoster(
   //    同系列舊版先讓位（最新版優先，舊版備援）。
   const byProvider = new Map<string, KeyEntry[]>();
   for (const k of crossWinners) {
-    const prov = canonicalProviderId(k.provider);
+    const prov = entryGroupKey(k);
     const list = byProvider.get(prov) || [];
     list.push(k);
     byProvider.set(prov, list);
   }
-  for (const list of byProvider.values()) {
+  for (const [groupKey, list] of byProvider.entries()) {
     const protectedHere = list.filter((k) => activeIds.has(k.id));
+    // 名額扣除該組全部受保護條目（含變體/跨家階段被擠掉但仍 active 者）
+    const protectedInGroup = pool.filter(
+      (k) => entryGroupKey(k) === groupKey && activeIds.has(k.id),
+    ).length;
     const candidates = list.filter((k) => !activeIds.has(k.id));
     // 同系列只留最新版進候選（手動/釘選已在 active，不受影響）
     const seriesGroups = new Map<string, KeyEntry[]>();
@@ -167,10 +172,10 @@ export function applyEliteRoster(
       seriesWinners.push(sorted[0]);
       for (const k of sorted.slice(1)) reserveReason.set(k.id, '同系列舊版備援');
     }
-    const slots = Math.max(0, MAX_ACTIVE_PER_PROVIDER - protectedHere.length);
+    const slots = Math.max(0, MAX_ACTIVE_PER_PROVIDER - protectedInGroup);
     const covered = new Set<ModelPurposeTag>();
     for (const k of protectedHere) {
-      for (const p of purposesForModel(k.provider, k.model, k.vision)) covered.add(p);
+      for (const p of purposesForModel(k.provider, k.model, k.vision ?? visionForModel(k.provider, k.model) ?? undefined)) covered.add(p);
     }
     const remaining = [...seriesWinners];
     const picked: KeyEntry[] = [];
@@ -180,7 +185,7 @@ export function applyEliteRoster(
       if (picked.length >= slots) break;
       if (covered.has(purpose)) continue;
       const eligible = remaining
-        .filter((k) => purposesForModel(k.provider, k.model, k.vision).includes(purpose))
+        .filter((k) => purposesForModel(k.provider, k.model, k.vision ?? visionForModel(k.provider, k.model) ?? undefined).includes(purpose))
         .sort((a, b) => scoreOf(b) - scoreOf(a));
       if (!eligible.length) continue;
       const winner = eligible[0];
@@ -209,7 +214,7 @@ export function applyEliteRoster(
       paid++;
       return k.roster ? { ...k, roster: undefined, rosterReason: undefined } : k;
     }
-    if (!pool.includes(k)) return k;
+    if (!pool.includes(k)) return k.roster ? { ...k, roster: undefined, rosterReason: undefined } : k;
     const isActive = activeIds.has(k.id);
     if (isActive) active++;
     else reserve++;

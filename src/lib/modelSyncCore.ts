@@ -2,7 +2,7 @@
 // 不 import 任何有副作用的模組，Node runtime test 可直接載入。
 import { purposesForModel } from './modelRouter.ts';
 import type { KeyEntry } from './store.ts';
-import { canonicalProviderId, dedupeKeyEntries, normalizeEndpoint } from './keyDedupeCore.ts';
+import { canonicalProviderId, dedupeKeyEntries, entryGroupKey } from './keyDedupeCore.ts';
 import { classifyDiscoveredModel } from './paidModelCore.ts';
 
 export { canonicalProviderId, dedupeKeyEntries };
@@ -15,16 +15,12 @@ export interface DiscoveredModel {
 export const MAX_AUTO_PER_PROVIDER = 30; // 含備援庫；主力上限 6 由 eliteRosterCore 管
 export const MISS_LIMIT = 3;
 
-function keyVisionOf(k: KeyEntry): boolean {
-  return typeof k.vision === 'boolean' ? k.vision : false;
-}
-
 // ---------------------------------------------------------------------------
 // Provider 模型清單解析（各家格式不同）
 // ---------------------------------------------------------------------------
 
 /** 解析各 provider 的模型清單回應；認不得的格式回空陣列（呼叫端保留內建清單） */
-export function parseModelList(provider: string, json: unknown): DiscoveredModel[] {
+export function parseModelList(_provider: string, json: unknown): DiscoveredModel[] {
   if (!json || typeof json !== 'object') return [];
   const root = json as Record<string, unknown>;
   const out: DiscoveredModel[] = [];
@@ -40,12 +36,15 @@ export function parseModelList(provider: string, json: unknown): DiscoveredModel
       if (!item || typeof item !== 'object') continue;
       // Gemini 原生格式 { models: [...] } 在下面；這裡也容忍 name 欄位
       const pricing = item.pricing as Record<string, unknown> | undefined;
-      const free =
-        typeof item.id === 'string' && item.id.endsWith(':free')
-          ? true
-          : pricing
-            ? Number(pricing.prompt ?? 1) === 0 && Number(pricing.completion ?? 1) === 0
-            : undefined;
+      // 價格資訊優先於 :free 標記（標了 free 但價格 >0 一樣付費隔離）
+      let free: boolean | undefined;
+      if (pricing && typeof pricing === 'object') {
+        const vals = Object.values(pricing)
+          .map((v) => Number(v))
+          .filter((v) => Number.isFinite(v));
+        if (vals.length) free = vals.every((v) => v === 0);
+      }
+      if (free === undefined && typeof item.id === 'string' && item.id.endsWith(':free')) free = true;
       push(item.id ?? item.name, free);
     }
   }
@@ -77,6 +76,42 @@ export function parseModelList(provider: string, json: unknown): DiscoveredModel
     if (!prev || (m.free && !prev.free)) seen.set(m.id, m);
   }
   return [...seen.values()];
+}
+
+export interface ModelListPage {
+  models: DiscoveredModel[];
+  /** 清單可能被截斷（分頁未抓完）：呼叫端不可據此判定模型消失 */
+  truncated: boolean;
+  /** 下一頁游標（provider 原生欄位），沒有就 null */
+  nextCursor: string | null;
+}
+
+/** 解析清單＋分頁資訊（OpenAI has_more/last_id、Cohere/Gemini next token、Cloudflare result_info） */
+export function parseModelListPage(provider: string, json: unknown): ModelListPage {
+  const models = parseModelList(provider, json);
+  if (!json || typeof json !== 'object') return { models, truncated: true, nextCursor: null };
+  const root = json as Record<string, unknown>;
+  let nextCursor: string | null = null;
+  let truncated = false;
+  const token =
+    root.next_page_token ?? root.nextPageToken ?? root.next_cursor ?? root.cursor;
+  if (typeof token === 'string' && token) nextCursor = token;
+  if (root.has_more === true) {
+    truncated = true;
+    const last = typeof root.last_id === 'string' ? root.last_id : models[models.length - 1]?.id;
+    if (last) nextCursor = last;
+  }
+  const info = root.result_info as Record<string, unknown> | undefined;
+  if (info && typeof info === 'object') {
+    const page = Number(info.page ?? 1);
+    const totalPages = Number(info.total_pages ?? 1);
+    if (Number.isFinite(page) && Number.isFinite(totalPages) && page < totalPages) {
+      truncated = true;
+      nextCursor = String(page + 1);
+    }
+  }
+  if (nextCursor) truncated = true;
+  return { models, truncated, nextCursor };
 }
 
 /** 模型清單端點：多數是 baseUrl + /models，少數要特例 */
@@ -154,6 +189,7 @@ export function mergeDiscovered(
   now: number,
   protectedIds: Set<string> = new Set(),
   preset?: { name: string; model: string },
+  opts: { truncated?: boolean } = {},
 ): MergeResult {
   const added: string[] = [];
   const removed: string[] = [];
@@ -163,10 +199,10 @@ export function mergeDiscovered(
 
   const provider = canonicalProviderId(source.provider);
   const discoveredIds = new Set(discovered.map((m) => m.id));
-  // canonical provider＋端點相同視為同一家（cohere/cohereCode 合併同步一次）
-  const sameProvider = (k: KeyEntry) =>
-    canonicalProviderId(k.provider) === provider &&
-    normalizeEndpoint(k.baseUrl) === normalizeEndpoint(source.baseUrl);
+  // 同一組（canonical provider＋端點＋金鑰 hash）才視為同一家：
+  // 多帳號同 provider 不同金鑰各自同步、互不誤判消失
+  const sourceGroup = entryGroupKey(source);
+  const sameProvider = (k: KeyEntry) => entryGroupKey(k) === sourceGroup;
   const existingModels = new Set(keys.filter(sameProvider).map((k) => k.model));
 
   // 1) 既有條目：還在清單就更新 lastSeen/清 miss；autoManaged 不見了就降權計 miss
@@ -196,6 +232,11 @@ export function mergeDiscovered(
       );
       continue;
     }
+    // 清單被截斷（分頁未抓完）時不在清單不代表消失：不計 miss、不降權、不移除
+    if (opts.truncated) {
+      next.push(k);
+      continue;
+    }
     // 不在清單：只有 autoManaged 且未受保護才處理，手動/釘選一律保留
     if (!k.autoManaged || k.manualModel || protectedIds.has(k.id)) {
       next.push(k);
@@ -222,7 +263,7 @@ export function mergeDiscovered(
     if (!purposesForModel(provider, m.id).length) continue;
     const verdict = classifyDiscoveredModel(provider, m.id, m.free);
     const entry: KeyEntry = {
-      id: 'auto_' + provider + '_' + hashId((provider === 'custom' ? source.baseUrl + ':' : '') + m.id),
+      id: 'auto_' + provider + '_' + hashId(sourceGroup + ':' + m.id),
       label: (preset?.name ?? source.label ?? provider) + ' · ' + m.id.split('/').pop(),
       provider: provider as KeyEntry['provider'],
       model: m.id,
@@ -230,8 +271,6 @@ export function mergeDiscovered(
       accountId: source.accountId || '',
       apiKey: source.apiKey,
       createdAt: now,
-      vision: keyVisionOf(source),
-      image: false,
       autoManaged: true,
       paidIsolated: true,
       paidReason: verdict.reason,
@@ -255,7 +294,7 @@ export function mergeDiscovered(
     const presetName = preset?.name ?? source.label;
     for (const { m } of candidates) {
       const entry: KeyEntry = {
-        id: 'auto_' + provider + '_' + hashId((provider === 'custom' ? source.baseUrl + ':' : '') + m.id),
+        id: 'auto_' + provider + '_' + hashId(sourceGroup + ':' + m.id),
         label: (presetName || provider) + ' · ' + m.id.split('/').pop(),
         provider: provider as KeyEntry['provider'],
         model: m.id,
@@ -263,8 +302,6 @@ export function mergeDiscovered(
         accountId: source.accountId || '',
         apiKey: source.apiKey,
         createdAt: now,
-        vision: keyVisionOf(source),
-        image: false,
         autoManaged: true,
         quarantine: true,
         discoveredAt: now,

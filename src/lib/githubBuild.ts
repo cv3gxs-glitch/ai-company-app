@@ -359,18 +359,6 @@ export async function pushZip(
 }
 
 /** 手動觸發 workflow（push 本身也會觸發，這一步是保險） */
-export async function dispatchBuild(token: string, owner: string, repo: string): Promise<boolean> {
-  try {
-    await gh<unknown>(token, `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/workflows/build.yml/dispatches`, {
-      method: 'POST',
-      body: JSON.stringify({ ref: 'main' }),
-    });
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 /** 最近一次編譯 */
 export async function latestRun(token: string, owner: string, repo: string): Promise<GhRun | null> {
   try {
@@ -414,10 +402,6 @@ export async function fileToBase64(file: File): Promise<string> {
 }
 
 /** 檔案轉成 UTF-8 文字 */
-export function readAsText(file: File): Promise<string> {
-  return file.text();
-}
-
 // ---------------------------------------------------------------------------
 // 指定 repo 的讀寫、Actions 紀錄與 log（CEO 分頁用）
 // ---------------------------------------------------------------------------
@@ -715,26 +699,6 @@ export function workflowFilesIn(tree: GhTreeEntry[]): string[] {
 }
 
 /** 手動觸發某個 workflow 檔（檔名含路徑也可以） */
-export async function dispatchWorkflow(
-  token: string,
-  owner: string,
-  repo: string,
-  workflowFile: string,
-  branch: string,
-): Promise<boolean> {
-  const name = workflowFile.split('/').pop() || workflowFile;
-  try {
-    await gh<unknown>(
-      token,
-      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/workflows/${encodeURIComponent(name)}/dispatches`,
-      { method: 'POST', body: JSON.stringify({ ref: branch }) },
-    );
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 export async function getReleaseByTag(
   token: string,
   owner: string,

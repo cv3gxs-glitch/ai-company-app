@@ -6,6 +6,7 @@
 // 純邏輯（腳本產生、偵測啟發式）在 ceoBrowserCore.ts。
 
 import { registerPlugin, type PluginListenerHandle} from '@capacitor/core';
+import { sleep } from './util';
 import { isNative} from './native';
 import { recordDiag, recordError} from './diagnostics';
 import { makeAbortError} from './appError';
@@ -108,24 +109,6 @@ return new URL(url).hostname;
 } catch {
 return '';
 }
-}
-
-function sleep(ms: number, signal?: AbortSignal): Promise<void> {
-return new Promise((resolve, reject) => {
-if (signal?.aborted) {
-reject(makeAbortError());
-return;
-}
-const timer = setTimeout(() => {
-signal?.removeEventListener('abort', onAbort);
-resolve();
-}, ms);
-const onAbort = () => {
-clearTimeout(timer);
-reject(makeAbortError());
-};
-signal?.addEventListener('abort', onAbort, { once: true});
-});
 }
 
 /** 原生呼叫加逾時與 abort：abort 時叫原生端 stopLoading，不要讓頁面繼續跑 */

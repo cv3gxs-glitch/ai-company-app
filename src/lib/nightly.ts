@@ -14,6 +14,7 @@
 // 同一天只跑一次（以排程觸發日的本地日期去重，手動「立即整理」不受限）。
 
 import { listDiag, recordDiag, type DiagEntry} from './diagnostics';
+import { addDaysLocal } from './util';
 import { backupCorruptValue } from './storageCore';
 import {
 listMemoryEntries,
@@ -296,7 +297,7 @@ if (!cfg.enabled) return null;
 if (!cfg.lastRunAt) return null;
 const d = new Date(now);
 const todayDue = new Date(d.getFullYear(), d.getMonth(), d.getDate(), cfg.hour, cfg.minute).getTime();
-const due = todayDue <= now? todayDue: todayDue - 86_400_000;
+const due = todayDue <= now? todayDue: addDaysLocal(todayDue, -1);
 if (now - due > 24 * 60 * 60 * 1000) return null;
 if (cfg.lastRunAt >= due) return null;
 return due;
@@ -391,7 +392,7 @@ return '此環境拿不到充電狀態（原生層無電池 API）；整理是�
 async function buildDaySummary(now: number): Promise<string> {
 const d = new Date(now);
 const todayStart = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
-const yStart = todayStart - 86_400_000;
+const yStart = addDaysLocal(todayStart, -1);
 const yLabel =
 new Date(yStart).getFullYear() + '-' +
 String(new Date(yStart).getMonth() + 1).padStart(2, '0') + '-' +

@@ -269,14 +269,6 @@ export function setSessionPassphrase(pass: string): void {
   }
 }
 
-export function hasSessionPassphrase(): boolean {
-  return sessionPassphrase.length > 0;
-}
-
-export function clearSessionPassphrase(): void {
-  sessionPassphrase = '';
-}
-
 /** 讀本機儲存的備份密碼（沒有回空字串）；順便放進 session 供後續使用 */
 export async function loadStoredPassphrase(): Promise<string> {
   if (sessionPassphrase) return sessionPassphrase;
@@ -422,10 +414,6 @@ async function saveSyncBackup(
 
 let syncBusy = false;
 let syncChain: Promise<unknown> = Promise.resolve();
-
-export function isSyncBusy(): boolean {
-  return syncBusy;
-}
 
 async function withSyncMutex<T>(fn: () => Promise<T>): Promise<T> {
   const run = syncChain.then(async () => {
@@ -774,13 +762,6 @@ async function applySyncPayloadRollback(snapshot: SyncPayload): Promise<void> {
 }
 
 /** 把 payload 套回本機（公開版：走 sync mutex，避免與上傳／下載同時跑） */
-export async function applySyncPayload(
-  payload: SyncPayload,
-  mode: RestoreMode = 'merge',
-): Promise<SyncResult['counts']> {
-  return withSyncMutex(() => applySyncPayloadInner(payload, mode));
-}
-
 /** 還原上次備份（與本機合併、設定以備份為準）；還原前的本機包會變成新備份，存失敗就中止。 */
 export async function restoreSyncBackup(): Promise<SyncResult['counts']> {
   return withSyncMutex(async () => {

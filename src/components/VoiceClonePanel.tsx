@@ -301,7 +301,7 @@ export default function VoiceClonePanel({ onClose, onError, onDone, inline = fal
             {t('clone_step1')}
           </div>
           <div className="row" style={{ flexWrap: 'wrap', gap: 6 }}>
-            <button className={'ghost small' + (recording ? ' on' : '')} onClick={recording ? stopRecording : () => void startRecording()}>
+            <button className={'ghost small' + (recording ? ' on' : '')} aria-pressed={recording} onClick={recording ? stopRecording : () => void startRecording()}>
               {recording ? `⏹ ${t('clone_recording', { s: String(Math.max(0, recLeft)) })}` : `🎤 ${t('clone_record')}`}
             </button>
             <button className="ghost small" onClick={() => fileRef.current?.click()}>

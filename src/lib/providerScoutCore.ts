@@ -155,10 +155,6 @@ export function validateLlmCandidate(c: {
   return { ok: false, evidence: '', reason: '沒有 LLM 推論證據（缺 OpenAI 相容端點或模型名）' };
 }
 
-export function isLlmCandidate(c: ProviderCandidate): boolean {
-  return validateLlmCandidate(c).ok;
-}
-
 /** 清理既有註冊表：非 LLM 候選自動略過（dev.to 事件），分數歸零 */
 export function sanitizeRegistry(
   list: ProviderCandidate[],

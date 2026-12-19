@@ -19,7 +19,6 @@ import {
   ensureBrowserInit,
   setBrowserAttach,
   useBrowserState,
-  type Round,
   type SendMode,
 } from '../lib/browserStore';
 import { useDragOrder } from '../lib/useDragOrder';

@@ -88,11 +88,13 @@ export async function initLocale(): Promise<void> {
   const saved = value as Locale | null;
   if (saved && LOCALES.some((l) => l.id === saved)) current = saved;
   else current = detect();
+  if (typeof document !== 'undefined') document.documentElement.lang = current;
   listeners.forEach((l) => l());
 }
 
 export async function setLocale(l: Locale): Promise<void> {
   current = l;
+  if (typeof document !== 'undefined') document.documentElement.lang = l;
   await Preferences.set({ key: STORAGE, value: l });
   listeners.forEach((fn) => fn());
 }
@@ -118,7 +120,12 @@ export function t(key: string, vars?: Record<string, string | number>): string {
     s = zhHkOverrides[key];
   } else {
     const table = TABLES[current];
-    s = Object.prototype.hasOwnProperty.call(table, key) ? table[key] : key;
+    // 目前語系缺 key 時退回繁中原文，不要直接顯示 key 名
+    s = Object.prototype.hasOwnProperty.call(table, key)
+      ? table[key]
+      : Object.prototype.hasOwnProperty.call(zhHant, key)
+        ? zhHant[key]
+        : key;
   }
   if (!vars) return s;
   return s.replace(/\{(\w+)\}/g, (_, k: string) => String(vars[k] ?? ''));

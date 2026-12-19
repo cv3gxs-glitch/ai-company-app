@@ -1,14 +1,15 @@
 {
   "name": "ai-company-app",
   "private": true,
-  "version": "0.50.91",
+  "version": "0.50.92",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
     "preview": "vite preview",
     "cap:sync": "cap sync",
-    "android": "cap open android"
+    "android": "cap open android",
+    "test": "for f in tests/*.test.mjs; do node --experimental-transform-types \"$f\" || exit 1; done"
   },
   "dependencies": {
     "@capacitor/android": "^7.0.0",

@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from 'react';
+import { makeId } from './util';
 import { Preferences } from '@capacitor/preferences';
 import { offloadMediaList } from './mediaStore';
 import { cancelTaskRecord, createTaskRecord, transitionTask } from './taskMachine';
@@ -305,10 +306,6 @@ export function useCeoState(): CeoState {
   return useSyncExternalStore(subscribeCeo, getCeoState, getCeoState);
 }
 
-function makeId(prefix = 'c_'): string {
-  return prefix + Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
-}
-
 function trimMessages(list: CeoMsg[]): CeoMsg[] {
   const by: Record<string, CeoMsg[]> = {};
   const order: string[] = [];
@@ -391,7 +388,25 @@ function compactCeoTaskHistory(list: CeoTask[]): { list: CeoTask[]; dropped: str
   return { list: out, dropped, changed };
 }
 
-async function persistMessages(): Promise<void> {
+
+// persist 合併佇列（v0.50.92）：同一儲存鍵並發寫入排隊合併，執行時讀最新 state
+const persistChains = new Map<string, Promise<void>>();
+const persistQueued = new Set<string>();
+function coalescePersist(key: string, run: () => Promise<void>): Promise<void> {
+  if (persistQueued.has(key)) return persistChains.get(key) ?? Promise.resolve();
+  persistQueued.add(key);
+  const chain = (persistChains.get(key) ?? Promise.resolve()).then(async () => {
+    persistQueued.delete(key);
+    await run();
+  });
+  persistChains.set(key, chain.catch(() => undefined));
+  return chain;
+}
+
+function persistMessages(): Promise<void> {
+  return coalescePersist(CHAT_STORAGE, persistMessagesInner);
+}
+async function persistMessagesInner(): Promise<void> {
   if (isPersistPaused()) return;
   try {
     await Preferences.set({
@@ -420,7 +435,10 @@ async function persistMessages(): Promise<void> {
   }
 }
 
-async function persistTasks(): Promise<void> {
+function persistTasks(): Promise<void> {
+  return coalescePersist(TASKS_STORAGE, persistTasksInner);
+}
+async function persistTasksInner(): Promise<void> {
   if (isPersistPaused()) return;
   try {
     await Preferences.set({
@@ -843,23 +861,9 @@ export function addCeoMessage(msg: Omit<CeoMsg, 'id' | 'at'> & { id?: string; at
   return full;
 }
 
-export function updateCeoMessage(id: string, patch: Partial<CeoMsg>): void {
-  const messages = state.messages.map((m) => (m.id === id ? { ...m, ...patch } : m));
-  set({ messages });
-  void persistMessages().catch(() => undefined);
-}
-
 export function deleteCeoMessage(id: string): void {
   recordTombstone('ceo-conversation', id);
   set({ messages: state.messages.filter((m) => m.id !== id) });
-  void persistMessages().catch(() => undefined);
-}
-
-export function appendMessageText(id: string, extra: string): void {
-  const messages = state.messages.map((m) =>
-    m.id === id ? { ...m, text: m.text ? m.text + '\n' + extra : extra } : m,
-  );
-  set({ messages });
   void persistMessages().catch(() => undefined);
 }
 
@@ -1005,7 +1009,10 @@ export function clearCeoChat(): void {
 
 // ---- 對話分組 ----
 
-async function persistGroups(): Promise<void> {
+function persistGroups(): Promise<void> {
+  return coalescePersist(GROUPS_STORAGE, persistGroupsInner);
+}
+async function persistGroupsInner(): Promise<void> {
   if (isPersistPaused()) return;
   try {
     await Promise.all([
@@ -1091,7 +1098,10 @@ export function groupOf(stateNow: CeoState, groupId?: string): { messages: CeoMs
 
 // ---- 訊息佇列：任務還在跑時先排隊，做完自動接著處理 ----
 
-async function persistQueue(): Promise<void> {
+function persistQueue(): Promise<void> {
+  return coalescePersist(QUEUE_STORAGE, persistQueueInner);
+}
+async function persistQueueInner(): Promise<void> {
   if (isPersistPaused()) return;
   try {
     await Preferences.set({ key: QUEUE_STORAGE, value: JSON.stringify(state.queue) });

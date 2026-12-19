@@ -47,28 +47,46 @@ export function recordPerf(name: string, ms: number, detail?: string): void {
 }
 
 /** 每個模型最近實測的延遲（毫秒），只影響速度優先模式且使用者沒手動排優先順序時的取捨 */
+const MAX_TRACKED_MODELS = 200;
+function capMapSize<V>(map: Map<string, V>): void {
+  while (map.size > MAX_TRACKED_MODELS) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
 export function recordModelLatency(label: string, ms: number): void {
   if (!label || !Number.isFinite(ms) || ms <= 0) return;
   const arr = latency.get(label) || [];
   arr.push(ms);
   if (arr.length > 8) arr.shift();
+  latency.delete(label);
   latency.set(label, arr);
-}
-
-export function avgModelLatency(label: string): number | null {
-  const arr = latency.get(label);
-  if (!arr || arr.length === 0) return null;
-  return arr.reduce((a, b) => a + b, 0) / arr.length;
+  capMapSize(latency);
 }
 
 // 模型成功／失敗與冷卻（給 modelRouter 評分用；只存記憶體，重開 App 重新量測）
-const outcomes = new Map<string, { ok: number; fail: number; cooldownUntil: number }>();
+const outcomes = new Map<string, { ok: number; fail: number; cooldownUntil: number; updatedAt: number }>();
+/** 成功/失敗半衰期 30 分鐘：舊失敗不永遠拖累、舊成功也不永遠護航 */
+const OUTCOME_HALF_LIFE_MS = 30 * 60_000;
+function decayOutcome(cur: { ok: number; fail: number; updatedAt: number }, now: number): void {
+  const elapsed = now - (cur.updatedAt || now);
+  if (elapsed <= 0) return;
+  const factor = Math.pow(0.5, elapsed / OUTCOME_HALF_LIFE_MS);
+  cur.ok *= factor;
+  cur.fail *= factor;
+  cur.updatedAt = now;
+}
 /** 失敗後冷卻 60 秒，避免剛被限流／出錯的模型立刻又被選中 */
 const FAILURE_COOLDOWN_MS = 60_000;
 
 export function recordModelOutcome(label: string, ok: boolean, cooldownMs?: number): void {
   if (!label) return;
-  const cur = outcomes.get(label) || { ok: 0, fail: 0, cooldownUntil: 0 };
+  const now = Date.now();
+  const cur = outcomes.get(label) || { ok: 0, fail: 0, cooldownUntil: 0, updatedAt: now };
+  decayOutcome(cur, now);
+  cur.updatedAt = now;
   if (ok) {
     cur.ok += 1;
     cur.cooldownUntil = 0;
@@ -78,13 +96,23 @@ export function recordModelOutcome(label: string, ok: boolean, cooldownMs?: numb
     const cool = typeof cooldownMs === 'number' && cooldownMs > 0
       ? Math.min(Math.max(cooldownMs, 1000), 60 * 60 * 1000)
       : FAILURE_COOLDOWN_MS;
-    cur.cooldownUntil = Date.now() + cool;
+    cur.cooldownUntil = now + cool;
   }
+  // 計數封頂，避免單一模型累積到永遠蓋過新證據
+  const totalCount = cur.ok + cur.fail;
+  if (totalCount > 40) {
+    cur.ok = (cur.ok / totalCount) * 40;
+    cur.fail = (cur.fail / totalCount) * 40;
+  }
+  outcomes.delete(label);
   outcomes.set(label, cur);
+  capMapSize(outcomes);
 }
 
 export interface ModelStats {
+  /** 總樣本（成功＋失敗，衰減後四捨五入）；延遲樣本另計 latencySamples */
   samples: number;
+  latencySamples?: number;
   avgLatencyMs: number | null;
   successRate: number | null;
   cooldownUntil: number | null;
@@ -102,9 +130,11 @@ export function modelStats(label: string, legacyLabel?: string): ModelStats {
   let ok = 0;
   let fail = 0;
   let cooldownUntil = 0;
+  const now = Date.now();
   for (const k of keys) {
     const out = outcomes.get(k);
     if (out) {
+      decayOutcome(out, now);
       ok += out.ok;
       fail += out.fail;
       cooldownUntil = Math.max(cooldownUntil, out.cooldownUntil);
@@ -112,7 +142,7 @@ export function modelStats(label: string, legacyLabel?: string): ModelStats {
   }
   const total = ok + fail;
   let successRate: number | null = total > 0 ? ok / total : null;
-  let samples = arr.length;
+  let samples = Math.round(ok + fail);
   // 能力健康（v0.50.79）：探測分數低／已降權的模型，成功率上限壓低，
   // 讓所有走 modelStats 的路由（CEO／聊天／圓桌）都感受到降權，
   // 不必每個候選組裝處都改。健康分只來自格式／JSON／工具呼叫探測，不看速度。
@@ -133,6 +163,7 @@ export function modelStats(label: string, legacyLabel?: string): ModelStats {
   }
   return {
     samples,
+    latencySamples: arr.length,
     avgLatencyMs: arr.length ? arr.reduce((a, b) => a + b, 0) / arr.length : null,
     successRate,
     cooldownUntil: cooldownUntil > Date.now() ? cooldownUntil : null,

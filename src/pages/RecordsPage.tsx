@@ -173,7 +173,8 @@ export default function RecordsPage() {
       } else if (a.locatorType === 'file') {
         await Share.share({ title: a.label || artifactKindLabel(a.kind), files: [a.locator] });
       }
-    } catch {
+    } catch (e) {
+      if (e instanceof Error && e.name === 'AbortError') return; // 使用者取消分享不算錯誤
       setErr(t('artifacts_open_fail'));
     }
   }
@@ -191,14 +192,7 @@ export default function RecordsPage() {
     return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
   }
 
-  if (!isNative()) {
-    return (
-      <div className="page">
-        <h3>{t('records_title')}</h3>
-        <div className="card muted">{t('tool_web_only')}</div>
-      </div>
-    );
-  }
+  const native = isNative();
 
   return (
     <div className="page">
@@ -206,14 +200,19 @@ export default function RecordsPage() {
         <h3 className="grow" style={{ margin: 0 }}>
           {t('records_title')}
         </h3>
-        <button
-          className={'ghost small' + (meetingOpen ? ' on' : '')}
-          onClick={() => setMeetingOpen((v) => !v)}
-        >
-          {t('summary_entry')}
-        </button>
+        {native ? (
+          <button
+            className={'ghost small' + (meetingOpen ? ' on' : '')}
+            aria-pressed={meetingOpen}
+            onClick={() => setMeetingOpen((v) => !v)}
+          >
+            {t('summary_entry')}
+          </button>
+        ) : null}
+        {native ? (
         <button
           className={'ghost small' + (selectMode ? ' on' : '')}
+          aria-pressed={selectMode}
           disabled={list.length === 0}
           onClick={() => {
             setSelectMode((v) => !v);
@@ -222,7 +221,8 @@ export default function RecordsPage() {
         >
           {selectMode ? t('cancel') : t('records_select')}
         </button>
-        <button className="ghost small" onClick={() => void load()}>
+        ) : null}
+        <button className="ghost small" aria-label={t('refresh')} title={t('refresh')} onClick={() => void load()}>
           ↻
         </button>
       </div>
@@ -265,7 +265,8 @@ export default function RecordsPage() {
       {err ? <div className="err">{err}</div> : null}
       {msg ? <div className="muted center">{msg}</div> : null}
 
-      {list.length === 0 ? <div className="card muted">{t('records_empty')}</div> : null}
+      {!native ? <div className="card muted">{t('tool_web_only')}</div> : null}
+      {native && list.length === 0 ? <div className="card muted">{t('records_empty')}</div> : null}
 
       {list.map((r) => (
         <div className="card" key={r.id}>
@@ -370,7 +371,7 @@ export default function RecordsPage() {
       </div>
       <div className="row" style={{ marginBottom: 8, flexWrap: 'wrap' }}>
         <button
-          className={'ghost small' + (artKind === 'all' ? ' on' : '')}
+          className={'ghost small' + (artKind === 'all' ? ' on' : '')} aria-pressed={artKind === 'all'}
           onClick={() => {
             setArtKind('all');
             loadArtifacts('all');
@@ -381,7 +382,7 @@ export default function RecordsPage() {
         {ARTIFACT_KINDS.filter((k) => (artCounts[k] ?? 0) > 0).map((k) => (
           <button
             key={k}
-            className={'ghost small' + (artKind === k ? ' on' : '')}
+            className={'ghost small' + (artKind === k ? ' on' : '')} aria-pressed={artKind === k}
             onClick={() => {
               setArtKind(k);
               loadArtifacts(k);
@@ -392,6 +393,9 @@ export default function RecordsPage() {
         ))}
       </div>
       {artifacts.length === 0 ? <div className="card muted">{t('artifacts_empty')}</div> : null}
+      {artifacts.length >= 100 ? (
+        <div className="muted" style={{ fontSize: 12 }}>{t('list_showing', { n: 100, total: Object.values(artCounts).reduce((a, b) => a + (b ?? 0), 0) })}</div>
+      ) : null}
       {artifacts.map((a) => {
         const openable = a.locatorType === 'url' || a.locatorType === 'file';
         const body = (

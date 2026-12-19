@@ -7,6 +7,7 @@
 // 重複的時刻（秋令 1:30）取第一次，行為與系統鬧鐘相近。
 
 import { recordDiag, redactSecrets } from './diagnostics';
+import { makeId as makeUtilId } from './util';
 import { backupCorruptValue } from './storageCore';
 import { clearTombstone, recordTombstone, recordTombstones } from './tombstoneCore';
 
@@ -210,12 +211,6 @@ export function getSchedule(id: string): ScheduleRecord | null {
   return load().find((r) => r.id === id) || null;
 }
 
-let idSeq = 0;
-function makeId(): string {
-  idSeq += 1;
-  return 'sched-' + Date.now().toString(36) + '-' + idSeq.toString(36) + Math.floor(Math.random() * 1296).toString(36);
-}
-
 export interface ScheduleInput {
   kind: ScheduleKind;
   title: string;
@@ -229,7 +224,7 @@ export function addSchedule(input: ScheduleInput, now: number = Date.now()): Sch
   const nextFireAt = computeNextFire(input.recurrence, now);
   if (nextFireAt === null) return null;
   const rec: ScheduleRecord = {
-    id: makeId(),
+    id: makeUtilId('sched-'),
     kind: input.kind,
     title: redactSecrets(input.title.trim()).slice(0, MAX_TITLE) || '提醒',
     prompt: input.prompt ? redactSecrets(input.prompt.trim()).slice(0, MAX_PROMPT) : undefined,

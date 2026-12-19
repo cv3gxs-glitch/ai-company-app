@@ -24,13 +24,6 @@ export type VerifierCategory =
 | 'format';
 export type VerifierSeverity = 'high' | 'medium' | 'low';
 
-export const VERIFIER_CATEGORIES: VerifierCategory[] = [
-'completeness',
-'unsupported_claims',
-'numbers_dates',
-'consistency',
-'format',
-];
 export const VERIFIER_CATEGORY_LABELS: Record<VerifierCategory, string> = {
 completeness: '完整性',
 unsupported_claims: '無依據宣稱',
@@ -355,7 +348,7 @@ ranked: RankedCandidate[],
 author: { provider?: string; id?: string},
 ): RankedCandidate[] {
 const authorProvider = (author.provider || '').toLowerCase();
-const pool = ranked.filter((r) =>!author.id || r.candidate.id!== author.id);
+const pool = ranked.filter((r) =>!r.candidate.paidIsolated && (!author.id || r.candidate.id!== author.id));
 const tier = (r: RankedCandidate): number => {
 const sameProvider =!!authorProvider &&
 (r.candidate.provider || '').toLowerCase() === authorProvider;

@@ -4,14 +4,13 @@
 // （父任務＋每個子任務）、用量護欄（計入 CEO 任務的呼叫／token 上限）、
 // UI 進度狀態行、取消傳播（使用者停 CEO 任務時子任務一起停）。
 import { chat } from './llm';
-import { isCodingOnlyKey, isNonTextKey, keyVision, type AppSettings, type KeyEntry } from './store';
-import { capabilityPriorForModel, estimatePromptTokens, rankCandidates } from './modelRouter';
-import { modelStats, modelStatsKey } from './perf';
+import type { AppSettings, KeyEntry } from './store';
+import { estimatePromptTokens, recordProviderTokenUsage, budgetKeyFor, tpmBudgetFor } from './modelRouter';
+import { rankKeys, routableTextKeys } from './routeCandidate';
 import { runCloudScript } from './cloudScript';
 import { cancelTaskRecord, failTaskRecord, startTaskRecord, succeedTaskRecord } from './taskMachine';
 import { recordDiag } from './diagnostics';
 import { makeAbortError } from './appError';
-import { isRoutableKey } from './paidModelCore';
 import {
   assignParallelModels,
   formatParallelResults,
@@ -48,41 +47,37 @@ const SUBAGENT_SYSTEM =
 
 /** 依 ModelRouter 排名＋供應商去重，把可用金鑰分配給模型子任務 */
 function assignKeys(ctx: ParallelCtx, modelSubs: ParallelSubtask[]): Array<KeyEntry | null> {
-  const usable = ctx.keys.filter(
-    (k) => isRoutableKey(k) && !isCodingOnlyKey(k) && !isNonTextKey(k),
-  );
+  const usable = routableTextKeys(ctx.keys);
   if (!usable.length) return modelSubs.map(() => null);
-  const brainOrder = ctx.settings.brainOrder ?? [];
   const maxPromptTokens = Math.max(...modelSubs.map((s) => estimatePromptTokens(s.prompt, s.system)));
   const maxReserved = Math.max(...modelSubs.map((s) => s.maxTokens));
-  const ranked = rankCandidates(
-    usable.map((k, i) => ({
-      id: k.id,
-      provider: k.provider,
-      model: k.model,
-      label: k.label,
-      vision: keyVision(k),
-      priority: brainOrder.includes(k.id) ? brainOrder.indexOf(k.id) : brainOrder.length + i,
-      reserve: k.roster === 'reserve',
-      paidIsolated: !!k.paidIsolated,
-        quarantine: !!k.quarantine,
-      demoted: !!k.demoted,
-      capabilityScore: capabilityPriorForModel(k.provider, k.model),
-      stats: modelStats(modelStatsKey(k.provider, k.model), k.label || k.model),
-    })),
+  const ranked = rankKeys(
+    usable,
     { kind: 'general', estimatedPromptTokens: maxPromptTokens, reservedOutputTokens: maxReserved },
-    { preference: ctx.settings.routingPreference },
+    { preference: ctx.settings.routingPreference, brainOrder: ctx.settings.brainOrder ?? [], prefiltered: true },
   );
   // eligible 優先；無 eligible 時 fallback 只用備援庫（reserve），不硬試冷卻/用途不符/付費
-  const eligible = ranked.filter((r) => r.eligible);
-  const reserveOnly = ranked.filter((r) => r.candidate.reserve && !r.candidate.paidIsolated && !r.inCooldown);
-  const pool = (eligible.length ? eligible : reserveOnly).map((r) => {
-    const key = usable.find((k) => k.id === r.candidate.id) as KeyEntry;
-    return { id: key.id, provider: key.provider, label: key.label, model: key.model, key };
-  });
-  return assignParallelModels(pool, modelSubs.length, modelSubs.map((s) => s.modelHint || undefined)).map(
+  const eligible = ranked.filter((x) => x.ranked.eligible);
+  const reserveOnly = ranked.filter(
+    (x) => x.key.roster === 'reserve' && !x.key.paidIsolated && !x.ranked.inCooldown,
+  );
+  const pool = (eligible.length ? eligible : reserveOnly).map((x) => ({
+    id: x.key.id, provider: x.key.provider, label: x.key.label, model: x.key.model, key: x.key,
+  }));
+  const assigned = assignParallelModels(pool, modelSubs.length, modelSubs.map((s) => s.modelHint || undefined)).map(
     (c) => c?.key ?? null,
   );
+  // 平行預留用量（v0.50.92）：同額度池（Groq baseUrl）多顆同時打，
+  // 先把估計用量記進 TPM 窗，後續路由/呼叫才看得到；llm 帶 usageReserved 不重複記
+  assigned.forEach((key, i) => {
+    if (!key || !tpmBudgetFor(key.provider, key.baseUrl)) return;
+    const sub = modelSubs[i];
+    recordProviderTokenUsage(
+      budgetKeyFor(key.provider, key.baseUrl),
+      estimatePromptTokens(sub.prompt, SUBAGENT_SYSTEM + sub.system) + sub.maxTokens,
+    );
+  });
+  return assigned;
 }
 
 export async function runSpawnParallel(
@@ -203,6 +198,7 @@ export async function runSpawnParallel(
           maxTokens: subtask.maxTokens,
           signal,
           taskKind: 'general',
+          usageReserved: true,
         });
         return {
           text: res.text,

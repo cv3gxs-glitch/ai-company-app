@@ -70,9 +70,3 @@ export function route(text: string, hasImage: boolean): RouteResult {
   return { tool, text: body.trim() || raw, prefer };
 }
 
-export const TOOL_LABEL: Record<ToolName, string> = {
-  upscale: '地端 · 圖片放大',
-  translate: '地端 · 離線翻譯',
-  listen: '地端 · 即時聽翻譯',
-  genimage: '生圖',
-};

@@ -25,11 +25,6 @@ interface Waiter {
 let locked = false;
 const queue: Waiter[] = [];
 
-/** 目前是否有人在用引擎或排隊（診斷/測試用） */
-export function engineBusy(): boolean {
-  return locked || queue.length > 0;
-}
-
 export async function withEngineLock<T>(
   fn: () => Promise<T>,
   opts?: { signal?: AbortSignal; onWait?: () => void },

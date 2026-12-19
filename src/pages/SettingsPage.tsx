@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Browser } from '@capacitor/browser';
 import { Preferences } from '@capacitor/preferences';
 import { isNative, LocalModel } from '../lib/native';
@@ -28,6 +28,8 @@ import {
   type ProviderId,
 } from '../lib/store';
 import { brainList } from '../lib/brains';
+import { entryGroupKey, canonicalProviderId } from '../lib/keyDedupeCore';
+import { classifyDiscoveredModel } from '../lib/paidModelCore';
 import { copyText } from '../lib/save';
 import { testKey } from '../lib/llm';
 import { clearPerf, perfSummary } from '../lib/perf';
@@ -277,16 +279,19 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
   const [tab, setTab] = useState<SetTab>('ai');
   /** CEO 分頁每張卡的開合（記在 localStorage；第一次來只展開第一張） */
   const [ceoOpen, setCeoOpen] = useState<Record<string, boolean>>(() => {
+    const known = new Set(['ai-adv','behavior','brief','cloud','cloud-adv','gmail','goal','guide','mem','nightly','notif','perf-diag','provider-scout','sched','scout-adv','scout-dismissed','skill','sync','sync-adv']);
     try {
       const raw = localStorage.getItem(CEO_CARD_OPEN_KEY);
       if (raw) {
         const parsed = JSON.parse(raw) as Record<string, boolean>;
-        if (parsed && typeof parsed === 'object') return parsed;
+        if (parsed && typeof parsed === 'object') {
+          return Object.fromEntries(Object.entries(parsed).filter(([k]) => known.has(k)));
+        }
       }
     } catch {
       /* 讀不到就用預設 */
     }
-    return { ceo: true };
+    return { behavior: true };
   });
   function toggleCeoCard(id: string) {
     setCeoOpen((prev) => {
@@ -300,14 +305,17 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
     });
   }
 
+  const tabPickedRef = useRef(false);
   useEffect(() => {
     if (initialTab) {
+      tabPickedRef.current = true;
       setTab(initialTab);
       void Preferences.set({ key: SETTINGS_TAB_KEY, value: initialTab });
       onTabApplied?.();
       return;
     }
     void Preferences.get({ key: SETTINGS_TAB_KEY }).then(({ value }) => {
+      if (tabPickedRef.current) return; // 使用者已先選了，不要被晚到的儲存值蓋掉
       if (
         value === 'sub' ||
         value === 'ai' ||
@@ -322,11 +330,11 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
         setTab('app');
       }
     });
-    // 只在設定頁打開時讀一次；從別頁指定分頁在掛載時就處理好
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [initialTab]);
 
   function pickTab(next: SetTab) {
+    tabPickedRef.current = true;
     setTab(next);
     void Preferences.set({ key: SETTINGS_TAB_KEY, value: next });
   }
@@ -503,6 +511,21 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
       return next;
     });
   }
+  useEffect(() => {
+    setModelOpen((prev) => {
+      const valid = new Set<string>();
+      for (const k of keys) {
+        valid.add('prov:' + canonicalProviderId(k.provider));
+        valid.add('paid:' + canonicalProviderId(k.provider));
+        valid.add('older:' + canonicalProviderId(k.provider));
+        valid.add('reserve:' + canonicalProviderId(k.provider));
+        valid.add('key:' + k.id);
+        valid.add('adv:' + k.id);
+      }
+      const next = Object.fromEntries(Object.entries(prev).filter(([id]) => valid.has(id)));
+      return Object.keys(next).length === Object.keys(prev).length ? prev : next;
+    });
+  }, [keys]);
   function openModelCard(id: string) {
     setModelOpen((prev) => {
       if (prev[id]) return prev;
@@ -527,7 +550,7 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
         force: true,
         protectedIds: protectedIdsFor(keys, settings.ceoCodingModel),
       });
-      if (r.changed) await persist(r.keys);
+      if (r.changed) await persist(r.keys, keys);
       setHealthMsg(t('health_done', { n: String(r.probed), m: String(r.inconclusive) }));
     } catch (e) {
       setHealthMsg(e instanceof Error ? e.message : String(e));
@@ -544,7 +567,7 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
         force: true,
         protectedIds: protectedIdsFor(keys, settings.ceoCodingModel),
       });
-      if (r.changed) await persist(r.keys);
+      if (r.changed) await persist(r.keys, keys);
       setSyncState(loadModelSyncState());
     } catch { /* 同步失敗保留現況 */ } finally {
       setModelSyncBusy(false);
@@ -585,7 +608,7 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
     setScoutMsg('');
     try {
       const r = await registerProvider(c.id, { stage: (text) => setScoutMsg(text) });
-      if (r.keys) await persist(r.keys);
+      if (r.keys) await persist(r.keys, keys);
       setScoutList(loadRegistry());
       setScoutMsg(r.text);
     } catch (e) {
@@ -692,11 +715,16 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
     void syncNotificationConfig();
     void notificationStatus().then(setNotifStatus);
     void listPhoneNotifications().then((r) => setNotifRecent(r.items.slice(0, 10)));
+  }, [tab]);
+
+  const gmailDirtyRef = useRef(false);
+  useEffect(() => {
     void loadGmailCredentials().then((c) => {
+      if (gmailDirtyRef.current) return;
       setGmailEmail(c.email);
       setGmailPassword(c.appPassword);
     });
-  }, [tab]);
+  }, []);
 
   /** 同步設定存檔（repo／路徑／開關）；密碼另外只進 session 記憶體 */
   function persistSyncCfg(patch: Partial<SyncConfig>): SyncConfig {
@@ -712,11 +740,12 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
     setNotifCfg(loadNotificationConfig());
     void loadCloudScriptRepo().then((v) => setCloudRepoDraft(v));
     void loadKeys().then((k) => onChange(k));
-    void loadGmailCredentials().then((c) => {
-      setGmailEmail(c.email);
-      setGmailPassword(c.appPassword);
-    });
-    void loadFinmind().then((v) => setFinmind(v));
+    if (!gmailDirtyRef.current) {
+      void loadGmailCredentials().then((c) => {
+        setGmailEmail(c.email);
+        setGmailPassword(c.appPassword);
+      });
+    }
     setGoalVersion((v) => v + 1);
     setMemVersion((v) => v + 1);
     setSkillVersion((v) => v + 1);
@@ -788,10 +817,15 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
   }
 
   async function saveGmail() {
-    const saved = await saveGmailCredentials({ email: gmailEmail, appPassword: gmailPassword });
-    setGmailEmail(saved.email);
-    setGmailPassword(saved.appPassword);
-    setGmailMsg(t('gmail_saved'));
+    try {
+      const saved = await saveGmailCredentials({ email: gmailEmail, appPassword: gmailPassword });
+      setGmailEmail(saved.email);
+      setGmailPassword(saved.appPassword);
+      gmailDirtyRef.current = false;
+      setGmailMsg(t('gmail_saved'));
+    } catch (e) {
+      setGmailMsg(e instanceof Error ? e.message : String(e));
+    }
   }
 
   async function testGmail() {
@@ -801,8 +835,11 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
       const saved = await saveGmailCredentials({ email: gmailEmail, appPassword: gmailPassword });
       setGmailEmail(saved.email);
       setGmailPassword(saved.appPassword);
+      gmailDirtyRef.current = false;
       const r = await testGmailConnection(saved);
       setGmailMsg(r.message);
+    } catch (e) {
+      setGmailMsg(e instanceof Error ? e.message : String(e));
     } finally {
       setGmailBusy(false);
     }
@@ -890,9 +927,10 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
     }
   }
 
-  async function persist(next: KeyEntry[]) {
+  async function persist(next: KeyEntry[], mergeBase?: KeyEntry[]) {
     onChange(next);
-    await saveKeys(next);
+    // 背景結果（同步/探測/偵察）帶 mergeBase：存檔時合併最新狀態，不蓋掉並發新增
+    await saveKeys(next, mergeBase ? { mergeBase } : { mergeBase: keys });
   }
 
   async function patchSettings(patch: Partial<AppSettings>) {
@@ -915,8 +953,12 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
     }
     await persist([...keys, entry]);
     setEditing(entry.id);
-    openModelCard('prov:' + provider);
+    openModelCard('prov:' + canonicalProviderId(provider));
     openModelCard('key:' + entry.id);
+    window.setTimeout(() => {
+      document.getElementById('key-card-' + entry.id)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      document.getElementById('key-api-' + entry.id)?.focus();
+    }, 80);
   }
 
   async function copyKey(entry: KeyEntry) {
@@ -937,20 +979,55 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
 
   async function updateKey(id: string, patch: Partial<KeyEntry>) {
     const target = keys.find((k) => k.id === id);
+    if (!target) return;
+    const targetGroup = entryGroupKey(target);
+    const modelChanged =
+      (patch.model !== undefined && patch.model !== target.model) ||
+      (patch.provider !== undefined && patch.provider !== target.provider) ||
+      (patch.baseUrl !== undefined && patch.baseUrl !== target.baseUrl);
     await persist(
       keys.map((k) => {
-        if (k.id === id) return { ...k, ...patch };
-        // 同 provider 的自動條目共用金鑰：改金鑰時一起更新，不用逐顆貼
-        if (target && patch.apiKey !== undefined && k.provider === target.provider && k.autoManaged) {
-          return { ...k, apiKey: patch.apiKey };
+        if (k.id === id) {
+          let next = { ...k, ...patch };
+          if (modelChanged) {
+            // 手動改模型/供應商/端點：清掉舊付費判定重新判，vision 改由新 model id 推導
+            const verdict = classifyDiscoveredModel(next.provider, next.model);
+            // 已知付費才隔離；free 清除；unknown（custom 無證據）手動填的照使用者選擇
+            const isolate =
+              verdict.verdict === 'paid'
+                ? true
+                : verdict.verdict === 'free' || patch.manualModel
+                  ? false
+                  : next.paidIsolated;
+            next = {
+              ...next,
+              vision: patch.vision !== undefined ? patch.vision : undefined,
+              paidIsolated: isolate,
+              paidReason: isolate ? verdict.reason : undefined,
+              paidWarning: undefined,
+              roster: isolate ? undefined : next.roster,
+              rosterReason: isolate ? undefined : next.rosterReason,
+            };
+          }
+          return next;
+        }
+        // 同一組（canonical provider＋端點＋金鑰）的自動條目共用連線資訊：
+        // 改金鑰/端點/帳號一起更新；不同帳號/端點不誤傳
+        if (k.autoManaged && entryGroupKey(k) === targetGroup) {
+          const shared: Partial<KeyEntry> = {};
+          if (patch.apiKey !== undefined) shared.apiKey = patch.apiKey;
+          if (patch.baseUrl !== undefined) shared.baseUrl = patch.baseUrl;
+          if (patch.accountId !== undefined) shared.accountId = patch.accountId;
+          if (Object.keys(shared).length) return { ...k, ...shared };
         }
         return k;
       }),
     );
   }
 
+  const brains = useMemo(() => brainList(keys, settings), [keys, settings]);
   function moveBrain(id: string, dir: -1 | 1) {
-    const ids = brainList(keys, settings).map((b) => b.id);
+    const ids = brains.map((b) => b.id);
     const i = ids.indexOf(id);
     const j = i + dir;
     if (i < 0 || j < 0 || j >= ids.length) return;
@@ -979,22 +1056,22 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
     <div className="page settings-page">
       <div className="card">
         <div className="row wrap">
-          <button className={tab === 'sub' ? 'primary small' : 'ghost small'} onClick={() => pickTab('sub')}>
+          <button aria-pressed={tab === 'sub'} className={tab === 'sub' ? 'primary small' : 'ghost small'} onClick={() => pickTab('sub')}>
             {t('set_tab_sub')}
           </button>
-          <button className={tab === 'ai' ? 'primary small' : 'ghost small'} onClick={() => pickTab('ai')}>
+          <button aria-pressed={tab === 'ai'} className={tab === 'ai' ? 'primary small' : 'ghost small'} onClick={() => pickTab('ai')}>
             {t('set_tab_ai')}
           </button>
-          <button className={tab === 'chat' ? 'primary small' : 'ghost small'} onClick={() => pickTab('chat')}>
+          <button aria-pressed={tab === 'chat'} className={tab === 'chat' ? 'primary small' : 'ghost small'} onClick={() => pickTab('chat')}>
             {t('set_tab_chat')}
           </button>
-          <button className={tab === 'app' ? 'primary small' : 'ghost small'} onClick={() => pickTab('app')}>
+          <button aria-pressed={tab === 'app'} className={tab === 'app' ? 'primary small' : 'ghost small'} onClick={() => pickTab('app')}>
             {t('set_tab_app')}
           </button>
-          <button className={tab === 'ceo' ? 'primary small' : 'ghost small'} onClick={() => pickTab('ceo')}>
+          <button aria-pressed={tab === 'ceo'} className={tab === 'ceo' ? 'primary small' : 'ghost small'} onClick={() => pickTab('ceo')}>
             {t('set_tab_ceo')}
           </button>
-          <button className={tab === 'github' ? 'primary small' : 'ghost small'} onClick={() => pickTab('github')}>
+          <button aria-pressed={tab === 'github'} className={tab === 'github' ? 'primary small' : 'ghost small'} onClick={() => pickTab('github')}>
             {t('set_tab_github')}
           </button>
         </div>
@@ -1673,7 +1750,7 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
               autoComplete="off"
               value={gmailEmail}
               placeholder="you@gmail.com"
-              onChange={(e) => setGmailEmail(e.target.value)}
+              onChange={(e) => { gmailDirtyRef.current = true; setGmailEmail(e.target.value); }}
             />
             <div className="muted" style={{ marginTop: 8, fontSize: 13 }}>{t('gmail_password_label')}</div>
             <input
@@ -1682,7 +1759,7 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
               autoComplete="off"
               value={gmailPassword}
               placeholder={t('gmail_password_ph')}
-              onChange={(e) => setGmailPassword(e.target.value)}
+              onChange={(e) => { gmailDirtyRef.current = true; setGmailPassword(e.target.value); }}
             />
             <div className="row" style={{ marginTop: 8, gap: 6 }}>
               <button className="ghost small" onClick={() => void saveGmail()}>
@@ -2156,9 +2233,9 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
               key={c.id}
               style={{ border: '1px solid var(--border)', borderRadius: 8, padding: 10, marginTop: 8 }}
             >
-              <div className="row wrap" style={{ gap: 6, alignItems: 'center' }}>
-                <span style={{ fontWeight: 600 }}>{c.name}</span>
-                <span className="muted" style={{ fontSize: 12 }}>
+              <div style={{ fontWeight: 600, overflowWrap: 'anywhere' }}>{c.name}</div>
+              <div className="muted" style={{ fontSize: 12, marginTop: 2, overflowWrap: 'anywhere' }}>
+                <span>
                   {c.creditCardRequired === false
                     ? t('scout_no_card')
                     : c.creditCardRequired === true
@@ -2259,7 +2336,14 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
               {active.length === 0 && dismissed.length === 0 ? (
                 <p className="muted" style={{ marginTop: 8 }}>{t('scout_empty')}</p>
               ) : (
-                active.slice(0, 20).map(renderCandidate)
+                <>
+                  {active.slice(0, 20).map(renderCandidate)}
+                  {active.length > 20 ? (
+                    <div className="muted" style={{ fontSize: 12, marginTop: 6 }}>
+                      {t('list_showing', { n: 20, total: active.length })}
+                    </div>
+                  ) : null}
+                </>
               )}
               {dismissed.length ? (
                 <>
@@ -2287,8 +2371,8 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
             aria-label={t('scout_weekday')}
             style={{ width: 'auto', flex: '0 0 auto' }}
           >
-            {['日', '一', '二', '三', '四', '五', '六'].map((d, i) => (
-              <option key={i} value={i}>{'週' + d}</option>
+            {[0, 1, 2, 3, 4, 5, 6].map((i) => (
+              <option key={i} value={i}>{t('wd_' + i)}</option>
             ))}
           </select>
           <input
@@ -2333,8 +2417,9 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
             {keys.map((k) => {
               const ready = !!k.apiKey && !!k.baseUrl && !!k.model;
               return (
-                <option key={k.id} value={'key:' + k.id} disabled={!ready}>
-                  {(k.label || k.model || k.provider) + ' · ' + (k.model || '未填模型') + (ready ? '' : '（' + t('ceo_coding_model_not_ready') + '）')}
+                <option key={k.id} value={'key:' + k.id} disabled={!ready || !!k.paidIsolated}>
+                  {(k.label || k.model || k.provider) + ' · ' + (k.model || '未填模型') +
+                    (k.paidIsolated ? '（' + t('model_paid_badge') + '）' : ready ? '' : '（' + t('ceo_coding_model_not_ready') + '）')}
                 </option>
               );
             })}
@@ -2476,8 +2561,13 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
       </SettingsCard>
 
 
-      {PROVIDERS.filter((prov) => keys.some((k) => k.provider === prov.id)).map((prov) => {
-        const group = keys.filter((k) => k.provider === prov.id);
+      {[
+        ...PROVIDERS.filter((prov) => keys.some((k) => canonicalProviderId(k.provider) === prov.id)),
+        ...Array.from(new Set(keys.map((k) => canonicalProviderId(k.provider))))
+          .filter((id) => !PROVIDERS.some((p) => p.id === id))
+          .map((id) => ({ id: id as ProviderId, label: id })),
+      ].map((prov) => {
+        const group = keys.filter((k) => canonicalProviderId(k.provider) === prov.id);
         const groupOpen = !!modelOpen['prov:' + prov.id];
         const groupHasKey = group.some((k) => !!k.apiKey);
         return (
@@ -2507,7 +2597,7 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
                   const renderEntry = (entry: KeyEntry) => {
         const open = !!modelOpen['key:' + entry.id] || editing === entry.id;
         return (
-          <div key={entry.id} style={{ border: '1px solid var(--border)', borderRadius: 8, padding: 10, marginTop: 8 }}>
+          <div key={entry.id} id={'key-card-' + entry.id} style={{ border: '1px solid var(--border)', borderRadius: 8, padding: 10, marginTop: 8 }}>
             <div className="row">
               <div className="grow">
                 <div style={{ fontWeight: 600 }}>{entry.label || t('unnamed')}</div>
@@ -2576,6 +2666,7 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
                   <label>{t('api_key')}</label>
                   <div className="row" style={{ gap: 6 }}>
                     <input
+                      id={'key-api-' + entry.id}
                       className="grow"
                       type={shownKeys[entry.id] ? 'text' : 'password'}
                       value={entry.apiKey}
@@ -2631,6 +2722,9 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
                       });
                     }}
                   >
+                    {PROVIDERS.some((p) => p.id === entry.provider) ? null : (
+                      <option value={entry.provider}>{entry.provider}</option>
+                    )}
                     {PROVIDERS.map((p) => (
                       <option key={p.id} value={p.id}>
                         {p.label}
@@ -2801,7 +2895,7 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
           ) : null}
         </div>
         <div style={{ marginTop: 8 }}>
-          {brainList(keys, settings).map((b, i) => (
+          {brains.map((b, i) => (
             <div className="row" key={b.id} style={{ padding: '6px 0' }}>
               <div className="grow">
                 {i + 1}. {b.label}
@@ -2811,14 +2905,14 @@ export default function SettingsPage({ keys, onChange, settings, onSettings, ent
               </button>
               <button
                 className="ghost small"
-                disabled={i === brainList(keys, settings).length - 1}
+                disabled={i === brains.length - 1}
                 onClick={() => moveBrain(b.id, 1)}
               >
                 ↓
               </button>
             </div>
           ))}
-          {brainList(keys, settings).length <= 1 ? <div className="muted">{t('only_local')}</div> : null}
+          {brains.length <= 1 ? <div className="muted">{t('only_local')}</div> : null}
         </div>
         <div className="row" style={{ marginTop: 10 }}>
           <div className="grow">{t('img_fallback')}</div>

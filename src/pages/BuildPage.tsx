@@ -19,7 +19,7 @@ import {
   pushZip,
   type BillingActions,
 } from '../lib/githubBuild';
-import { loadCeoRepo, loadGhConn, useCeoState, type CeoTask } from '../lib/ceoStore';
+import { loadCeoRepo, loadGhConn, useCeoState } from '../lib/ceoStore';
 import { apkUninstallNotice, downloadAndInstallApk } from '../lib/apk';
 import { isNative } from '../lib/native';
 import {
@@ -74,9 +74,6 @@ interface BuildRecord {
   durationSec?: number;
 }
 
-const K_TOKEN = 'ai_company_gh_token_v1';
-const K_LOGIN = 'ai_company_gh_login_v1';
-const K_VIS = 'ai_company_gh_vis_v1';
 const K_BUILDS = 'ai_company_builds_v1';
 const K_ART_CLEAN = 'ai_company_artifact_clean_v1';
 
@@ -911,13 +908,13 @@ export default function BuildPage({ onOpenSettings }: { onOpenSettings?: () => v
               <div className="row" style={{ marginTop: 10 }}>
                 <span className="muted">語言：</span>
                 <button
-                  className={'ghost small' + (lang === 'kotlin' ? ' on' : '')}
+                  className={'ghost small' + (lang === 'kotlin' ? ' on' : '')} aria-pressed={lang === 'kotlin'}
                   onClick={() => setLang('kotlin')}
                 >
                   Kotlin
                 </button>
                 <button
-                  className={'ghost small' + (lang === 'java' ? ' on' : '')}
+                  className={'ghost small' + (lang === 'java' ? ' on' : '')} aria-pressed={lang === 'java'}
                   onClick={() => setLang('java')}
                 >
                   Java
@@ -962,19 +959,19 @@ export default function BuildPage({ onOpenSettings }: { onOpenSettings?: () => v
               <div className="row" style={{ marginTop: 8 }}>
                 <span className="muted">腳本：</span>
                 <button
-                  className={'ghost small' + (scriptLang === 'bash' ? ' on' : '')}
+                  className={'ghost small' + (scriptLang === 'bash' ? ' on' : '')} aria-pressed={scriptLang === 'bash'}
                   onClick={() => setScriptLang('bash')}
                 >
                   Bash
                 </button>
                 <button
-                  className={'ghost small' + (scriptLang === 'powershell' ? ' on' : '')}
+                  className={'ghost small' + (scriptLang === 'powershell' ? ' on' : '')} aria-pressed={scriptLang === 'powershell'}
                   onClick={() => setScriptLang('powershell')}
                 >
                   PowerShell
                 </button>
                 <button
-                  className={'ghost small' + (scriptLang === 'python' ? ' on' : '')}
+                  className={'ghost small' + (scriptLang === 'python' ? ' on' : '')} aria-pressed={scriptLang === 'python'}
                   onClick={() => setScriptLang('python')}
                 >
                   Python

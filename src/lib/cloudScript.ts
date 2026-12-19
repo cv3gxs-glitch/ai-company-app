@@ -14,6 +14,7 @@
 // contents: read，沒有任何 repo secrets。回傳輸出會遮蔽疑似金鑰並截斷。
 
 import { Preferences } from '@capacitor/preferences';
+import { sleep } from './util';
 import { unzipSync } from 'fflate';
 import { makeAbortError } from './appError';
 import { scanSecrets } from './secretPatterns';
@@ -213,50 +214,6 @@ export interface CloudScriptSetup {
 }
 
 /** 設定檢查（設定頁與工具共用）：token、repo、workflow 三樣齊了才算 ready */
-export async function checkCloudScriptSetup(): Promise<CloudScriptSetup> {
-  const conn = await loadGhConn();
-  if (!conn.token) {
-    return { state: 'no-token', message: '還沒有設定 GitHub token，請先在設定頁 GitHub 分頁貼上 token。' };
-  }
-  const target = await resolveCloudScriptTarget();
-  if (!target) {
-    return {
-      state: 'no-repo',
-      message: '尚未開通：按「自動開通」App 會自動建立專用公開 repo ' + CLOUD_SCRIPT_DEFAULT_REPO + ' 並寫入 workflow。',
-    };
-  }
-  const wf = await getWorkflowStatus(conn.token, target.owner, target.repo, CLOUD_SCRIPT_WORKFLOW_FILE);
-  if (wf.exists && wf.state && wf.state !== 'active') {
-    return { state: 'error', slug: target.slug, source: target.source,
-      message: target.slug + ' 的 cloud-script workflow 狀態是 ' + wf.state + '（未啟用），請到 Actions 分頁 Enable 後再試。' };
-  }
-  if (wf.exists) {
-    return {
-      state: 'ready',
-      slug: target.slug,
-      source: target.source,
-      message: '已就緒：' + target.slug + ' 的 ' + CLOUD_SCRIPT_WORKFLOW_PATH + ' 可以觸發。',
-    };
-  }
-  if (wf.status === 404) {
-    return {
-      state: 'missing-workflow',
-      slug: target.slug,
-      source: target.source,
-      message: cloudScriptSetupGuide(target.slug),
-    };
-  }
-  return {
-    state: 'error',
-    slug: target.slug,
-    source: target.source,
-    message:
-      '檢查 ' + target.slug + ' 的 workflow 失敗（' + (wf.error || '未知錯誤') +
-      '）。請確認 token 有這個 repo 的 Actions 權限、repo 名稱正確。',
-  };
-}
-
-
 // ---------------------------------------------------------------------------
 // 自動開通：專用公開 repo + workflow 檔（冪等，可重複檢查）
 // ---------------------------------------------------------------------------
@@ -545,24 +502,6 @@ export interface CloudScriptResult {
   output?: string;
   runUrl?: string;
   conclusion?: string;
-}
-
-function sleep(ms: number, signal?: AbortSignal): Promise<void> {
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(makeAbortError());
-      return;
-    }
-    const timer = setTimeout(() => {
-      if (signal) signal.removeEventListener('abort', onAbort);
-      resolve();
-    }, ms);
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(makeAbortError());
-    };
-    signal?.addEventListener('abort', onAbort, { once: true });
-  });
 }
 
 async function fetchArtifactOutput(

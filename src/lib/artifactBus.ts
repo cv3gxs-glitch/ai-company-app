@@ -7,6 +7,7 @@
 // 不遷移既有儲存、不改變任何流程；寫入失敗一律吞掉。只存手機 localStorage，不上傳。
 
 import { recordDiag, redactSecrets } from './diagnostics';
+import { makeId as makeUtilId } from './util';
 import { backupCorruptValue } from './storageCore';
 
 export type ArtifactKind = 'image' | 'video' | 'audio' | 'apk' | 'file' | 'text';
@@ -141,12 +142,6 @@ export type RegisterResult =
   | { ok: true; record: ArtifactRecord; deduped: boolean }
   | { ok: false; reason: string };
 
-let seq = 0;
-function makeId(): string {
-  seq += 1;
-  return 'artb_' + Date.now().toString(36) + '_' + seq.toString(36) + Math.random().toString(36).slice(2, 6);
-}
-
 /**
  * 登記一筆產物。同 locator 已存在就回傳既有的（去重，不重複登記）。
  * locator 是 dataURL／base64 本體時拒收——索引不存本體，請改給檔案網址或儲存參照。
@@ -166,7 +161,7 @@ export function registerArtifact(input: ArtifactInput): RegisterResult {
       (input.contentHash ? records.find((r) => r.contentHash === input.contentHash && r.kind === input.kind) : undefined);
     if (existing) return { ok: true, record: existing, deduped: true };
     const rec: ArtifactRecord = {
-      id: makeId(),
+      id: makeUtilId('artb_'),
       kind: input.kind,
       createdAt: Date.now(),
       source: input.source,

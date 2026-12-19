@@ -108,15 +108,6 @@ export async function syncNativeSchedules(): Promise<void> {
   }
 }
 
-export async function cancelNativeSchedule(id: string): Promise<void> {
-  if (!isAndroidNative()) return;
-  try {
-    await ScheduleNative.cancelSchedule({ id });
-  } catch {
-    /* 整批 sync 也會清掉，單筆失敗可忽略 */
-  }
-}
-
 /**
  * 原生端累積的觸發事件（App 關著時觸發的）：先 peek 不清除，
  * 處理成功後 ackPendingFires 才移除（處理中被殺掉下次還會再送）。

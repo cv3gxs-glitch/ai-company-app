@@ -1,8 +1,10 @@
 import type { KeyEntry } from './store';
 import { paidIsolatedMessage } from './paidModelCore';
+import { makeAbortError } from './appError';
 import { modelStatsKey, recordModelLatency, recordModelOutcome, recordPerf } from './perf';
 import { recordError } from './diagnostics';
 import {
+  budgetKeyFor,
   estimatePromptTokens,
   parseRetryAfterMs as parseRetryAfterValue,
   recordProviderTokenUsage,
@@ -36,6 +38,9 @@ export interface ChatResult {
   tps?: number;
   /** 模型決定要呼叫的工具（有值時 text 通常是空的） */
   toolCalls?: LLMToolCall[];
+  finishReason?: string;
+  /** finish_reason=length：回覆被輸出上限截斷，呼叫端可提示續寫 */
+  truncated?: boolean;
 }
 
 export interface ChatOptions {
@@ -61,6 +66,8 @@ export interface ChatOptions {
   /** 明確手動允許付費隔離模型（v0.50.88 最後防線）：只有使用者本人明確
    *  要求的路徑才能帶；自動路由/探測/試用一律不帶，帶了 paidIsolated 直接丟錯 */
   allowPaidManual?: boolean;
+  /** 用量已由呼叫端預留（平行子任務）：llm 不再重複記 TPM 用量窗 */
+  usageReserved?: boolean;
 }
 
 type LlmError = Error & {
@@ -147,17 +154,35 @@ function timeoutError(label: string): Error {
   return new Error(label + ' 回應逾時（超過 2 分鐘沒有進展），請稍後再試或換一組金鑰');
 }
 
+export function contentText(content: ChatMessage['content']): string {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => (part?.type === 'text' && typeof part.text === 'string' ? part.text : ''))
+      .join('');
+  }
+  return '';
+}
+
 function withImages(messages: ChatMessage[], images: string[]): ChatMessage[] {
   if (images.length === 0) return messages;
   const out = [...messages];
   for (let i = out.length - 1; i >= 0; i -= 1) {
     if (out[i].role !== 'user') continue;
     const m = out[i];
-    const text = typeof m.content === 'string' ? m.content : '';
-    const parts: ContentPart[] = [];
-    if (text) parts.push({ type: 'text', text });
-    for (const url of images) parts.push({ type: 'image_url', image_url: { url } });
-    out[i] = { role: 'user', content: parts };
+    const existing: ContentPart[] =
+      typeof m.content === 'string'
+        ? m.content
+          ? [{ type: 'text', text: m.content }]
+          : []
+        : [...m.content];
+    const already = new Set(
+      existing.filter((p) => p.type === 'image_url').map((p) => (p as { image_url: { url: string } }).image_url.url),
+    );
+    for (const url of images) {
+      if (!already.has(url)) existing.push({ type: 'image_url', image_url: { url } });
+    }
+    out[i] = { role: 'user', content: existing };
     break;
   }
   return out;
@@ -169,6 +194,7 @@ function geminiImages(images: string[]): unknown[] {
   for (const url of images) {
     const m = /^data:([^;]+);base64,(.+)$/.exec(url);
     if (m) out.push({ inline_data: { mime_type: m[1], data: m[2] } });
+    else if (/^https:\/\//i.test(url)) out.push({ file_data: { file_uri: url } });
   }
   return out;
 }
@@ -187,15 +213,21 @@ async function geminiNative(
   const elapsed = () => ((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0) / 1000;
   const sys = [
     opts.systemPrompt ?? '',
-    ...messages.filter((m) => m.role === 'system').map((m) => (typeof m.content === 'string' ? m.content : '')),
+    ...messages.filter((m) => m.role === 'system').map((m) => contentText(m.content)),
   ]
     .filter((s) => s.trim())
     .join('\n\n');
   const rest = messages.filter((m) => m.role !== 'system');
   const contents = rest.map((m, idx) => {
     const parts: unknown[] = [];
-    const text = typeof m.content === 'string' ? m.content : '';
+    const text = contentText(m.content);
     if (text) parts.push({ text });
+    if (Array.isArray(m.content)) {
+      const urls = m.content
+        .filter((p) => p?.type === 'image_url')
+        .map((p) => (p as { image_url: { url: string } }).image_url.url);
+      parts.push(...geminiImages(urls));
+    }
     if (idx === rest.length - 1 && m.role === 'user' && opts.images?.length) {
       parts.push(...geminiImages(opts.images));
     }
@@ -215,9 +247,13 @@ async function geminiNative(
     new Set([entry.model || 'gemini-flash-lite-latest', 'gemini-flash-lite-latest', 'gemini-2.5-flash']),
   );
   let lastErr: unknown = null;
+  // 總時限（v0.50.92）：別名重試共用 300 秒上限，不是一顆 300 秒乘三顆
+  const deadline = Date.now() + 300000;
   for (let i = 0; i < models.length; i++) {
     const model = models[i];
-    const guard = withInactivity(opts.signal, 116000, { hardMs: 300000, onSlow: opts.onWaitSeconds });
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    const guard = withInactivity(opts.signal, Math.min(116000, remaining), { hardMs: remaining, onSlow: opts.onWaitSeconds });
     try {
     const action = streaming ? 'streamGenerateContent' : 'generateContent';
     const url =
@@ -236,7 +272,7 @@ async function geminiNative(
         signal: guard.signal,
       });
     } catch (e) {
-      if (guard.timedOut()) { lastErr = timeoutError(entry.label); continue; }
+      if (guard.timedOut()) { lastErr = timeoutError(entry.label); break; }
       lastErr = e;
       continue;
     }
@@ -256,47 +292,55 @@ async function geminiNative(
       let chunks = 0;
       let usage = 0;
       let done = false;
-      while (!done) {
-        const { value, done: end } = await reader.read();
-        if (end) break;
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split('\n');
-        buffer = lines.pop() ?? '';
-        for (const raw of lines) {
-          const line = raw.trim();
-          if (!line.startsWith('data:')) continue;
-          const payload = line.slice(5).trim();
-          if (!payload || payload === '[DONE]') {
-            if (payload === '[DONE]') done = true;
-            continue;
+      const handleLine = (raw: string) => {
+        const line = raw.trim();
+        if (!line.startsWith('data:')) return;
+        const payload = line.slice(5).trim();
+        if (!payload) return;
+        if (payload === '[DONE]') { done = true; return; }
+        try {
+          const json = JSON.parse(payload);
+          const cand = json?.candidates?.[0];
+          const parts = cand?.content?.parts ?? [];
+          let gotText = false;
+          for (const part of parts) {
+            if (part?.thought) continue;
+            if (typeof part?.text === 'string' && part.text) {
+              text += part.text;
+              chunks += 1;
+              gotText = true;
+            }
           }
-          try {
-            const json = JSON.parse(payload);
-            const cand = json?.candidates?.[0];
-            const parts = cand?.content?.parts ?? [];
-            let gotText = false;
-            for (const p of parts) {
-              if (p?.thought) continue;
-              if (typeof p?.text === 'string' && p.text) {
-                text += p.text;
-                chunks += 1;
-                gotText = true;
-              }
-            }
-            if (gotText) guard.touch();
-            if (json?.usageMetadata?.candidatesTokenCount) {
-              usage = Number(json.usageMetadata.candidatesTokenCount);
-            }
-            if (cand?.finishReason) done = true;
-            if (text) {
-              const sec = elapsed();
-              opts.onDelta?.(text, sec > 0 ? Math.round((chunks / sec) * 10) / 10 : 0);
-            }
+          if (gotText) guard.touch();
+          if (json?.usageMetadata?.candidatesTokenCount) {
+            usage = Number(json.usageMetadata.candidatesTokenCount);
+          }
+          if (cand?.finishReason) done = true;
+          if (text) {
+            const sec = elapsed();
+            opts.onDelta?.(text, sec > 0 ? Math.round((chunks / sec) * 10) / 10 : 0);
+          }
+        } catch {
+          // 不完整的一段先跳過
+        }
+      };
+      try {
+        while (!done) {
+          if (opts.signal?.aborted) throw makeAbortError();
+          const { value, done: end } = await reader.read();
+          if (end) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split('\n');
+          buffer = lines.pop() ?? '';
+          for (const raw of lines) {
+            handleLine(raw);
             if (done) break;
-          } catch {
-            // 不完整的一段先跳過
           }
         }
+        buffer += decoder.decode();
+        if (buffer.trim()) handleLine(buffer);
+      } finally {
+        await reader.cancel().catch(() => undefined);
       }
       if (!text.trim()) throw new Error(entry.label + ' 沒有回傳內容');
       const sec = elapsed();
@@ -329,7 +373,7 @@ async function geminiNative(
     } catch (e) {
       if (guard.timedOut()) {
         lastErr = timeoutError(entry.label);
-        continue;
+        break;
       }
       throw e;
     } finally {
@@ -397,11 +441,10 @@ async function chatCompat(
       // 以前推理模型最低 16384 會直接爆預算。改夾在軟上限 6000 內：
       // 輸出額度 = 軟上限 − 估計 prompt，短 prompt 給足、長 prompt 自動縮。
       const budget = tpmBudgetFor(entry.provider, entry.baseUrl);
-      const estPrompt = estimatePromptTokens(full, '', opts.images?.length ?? 0);
+      const estPrompt = estimatePromptTokens(full) + (hasTools ? estimatePromptTokens(JSON.stringify(opts.tools)) : 0);
       const wanted = Math.max(opts.maxTokens ?? 2048, groqReasoning ? 4096 : 0);
       const room = budget ? softCapTokens(budget) - estPrompt : wanted;
       body.max_completion_tokens = Math.max(512, Math.min(wanted, room));
-      if (budget) recordProviderTokenUsage('groq', estPrompt + Number(body.max_completion_tokens));
       if (/gpt-oss/i.test(entry.model || '')) {
         body.reasoning_effort = opts.reasoningEffort ?? 'medium';
       }
@@ -432,6 +475,15 @@ async function chatCompat(
     let res: Response | null = null;
     let lastBodyText = '';
     for (let attempt = 0; attempt < 4; attempt++) {
+      if (!opts.usageReserved && tpmBudgetFor(entry.provider, entry.baseUrl)) {
+        const est =
+          estimatePromptTokens(full) +
+          (hasTools ? estimatePromptTokens(JSON.stringify(opts.tools)) : 0);
+        recordProviderTokenUsage(
+          budgetKeyFor(entry.provider, entry.baseUrl),
+          est + Number(body.max_completion_tokens ?? body.max_tokens ?? 0),
+        );
+      }
       res = await fetch(joinUrl(entry.baseUrl, '/chat/completions'), {
         method: 'POST',
         headers: {
@@ -495,54 +547,69 @@ async function chatCompat(
       let finishReason = '';
       let reasoningChars = 0;
       let done = false;
-
-      while (!done) {
-        const { value, done: end } = await reader.read();
-        if (end) break;
-        buffer += decoder.decode(value, { stream: true });
-        const parts = buffer.split('\n');
-        buffer = parts.pop() ?? '';
-        for (const raw of parts) {
-          const line = raw.trim();
-          if (!line.startsWith('data:')) continue;
-          const payload = line.slice(5).trim();
-          if (payload === '[DONE]') {
-            done = true;
-            break;
+      const handleLine = (raw: string) => {
+        const line = raw.trim();
+        if (!line.startsWith('data:')) return;
+        const payload = line.slice(5).trim();
+        if (!payload) return;
+        if (payload === '[DONE]') { done = true; return; }
+        try {
+          const json = JSON.parse(payload);
+          const choice = json?.choices?.[0];
+          const delta = choice?.delta;
+          let gotProgress = false;
+          if (typeof delta?.reasoning === 'string' && delta.reasoning.length > 0) {
+            reasoningChars += delta.reasoning.length;
+            gotProgress = true;
           }
-          try {
-            const json = JSON.parse(payload);
-            const choice = json?.choices?.[0];
-            const delta = choice?.delta;
-            let gotProgress = false;
-            if (typeof delta?.reasoning === 'string' && delta.reasoning.length > 0) {
-              reasoningChars += delta.reasoning.length;
-              gotProgress = true;
-            }
-            if (typeof delta?.reasoning_content === 'string' && delta.reasoning_content.length > 0) {
-              reasoningChars += delta.reasoning_content.length;
-              gotProgress = true;
-            }
-            if (typeof delta?.content === 'string' && delta.content.length > 0) {
-              text += delta.content;
-              chunks += 1;
-              gotProgress = true;
-              const sec = elapsed();
-              opts.onDelta?.(text, sec > 0 ? Math.round((chunks / sec) * 10) / 10 : 0);
-            }
-            // 只有真的收到內容才算有進展；keep-alive、空的角色事件不算
-            if (gotProgress) guard.touch();
-            if (choice?.finish_reason) {
-              finishReason = String(choice.finish_reason);
-              // 有些模型送出結束標記後不關閉串流、也不送 [DONE]：收到就直接收尾
-              done = true;
-            }
-            if (json?.usage?.completion_tokens) usageTokens = Number(json.usage.completion_tokens);
+          if (typeof delta?.reasoning_content === 'string' && delta.reasoning_content.length > 0) {
+            reasoningChars += delta.reasoning_content.length;
+            gotProgress = true;
+          }
+          const deltaText =
+            typeof delta?.content === 'string'
+              ? delta.content
+              : Array.isArray(delta?.content)
+                ? delta.content
+                    .map((part: { type?: string; text?: string }) =>
+                      part?.type === 'text' && typeof part.text === 'string' ? part.text : '',
+                    )
+                    .join('')
+                : '';
+          if (deltaText) {
+            text += deltaText;
+            chunks += 1;
+            gotProgress = true;
+            const sec = elapsed();
+            opts.onDelta?.(text, sec > 0 ? Math.round((chunks / sec) * 10) / 10 : 0);
+          }
+          if (gotProgress) guard.touch();
+          if (choice?.finish_reason) {
+            finishReason = String(choice.finish_reason);
+            done = true;
+          }
+          if (json?.usage?.completion_tokens) usageTokens = Number(json.usage.completion_tokens);
+        } catch {
+          // 不是完整的一段就先跳過
+        }
+      };
+      try {
+        while (!done) {
+          if (opts.signal?.aborted) throw makeAbortError();
+          const { value, done: end } = await reader.read();
+          if (end) break;
+          buffer += decoder.decode(value, { stream: true });
+          const parts = buffer.split('\n');
+          buffer = parts.pop() ?? '';
+          for (const raw of parts) {
+            handleLine(raw);
             if (done) break;
-          } catch {
-            // 不是完整的一段就先跳過
           }
         }
+        buffer += decoder.decode();
+        if (buffer.trim()) handleLine(buffer);
+      } finally {
+        await reader.cancel().catch(() => undefined);
       }
       if (!text.trim()) {
         if (finishReason === 'length' || reasoningChars > 0) {
@@ -558,13 +625,15 @@ async function chatCompat(
         tokens,
         seconds: Math.round(sec * 10) / 10,
         tps: sec > 0 ? Math.round((tokens / sec) * 10) / 10 : 0,
+        finishReason: finishReason || undefined,
+        truncated: finishReason === 'length',
       };
     }
 
     const data = await res.json();
     const choice = data?.choices?.[0] ?? {};
     const msg = choice?.message ?? {};
-    const text: string = typeof msg?.content === 'string' ? msg.content : '';
+    const text: string = contentText(msg?.content);
     const rawCalls = Array.isArray(msg?.tool_calls) ? msg.tool_calls : [];
     const toolCalls: LLMToolCall[] = [];
     for (const c of rawCalls) {
@@ -599,6 +668,8 @@ async function chatCompat(
       seconds: Math.round(sec * 10) / 10,
       tps: tokens > 0 && sec > 0 ? Math.round((tokens / sec) * 10) / 10 : undefined,
       toolCalls: toolCalls.length ? toolCalls : undefined,
+      finishReason: String(choice?.finish_reason || '') || undefined,
+      truncated: choice?.finish_reason === 'length',
     };
   } catch (e) {
     if (guard.timedOut()) throw timeoutError(entry.label);
@@ -684,7 +755,13 @@ export async function chat(
 }
 
 export async function testKey(entry: KeyEntry, opts: { allowPaidManual?: boolean } = {}): Promise<string> {
-  const r = await chat(entry, [{ role: 'user', content: '回一個字：好' }], opts);
+  const r = await chat(entry, [{ role: 'user', content: '回一個字：好' }], {
+    ...opts,
+    temperature: 0,
+    maxTokens: 64,
+    skipStats: true,
+    taskKind: 'probe',
+  });
   return r.text.trim().slice(0, 40);
 }
 

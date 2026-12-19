@@ -2,6 +2,7 @@
 // 規則：先用零成本的文字規則判斷（router），判斷不出來才交給模型挑工具。
 
 import { isCodingOnlyKey, keyImage, type AppSettings, type KeyEntry } from './store';
+import { stripDataUrl } from './util';
 import { isNative, LocalModel } from './native';
 import { enrichHits, generateImage, webSearch, type SearchHit } from './web';
 import { t, translateTarget } from './i18n';
@@ -43,11 +44,6 @@ export interface ToolCtx {
   setLive?: (on: boolean) => void;
   /** 使用者按停止的訊號（強化階段 4）：等引擎鎖時可取消離開隊列 */
   signal?: AbortSignal;
-}
-
-function stripDataUrl(s: string): string {
-  const i = s.indexOf(',');
-  return i >= 0 ? s.slice(i + 1) : s;
 }
 
 function imageKeyOf(ctx: ToolCtx): KeyEntry | null {

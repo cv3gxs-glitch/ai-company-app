@@ -4,6 +4,7 @@
 // 寫入前遮蔽疑似金鑰；沒有核准層，使用者在設定頁可查看／刪除／清除。
 
 import { recordDiag, redactSecrets} from './diagnostics';
+import { makeId as makeUtilId } from './util';
 import { backupCorruptValue } from './storageCore';
 import { clearTombstone, recordTombstone, recordTombstones } from './tombstoneCore';
 
@@ -116,12 +117,6 @@ return false;
 }
 }
 
-let idSeq = 0;
-function makeId(): string {
-idSeq += 1;
-return 'skill-' + Date.now().toString(36) + '-' + idSeq.toString(36) + Math.floor(Math.random() * 1296).toString(36);
-}
-
 /** 全部技能：常用優先，其次最近更新 */
 export function listSkills(): SkillRecord[] {
 try {
@@ -160,7 +155,7 @@ clearTombstone('skill', existing.id, normalizeSkillName(name), now);
 return existing;
 }
 const rec: SkillRecord = {
-id: makeId(),
+id: makeUtilId('skill-'),
 name,
 description,
 steps,

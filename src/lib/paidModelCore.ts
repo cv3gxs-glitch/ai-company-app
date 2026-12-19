@@ -56,7 +56,8 @@ export function classifyDiscoveredModel(
 export function isPaymentErrorText(text: string, status?: number): boolean {
   if (status === 402) return true;
   const t = (text || '').toLowerCase();
-  return /insufficient[ _-]?(balance|credit|funds|quota)|payment required|billing (required|not enabled|account)|requires? (a )?(paid|pro|premium) (plan|tier|subscription)|upgrade (to|your) (plan|pro|paid)|not available on (the )?free|free tier (does not|doesn't) (include|support)|餘額不足|需付費|付費方案|付費模型|請先儲值|帳戶餘額/.test(
+  // 只認強訊號：免費額度用完（quota/rate limit）不是付費牆，不可誤隔離
+  return /insufficient[ _-]?(balance|credit|funds)|insufficient_quota|payment required|billing (required|not enabled|account)|requires? (a )?(paid|premium) (plan|tier|subscription)|not available on (the )?free|free tier (does not|doesn't) (include|support)|餘額不足|需付費方案|付費方案|請先儲值|帳戶餘額不足/.test(
     t,
   );
 }

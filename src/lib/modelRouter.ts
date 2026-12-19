@@ -14,7 +14,10 @@ export type RoutingPreference = 'speed' | 'balanced' | 'quality';
 
 /** 一般能力先驗（0-100）：依模型名稱粗估，quality/balanced 排序用；呼叫端有更好分數時以 capabilityScore 覆蓋 */
 export function capabilityPriorForModel(provider?: string, model?: string): number {
-  const m = (model || '').toLowerCase();
+  const rawModel = (model || '').toLowerCase().trim();
+  // 去 org 前綴（openai/gpt-oss、cohere/command-a、@cf/meta/llama…）：
+  // 用途以模型本體判定，不被掛在哪個 org 命名空間下影響
+  const m = rawModel.includes('/') ? rawModel.split('/').pop() || rawModel : rawModel;
   const p = (provider || '').toLowerCase();
   let score = 55;
   if (/opus|gpt-5|o3|o4|ultra|max|235b|405b/.test(m)) score = 95;
@@ -33,6 +36,8 @@ export interface RouteCandidate {
   provider?: string;
   model?: string;
   label?: string;
+  /** 端點（TPM 預算以 baseUrl 判定，custom 指向 Groq 也算 Groq 額度） */
+  baseUrl?: string;
   /** 能力標籤：vision 看圖、coding 寫程式（0-100 適合度，缺省視為未知） */
   vision?: boolean;
   codingScore?: number;
@@ -163,7 +168,10 @@ export function purposesForModel(
   model?: string,
   vision?: boolean,
 ): ModelPurposeTag[] {
-  const m = (model || '').toLowerCase();
+  const rawModel = (model || '').toLowerCase().trim();
+  // 去 org 前綴（openai/gpt-oss、cohere/command-a、@cf/meta/llama…）：
+  // 用途以模型本體判定，不被掛在哪個 org 命名空間下影響
+  const m = rawModel.includes('/') ? rawModel.split('/').pop() || rawModel : rawModel;
   const p = (provider || '').toLowerCase();
   // Cohere 有兩顆不同的模型，用途以 model id 為準、不是 provider-wide 鎖（v0.50.65 核對）：
   // north-mini-code-1.0 是寫程式專家，鎖死 coding（不論掛在哪個 provider 條目下）；
@@ -185,14 +193,40 @@ export function purposesForModel(
   if (CODING_ONLY_MODEL.test(m)) return ['coding'];
   if (VISION_ONLY_MODEL.test(m)) return ['vision', 'chat'];
   let tags = [...(PROVIDER_PURPOSE_TAGS[p] ?? ALL_PURPOSES)];
-  // 模型名稱明顯是輕量型號：補 light；明顯是大推理型號：補 planning/coding
-  if (/flash-lite|mini|lite|nano|haiku|small|instant|turbo|lightning/.test(m) && !tags.includes('light')) tags.push('light');
-  if (/claude|gpt-5|gpt-4\.1|gemini.*pro|deepseek|grok/.test(m)) {
+  // 輕量型號（lite/mini/nano/haiku…）：補 light，並拿掉 planning/coding——
+  // 小模型不進規劃與寫程式自動路由（provider 預設 ALL_PURPOSES 曾讓它全進）
+  const isLite = /flash-lite|mini|lite|nano|haiku|small|instant|turbo|lightning/.test(m);
+  if (isLite) {
+    if (!tags.includes('light')) tags.push('light');
+    tags = tags.filter((t) => t !== 'planning' && t !== 'coding');
+  }
+  if (!isLite && /claude|gpt-5|gpt-4\.1|gemini.*pro|deepseek|grok/.test(m)) {
     for (const t of ['planning', 'coding'] as ModelPurposeTag[]) if (!tags.includes(t)) tags.push(t);
   }
   if (vision === false) tags = tags.filter((t) => t !== 'vision');
   if (vision === true && !tags.includes('vision')) tags.push('vision');
   return tags;
+}
+
+/**
+ * 看圖能力以 model id 為準（v0.50.92 統一 keyVision）：
+ * 同一家不同模型看圖能力不同（Groq gpt-oss 不看圖、llama-4 scout 看圖），
+ * 不能只看 provider。回傳 null＝看不出來，呼叫端退回 provider 預設。
+ */
+export function visionForModel(provider?: string, model?: string): boolean | null {
+  const raw = (model || '').toLowerCase().trim();
+  if (!raw) return null;
+  const m = raw.includes('/') ? raw.split('/').pop() || raw : raw;
+  if (modalityForModel(raw) !== 'text') return false;
+  if (/vision|llava|moondream|pixtral|llama-4|llama-3\.2-(11b|90b)|qwen[\w.-]*vl|gemma-3|gemma3|multimodal/.test(m)) return true;
+  if (/north-mini-code|command|deepseek|gpt-oss|nemotron|agnes/.test(m)) {
+    // agnes 一般模型可看圖；command/deepseek/gpt-oss/nemotron 文字為主
+    return /agnes/.test(m) ? true : false;
+  }
+  if (/gemini|claude|gpt-4o|gpt-4\.1|gpt-5|grok/.test(m)) return true;
+  if (/llama|mistral|qwen|phi|granite/.test(m)) return false;
+  void provider;
+  return null;
 }
 
 export function purposeAllowed(tags: ModelPurposeTag[], kind: RouteTaskKind): boolean {
@@ -221,10 +255,25 @@ export const PROVIDER_TPM_BUDGETS: Record<string, ProviderTpmBudget> = {
 };
 
 export function tpmBudgetFor(provider?: string, baseUrl?: string): ProviderTpmBudget | null {
-  const p = (provider || '').toLowerCase();
-  if (PROVIDER_TPM_BUDGETS[p]) return PROVIDER_TPM_BUDGETS[p];
+  // 以 baseUrl 為準：custom 條目指向 api.groq.com 一樣吃 Groq 額度；
+  // provider 填 groq 但端點改指別家時不套 Groq 預算
   if (/api\.groq\.com/i.test(baseUrl || '')) return PROVIDER_TPM_BUDGETS.groq;
-  return null;
+  if (baseUrl) return null;
+  const p = (provider || '').toLowerCase();
+  return PROVIDER_TPM_BUDGETS[p] ?? null;
+}
+
+/** TPM 用量窗的鍵：以端點 host 為準（同額度池共用一窗），沒端點才退 provider */
+export function budgetKeyFor(provider?: string, baseUrl?: string): string {
+  const url = (baseUrl || '').trim();
+  if (url) {
+    try {
+      return new URL(url).hostname.toLowerCase();
+    } catch {
+      return url.toLowerCase();
+    }
+  }
+  return (provider || '').toLowerCase();
 }
 
 export function softCapTokens(budget: ProviderTpmBudget): number {
@@ -398,36 +447,71 @@ export function rankCandidates(
     list.push(c);
     seriesGroups.set(key, list);
   }
+  // 兩階段 eligibility（v0.50.92 死鎖修復）：先算每顆的「基礎資格」
+  // （付費/看圖/用途/TPM/冷卻），再決定備援庫與同系列舊版的相對資格。
+  // 舊版 hasActiveUsable 不看 TPM、新版判定不看備援/TPM，會出現
+  // 「主力舊版被備援新版擋、備援新版被主力擋」或「主力超預算擋備援」
+  // 的全員不可用死鎖。
+  interface BaseInfo {
+    tags: ModelPurposeTag[];
+    purposeMismatch: boolean;
+    decision: BudgetDecision | null;
+    overBudget: boolean;
+    inCooldown: boolean;
+    cooldownUntil: number;
+    baseEligible: boolean;
+  }
+  const baseInfo = new Map<RouteCandidate, BaseInfo>();
+  for (const c of candidates) {
+    const tags = c.purposes ?? purposesForModel(c.provider, c.model, c.vision);
+    const purposeMismatch = !purposeAllowed(tags, task.kind);
+    const budget = c.tpmBudget !== undefined ? c.tpmBudget : tpmBudgetFor(c.provider, c.baseUrl);
+    const budgetKey = budgetKeyFor(c.provider, c.baseUrl);
+    const usedLastMinute = budget
+      ? (opts.tokenUsageLastMinute?.[budgetKey] ??
+        opts.tokenUsageLastMinute?.[(c.provider || '').toLowerCase()] ??
+        providerTokenUsage.usedInWindow(budgetKey, now))
+      : 0;
+    const decision =
+      budget && typeof task.estimatedPromptTokens === 'number'
+        ? budgetDecision(budget, task.estimatedPromptTokens, task.reservedOutputTokens, usedLastMinute)
+        : null;
+    const overBudget = !!decision?.overSoftCap;
+    const cooldownUntil = c.stats?.cooldownUntil ?? 0;
+    const inCooldown = cooldownUntil > now;
+    const baseEligible =
+      !c.paidIsolated &&
+      !(task.needsVision && !c.vision) &&
+      !(purposeMismatch && !c.manual && !c.pinned) &&
+      !(overBudget && !c.manual && !c.pinned) &&
+      !inCooldown;
+    baseInfo.set(c, { tags, purposeMismatch, decision, overBudget, inCooldown, cooldownUntil, baseEligible });
+  }
+  // 有基礎資格的主力存在時備援不路由；主力全無基礎資格（冷卻/超預算/用途不符）備援才啟用
+  const hasActiveUsable = candidates.some((c) => !c.reserve && baseInfo.get(c)!.baseEligible);
+  const willBeEligible = (c: RouteCandidate): boolean => {
+    if (!baseInfo.get(c)!.baseEligible) return false;
+    if (c.reserve && !c.manual && !c.pinned && hasActiveUsable) return false;
+    return true;
+  };
   const newerUsable = (candidate: RouteCandidate): RouteCandidate | null => {
     if (!candidate.model) return null;
     const list = seriesGroups.get(seriesKey(candidate.provider, candidate.model)) || [];
     const newer = list.filter((c) => c !== candidate && compareVersions(c.model, candidate.model) > 0);
     for (const c of newer.sort((a, b) => compareVersions(b.model, a.model))) {
-      const st = c.stats ?? {};
-      if ((st.cooldownUntil ?? 0) > now) continue;
+      // 只有「真的會被路由」的新版才能擋舊版（備援新版/超預算新版不擋）
+      if (!willBeEligible(c)) continue;
       if (c.demoted) continue;
-      if (c.paidIsolated) continue; // 付費隔離的新版不能擋住免費舊版
+      const st = c.stats ?? {};
       const sr = st.successRate;
       const samples = st.samples ?? 0;
       if (typeof sr === 'number' && samples >= 3 && sr < 0.3) continue; // 最新版實測失敗
       if (c.quarantine && typeof sr === 'number' && samples >= 3 && sr < 0.6) continue; // 隔離試用失敗
-      const tags = c.purposes ?? purposesForModel(c.provider, c.model, c.vision);
-      if (!purposeAllowed(tags, task.kind) && !c.manual && !c.pinned) continue;
-      if (task.needsVision && !c.vision) continue;
       return c;
     }
     return null;
   };
 
-  // 菁英名單（v0.50.85）：有主力可用時備援庫一律不排；主力全冷卻/用途不符時備援才啟用
-  const hasActiveUsable = candidates.some((c) => {
-    if (c.reserve || c.paidIsolated) return false;
-    if (task.needsVision && !c.vision) return false;
-    const tags = c.purposes ?? purposesForModel(c.provider, c.model, c.vision);
-    if (!purposeAllowed(tags, task.kind) && !c.manual && !c.pinned) return false;
-    if ((c.stats?.cooldownUntil ?? 0) > now) return false;
-    return true;
-  });
   const ranked = candidates.map((candidate, index) => {
     const reasons: string[] = [];
     const stats = candidate.stats ?? {};
@@ -455,8 +539,9 @@ export function rankCandidates(
     }
     // 用途標籤（v0.50.64）：專家模型不進不相符的自動路由，排到備援；
     // 使用者手動指定（manual）或指定偏好（pinned）覆蓋標籤。
-    const tags = candidate.purposes ?? purposesForModel(candidate.provider, candidate.model, candidate.vision);
-    const purposeMismatch = !purposeAllowed(tags, task.kind);
+    const info = baseInfo.get(candidate)!;
+    const tags = info.tags;
+    const purposeMismatch = info.purposeMismatch;
     if (purposeMismatch && !candidate.manual && !candidate.pinned) {
       eligible = false;
       reasons.push(tags.length ? `用途不符（標籤：${tags.join('/')}，任務：${task.kind}）` : '非文字模型，不進文字路由');
@@ -464,15 +549,8 @@ export function rankCandidates(
       reasons.push('用途標籤不符，但使用者指定，照用');
     }
     // TPM 預算（v0.50.64）：超過軟上限排備援；短任務優先（下方折扣）。
-    const budget = candidate.tpmBudget !== undefined ? candidate.tpmBudget : tpmBudgetFor(candidate.provider);
-    const usedLastMinute = budget
-      ? (opts.tokenUsageLastMinute?.[(candidate.provider || '').toLowerCase()] ??
-        providerTokenUsage.usedInWindow((candidate.provider || '').toLowerCase(), now))
-      : 0;
-    const decision = budget && typeof task.estimatedPromptTokens === 'number'
-      ? budgetDecision(budget, task.estimatedPromptTokens, task.reservedOutputTokens, usedLastMinute)
-      : null;
-    const overBudget = !!decision?.overSoftCap;
+    const decision = info.decision;
+    const overBudget = info.overBudget;
     if (decision) reasons.push(decision.reason);
     if (overBudget && !candidate.manual && !candidate.pinned) eligible = false;
     const newer = newerUsable(candidate);
@@ -482,8 +560,8 @@ export function rankCandidates(
     } else if (newer) {
       reasons.push('同系列舊版，但使用者指定，照用');
     }
-    const cooldownUntil = stats.cooldownUntil ?? 0;
-    const inCooldown = cooldownUntil > now;
+    const cooldownUntil = info.cooldownUntil;
+    const inCooldown = info.inCooldown;
     if (inCooldown) {
       eligible = false;
       reasons.push(`冷卻中（剩 ${Math.ceil((cooldownUntil - now) / 1000)} 秒）`);
@@ -605,14 +683,6 @@ export function rankCandidates(
 }
 
 /** 取第一位可用候選；全部不可用回 null */
-export function pickCandidate(
-  candidates: RouteCandidate[],
-  task: RouteTask,
-  opts: RankOptions = {},
-): RankedCandidate | null {
-  return rankCandidates(candidates, task, opts).find((r) => r.eligible) ?? null;
-}
-
 /**
  * 多樣性重排（圓桌用）：在 router 排名基礎上貪婪挑選，
  * 已挑過的供應商每多一顆就加重罰分，讓前段盡量來自不同供應商，
@@ -631,7 +701,10 @@ export function diversifyRanked(ranked: RankedCandidate[]): RankedCandidate[] {
       const provider = r.candidate.provider || r.candidate.id;
       const dup = providerCount.get(provider) ?? 0;
       // 同供應商第 2 顆起等效延遲加倍遞增；冷卻中者整體後移但保留相對順序
-      const adjusted = r.score * (1 + dup) + (!r.eligible ? 1e12 : 0) + (r.inCooldown ? 1e11 : 0);
+      // 能力排序分數為負（越負越好）：同供應商罰分必須往正方向加，
+      // 直接乘 (1+dup) 會讓負分更負、反而優先（v0.50.92 修）
+      const dupPenalty = dup === 0 ? 0 : r.score < 0 ? dup * 15 : r.score * dup;
+      const adjusted = r.score + dupPenalty + (!r.eligible ? 1e12 : 0) + (r.inCooldown ? 1e11 : 0);
       if (adjusted < bestScore) {
         bestScore = adjusted;
         bestIdx = i;

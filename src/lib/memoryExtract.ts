@@ -5,10 +5,8 @@
 // 間隔內的新對話只保留最新一筆待處理。
 
 import { chat } from './llm';
-import { isRoutableKey } from './paidModelCore';
-import { isCodingOnlyKey, isNonTextKey, keyPurposes, loadKeys, loadSettings, type KeyEntry } from './store';
-import { rankCandidates } from './modelRouter';
-import { modelStats, modelStatsKey } from './perf';
+import { loadKeys, loadSettings, type KeyEntry } from './store';
+import { eligibleKeys } from './routeCandidate';
 import { recordDiag, redactSecrets } from './diagnostics';
 import { backupCorruptValue } from './storageCore';
 import { parseExtraction, upsertMemories } from './memoryProfile';
@@ -81,26 +79,11 @@ const EXTRACT_SYSTEM =
 /** 輕量模型排序：與 ceoAgent 的 light 目的同路（ModelRouter 延遲排序），這裡獨立實作避免循環 import */
 async function pickLightKeys(): Promise<KeyEntry[]> {
   const [keys, settings] = await Promise.all([loadKeys(), loadSettings()]);
-  void settings;
-  const usable = keys.filter((k) => isRoutableKey(k) && !isCodingOnlyKey(k) && !isNonTextKey(k));
-  if (!usable.length) return [];
-  const ranked = rankCandidates(
-    usable.map((k, i) => ({
-      id: k.id,
-      provider: k.provider,
-      model: k.model,
-      label: k.label,
-      purposes: keyPurposes(k),
-      reserve: k.roster === 'reserve',
-        quarantine: !!k.quarantine || !!k.demoted,
-      priority: i,
-      stats: modelStats(modelStatsKey(k.provider, k.model), k.label || k.model),
-    })),
+  return eligibleKeys(
+    keys,
     { kind: 'light', estimatedPromptTokens: 2500, reservedOutputTokens: 600 },
-    { speedFirst: true },
+    { speedFirst: true, brainOrder: settings.brainOrder ?? [] },
   );
-  const byId = new Map(usable.map((k) => [k.id, k]));
-  return ranked.map((r) => byId.get(r.candidate.id)).filter((k): k is KeyEntry => !!k);
 }
 
 async function runExtraction(job: {

@@ -8,6 +8,7 @@
 // 所以使用者在別處刪掉排程紀錄，下次開啟 App 也會自動補回（開關沒關的話）。
 
 import { recordDiag} from './diagnostics';
+import { addDaysLocal } from './util';
 import { backupCorruptValue } from './storageCore';
 import {
 formatEventLine,
@@ -78,8 +79,6 @@ morning: { enabled: false, hour: 8, minute: 0},
 afternoon: { enabled: false, hour: 13, minute: 0},
 evening: { enabled: false, hour: 21, minute: 0},
 };
-
-export const DEFAULT_BRIEFING: BriefingConfig = DEFAULT_BRIEFINGS.morning;
 
 function cleanConfig(raw: unknown, fallback: BriefingConfig): BriefingConfig {
 if (!raw || typeof raw!== 'object') return {...fallback};
@@ -203,7 +202,7 @@ at: number;
 export function todaysReminders(schedules: ScheduleRecord[], now: number): TodayReminder[] {
 const d = new Date(now);
 const dayStart = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
-const dayEnd = dayStart + 86_400_000;
+const dayEnd = addDaysLocal(dayStart, 1); // DST 日 23/25 小時
 const out: TodayReminder[] = [];
 for (const r of schedules) {
 if (!r.enabled || r.builtin) continue;
@@ -307,7 +306,8 @@ lines.push(
 lines.push('今天沒有任何行事曆事件。');
 } else {
 lines.push('共 ' + data.events.length + ' 個事件：');
-lines.push(...data.events.map(formatEventLine));
+lines.push(...data.events.slice(0, 20).map(formatEventLine));
+if (data.events.length > 20) lines.push('（另有 ' + (data.events.length - 20) + ' 個事件未列出）');
 }
 lines.push('');
 if (!data.commitments.length) {
@@ -346,12 +346,13 @@ if (!data.reminders.length) {
 lines.push('今天沒有提醒或排程任務。');
 } else {
 lines.push('今天的提醒／排程任務：');
-for (const r of data.reminders) {
+for (const r of data.reminders.slice(0, 20)) {
 const t = new Date(r.at);
 const hhmm =
 String(t.getHours()).padStart(2, '0') + ':' + String(t.getMinutes()).padStart(2, '0');
 lines.push('- ' + hhmm + ' [' + (r.kind === 'task'? '排程任務': '提醒') + '] ' + r.title);
 }
+if (data.reminders.length > 20) lines.push('（另有 ' + (data.reminders.length - 20) + ' 個提醒未列出）');
 }
 if (data.scoutLines && data.scoutLines.length) {
 lines.push('');
@@ -377,7 +378,7 @@ now: number = Date.now(),
 const d = new Date(now);
 const dayStart = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
 // 簡報不跳權限對話框（清晨打擾使用者）；沒權限就註明
-const res = await listCalendarEvents(dayStart, dayStart + 86_400_000, 100, false);
+const res = await listCalendarEvents(dayStart, addDaysLocal(dayStart, 1), 100, false);
 let events: CalendarEvent[] | null = null;
 let eventsNote: string | undefined;
 if (res.status === 'ok') {
@@ -490,6 +491,3 @@ throw e;
 }
 
 /** 晨報入口（相容舊呼叫端） */
-export async function runMorningBriefing(firedAt: number, missed: boolean): Promise<void> {
-return runBriefing('morning', firedAt, missed);
-}

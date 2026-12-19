@@ -514,8 +514,8 @@ const MULTI_ITEM_WORD_RE = /(、|以及|還要|另外|同時|順便|然後|接�
 export function largeEditScore(requirement: string): { score: number; reasons: string[]} {
 const raw = requirement || '';
 const compact = raw.replace(/\s+/g, '');
-const reasons: string[] = [];
 let score = 0;
+const reasons: string[] = [];
 if (compact.length >= 320) {
 score += 3;
 reasons.push('需求很長（' + compact.length + ' 字）');
@@ -631,7 +631,6 @@ requirement: string;
 }): { tier: DifficultyTier; reasons: string[]} {
 const raw = input.requirement || '';
 const compact = raw.replace(/\s+/g, '');
-const reasons: string[] = [];
 if (input.intentMode === 'new_app') {
 return { tier: 'hard', reasons: ['全新 App，從零建立不確定性高']};
 }

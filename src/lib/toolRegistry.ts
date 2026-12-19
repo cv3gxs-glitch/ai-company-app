@@ -130,8 +130,6 @@ export function toolActionLabel(name: string, args: Record<string, unknown>): st
 }
 
 /** owner='agent' 的工具名（ceoAgent handler map 必須涵蓋這一組） */
-export const AGENT_TOOL_NAMES: string[] = TOOL_DEFS.filter((d) => d.owner === 'agent').map((d) => d.name);
-
 /** 全部正式工具名（提示清單順序） */
 export const TOOL_NAMES: string[] = TOOL_DEFS.map((d) => d.name);
 

@@ -2,9 +2,11 @@
 // 包成 CEO 代理人可以呼叫的函式，並支援產物代號讓上一步的結果直接帶進下一步。
 
 import { isNative, LocalModel } from './native';
+import { sleep, stripDataUrl } from './util';
 import { chat } from './llm';
 import { isCodingOnlyKey, isNonTextKey, keyImage, keyPurposes, keyVision, loadFinmind, type AppSettings, type KeyEntry } from './store';
 import { capabilityPriorForModel, tpmBudgetFor } from './modelRouter';
+import { eligibleKeys, routableTextKeys } from './routeCandidate';
 import { assignRoles, classifyTopic, presetLenses, quickLenses, rolePayload } from './roundtableLensCore';
 import { modelStats, modelStatsKey } from './perf';
 import { enrichHits, fetchPageText, generateImage, imageSearch, webSearch } from './web';
@@ -92,29 +94,6 @@ export interface CeoToolResult {
   videos?: string[];
   /** 需要使用者親自處理（browse_web 的 captcha／登入／付款送出）：ceoAgent 會暫停任務等回覆 */
   handoff?: { question: string; reason: string; url: string };
-}
-
-function stripDataUrl(s: string): string {
-  const i = s.indexOf(',');
-  return i >= 0 ? s.slice(i + 1) : s;
-}
-
-function sleep(ms: number, signal?: AbortSignal): Promise<void> {
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(makeAbortError());
-      return;
-    }
-    const timer = setTimeout(() => {
-      if (signal) signal.removeEventListener('abort', onAbort);
-      resolve();
-    }, ms);
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(makeAbortError());
-    };
-    signal?.addEventListener('abort', onAbort, { once: true });
-  });
 }
 
 function onLine(): boolean {
@@ -234,7 +213,7 @@ async function requireLocalModel(id: string, label: string): Promise<void> {
 }
 
 function pickCloudKey(keys: KeyEntry[], modelHint: string): KeyEntry | null {
-  const usable = keys.filter((k) => isRoutableKey(k) && !isCodingOnlyKey(k) && !isNonTextKey(k));
+  const usable = routableTextKeys(keys);
   if (!usable.length) return null;
   const hint = modelHint.trim().toLowerCase();
   if (hint && hint !== 'auto') {
@@ -255,17 +234,14 @@ function pickCloudKey(keys: KeyEntry[], modelHint: string): KeyEntry | null {
     if (contains) return contains;
     return null; // 指定了模型卻找不到：誠實回 null，不偷換第一顆
   }
-  const active = usable.filter((k) => k.roster !== 'reserve');
-  const order = (active.length ? active : usable).slice().sort((a, b) => a.createdAt - b.createdAt);
-  return order[0] || null;
+  // auto：走單一候選排名（eligible、備援/冷卻/用途/TPM 都算），不照建立時間亂挑
+  return eligibleKeys(keys, { kind: 'general' }, { preference: 'balanced' })[0] ?? null;
 }
 
 /**
  * 給 CEO 系統提示看的工具清單：由 toolRegistry 的單一定義產生，
  * 改工具說明請改 toolRegistry.ts 的 promptLine，不要在這裡手寫清單。
  */
-export const CEO_TOOL_PROMPT = buildToolPrompt(VIDEO_GEN_ENABLED);
-
 /** 依意圖組載入的工具清單（v0.50.61）；groups 省略＝全部載入 */
 export function ceoToolPromptFor(groups?: readonly import('./toolRegistry').ToolIntentGroup[]): string {
   return buildToolPrompt(VIDEO_GEN_ENABLED, groups);
@@ -298,10 +274,6 @@ export const CEO_SYSTEM_RULES = `你是「AI智能公司」App 裡的 CEO 代理
 13. 免費供應商偵察（scout_providers／register_provider）：使用者問新的免費模型或供應商就 scout_providers 搜尋評估，把候選列給使用者挑；使用者明確同意申請某一家才 register_provider（用使用者自己的信箱、每家一個帳號、要綁卡的不申請、captcha/簡訊交接使用者）。不要未經同意自己申請帳號。
 14. 真平行子代理（spawn_parallel）：任務能拆成 2-3 個彼此獨立、不互相依賴的子任務時（例如同時查三個主題、同時寫三段互不相干的內容、一邊跑腳本計算一邊請模型分析），用 spawn_parallel 一次派出去平行跑，牆鐘時間約等於最慢的那一個，不要依序一個個 ask_model。子代理看不到你的對話，每個 subtask 的 prompt 必須自包含（背景、資料、要做的事、輸出格式全寫進去）；子任務之間不能有先後依賴（B 需要 A 的結果就不能平行，照順序做）。只有一個任務、任務很簡單、或拆不開時不要用（多花額度又沒省時間）。腳本子任務用 kind:"script" 加 language 與 script，規劃階段不能派腳本子任務。子代理沒有工具、不能再派子任務。結果會標籤化回來（成功／失敗／逾時分開標），你要綜合判斷再回覆；失敗的子任務不要當成已完成，需要就自己補做或重新派。一次最多 3 個、輸出有上限，派工前先想清楚每個子任務要交回什麼。
 15. 網頁版 AI（ask_web_ai）：你可以問使用者已登入的網頁版 ChatGPT/Gemini，品質常比免費 API 模型好，但慢（常見 30–120 秒）。每次要不要問，先評估速度 vs 品質：簡單題、快速問答、趕時間的任務不要問，用 API 模型就好；難題、長推理/長報告、規劃要第二意見、驗證者與你的產出有實質分歧、API 模型一直失敗或額度緊、使用者偏好設品質時，值得等就問，並在 reason 寫明為什麼。使用者明確說去問網頁版、API 模型全部失敗、驗證退回仍未解時必問（trigger 分別填 explicit/api_down/verifier_unresolved）。prompt 要自包含（網頁版看不到你的對話），絕不放金鑰、token、密碼或私人憑證。系統會用實測延遲/成功率與使用者偏好再把關，退回時照說明改用 API 模型，不要硬重試。每任務最多問 2 次。`
-
-function toolCtxStage(ctx: CeoToolCtx) {
-  return ctx;
-}
 
 let liveListener: { remove: () => void } | null = null;
 /** 即時聽譯麥克風正在聽（任務結束不會自動拔，等 live_translate stop 或使用者按停止） */
@@ -366,7 +338,6 @@ async function runCeoToolInner(
   ctx: CeoToolCtx,
 ): Promise<CeoToolResult> {
   const a = args || {};
-  const tctx = toolCtxStage(ctx);
 
   // ---- 記憶 ----
   if (name === 'remember') {
@@ -1102,7 +1073,7 @@ async function runCeoToolInner(
     // 指定雲端金鑰，沒指定就自動挑（有圖優先看圖模型）
     let key = pickCloudKey(ctx.keys, modelHint);
     if (img && key && !keyVision(key)) {
-      const visionKey = ctx.keys.find((k) => k.apiKey && k.baseUrl && k.model && !k.paidIsolated && keyVision(k) && !isCodingOnlyKey(k));
+      const visionKey = eligibleKeys(ctx.keys, { kind: 'vision', needsVision: true }, { preference: 'balanced' })[0];
       if (visionKey) key = visionKey;
     }
     if (!key) {
@@ -1421,6 +1392,3 @@ export function stopLiveTranslate(): void {
 }
 
 /** 即時聽譯現在是不是在聽 */
-export function isLiveTranslating(): boolean {
-  return liveActive;
-}

@@ -331,13 +331,17 @@ export default function App() {
           armCollapse(8000);
         }}
       />
-      <div className={'tabbar' + tabDrag.dragClass} {...tabDrag.bind}>
+      <nav aria-label={t('tab_nav')} className={'tabbar' + tabDrag.dragClass} {...tabDrag.bind}>
         {visibleTabs.map((b) => (
           <button
             key={b.id}
             data-drag-id={b.id}
             style={tabDrag.styleFor(b.id)}
             className={tab === b.id ? 'active' : ''}
+            aria-current={tab === b.id ? 'page' : undefined}
+            ref={(el) => {
+              if (el && tab === b.id) el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+            }}
             onClick={() => {
               setTab(b.id);
               armCollapse();
@@ -346,24 +350,13 @@ export default function App() {
             <span className="ico" style={{ position: 'relative' }}>
               <Icon name={b.icon} size={26} />
               {b.id === 'ceo' && (ceoState.busy || ceoState.unread) ? (
-                <span
-                  className="tab-dot"
-                  style={{
-                    position: 'absolute',
-                    top: 0,
-                    right: 2,
-                    width: 8,
-                    height: 8,
-                    borderRadius: '50%',
-                    background: ceoState.busy ? 'var(--primary)' : 'var(--danger, #dc2626)',
-                  }}
-                />
+                <span className={'tab-dot' + (ceoState.busy ? ' busy' : ' unread')} />
               ) : null}
             </span>
             <span>{t(b.key)}</span>
           </button>
         ))}
-      </div>
+      </nav>
     </div>
   );
 }

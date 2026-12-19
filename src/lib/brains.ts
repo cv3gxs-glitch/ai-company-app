@@ -1,8 +1,6 @@
-import { isCodingOnlyKey, isNonTextKey, keyPurposes, keyVision, type AppSettings, type KeyEntry } from './store';
+import { keyVision, type AppSettings, type KeyEntry } from './store';
 import { isRoutableKey, paidIsolatedMessage } from './paidModelCore';
-import { modelStats, modelStatsKey } from './perf';
-import { capabilityPriorForModel, rankCandidates } from './modelRouter';
-import { healthRecordFor } from './failureLearningCore';
+import { rankKeys, routableTextKeys } from './routeCandidate';
 import type { LocalModelId } from './native';
 
 /** 這次要交給誰回答 */
@@ -38,77 +36,87 @@ function usable(k: KeyEntry): boolean {
   return isRoutableKey(k);
 }
 
-function inCooldown(k: KeyEntry): boolean {
-  const until = modelStats(modelStatsKey(k.provider, k.model), k.label || k.model).cooldownUntil;
-  return !!until && until > Date.now();
-}
-
-/** 照設定的大腦優先順序排：地端 'local' 也參與排序，不再固定塞在最後。 */
-function orderedBrainItems(keys: KeyEntry[], settings: AppSettings, estimatedPromptTokens?: number): OrderedBrainItem[] {
+/** 照設定的大腦優先順序排：地端 'local' 也參與排序，不再固定塞在最後。
+ * 雲端順序一律走 rankKeys（單一候選組裝）：手動排序照 brainOrder、
+ * 沒手動排依路由偏好；eligible 在前，不合格（冷卻/超 TPM/備援/用途不符）
+ * 排到地端之後當最後手段。 */
+function orderedBrainItems(
+  keys: KeyEntry[],
+  settings: AppSettings,
+  estimatedPromptTokens?: number,
+  needsImage = false,
+  forList = false,
+): Array<OrderedBrainItem & { eligible: boolean }> {
   const order = settings.brainOrder ?? [];
-  // 手動排序也照樣跳過付費隔離與非文字模型（v0.50.88 單一可路由規則）
-  const available = keys.filter((k) => usable(k) && !isCodingOnlyKey(k) && !isNonTextKey(k));
-  // 使用者沒手動排優先順序：交給統一 ModelRouter 依路由偏好評分
-  // （速度／均衡／品質；手動排序存在時完全照手動順序，偏好不覆蓋）
-  if (order.length === 0) {
-    const ranked = rankCandidates(
-      available.map((k, i) => ({
-        id: `${k.provider || ''}:${k.model || ''}`,
-        provider: k.provider,
-        model: k.model,
-        label: k.label,
-        vision: keyVision(k),
-        purposes: keyPurposes(k),
-        reserve: k.roster === 'reserve',
-        paidIsolated: !!k.paidIsolated,
-        quarantine: !!k.quarantine || !!k.demoted || !!healthRecordFor(k.provider, k.model)?.demoted,
-        healthScore: healthRecordFor(k.provider, k.model)?.score ?? null,
-        capabilityScore: capabilityPriorForModel(k.provider, k.model),
-        priority: i,
-        stats: modelStats(modelStatsKey(k.provider, k.model), k.label || k.model),
-      })),
-      { kind: 'chat', estimatedPromptTokens },
-      { preference: settings.routingPreference ?? 'balanced' },
-    );
-    const byId = new Map(available.map((k) => [`${k.provider || ''}:${k.model || ''}`, k]));
-    const sorted = ranked
-      .map((r) => byId.get(r.candidate.id))
-      .filter((k): k is KeyEntry => !!k);
-    // 同 provider+model 多把金鑰時 id 會重複，補回漏掉的，維持原相對順序
-    for (const k of available) if (!sorted.includes(k)) sorted.push(k);
-    available.length = 0;
-    available.push(...sorted);
-  }
-  const byId = new Map(available.map((k) => [k.id, k]));
-  const out: OrderedBrainItem[] = [];
+  const available = routableTextKeys(keys);
+  const ranked = rankKeys(
+    available,
+    { kind: 'chat', needsVision: needsImage, estimatedPromptTokens },
+    order.length > 0
+      ? { ordering: 'priority', brainOrder: order, prefiltered: true }
+      : { preference: settings.routingPreference ?? 'balanced', prefiltered: true },
+  );
+  const eligibleById = new Map(ranked.map((x) => [x.key.id, x.ranked.eligible]));
+  const sorted = forList ? available : ranked.map((x) => x.key);
+  const byId = new Map(sorted.map((k) => [k.id, k]));
+  const out: Array<OrderedBrainItem & { eligible: boolean }> = [];
   const seen = new Set<string>();
   let localAdded = false;
+  const pushLocal = () => {
+    if (!localAdded) {
+      out.push({ id: 'local', kind: 'local', eligible: true });
+      localAdded = true;
+    }
+  };
   for (const id of order) {
     if (id === 'local') {
-      if (!localAdded) {
-        out.push({ id: 'local', kind: 'local' });
-        localAdded = true;
-      }
+      pushLocal();
       continue;
     }
     const k = byId.get(id);
     if (k && !seen.has(id)) {
-      out.push({ id: k.id, kind: 'cloud', key: k });
+      out.push({ id: k.id, kind: 'cloud', key: k, eligible: !!eligibleById.get(k.id) });
       seen.add(id);
     }
   }
-  for (const k of available) {
+  for (const k of sorted) {
     if (!seen.has(k.id)) {
-      out.push({ id: k.id, kind: 'cloud', key: k });
+      out.push({ id: k.id, kind: 'cloud', key: k, eligible: !!eligibleById.get(k.id) });
       seen.add(k.id);
     }
   }
-  if (!localAdded) out.push({ id: 'local', kind: 'local' });
-  // 冷卻中的雲端大腦排到最後（手動排序也跳過冷卻，v0.50.88）：
-  // 前面有能用的就先用能用的，全部冷卻時仍保留在清單尾端當最後手段
-  const ready = out.filter((it) => it.kind === 'local' || !it.key || !inCooldown(it.key));
-  const cooled = out.filter((it) => it.kind === 'cloud' && it.key && inCooldown(it.key));
-  return [...ready, ...cooled];
+  pushLocal();
+  if (forList) return out;
+  // 不合格雲端排到最後（地端位置不動）：前面有能用的先用能用的
+  const ready = out.filter((it) => it.kind === 'local' || it.eligible);
+  const rest = out.filter((it) => it.kind === 'cloud' && !it.eligible);
+  return [...ready, ...rest];
+}
+
+/**
+ * 聊天 fallback chain（v0.50.92）：第一顆失敗（還沒串流出字）自動換下一顆
+ * eligible 雲端；手動指定只回那一顆（不偷換）、離線/地端只回地端。
+ */
+export function brainChain(opts: PickOptions): Brain[] {
+  const { keys, settings, online, needsImage, manual } = opts;
+  if (manual === 'local' || !online) return [{ kind: 'local' }];
+  if (manual.startsWith('key:')) {
+    const key = keys.find((k) => k.id === manual.slice(4));
+    if (!key || key.paidIsolated || !usable(key)) return [];
+    if (needsImage && !keyVision(key) && settings.imageLocalFallback) return [{ kind: 'local' }];
+    return [{ kind: 'cloud', key }];
+  }
+  const items = orderedBrainItems(keys, settings, opts.estimatedPromptTokens, needsImage);
+  const chain: Brain[] = [];
+  for (const it of items) {
+    if (it.kind === 'local') {
+      // 地端在手動順序裡排前面就先用地端；排後面當雲端全失敗的最後手段
+      chain.push({ kind: 'local' });
+    } else if (it.key && it.eligible) {
+      chain.push({ kind: 'cloud', key: it.key });
+    }
+  }
+  return chain.length ? chain : [{ kind: 'local' }];
 }
 
 /**
@@ -140,10 +148,10 @@ export function pickBrain(opts: PickOptions): PickResult {
     return { brain: { kind: 'local' }, reason: '目前沒有網路，改用地端大腦' };
   }
 
-  const items = orderedBrainItems(keys, settings, opts.estimatedPromptTokens);
+  const items = orderedBrainItems(keys, settings, opts.estimatedPromptTokens, needsImage);
 
   if (needsImage) {
-    const seeingItem = items.find((it) => it.kind === 'cloud' && it.key && keyVision(it.key));
+    const seeingItem = items.find((it) => it.kind === 'cloud' && it.key && it.eligible && keyVision(it.key));
     if (seeingItem?.key) {
       return { brain: { kind: 'cloud', key: seeingItem.key }, reason: seeingItem.key.label + ' 能看圖' };
     }
@@ -216,14 +224,9 @@ export function codingScore(k: KeyEntry): number {
       score = Math.max(score, 48);
       break;
     case 'cohere':
-    case 'cohereCode':
-      // Cohere 兩顆模型分開看 model id（v0.50.65）：north-mini-code-1.0 寫程式強，
-      // command 家族（command-a-plus-05-2026 等）一般用途、寫程式弱；
-      // 不因掛在 cohereCode 條目下就把 command 當寫程式專家。
+      // Cohere 兩顆模型分開看 model id：north-mini-code 寫程式強、command 弱
       if (/north-mini-code/.test(model)) score = Math.max(score, 92);
-      else if (/command/.test(model)) score = Math.max(score, 34);
-      // provider 已 toLowerCase，執行期是 'coherecode'（型別仍是 ProviderId 聯集）
-      else score = Math.max(score, (provider as string) === 'coherecode' ? 92 : 34);
+      else score = Math.max(score, 34);
       break;
     case 'custom':
       score = Math.max(score, 60);
@@ -236,7 +239,7 @@ export function codingScore(k: KeyEntry): number {
 
 /** 設定頁的排序清單：照實際的大腦優先順序顯示，地端也在其中可上下調整 */
 export function brainList(keys: KeyEntry[], settings: AppSettings): Array<{ id: string; label: string }> {
-  return orderedBrainItems(keys, settings).map((it) =>
+  return orderedBrainItems(keys, settings, undefined, false, true).map((it) =>
     it.kind === 'local'
       ? { id: 'local', label: '地端 · Gemma 4 E2B' }
       : { id: it.id, label: '雲端 · ' + (it.key?.label || it.key?.model || '') },

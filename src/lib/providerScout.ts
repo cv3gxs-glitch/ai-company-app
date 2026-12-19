@@ -7,13 +7,12 @@
 // 純邏輯在 providerScoutCore.ts。
 
 import { Preferences} from '@capacitor/preferences';
+import { sleep} from './util';
 import { recordDiag, recordError} from './diagnostics';
 import { backupCorruptValue } from './storageCore';
 import { chat} from './llm';
-import { isCodingOnlyKey, isNonTextKey, keyPurposes, loadKeys, loadSettings, saveKeys, PROVIDER_PRESETS, type KeyEntry} from './store';
-import { rankCandidates} from './modelRouter';
-import { isRoutableKey } from './paidModelCore';
-import { modelStats, modelStatsKey} from './perf';
+import { loadKeys, loadSettings, saveKeys, PROVIDER_PRESETS, type KeyEntry} from './store';
+import { eligibleKeys} from './routeCandidate';
 import { fetchPageText, webSearch} from './web';
 import { loadGmailCredentials, readGmailRaw, searchGmailRaw, isValidEmail} from './gmail';
 import {
@@ -247,29 +246,10 @@ const EXTRACT_SYSTEM =
 '網址必須出現在資料裡，不要編造。最多 15 筆，依免費額度慷慨程度排序。';
 
 async function pickLightKeys(): Promise<KeyEntry[]> {
-const keys = await loadKeys();
-const usable = keys.filter(
-(k) => isRoutableKey(k) &&!isCodingOnlyKey(k) &&!isNonTextKey(k),
-);
-if (!usable.length) return [];
-const ranked = rankCandidates(
-usable.map((k, i) => ({
-id: k.id,
-provider: k.provider,
-model: k.model,
-label: k.label,
-purposes: keyPurposes(k),
-reserve: k.roster === 'reserve',
-paidIsolated: !!k.paidIsolated,
-quarantine:!!k.quarantine ||!!k.demoted,
-priority: i,
-stats: modelStats(modelStatsKey(k.provider, k.model), k.label || k.model),
-})),
+const [keys, settings] = await Promise.all([loadKeys(), loadSettings()]);
+return eligibleKeys(keys,
 { kind: 'light', estimatedPromptTokens: 4000, reservedOutputTokens: 1200},
-{ speedFirst: true},
-);
-const byId = new Map(usable.map((k) => [k.id, k]));
-return ranked.map((r) => byId.get(r.candidate.id)).filter((k): k is KeyEntry =>!!k);
+{ speedFirst: true, brainOrder: settings.brainOrder ?? []});
 }
 
 async function extractWithLightModel(material: string, signal?: AbortSignal): Promise<CandidateInput[]> {
@@ -442,20 +422,6 @@ if (value) return value;
 const password = generatePassword();
 await Preferences.set({ key, value: password});
 return password;
-}
-
-function sleep(ms: number, signal?: AbortSignal): Promise<void> {
-return new Promise((resolve, reject) => {
-if (signal?.aborted) {
-reject(new Error('已取消'));
-return;
-}
-const timer = setTimeout(resolve, ms);
-signal?.addEventListener('abort', () => {
-clearTimeout(timer);
-reject(new Error('已取消'));
-}, { once: true});
-});
 }
 
 /** 輪詢 Gmail 驗證信（最多約 3 分鐘），回傳連結/碼 */
@@ -678,8 +644,7 @@ accountId: '',
 apiKey,
 createdAt: Date.now(),
 updatedAt: Date.now(),
-vision: false,
-image: false,
+
 autoManaged: true,
 quarantine: true,
 discoveredAt: Date.now(),

@@ -17,6 +17,7 @@ import {
   type VideoLogEntry,
 } from '../lib/videoLog';
 import VoiceClonePanel from '../components/VoiceClonePanel';
+import { useNativeListener } from '../lib/useNativeListener';
 import { VIDEO_GEN_ENABLED } from '../lib/features';
 
 /** 畫面上顯示的短名字（規格名稱不翻譯） */
@@ -390,18 +391,18 @@ export default function LocalModelsPage({
     }
   }, []);
 
+  useNativeListener<DownloadProgress>(
+    isNative(),
+    (handler) => LocalModel.addListener('modelProgress', handler),
+    (p) => setProgress((prev) => ({ ...prev, [p.id]: p })),
+  );
+
   useEffect(() => {
     void refresh();
     void nativeDiagnose().then(setDiag);
     void loadModelPrefs().then(setModelSettings);
     void loadVideoLog().then(setVideoLog);
     if (!isNative()) return;
-    let handle: { remove: () => void } | null = null;
-    void LocalModel.addListener('modelProgress', (p) => {
-      setProgress((prev) => ({ ...prev, [p.id]: p }));
-    }).then((h) => {
-      handle = h;
-    });
     void LocalModel.storageInfo().then(setStorage).catch(() => {});
     void LocalModel.networkInfo().then(setNet).catch(() => {});
     void LocalModel.videoBgStatus().then((r) => setBgIgnoring(!!r.ignoring)).catch(() => {});
@@ -441,7 +442,6 @@ export default function LocalModelsPage({
         .catch(() => undefined);
     }, 2000);
     return () => {
-      handle?.remove();
       window.clearInterval(poll);
     };
   }, [refresh]);
@@ -862,7 +862,6 @@ export default function LocalModelsPage({
     return !!m && hasUpdate(m);
   });
   const delSel = sel.filter((id) => !!visibleModels.find((x) => x.id === id)?.downloaded);
-  const bonsai = models.find((m) => m.id === 'bonsai');
   const labelOf = (id: string) => SHORT_NAME[id] ?? models.find((m) => m.id === id)?.name ?? id;
 
   /** 一顆模型卡：所有模型都用同一個格式（名稱、狀態、規格、用途、按鈕） */

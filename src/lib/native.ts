@@ -582,12 +582,6 @@ export function isNative(): boolean {
   return Capacitor.isNativePlatform();
 }
 
-export async function nativeEcho(text: string): Promise<{ text: string; native: boolean }> {
-  if (!isNative()) {
-    return { text: '這裡是網頁環境，原生通道只有在手機 App 裡才有。', native: false };
-  }
-  return LocalModel.echo({ text });
-}
 
 export async function nativeDiagnose(): Promise<DiagnoseResult | null> {
   if (!isNative()) return null;

@@ -1,6 +1,7 @@
 import { Preferences } from '@capacitor/preferences';
 import { DEFAULT_WEB_SETTINGS, type WebToolSettings } from './web';
-import { purposesForModel, PROVIDER_PURPOSE_TAGS, type ModelPurposeTag, type RoutingPreference } from './modelRouter';
+import { purposesForModel, visionForModel, PROVIDER_PURPOSE_TAGS, type ModelPurposeTag, type RoutingPreference } from './modelRouter';
+import { makeId } from './util';
 import { dedupeKeyEntries, mergeKeysForSave } from './keyDedupeCore';
 import { backupCorruptValue } from './storageCore';
 import { clearTombstone, diffFieldTombstones, recordTombstones } from './tombstoneCore';
@@ -62,6 +63,8 @@ export interface KeyEntry {
   /** v0.50.85 菁英名單：active 主力（每家≤6）／reserve 備援庫（不路由，主力全掛才 fallback） */
   roster?: 'active' | 'reserve';
   rosterReason?: string;
+  /** 最後一次隔離探測時間（備援/隔離探測輪替與低頻節流用） */
+  lastProbeAt?: number;
 }
 
 /** 預設哪些服務的金鑰能生圖（只有使用者按過開關才會蓋掉） */
@@ -151,10 +154,6 @@ export async function saveFinmind(token: string): Promise<void> {
   await Preferences.set({ key: FINMIND_STORAGE, value: token.trim() });
 }
 
-function makeId(prefix = 'k_'): string {
-  return prefix + Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
-}
-
 /** 舊版帶過的預設值：載入時自動換成新的，使用者不用重新輸入金鑰 */
 const LEGACY_PRESETS: Partial<Record<ProviderId, { baseUrl?: string[]; model?: string[] }>> = {
   agnes: { baseUrl: ['https://api.agnes.ai/v1'] },
@@ -172,11 +171,12 @@ function migrateKeys(list: KeyEntry[]): { list: KeyEntry[]; changed: boolean; id
     if (!p) return k;
     const legacy = LEGACY_PRESETS[k.provider];
     let next = k;
-    if (legacy?.baseUrl && legacy.baseUrl.includes(k.baseUrl) && k.baseUrl !== p.baseUrl) {
+    // 手動填的模型/端點永不被舊預設遷移覆寫（v0.50.92）；cloudflare 端點組裝照跑
+    if (!k.manualModel && legacy?.baseUrl && legacy.baseUrl.includes(k.baseUrl) && k.baseUrl !== p.baseUrl) {
       next = { ...next, baseUrl: p.baseUrl };
       changed = true;
     }
-    if (legacy?.model && legacy.model.includes(k.model) && k.model !== p.model) {
+    if (!k.manualModel && legacy?.model && legacy.model.includes(k.model) && k.model !== p.model) {
       next = { ...next, model: p.model };
       changed = true;
     }
@@ -192,7 +192,15 @@ function migrateKeys(list: KeyEntry[]): { list: KeyEntry[]; changed: boolean; id
   // v0.50.72：合併重複 provider 條目（Cohere/Cohere 寫程式同端點同金鑰）
   const deduped = dedupeKeyEntries(mapped);
   if (deduped.removed > 0 || deduped.keys.some((k, i) => k.provider !== mapped[i]?.provider)) changed = true;
-  return { list: deduped.keys, changed, idMap: deduped.idMap };
+  // 舊條目的 vision/image 多半是建條目時塞的 provider 預設、不是使用者選擇：
+  // 與預設相同就清掉，改由 model id 推導；與預設不同視為使用者明確開關，保留
+  const outList = deduped.keys.map((k) => {
+    let next = k;
+    if (k.vision === DEFAULT_VISION[k.provider]) { next = { ...next, vision: undefined }; changed = true; }
+    if (k.image === DEFAULT_IMAGE[k.provider]) { next = { ...next, image: undefined }; changed = true; }
+    return next;
+  });
+  return { list: outList, changed, idMap: deduped.idMap };
 }
 
 export async function loadKeys(): Promise<KeyEntry[]> {
@@ -236,7 +244,17 @@ export async function loadKeys(): Promise<KeyEntry[]> {
  * （刪除跨裝置傳播）、重新出現的清墓碑。回傳是否存成功。
  * opts.mergeWithCurrent：背景流程用，存檔前先與現況合併（見 mergeKeysForSave）。
  */
-export async function saveKeys(
+let saveKeysChain: Promise<unknown> = Promise.resolve();
+export function saveKeys(
+  keys: KeyEntry[],
+  opts?: { mergeBase?: KeyEntry[] },
+): Promise<boolean> {
+  // 存檔序列化（v0.50.92）：並發 saveKeys 不再互相覆寫/墓碑競態
+  const run = saveKeysChain.then(() => saveKeysInner(keys, opts));
+  saveKeysChain = run.catch(() => undefined);
+  return run;
+}
+async function saveKeysInner(
   keys: KeyEntry[],
   opts?: { mergeBase?: KeyEntry[] },
 ): Promise<boolean> {
@@ -279,7 +297,7 @@ export async function saveKeys(
 export function newKeyEntry(provider: ProviderId): KeyEntry {
   const preset = provider === 'custom' ? null : PROVIDER_PRESETS[provider];
   return {
-    id: makeId(),
+    id: makeId('k_'),
     label: preset ? preset.name : '自訂模型',
     provider,
     model: preset ? preset.model : '',
@@ -288,17 +306,20 @@ export function newKeyEntry(provider: ProviderId): KeyEntry {
     apiKey: '',
     createdAt: Date.now(),
     updatedAt: Date.now(),
-    vision: DEFAULT_VISION[provider],
-    image: DEFAULT_IMAGE[provider],
   };
 }
 
 export function keyVision(k: KeyEntry): boolean {
-  return typeof k.vision === 'boolean' ? k.vision : DEFAULT_VISION[k.provider];
+  // 使用者明確開關優先；沒設就以 model id 判定，再退 provider 預設
+  if (typeof k.vision === 'boolean') return k.vision;
+  return visionForModel(k.provider, k.model) ?? DEFAULT_VISION[k.provider] ?? false;
 }
 
 export function keyImage(k: KeyEntry): boolean {
-  return typeof k.image === 'boolean' ? k.image : DEFAULT_IMAGE[k.provider];
+  if (typeof k.image === 'boolean') return k.image;
+  const m = (k.model || '').toLowerCase();
+  if (/image|imagen|dall-e|flux|sdxl/.test(m)) return true;
+  return DEFAULT_IMAGE[k.provider] ?? false;
 }
 
 /** 這把金鑰的用途標籤（v0.50.64）：provider 預設＋模型名稱專家型號推導 */
@@ -395,7 +416,8 @@ export async function loadSettings(): Promise<AppSettings> {
       raw.routingPreference !== 'balanced' &&
       raw.routingPreference !== 'quality'
     ) {
-      merged.routingPreference = raw.fastMode === false ? 'quality' : 'speed';
+      merged.routingPreference =
+        raw.fastMode === true ? 'speed' : raw.fastMode === false ? 'quality' : 'balanced';
     }
     return merged;
   } catch {
@@ -404,7 +426,13 @@ export async function loadSettings(): Promise<AppSettings> {
   }
 }
 
-export async function saveSettings(s: AppSettings): Promise<boolean> {
+let saveSettingsChain: Promise<unknown> = Promise.resolve();
+export function saveSettings(s: AppSettings): Promise<boolean> {
+  const run = saveSettingsChain.then(() => saveSettingsInner(s));
+  saveSettingsChain = run.catch(() => undefined);
+  return run;
+}
+async function saveSettingsInner(s: AppSettings): Promise<boolean> {
   try {
     // brainOrder 移除的元素記 field 墓碑，同步合併時不復活
     try {

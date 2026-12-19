@@ -343,11 +343,17 @@ function CodeBlock({ text, lang }: { text: string; lang?: string }) {
       </pre>
       {long ? (
         <button type="button" className="code-toggle" onClick={() => setOpen((v) => !v)}>
-          {open ? '收起程式碼' : '展開全部（共 ' + allLines.length + ' 行）'}
+          {open ? t('code_collapse') : t('code_expand', { n: allLines.length })}
         </button>
       ) : null}
       {preview ? (
-        <div className="html-preview-overlay" onClick={() => setPreview(false)}>
+        <div
+          className="html-preview-overlay"
+          role="dialog"
+          aria-modal="true"
+          onClick={() => setPreview(false)}
+          onKeyDown={(e) => { if (e.key === 'Escape') setPreview(false); }}
+        >
           <div className="html-preview-box" onClick={(e) => e.stopPropagation()}>
             <div className="html-preview-head">
               <span>HTML 預覽</span>
@@ -378,8 +384,9 @@ async function shareText(title: string, text: string): Promise<boolean> {
     const { Share } = await import('@capacitor/share');
     await Share.share({ title, text, dialogTitle: title });
     return true;
-  } catch {
-    /* 原生分享不可用／使用者取消，換 Web Share */
+  } catch (e) {
+    if (e instanceof Error && e.name === 'AbortError') return true; // 取消不算失敗、不再跳第二個分享
+    /* 原生分享不可用，換 Web Share */
   }
   try {
     if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
@@ -530,8 +537,11 @@ function TableCard({ block }: { block: Extract<Block, { t: 'table' }> }) {
               </tbody>
             </table>
           </div>
+          {block.rows.length > TABLE_MAX_ROWS ? (
+            <div className="muted" style={{ fontSize: 12 }}>{t('table_truncated', { n: TABLE_MAX_ROWS })}</div>
+          ) : null}
           {long ? (
-            <button type="button" className="code-toggle" onClick={() => setOpen((v) => !v)}>
+            <button type="button" className="code-toggle" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
               {open
                 ? t('card_collapse')
                 : t('card_expand') + '（' + block.rows.length + '）'}
@@ -569,14 +579,19 @@ function KvCard({ pairs }: { pairs: KvPair[] }) {
       {view === 'chart' && chart ? (
         <BarChartView chart={chart} />
       ) : (
-        <dl className="art-kv">
-          {pairs.slice(0, 40).map((p, i) => (
-            <div className="art-kv-row" key={i}>
-              <dt>{p.key}</dt>
-              <dd>{inline(p.value)}</dd>
-            </div>
-          ))}
-        </dl>
+        <>
+          <dl className="art-kv">
+            {pairs.slice(0, 40).map((p, i) => (
+              <div className="art-kv-row" key={i}>
+                <dt>{p.key}</dt>
+                <dd>{inline(p.value)}</dd>
+              </div>
+            ))}
+          </dl>
+          {pairs.length > 40 ? (
+            <div className="muted" style={{ fontSize: 12 }}>{t('kv_more', { n: pairs.length - 40 })}</div>
+          ) : null}
+        </>
       )}
     </CardShell>
   );

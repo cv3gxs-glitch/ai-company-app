@@ -20,7 +20,9 @@ export default function GitHubSettingsCard() {
   const [repoInput, setRepoInput] = useState('');
   const [login, setLogin] = useState('');
   const [verified, setVerified] = useState(false);
-  const [visibility, setVisibility] = useState<'public' | 'private'>('private');
+  // tri-state：還沒向 GitHub 查證前顯示「未知」，不假裝私有
+  const [visibility, setVisibility] = useState<'public' | 'private' | 'unknown'>('unknown');
+  const storedVisibility = visibility === 'public' ? 'public' : 'private';
   const [autoPublic, setAutoPublic] = useState(false);
   const [autoDownload, setAutoDownload] = useState(true);
   const [billing, setBilling] = useState<BillingActions | null>(null);
@@ -74,7 +76,6 @@ export default function GitHubSettingsCard() {
       setSavedToken(conn.token);
       setLogin('');
       setVerified(false);
-      setVisibility(conn.visibility);
       setAutoPublic(!!conn.autoPublicOnBuild);
       setAutoDownload(conn.autoDownloadApk !== false);
       if (conn.token) {
@@ -91,7 +92,7 @@ export default function GitHubSettingsCard() {
               setVisibility(info.private ? 'private' : 'public');
               await saveGhConn({ token: conn.token, login: user.login, visibility: info.private ? 'private' : 'public' });
             } catch {
-              /* 查不到就沿用設定值 */
+              /* 查不到維持未知，不假裝 */
             }
           }
           void refreshRepos(conn.token);
@@ -131,7 +132,7 @@ export default function GitHubSettingsCard() {
     await saveGhConn({
       token: (tokenInput.trim() || savedToken),
       login: login || repoInput.trim().split('/')[0] || '',
-      visibility,
+      visibility: storedVisibility,
       autoPublicOnBuild: on,
       autoDownloadApk: autoDownload,
     });
@@ -142,7 +143,7 @@ export default function GitHubSettingsCard() {
     await saveGhConn({
       token: (tokenInput.trim() || savedToken),
       login: login || repoInput.trim().split('/')[0] || '',
-      visibility,
+      visibility: storedVisibility,
       autoPublicOnBuild: autoPublic,
       autoDownloadApk: on,
     });
@@ -171,6 +172,7 @@ export default function GitHubSettingsCard() {
   }
 
   async function pickRepo(full: string): Promise<void> {
+    setPendingVis(null);
     setRepoInput(full);
     setDeleteConfirm('');
     setErr('');
@@ -205,7 +207,7 @@ export default function GitHubSettingsCard() {
       const user = await getLogin(tk);
       setLogin(user.login);
       setVerified(true);
-      const r = await ensureRepo(tk, name, visibility === 'private');
+      const r = await ensureRepo(tk, name, visibility !== 'public'); // 未知時預設建私有，安全
       const full = user.login + '/' + name;
       setNewRepoName('');
       setRepoInput(full);
@@ -242,6 +244,7 @@ export default function GitHubSettingsCard() {
   });
 
   async function save(verifyOnly: boolean): Promise<void> {
+    setPendingVis(null);
     const token = (tokenInput.trim() || savedToken);
     const repo = repoInput.trim();
     setMsg('');
@@ -275,7 +278,7 @@ export default function GitHubSettingsCard() {
         setMsg(t('ceo_verified_repo', { repo: info.full_name, branch: info.default_branch }));
         return;
       }
-      await saveGhConn({ token, login: user.login, visibility });
+      await saveGhConn({ token, login: user.login, visibility: storedVisibility });
       await saveCeoRepo(repo);
       if (repo) {
         try {
@@ -298,6 +301,7 @@ export default function GitHubSettingsCard() {
   }
 
   async function refreshVisibility(): Promise<void> {
+    setPendingVis(null);
     const tk = (tokenInput.trim() || savedToken);
     const repo = repoInput.trim();
     if (!tk || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) {
@@ -362,11 +366,13 @@ export default function GitHubSettingsCard() {
         {t('ceo_settings_hint')}
       </div>
 
-      <label>{t('ceo_token')}</label>
+      <label htmlFor="gh-token">{t('ceo_token')}</label>
       <input
+        id="gh-token"
         type="password"
         value={tokenInput}
         onChange={(e) => {
+          setPendingVis(null);
           setTokenInput(e.target.value);
           setMsg('');
           setErr('');
@@ -384,7 +390,7 @@ export default function GitHubSettingsCard() {
       <div className="row wrap" style={{ alignItems: 'center', gap: 6, marginBottom: 10 }}>
         <span className="muted grow" style={{ fontSize: 13 }}>
           {savedToken
-            ? t('gh_token_status_set', { tail: savedToken.slice(-4), login: login ? ' · ' + login : '' })
+            ? t('gh_token_status_set', { tail: savedToken.slice(-4), login: login ? ' · ' + login + (verified ? ' ✓' : '') : '' })
             : t('gh_token_status_unset')}
         </span>
         {savedToken && !clearConfirm ? (
@@ -399,7 +405,7 @@ export default function GitHubSettingsCard() {
               className="danger small"
               onClick={() => {
                 void (async () => {
-                  await saveGhConn({ token: '', login: '', visibility, autoPublicOnBuild: autoPublic, autoDownloadApk: autoDownload });
+                  await saveGhConn({ token: '', login: '', visibility: storedVisibility, autoPublicOnBuild: autoPublic, autoDownloadApk: autoDownload });
                   setSavedToken('');
                   setTokenInput('');
                   setLogin('');
@@ -421,7 +427,7 @@ export default function GitHubSettingsCard() {
       <div style={{ marginBottom: 10 }}>
         <div className="row wrap" style={{ alignItems: 'center', gap: 8 }}>
           <span className="grow" style={{ fontWeight: 600 }}>
-            {t('gh_vis_current', { repo: repoInput.trim() || '—', vis: visibility === 'private' ? t('ceo_private') : t('ceo_public') })}
+            {t('gh_vis_current', { repo: repoInput.trim() || '—', vis: visibility === 'unknown' ? t('unknown') : visibility === 'private' ? t('ceo_private') : t('ceo_public') })}
           </span>
           <button
             className={visibility === 'public' ? 'primary small' : 'ghost small'}
@@ -572,6 +578,8 @@ export default function GitHubSettingsCard() {
         type="text"
         value={repoInput}
         onChange={(e) => {
+          setPendingVis(null);
+          setVisibility('unknown');
           setRepoInput(e.target.value);
           setErr('');
         }}
@@ -596,8 +604,8 @@ export default function GitHubSettingsCard() {
           {busy === 'verify' ? t('processing') : t('ceo_verify')}
         </button>
       </div>
-      {msg ? <div className="muted" style={{ marginTop: 8 }}>{msg}</div> : null}
-      {err ? <div className="err" style={{ marginTop: 8 }}>{err}</div> : null}
+      {msg ? <div className="muted" role="status" aria-live="polite" style={{ marginTop: 8 }}>{msg}</div> : null}
+      {err ? <div className="err" role="alert" style={{ marginTop: 8 }}>{err}</div> : null}
 
       <div style={{ marginTop: 12, borderTop: '1px solid var(--border, #ddd)', paddingTop: 10 }}>
         <div className="row" style={{ alignItems: 'center', gap: 8 }}>
@@ -665,7 +673,7 @@ export default function GitHubSettingsCard() {
                     {r.full_name}
                   </button>
                   <span className="muted" style={{ fontSize: 11.5, flex: 'none' }}>
-                    {r.private ? '私有' : '公開'}
+                    {r.private ? t('ceo_private') : t('ceo_public')}
                   </span>
                   {isTarget ? (
                     <span className="badge" style={{ flex: 'none', background: 'var(--primary)', color: '#fff' }}>
