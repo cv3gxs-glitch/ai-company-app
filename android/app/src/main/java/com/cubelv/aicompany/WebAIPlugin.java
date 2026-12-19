@@ -109,6 +109,8 @@ public class WebAIPlugin extends Plugin {
     private final java.util.concurrent.atomic.AtomicBoolean askBusy =
             new java.util.concurrent.atomic.AtomicBoolean(false);
     private static java.lang.ref.WeakReference<WebAIPlugin> instanceRef;
+    /** 已取消的 ask requestId：遲到的 poll 結果一律丟棄，免得取消後又跳完成 */
+    private volatile String cancelledRid;
 
     @Override
     public void load() {
@@ -131,6 +133,55 @@ public class WebAIPlugin extends Plugin {
         o.put("closed", true);
         p.notifyListeners("ui", o);
         return true;
+    }
+
+    /** WebAiService 每秒心跳：背景時保持 WebView timers 與串流不被節流 */
+    public static void heartbeatBackground() {
+        WebAIPlugin p = instanceRef == null ? null : instanceRef.get();
+        if (p == null) return;
+        p.ui.post(() -> {
+            for (WebView wv : p.views.values()) {
+                try { wv.onResume(); } catch (Throwable ignored) { }
+                try { wv.resumeTimers(); } catch (Throwable ignored) { }
+            }
+        });
+    }
+
+    /** 通知列停止／前景服務逾時：取消進行中的 ask，以錯誤結果交回前端收尾 */
+    public static void cancelBackgroundAsk() {
+        WebAIPlugin p = instanceRef == null ? null : instanceRef.get();
+        if (p == null) return;
+        p.ui.post(() -> {
+            AskState st = p.askState;
+            if (st == null) {
+                p.askBusy.set(false);
+                return;
+            }
+            for (String s : SITES) {
+                if (!st.finished.contains(s)) {
+                    p.notifyState(st.rid, s, "error", "已取消");
+                    p.notifyResult(st.rid, s, "", "", "已取消");
+                }
+            }
+            p.cancelledRid = st.rid;
+            p.askState = null;
+            p.askBusy.set(false);
+            if (p.overlay != null) p.overlay.setVisibility(View.GONE);
+            if (p.container != null) p.container.setVisibility(View.GONE);
+            CookieManager.getInstance().flush();
+        });
+    }
+
+    /** 登入／驗證交接：MainActivity 收到通知 intent 後打開該站頁面讓使用者處理 */
+    public static void showSiteFromHandoff(String site) {
+        WebAIPlugin p = instanceRef == null ? null : instanceRef.get();
+        if (p == null) return;
+        final String s = Arrays.asList(SITES).contains(site) ? site : "chatgpt";
+        p.ui.post(() -> {
+            p.attach(s);
+            if (p.overlay != null) p.overlay.setVisibility(View.GONE);
+            if (p.container != null) p.container.setVisibility(View.VISIBLE);
+        });
     }
 
     @Override
@@ -2839,6 +2890,7 @@ public class WebAIPlugin extends Plugin {
     }
 
     private void notifyState(String rid, String site, String state, String message) {
+        if (rid != null && rid.equals(cancelledRid)) return;
         TextView row = ovRows.get(site);
         if (row != null) row.setText(labelOf(site) + " · " + stateText(state));
 
@@ -2860,6 +2912,7 @@ public class WebAIPlugin extends Plugin {
 
     private void notifyResult(String rid, String site, String text, String imagesJson, String note,
                               String urlsJson) {
+        if (rid != null && rid.equals(cancelledRid)) return;
         JSObject o = new JSObject();
         o.put("requestId", rid);
         o.put("site", site);
