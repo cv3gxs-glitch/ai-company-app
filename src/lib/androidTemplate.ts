@@ -98,6 +98,9 @@ on:
   workflow_dispatch:
 permissions:
   contents: write
+concurrency:
+  group: build-apk
+  cancel-in-progress: false
 jobs:
   build:
     if: "!contains(github.event.head_commit.message, '[skip ci]')"
@@ -140,11 +143,17 @@ jobs:
         run: |
           if [ -f project.zip ]; then
             rm -rf src_project && mkdir src_project
+            if unzip -Z1 project.zip | grep -Eq '(^/|(^|/)\.\.(/|$))'; then
+              echo "::error::project.zip 含不安全路徑（絕對路徑或 ..），已拒絕解壓"; exit 1
+            fi
             unzip -q project.zip -d src_project
+            if [ -n "$(find src_project -type l -print -quit)" ]; then
+              echo "::error::project.zip 含 symlink，已拒絕"; exit 1
+            fi
             PROJ=$(find src_project -maxdepth 5 -name "settings.gradle*" -printf '%h\\n' | head -1)
             if [ -z "$PROJ" ]; then PROJ="src_project"; fi
           else
-            PROJ="android"
+            PROJ="."
           fi
           echo "PROJECT_DIR=$PROJ" >> "$GITHUB_ENV"
       - name: 編譯
@@ -154,20 +163,27 @@ jobs:
           ANDROID_KEY_PASSWORD: \${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           cd "$PROJECT_DIR"
+          VC=$(( $(date -u +%s) / 60 * 10 + \${GITHUB_RUN_ATTEMPT} ))
+          echo "versionCode=$VC"
           if [ -f gradlew ]; then
             chmod +x gradlew
-            ./gradlew assembleRelease --no-daemon -PversionCode=\${GITHUB_RUN_NUMBER}
+            ./gradlew assembleRelease --no-daemon -PversionCode="$VC"
           else
-            gradle assembleRelease --no-daemon -PversionCode=\${GITHUB_RUN_NUMBER}
+            gradle assembleRelease --no-daemon -PversionCode="$VC"
           fi
       - name: 發布 APK
         env:
           GH_TOKEN: \${{ github.token }}
         run: |
-          APK=$(find . -path "*outputs/apk/*" -name "*.apk" | head -1)
-          if [ -z "$APK" ]; then echo "沒有產出 APK，請看上面編譯錯誤"; exit 1; fi
-          gh release create "build-\${GITHUB_RUN_NUMBER}" "$APK" \\
-            --title "build-\${GITHUB_RUN_NUMBER}" --notes "自動編譯的 APK"
+          mapfile -t APKS < <(find "$PROJECT_DIR" -path "*/build/outputs/apk/release/*.apk" -type f | sort)
+          if [ "\${#APKS[@]}" -ne 1 ]; then echo "::error::預期恰好一個 release APK，實際 \${#APKS[@]} 個"; exit 1; fi
+          APK="\${APKS[0]}"
+          TAG="build-\${GITHUB_RUN_NUMBER}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK" --clobber
+          else
+            gh release create "$TAG" "$APK" --title "$TAG" --notes "自動編譯的 APK"
+          fi
 `;
 }
 
@@ -223,7 +239,7 @@ android {
                         "（請在 GitHub Secrets 設定 ANDROID_KEYSTORE_BASE64 / ANDROID_KEYSTORE_PASSWORD / ANDROID_KEY_ALIAS / ANDROID_KEY_PASSWORD）",
                 )
             }
-            val keystoreFile = file(System.getenv("ANDROID_KEYSTORE_PATH") ?: "../../keystore/app.p12")
+            val keystoreFile = file(System.getenv("ANDROID_KEYSTORE_PATH") ?: "keystore/app.p12")
             if (!keystoreFile.exists()) {
                 throw GradleException("找不到簽章金鑰檔：" + keystoreFile.path)
             }
@@ -370,7 +386,7 @@ function readme(name: string, mode: 'single' | 'zip'): string {
 ${
   mode === 'zip'
     ? '- 專案原始碼在 `project.zip`，編譯時會自動解壓'
-    : '- 主程式在 `android/app/src/main/java/.../MainActivity.*`，直接改這個檔再推即可'
+    : '- 主程式在 `app/src/main/java/.../MainActivity.*`（專案根目錄就是 gradle 根目錄），直接改這個檔再推即可'
 }
 `;
 }

@@ -34,6 +34,8 @@ export interface ProviderCandidate {
   keyEntryId?: string;
   /** 為什麼判定是 LLM 推論供應商（端點/模型證據，卡片顯示用） */
   llmEvidence?: string;
+  /** 續跑階段：signup 已送出後失敗，重試從 verify/keys 接著，不重複註冊 */
+  resumeStage?: 'verify' | 'keys';
 }
 
 export interface CandidateInput {
@@ -164,6 +166,9 @@ export function sanitizeRegistry(
   knownKeys?: Set<string>,
 ): ProviderCandidate[] {
   return list.map((c) => {
+    if (c.status === 'registering' && now - (c.updatedAt || 0) > 30 * 60_000) {
+      return { ...c, status: 'failed' as CandidateStatus, note: '註冊中斷超過 30 分鐘，已標記失敗，可繼續申請或放棄此供應商', updatedAt: now };
+    }
     if (c.status !== 'registered' && c.status !== 'dismissed') {
       const ids = providerIdentityKeys(c);
       const knownHit = knownKeys ? [...ids].some((k) => knownKeys.has(k)) : false;
@@ -193,10 +198,18 @@ export function sanitizeRegistry(
 // Google AI Studio vs Gemini 這類同家不同名要視為同一家去重。
 // ---------------------------------------------------------------------------
 
+const PUBLIC_SUFFIXES = ['github.io','vercel.app','netlify.app','pages.dev','workers.dev','herokuapp.com','firebaseapp.com','web.app','azurewebsites.net','onrender.com','railway.app','fly.dev','deno.dev','surge.sh','gitlab.io','bitbucket.io','blogspot.com','wordpress.com','substack.com'];
 export function rootDomain(host: string): string {
-  const parts = (host || '').toLowerCase().replace(/^www\./, '').split('.').filter(Boolean);
+  const h = (host || '').toLowerCase().replace(/^www\./, '');
+  const parts = h.split('.').filter(Boolean);
   if (parts.length <= 2) return parts.join('.');
-  // co.uk / com.tw 等二級尾綴
+  for (const suf of PUBLIC_SUFFIXES) {
+    if (h === suf) return h;
+    if (h.endsWith('.' + suf)) {
+      const labels = suf.split('.').length + 1;
+      return parts.slice(-labels).join('.');
+    }
+  }
   if (/^(co|com|org|net|gov|edu)\.[a-z]{2}$/.test(parts.slice(-2).join('.'))) return parts.slice(-3).join('.');
   return parts.slice(-2).join('.');
 }
@@ -296,9 +309,9 @@ export function normalizeCandidate(
 ): ProviderCandidate | null {
   const name = str(input.name, 80);
   const signupUrl = str(input.signupUrl ?? input.signup_url ?? input.url, 500);
-  if (!name || !/^https?:\/\//i.test(signupUrl)) return null;
+  if (!name || !/^https:\/\//i.test(signupUrl)) return null; // https only：註冊頁不走明文
   const endpointRaw = str(input.endpoint ?? input.baseUrl, 500);
-  const endpoint = /^https?:\/\//i.test(endpointRaw) ? endpointRaw.replace(/\/+$/, '') : '';
+  const endpoint = /^https:\/\//i.test(endpointRaw) ? endpointRaw.replace(/\/+$/, '') : '';
   const modelsRaw = input.notableModels ?? input.models;
   const notableModels = Array.isArray(modelsRaw)
     ? modelsRaw.map((m) => str(m, 80)).filter(Boolean).slice(0, 6)
@@ -375,7 +388,9 @@ export function mergeCandidates(
     added.push(cand);
   }
   registry.sort((a, b) => b.score - a.score || b.discoveredAt - a.discoveredAt);
-  return { registry: registry.slice(0, 200), added };
+  const pinned = registry.filter((c) => c.status === 'registered' || c.status === 'dismissed');
+  const rest = registry.filter((c) => c.status !== 'registered' && c.status !== 'dismissed');
+  return { registry: [...pinned, ...rest.slice(0, Math.max(0, 200 - pinned.length))], added };
 }
 
 /** 已知供應商身分鍵集合：既有金鑰條目的主機/標籤＋內建 preset 名稱 */
@@ -468,7 +483,7 @@ const TRANSITIONS: Record<CandidateStatus, CandidateStatus[]> = {
   new: ['approved', 'dismissed'],
   approved: ['registering', 'dismissed', 'new'],
   dismissed: ['new'],
-  registering: ['registered', 'failed'],
+  registering: ['registered', 'failed', 'dismissed'],
   registered: [],
   failed: ['approved', 'dismissed', 'registering'],
 };
@@ -495,7 +510,8 @@ export function registerBlockReason(c: ProviderCandidate): string | null {
   if (c.status === 'registered') return '這家已經註冊過了，不重複申請帳號。';
   if (c.status === 'registering') return '這家正在註冊中，等它完成。';
   if (c.creditCardRequired === true) return '這家需要綁信用卡，依規則跳過不申請。';
-  if (!/^https?:\/\//i.test(c.signupUrl)) return '候選沒有有效的註冊網址。';
+  if (!/^https:\/\//i.test(c.signupUrl)) return '候選註冊網址不是 https，不申請（避免明文送密碼）。';
+  if (/credit card required|requires? (a )?credit card|需要信用卡|需綁卡/i.test(c.freeQuota || '')) return '額度說明顯示需要信用卡，依規則跳過。';
   const v = validateLlmCandidate(c);
   if (!v.ok) return '這不是 LLM 推論 API（' + v.reason + '），不申請。';
   return null;
@@ -547,7 +563,7 @@ export interface VerificationInfo {
 export function extractVerification(body: string): VerificationInfo {
   const out: VerificationInfo = {};
   if (!body) return out;
-  const links = body.match(/https?:\/\/[^\s"'<>\])]+/g) || [];
+  const links = body.match(/https:\/\/[^\s"'<>\])]+/g) || [];
   const verifyLink = links.find((u) =>
     /verify|confirm|activate|auth|token|magic|signup|register/i.test(u),
   );
@@ -641,4 +657,19 @@ export function detectOnboardingPage(url: string, text: string): boolean {
 export function deriveUsername(email: string): string {
   const local = (email || '').split('@')[0].toLowerCase().replace(/[^a-z0-9_]/g, '');
   return (local || 'aiuser').slice(0, 20);
+}
+
+/** 候選網址必須真的出現在來源資料裡（防輕量模型編造/污染） */
+export function candidateUrlInSource(signupUrl: string, material: string): boolean {
+  const host = hostOf(signupUrl);
+  if (!host || !material) return false;
+  return material.toLowerCase().includes(host);
+}
+/** 驗證信寄件網域要跟候選供應商根網域相符（或其子網域），防誤抓別家信 */
+export function senderMatchesCandidate(from: string, c: { host: string; signupUrl: string }): boolean {
+  const m = String(from || '').toLowerCase().match(/@([a-z0-9.-]+)/);
+  if (!m) return false;
+  const senderRoot = rootDomain(m[1]);
+  const candRoot = rootDomain(c.host || hostOf(c.signupUrl));
+  return !!candRoot && senderRoot === candRoot;
 }

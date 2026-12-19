@@ -73,9 +73,10 @@ function assignKeys(ctx: ParallelCtx, modelSubs: ParallelSubtask[]): Array<KeyEn
     { kind: 'general', estimatedPromptTokens: maxPromptTokens, reservedOutputTokens: maxReserved },
     { preference: ctx.settings.routingPreference },
   );
-  // 有可用（eligible）的先用可用的；全部冷卻／超預算時照排名硬試（與 ask_model 一致）
+  // eligible 優先；無 eligible 時 fallback 只用備援庫（reserve），不硬試冷卻/用途不符/付費
   const eligible = ranked.filter((r) => r.eligible);
-  const pool = (eligible.length ? eligible : ranked).map((r) => {
+  const reserveOnly = ranked.filter((r) => r.candidate.reserve && !r.candidate.paidIsolated && !r.inCooldown);
+  const pool = (eligible.length ? eligible : reserveOnly).map((r) => {
     const key = usable.find((k) => k.id === r.candidate.id) as KeyEntry;
     return { id: key.id, provider: key.provider, label: key.label, model: key.model, key };
   });
@@ -171,6 +172,7 @@ export async function runSpawnParallel(
   renderStage();
 
   activeSpawns.add(spawnKey);
+  let usageCounted = false;
   try {
     const summary = await runParallelSubtasks(
       subtasks,
@@ -218,8 +220,8 @@ export async function runSpawnParallel(
       },
     );
 
-    // 用量計入 CEO 任務護欄（取消時已派出的呼叫也算）
-    ctx.onUsage?.(summary.modelCalls, summary.totalTokens);
+    // 用量計入 CEO 任務護欄（取消時已派出的呼叫也算，只計一次）
+    if (!usageCounted) { usageCounted = true; ctx.onUsage?.(summary.modelCalls, summary.totalTokens); }
 
     for (const r of summary.results) {
       const id = parentId + '-' + r.index;
@@ -257,6 +259,9 @@ export async function runSpawnParallel(
       .map((r) => '[子任務 ' + (r.index + 1) + ' | ' + r.label + ']\n' + r.text)
       .join('\n\n');
     return { text, artifactText: artifactText || undefined };
+  } catch (e) {
+    if (!usageCounted && modelSubs.length) ctx.onUsage?.(modelSubs.length, estimatedTokens);
+    throw e;
   } finally {
     activeSpawns.delete(spawnKey);
   }

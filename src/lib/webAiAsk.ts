@@ -44,6 +44,13 @@ localStorage.setItem(STATS_KEY, JSON.stringify(stats));
 
 /** 每任務調用計數（防迴圈，上限在 core） */
 const taskUsage = new Map<string, number>();
+const siteChains = new Map<string, Promise<unknown>>();
+function withSiteMutex<T>(site: string, fn: () => Promise<T>): Promise<T> {
+const prev = siteChains.get(site) ?? Promise.resolve();
+const run = prev.then(fn, fn);
+siteChains.set(site, run.catch(() => undefined));
+return run;
+}
 export function webAiUsedThisTask(taskId?: string): number {
 return taskId? taskUsage.get(taskId)?? 0: 0;
 }
@@ -93,15 +100,26 @@ text:
 }
 const site = decision.site;
 const siteName = SITES.find((s) => s.id === site)?.name?? site;
+// 原子佔額：同步檢查+遞增（中間不 await），平行呼叫不會同時通過上限
+if (opts.taskId) {
+const used = webAiUsedThisTask(opts.taskId);
+if (used >= 2) return { decision, text: '本任務已調用網頁版 AI ' + used + ' 次，達上限。' };
+taskUsage.set(opts.taskId, used + 1);
+}
+const releaseReservation = () => {
+if (opts.taskId) taskUsage.set(opts.taskId, Math.max(0, webAiUsedThisTask(opts.taskId) - 1));
+};
 
 const clean = sanitizeWebAiPrompt(opts.prompt);
 if (clean.blocked) {
+releaseReservation();
 return {
 decision,
 text: 'prompt 含大量疑似金鑰/token/密碼，已擋下不送網頁版 AI。請改寫成不含任何憑證的問題再呼叫。',
 };
 }
 if (!isNative()) {
+releaseReservation();
 return { decision, text: '網頁版 AI 只能在手機 App 裡用（需要登入狀態的 WebView）。'};
 }
 
@@ -111,6 +129,7 @@ try {
 const st = await WebAI.state();
 const info = st.sites[site];
 if (info &&!info.loggedIn) {
+releaseReservation();
 await WebAI.show({ site}).catch(() => undefined);
 return {
 decision,
@@ -128,12 +147,21 @@ url: 'https://' + (SITES.find((s) => s.id === site)?.home?? ''),
 /* state 讀不到就直接送，失敗會走冷卻與錯誤回報 */
 }
 
-if (opts.taskId) taskUsage.set(opts.taskId, webAiUsedThisTask(opts.taskId) + 1);
 opts.stage(
 '評估後決定問網頁版 ' + siteName + '（' + (opts.reason || why) +
 '，預估約 ' + Math.round(decision.expectedLatencyMs / 1000) + ' 秒）…',
 );
-const r = await askBrowserAndWait(clean.text, site, { timeoutMs: 240000, signal: opts.signal});
+let r: Awaited<ReturnType<typeof askBrowserAndWait>>;
+try {
+r = await withSiteMutex(site, () => askBrowserAndWait(clean.text, site, { timeoutMs: 240000, signal: opts.signal}));
+} catch (e) {
+if (opts.signal?.aborted) {
+releaseReservation();
+throw e; // 使用者取消不是站台失敗，不記冷卻
+}
+throw e;
+}
+if (opts.signal?.aborted) { releaseReservation(); throw new Error('已取消'); }
 const ok = r.ok && r.text.trim().length > 0;
 saveWebAiStats(recordWebAiResult(loadWebAiStats(), site, ok, r.latencyMs, Date.now()));
 recordDiag({

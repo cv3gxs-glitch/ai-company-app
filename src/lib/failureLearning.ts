@@ -115,7 +115,16 @@ export interface ProbeOptions {
  * （每顆 2 個小請求：prompt 各約 60–90 token、輸出上限 64 token）。
  * 回傳可能更新過 quarantine 的 keys，呼叫端負責持久化（changed 時）。
  */
-export async function runCapabilityProbes(
+let probeChain: Promise<unknown> = Promise.resolve();
+export function runCapabilityProbes(
+  keys: KeyEntry[],
+  opts: ProbeOptions = {},
+): Promise<ProbeRunResult> {
+  const run = probeChain.then(() => runCapabilityProbesInner(keys, opts));
+  probeChain = run.catch(() => undefined);
+  return run;
+}
+async function runCapabilityProbesInner(
   keys: KeyEntry[],
   opts: ProbeOptions = {},
 ): Promise<ProbeRunResult> {
@@ -123,7 +132,7 @@ export async function runCapabilityProbes(
   const limit = Math.max(0, opts.limit ?? PROBE_MAX_PER_RUN);
   const protectedIds = opts.protectedIds ?? new Set<string>();
   const store = loadHealthStore();
-  const usable = keys.filter((k) => isRoutableKey(k) && !isNonTextKey(k));
+  const usable = keys.filter((k) => isRoutableKey(k) && !isNonTextKey(k) && k.roster !== 'reserve'); // 只探 eligible 主力
   // 同 provider+model 只探一次（多把金鑰共用同一份健康紀錄）
   const byModel = new Map<string, KeyEntry>();
   for (const k of usable) {
@@ -165,6 +174,7 @@ export async function runCapabilityProbes(
         maxTokens: 64,
         taskKind: 'probe',
         skipStats: true,
+        signal: AbortSignal.timeout(30000),
       });
       jsonText = r.text || '';
     } catch (e) {
@@ -179,6 +189,7 @@ export async function runCapabilityProbes(
           tools: PROBE_TOOLS,
           taskKind: 'probe',
           skipStats: true,
+          signal: AbortSignal.timeout(30000),
         });
         toolCalls = r.toolCalls;
         // 有些模型不走原生 tool_calls、改在文字裡吐 JSON：不算工具呼叫成功（格式分已在上一顆評）

@@ -13,7 +13,7 @@ import { buildToolPrompt, getToolDef } from './toolRegistry';
 import { withEngineLock } from './engineMutex';
 import { makeAbortError } from './appError';
 import { recordDiag, recordError } from './diagnostics';
-import { locatorForValue, registerArtifact } from './artifactBus';
+import { artifactContentHash, locatorForValue, registerArtifact } from './artifactBus';
 import {
   addSchedule,
   describeRecurrence,
@@ -143,6 +143,7 @@ function addArtifact(ctx: CeoToolCtx, kind: CeoArtifact['kind'], value: string, 
         locator: loc.locator,
         mime: 'mime' in loc ? loc.mime : undefined,
         sizeBytes: loc.sizeBytes,
+        contentHash: artifactContentHash(value),
       });
     }
   } catch {
@@ -165,14 +166,15 @@ function artNote(a: CeoArtifact): string {
 function findArtifact(ctx: CeoToolCtx, id: string): CeoArtifact | null {
   const key = String(id || '').trim();
   if (!key) return null;
-  return ctx.artifacts.find((a) => a.id === key) || ctx.artifacts.find((a) => a.id.endsWith(key)) || null;
+  return ctx.artifacts.find((a) => a.id === key) || null; // 精確 id，不做後綴猜測
 }
 
 function resolveImage(args: Record<string, unknown>, ctx: CeoToolCtx): string {
   const from = args.from_artifact ?? args.artifact ?? args.image_artifact ?? '';
   if (from) {
     const a = findArtifact(ctx, String(from));
-    if (a && a.kind === 'image') return a.value;
+    // 指定了產物就只認它：找不到或種類不對不自動改用附圖（避免拿錯圖）
+    return a && a.kind === 'image' ? a.value : '';
   }
   const idx = Number(args.image_index);
   if (Number.isFinite(idx) && ctx.images[Math.trunc(idx)]) return ctx.images[Math.trunc(idx)];
@@ -185,8 +187,7 @@ function resolveText(args: Record<string, unknown>, ctx: CeoToolCtx, field = 'te
   const from = args.from_artifact ?? args.artifact ?? '';
   if (from) {
     const a = findArtifact(ctx, String(from));
-    if (a && a.kind === 'text') return a.value;
-    if (a) return a.value;
+    return a && a.kind === 'text' ? a.value : '';
   }
   return '';
 }
@@ -252,8 +253,10 @@ function pickCloudKey(keys: KeyEntry[], modelHint: string): KeyEntry | null {
         hint.includes(k.model.toLowerCase()),
     );
     if (contains) return contains;
+    return null; // 指定了模型卻找不到：誠實回 null，不偷換第一顆
   }
-  const order = usable.slice().sort((a, b) => a.createdAt - b.createdAt);
+  const active = usable.filter((k) => k.roster !== 'reserve');
+  const order = (active.length ? active : usable).slice().sort((a, b) => a.createdAt - b.createdAt);
   return order[0] || null;
 }
 
@@ -965,6 +968,7 @@ async function runCeoToolInner(
       const key = pickCloudKey(ctx.keys, String(a.model ?? 'auto'));
       if (!key) return { text: '離線翻譯只有手機 App 裡能用，且目前沒有雲端金鑰可以翻譯。' };
       const r = await chat(key, [{ role: 'user', content: `請把下面文字完整翻成 ${to}，只輸出翻譯結果，不要加說明：\n\n${text}` }], { signal: ctx.signal, maxTokens: 4096 });
+      ctx.onUsage?.(1, r.tokens ?? Math.ceil((text.length + r.text.length) / 2));
       const art = addArtifact(ctx, 'text', r.text, '翻譯結果');
       return { text: r.text + artNote(art) };
     }
@@ -1121,6 +1125,7 @@ async function runCeoToolInner(
         maxTokens: Number(a.max_tokens) || 4096,
         signal: ctx.signal,
       });
+      ctx.onUsage?.(1, res.tokens ?? Math.ceil((prompt.length + res.text.length) / 2));
       return { text: `（${key.label || key.model}）\n${res.text}` };
     } catch (e) {
       return { text: '模型 ' + (key.label || key.model) + ' 回覆失敗：' + (e instanceof Error ? e.message : String(e)) };

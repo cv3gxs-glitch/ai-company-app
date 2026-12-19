@@ -146,7 +146,7 @@ export async function getLogin(token: string): Promise<GhUser> {
 
 export async function repoExists(token: string, owner: string, repo: string): Promise<boolean> {
   try {
-    await gh<unknown>(token, `/repos/${owner}/${repo}`);
+    await gh<unknown>(token, `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`);
     return true;
   } catch {
     return false;
@@ -165,14 +165,14 @@ export async function ensureInitialCommit(
   branch = 'main',
 ): Promise<boolean> {
   try {
-    await gh<RefInfo>(token, `/repos/${owner}/${repo}/git/ref/heads/${encodeURIComponent(branch)}`);
+    await gh<RefInfo>(token, `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/ref/heads/${encodeURIComponent(branch)}`);
     return false;
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     if (!/empty|409|404|not found/i.test(msg)) throw e;
   }
   try {
-    await gh<unknown>(token, `/repos/${owner}/${repo}/contents/README.md`, {
+    await gh<unknown>(token, `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents/README.md`, {
       method: 'PUT',
       body: JSON.stringify({
         message: '初始化專案',
@@ -218,10 +218,12 @@ export async function ensureRepo(
 
 interface TreeEntry {
   path: string;
-  mode: '100644';
+  mode: '100644' | '100755';
   type: 'blob';
   sha: string;
 }
+const execModeFor = (path: string): '100644' | '100755' =>
+  /(^|\/)gradlew$/.test(path) || /\.sh$/.test(path) ? '100755' : '100644';
 
 interface RefInfo {
   object: { sha: string };
@@ -250,19 +252,19 @@ export async function pushFiles(
 ): Promise<PushResult> {
   const entries: TreeEntry[] = [];
   for (const [path, content] of Object.entries(files)) {
-    const blob = await gh<{ sha: string }>(token, `/repos/${owner}/${repo}/git/blobs`, {
+    const blob = await gh<{ sha: string }>(token, `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/blobs`, {
       method: 'POST',
       body: JSON.stringify({ content: base64Utf8(content), encoding: 'base64' }),
     });
-    entries.push({ path, mode: '100644', type: 'blob', sha: blob.sha });
+    entries.push({ path, mode: execModeFor(path), type: 'blob', sha: blob.sha });
   }
 
   let headSha = '';
   let baseTree = '';
   try {
-    const ref = await gh<RefInfo>(token, `/repos/${owner}/${repo}/git/ref/heads/main`);
+    const ref = await gh<RefInfo>(token, `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/ref/heads/main`);
     headSha = ref.object.sha;
-    const commit = await gh<CommitInfo>(token, `/repos/${owner}/${repo}/git/commits/${headSha}`);
+    const commit = await gh<CommitInfo>(token, `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/commits/${headSha}`);
     baseTree = commit.tree.sha;
   } catch {
     // 還沒有 main：這是第一次
@@ -270,25 +272,25 @@ export async function pushFiles(
 
   const treeBody: Record<string, unknown> = { tree: entries };
   if (baseTree) treeBody.base_tree = baseTree;
-  const tree = await gh<{ sha: string }>(token, `/repos/${owner}/${repo}/git/trees`, {
+  const tree = await gh<{ sha: string }>(token, `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/trees`, {
     method: 'POST',
     body: JSON.stringify(treeBody),
   });
 
   const commitBody: Record<string, unknown> = { message, tree: tree.sha };
   if (headSha) commitBody.parents = [headSha];
-  const commit = await gh<{ sha: string }>(token, `/repos/${owner}/${repo}/git/commits`, {
+  const commit = await gh<{ sha: string }>(token, `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/commits`, {
     method: 'POST',
     body: JSON.stringify(commitBody),
   });
 
   if (headSha) {
-    await gh<unknown>(token, `/repos/${owner}/${repo}/git/refs/heads/main`, {
+    await gh<unknown>(token, `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/refs/heads/main`, {
       method: 'PATCH',
       body: JSON.stringify({ sha: commit.sha, force: true }),
     });
   } else {
-    await gh<unknown>(token, `/repos/${owner}/${repo}/git/refs`, {
+    await gh<unknown>(token, `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/refs`, {
       method: 'POST',
       body: JSON.stringify({ ref: 'refs/heads/main', sha: commit.sha }),
     });
@@ -305,7 +307,7 @@ export async function pushZip(
   extra: Record<string, string>,
   message: string,
 ): Promise<PushResult> {
-  const blob = await gh<{ sha: string }>(token, `/repos/${owner}/${repo}/git/blobs`, {
+  const blob = await gh<{ sha: string }>(token, `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/blobs`, {
     method: 'POST',
     body: JSON.stringify({ content: zipBase64, encoding: 'base64' }),
   });
@@ -313,42 +315,42 @@ export async function pushZip(
     { path: 'project.zip', mode: '100644', type: 'blob', sha: blob.sha },
   ];
   for (const [path, content] of Object.entries(extra)) {
-    const b = await gh<{ sha: string }>(token, `/repos/${owner}/${repo}/git/blobs`, {
+    const b = await gh<{ sha: string }>(token, `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/blobs`, {
       method: 'POST',
       body: JSON.stringify({ content: base64Utf8(content), encoding: 'base64' }),
     });
-    entries.push({ path, mode: '100644', type: 'blob', sha: b.sha });
+    entries.push({ path, mode: execModeFor(path), type: 'blob', sha: b.sha });
   }
 
   let headSha = '';
   let baseTree = '';
   try {
-    const ref = await gh<RefInfo>(token, `/repos/${owner}/${repo}/git/ref/heads/main`);
+    const ref = await gh<RefInfo>(token, `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/ref/heads/main`);
     headSha = ref.object.sha;
-    const commit = await gh<CommitInfo>(token, `/repos/${owner}/${repo}/git/commits/${headSha}`);
+    const commit = await gh<CommitInfo>(token, `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/commits/${headSha}`);
     baseTree = commit.tree.sha;
   } catch {
     /* 第一次 */
   }
   const treeBody: Record<string, unknown> = { tree: entries };
   if (baseTree) treeBody.base_tree = baseTree;
-  const tree = await gh<{ sha: string }>(token, `/repos/${owner}/${repo}/git/trees`, {
+  const tree = await gh<{ sha: string }>(token, `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/trees`, {
     method: 'POST',
     body: JSON.stringify(treeBody),
   });
   const commitBody: Record<string, unknown> = { message, tree: tree.sha };
   if (headSha) commitBody.parents = [headSha];
-  const commit = await gh<{ sha: string }>(token, `/repos/${owner}/${repo}/git/commits`, {
+  const commit = await gh<{ sha: string }>(token, `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/commits`, {
     method: 'POST',
     body: JSON.stringify(commitBody),
   });
   if (headSha) {
-    await gh<unknown>(token, `/repos/${owner}/${repo}/git/refs/heads/main`, {
+    await gh<unknown>(token, `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/refs/heads/main`, {
       method: 'PATCH',
       body: JSON.stringify({ sha: commit.sha, force: true }),
     });
   } else {
-    await gh<unknown>(token, `/repos/${owner}/${repo}/git/refs`, {
+    await gh<unknown>(token, `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/refs`, {
       method: 'POST',
       body: JSON.stringify({ ref: 'refs/heads/main', sha: commit.sha }),
     });
@@ -359,7 +361,7 @@ export async function pushZip(
 /** 手動觸發 workflow（push 本身也會觸發，這一步是保險） */
 export async function dispatchBuild(token: string, owner: string, repo: string): Promise<boolean> {
   try {
-    await gh<unknown>(token, `/repos/${owner}/${repo}/actions/workflows/build.yml/dispatches`, {
+    await gh<unknown>(token, `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/workflows/build.yml/dispatches`, {
       method: 'POST',
       body: JSON.stringify({ ref: 'main' }),
     });
@@ -374,7 +376,7 @@ export async function latestRun(token: string, owner: string, repo: string): Pro
   try {
     const r = await gh<{ workflow_runs: GhRun[] }>(
       token,
-      `/repos/${owner}/${repo}/actions/runs?per_page=5`,
+      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/runs?per_page=5`,
     );
     const runs = r.workflow_runs || [];
     return runs.length ? runs[0] : null;
@@ -390,7 +392,7 @@ export async function latestRelease(
   repo: string,
 ): Promise<GhRelease | null> {
   try {
-    return await gh<GhRelease>(token, `/repos/${owner}/${repo}/releases/latest`);
+    return await gh<GhRelease>(token, `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/releases/latest`);
   } catch {
     return null;
   }
@@ -420,6 +422,9 @@ export function readAsText(file: File): Promise<string> {
 // 指定 repo 的讀寫、Actions 紀錄與 log（CEO 分頁用）
 // ---------------------------------------------------------------------------
 
+export function assertTextContent(content: string, path: string): void {
+  if (content.includes('\0')) throw new Error('檔案 ' + path + ' 是二進位內容，不能用文字方式讀寫，已擋下避免損毀。');
+}
 function fromBase64Utf8(b64: string): string {
   const clean = b64.replace(/\s/g, '');
   const bin = atob(clean);
@@ -437,7 +442,7 @@ export interface GhRepo {
 }
 
 export async function getRepo(token: string, owner: string, repo: string): Promise<GhRepo> {
-  return gh<GhRepo>(token, `/repos/${owner}/${repo}`);
+  return gh<GhRepo>(token, `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`);
 }
 
 /** 切換既有 repo 的公開／私有（token 需要 Administration 讀寫權限） */
@@ -447,7 +452,7 @@ export async function setRepoVisibility(
   repo: string,
   isPrivate: boolean,
 ): Promise<GhRepo> {
-  return gh<GhRepo>(token, `/repos/${owner}/${repo}`, {
+  return gh<GhRepo>(token, `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`, {
     method: 'PATCH',
     body: JSON.stringify({ private: isPrivate }),
   });
@@ -458,6 +463,7 @@ export interface GhTreeEntry {
   type: 'blob' | 'tree';
   size?: number;
   sha: string;
+  mode?: string;
 }
 
 export async function getRepoTree(
@@ -473,8 +479,9 @@ export async function getRepoTree(
   }
   const data = await gh<{ tree?: GhTreeEntry[]; truncated?: boolean }>(
     token,
-    `/repos/${owner}/${repo}/git/trees/${encodeURIComponent(branch)}?recursive=1`,
+    `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/trees/${encodeURIComponent(branch)}?recursive=1`,
   );
+  if (data.truncated) throw new Error('repo 檔案樹太大被 GitHub 截斷（truncated），清單不完整，已停止避免誤判檔案不存在。');
   return data.tree || [];
 }
 
@@ -493,10 +500,10 @@ export async function getRepoFile(
   const q = ref ? '?ref=' + encodeURIComponent(ref) : '';
   const data = await gh<{ content?: string; encoding?: string; size?: number }>(
     token,
-    `/repos/${owner}/${repo}/contents/${enc}${q}`,
+    `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents/${enc}${q}`,
   );
-  if (data.content && data.encoding === 'base64') return fromBase64Utf8(data.content);
-  if (data.content) return data.content;
+  if (data.content && data.encoding === 'base64') { const t = fromBase64Utf8(data.content); assertTextContent(t, path); return t; }
+  if (data.content) { assertTextContent(data.content, path); return data.content; }
   throw new Error('這個檔案沒有內容（可能超過 API 大小限制）');
 }
 
@@ -525,7 +532,7 @@ export async function pushChanges(
   try {
     const ref = await gh<RefInfo>(
       token,
-      `/repos/${owner}/${repo}/git/ref/heads/${encodeURIComponent(branch)}`,
+      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/ref/heads/${encodeURIComponent(branch)}`,
     );
     headSha = ref.object.sha;
   } catch {
@@ -536,27 +543,39 @@ export async function pushChanges(
   }
   let baseTree = '';
   if (headSha) {
-    const baseCommit = await gh<CommitInfo>(token, `/repos/${owner}/${repo}/git/commits/${headSha}`);
+    const baseCommit = await gh<CommitInfo>(token, `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/commits/${headSha}`);
     baseTree = baseCommit.tree && baseCommit.tree.sha ? baseCommit.tree.sha : '';
   }
   // 空 repo 的第一個 commit 沒有 tree，GitHub 會回 404；改從空 tree 開始
   if (!baseTree) {
-    const emptyTree = await gh<{ sha: string }>(token, `/repos/${owner}/${repo}/git/trees`, {
+    const emptyTree = await gh<{ sha: string }>(token, `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/trees`, {
       method: 'POST',
       body: JSON.stringify({ tree: [] }),
     });
     baseTree = emptyTree.sha;
   }
 
-  type AnyEntry = { path: string; mode: '100644'; type: 'blob'; sha: string | null };
+  // 保留既有檔案的 exec mode（gradlew/*.sh 被推成 100644 會跑不起來）
+  const existingModes = new Map<string, string>();
+  if (headSha) {
+    try {
+      const t = await gh<{ tree?: Array<{ path: string; mode?: string }>; truncated?: boolean }>(
+        token, `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/trees/${encodeURIComponent(baseTree)}?recursive=1`);
+      if (!t.truncated) for (const e of t.tree || []) if (e.mode) existingModes.set(e.path, e.mode);
+    } catch { /* 拿不到就用預設 mode */ }
+  }
+  const modeFor = (path: string): '100644' | '100755' =>
+    existingModes.get(path) === '100755' || /(^|\/)gradlew$/.test(path) || /\.sh$/.test(path) ? '100755' : '100644';
+  type AnyEntry = { path: string; mode: '100644' | '100755'; type: 'blob'; sha: string | null };
   const entries: AnyEntry[] = [];
   for (const [path, content] of Object.entries(writes)) {
     if (!path || path.startsWith('/') || path.includes('..')) throw new Error('檔案路徑不對：' + path);
-    const blob = await gh<{ sha: string }>(token, `/repos/${owner}/${repo}/git/blobs`, {
+    assertTextContent(content, path);
+    const blob = await gh<{ sha: string }>(token, `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/blobs`, {
       method: 'POST',
       body: JSON.stringify({ content: base64Utf8(content), encoding: 'base64' }),
     });
-    entries.push({ path, mode: '100644', type: 'blob', sha: blob.sha });
+    entries.push({ path, mode: modeFor(path), type: 'blob', sha: blob.sha });
   }
   for (const path of deletes) {
     if (!path || path.startsWith('/') || path.includes('..')) throw new Error('檔案路徑不對：' + path);
@@ -564,11 +583,11 @@ export async function pushChanges(
   }
   if (entries.length === 0) throw new Error('沒有要提交的變更');
 
-  const tree = await gh<{ sha: string }>(token, `/repos/${owner}/${repo}/git/trees`, {
+  const tree = await gh<{ sha: string }>(token, `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/trees`, {
     method: 'POST',
     body: JSON.stringify({ base_tree: baseTree, tree: entries }),
   });
-  const commit = await gh<{ sha: string }>(token, `/repos/${owner}/${repo}/git/commits`, {
+  const commit = await gh<{ sha: string }>(token, `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/commits`, {
     method: 'POST',
     body: JSON.stringify({
       message,
@@ -577,12 +596,12 @@ export async function pushChanges(
     }),
   });
   if (headSha) {
-    await gh<unknown>(token, `/repos/${owner}/${repo}/git/refs/heads/${encodeURIComponent(branch)}`, {
+    await gh<unknown>(token, `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/refs/heads/${encodeURIComponent(branch)}`, {
       method: 'PATCH',
       body: JSON.stringify({ sha: commit.sha, force: false }),
     });
   } else {
-    await gh<unknown>(token, `/repos/${owner}/${repo}/git/refs`, {
+    await gh<unknown>(token, `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/refs`, {
       method: 'POST',
       body: JSON.stringify({ ref: 'refs/heads/' + branch, sha: commit.sha }),
     });
@@ -602,7 +621,7 @@ export async function listRuns(
   perPage = 10,
 ): Promise<GhRun[]> {
   const q = `?per_page=${perPage}` + (branch ? '&branch=' + encodeURIComponent(branch) : '');
-  const r = await gh<GhRunList>(token, `/repos/${owner}/${repo}/actions/runs${q}`);
+  const r = await gh<GhRunList>(token, `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/runs${q}`);
   return r.workflow_runs || [];
 }
 
@@ -631,7 +650,7 @@ export async function getRunJobs(
 ): Promise<GhJob[]> {
   const r = await gh<{ jobs?: GhJob[] }>(
     token,
-    `/repos/${owner}/${repo}/actions/runs/${runId}/jobs?per_page=30`,
+    `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/runs/${runId}/jobs?per_page=30`,
   );
   return r.jobs || [];
 }
@@ -644,7 +663,7 @@ export async function getJobLogs(
   jobId: number,
 ): Promise<string> {
   const res = await fetchWithTimeout(
-    API + `/repos/${owner}/${repo}/actions/jobs/${jobId}/logs`,
+    API + `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/jobs/${jobId}/logs`,
     {
       headers: {
         Accept: 'application/vnd.github+json',
@@ -707,7 +726,7 @@ export async function dispatchWorkflow(
   try {
     await gh<unknown>(
       token,
-      `/repos/${owner}/${repo}/actions/workflows/${encodeURIComponent(name)}/dispatches`,
+      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/workflows/${encodeURIComponent(name)}/dispatches`,
       { method: 'POST', body: JSON.stringify({ ref: branch }) },
     );
     return true;
@@ -725,7 +744,7 @@ export async function getReleaseByTag(
   try {
     return await gh<GhRelease>(
       token,
-      `/repos/${owner}/${repo}/releases/tags/${encodeURIComponent(tag)}`,
+      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/releases/tags/${encodeURIComponent(tag)}`,
     );
   } catch {
     return null;
@@ -741,7 +760,7 @@ export async function getBranchHead(
 ): Promise<string> {
   const ref = await gh<RefInfo>(
     token,
-    `/repos/${owner}/${repo}/git/ref/heads/${encodeURIComponent(branch)}`,
+    `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/ref/heads/${encodeURIComponent(branch)}`,
   );
   return ref.object.sha;
 }
@@ -754,7 +773,7 @@ export async function cancelWorkflowRun(
   runId: number,
 ): Promise<boolean> {
   try {
-    await gh<unknown>(token, `/repos/${owner}/${repo}/actions/runs/${runId}/cancel`, {
+    await gh<unknown>(token, `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/runs/${runId}/cancel`, {
       method: 'POST',
     });
     return true;
@@ -794,7 +813,7 @@ export async function getCommitDetail(
       commit?: { message?: string };
       stats?: { additions: number; deletions: number; total: number };
       files?: GhCommitFile[];
-    }>(token, `/repos/${owner}/${repo}/commits/${encodeURIComponent(sha)}`);
+    }>(token, `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/commits/${encodeURIComponent(sha)}`);
     return {
       sha: r.sha,
       html_url: r.html_url,
@@ -844,14 +863,14 @@ export async function revertToTree(
 ): Promise<{ commit: string }> {
   const target = await gh<{ tree: { sha: string } }>(
     token,
-    `/repos/${owner}/${repo}/git/commits/${encodeURIComponent(targetSha)}`,
+    `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/commits/${encodeURIComponent(targetSha)}`,
   );
   const ref = await gh<RefInfo>(
     token,
-    `/repos/${owner}/${repo}/git/ref/heads/${encodeURIComponent(branch)}`,
+    `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/ref/heads/${encodeURIComponent(branch)}`,
   );
   const headSha = ref.object.sha;
-  const commit = await gh<{ sha: string }>(token, `/repos/${owner}/${repo}/git/commits`, {
+  const commit = await gh<{ sha: string }>(token, `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/commits`, {
     method: 'POST',
     body: JSON.stringify({
       message,
@@ -859,7 +878,7 @@ export async function revertToTree(
       parents: headSha ? [headSha] : [],
     }),
   });
-  await gh<unknown>(token, `/repos/${owner}/${repo}/git/refs/heads/${encodeURIComponent(branch)}`, {
+  await gh<unknown>(token, `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/refs/heads/${encodeURIComponent(branch)}`, {
     method: 'PATCH',
     body: JSON.stringify({ sha: commit.sha, force: false }),
   });
@@ -895,7 +914,7 @@ export async function listMyRepos(token: string): Promise<GhRepoItem[]> {
 
 /** 刪除 repo（會刪掉整個 repo，呼叫前一定要先讓使用者確認） */
 export async function deleteRepo(token: string, owner: string, repo: string): Promise<void> {
-  await gh<unknown>(token, `/repos/${owner}/${repo}`, { method: 'DELETE' });
+  await gh<unknown>(token, `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`, { method: 'DELETE' });
 }
 
 // ---------------------------------------------------------------------------
@@ -921,7 +940,7 @@ export async function listArtifacts(
   for (let page = 1; page <= 20; page++) {
     const r = await gh<{ total_count?: number; artifacts?: GhArtifact[] }>(
       token,
-      `/repos/${owner}/${repo}/actions/artifacts?per_page=100&page=${page}`,
+      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/artifacts?per_page=100&page=${page}`,
     );
     const rows = r.artifacts || [];
     out.push(...rows);
@@ -937,7 +956,7 @@ export async function deleteArtifact(
   repo: string,
   artifactId: number,
 ): Promise<void> {
-  await gh<unknown>(token, `/repos/${owner}/${repo}/actions/artifacts/${artifactId}`, {
+  await gh<unknown>(token, `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/artifacts/${artifactId}`, {
     method: 'DELETE',
   });
 }
@@ -1019,7 +1038,7 @@ export async function listRunArtifacts(
 ): Promise<GhRunArtifact[]> {
   const r = await gh<{ artifacts?: GhRunArtifact[] }>(
     token,
-    `/repos/${owner}/${repo}/actions/runs/${runId}/artifacts?per_page=100`,
+    `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/runs/${runId}/artifacts?per_page=100`,
   );
   return r.artifacts || [];
 }
@@ -1031,7 +1050,7 @@ export async function getArtifactZip(
   repo: string,
   artifactId: number,
 ): Promise<Uint8Array> {
-  const res = await fetchWithTimeout(API + `/repos/${owner}/${repo}/actions/artifacts/${artifactId}/zip`, {
+  const res = await fetchWithTimeout(API + `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/artifacts/${artifactId}/zip`, {
     headers: {
       Accept: 'application/vnd.github+json',
       Authorization: 'Bearer ' + token,
@@ -1058,7 +1077,7 @@ export async function dispatchWorkflowInputs(
     if (inputs && Object.keys(inputs).length > 0) body.inputs = inputs;
     await gh<unknown>(
       token,
-      `/repos/${owner}/${repo}/actions/workflows/${encodeURIComponent(name)}/dispatches`,
+      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/workflows/${encodeURIComponent(name)}/dispatches`,
       { method: 'POST', body: JSON.stringify(body) },
     );
     return { ok: true };
@@ -1082,7 +1101,7 @@ export async function getWorkflowStatus(
   try {
     const r = await gh<{ state?: string }>(
       token,
-      `/repos/${owner}/${repo}/actions/workflows/${encodeURIComponent(name)}`,
+      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/workflows/${encodeURIComponent(name)}`,
     );
     return { exists: true, state: r.state };
   } catch (e) {
@@ -1106,7 +1125,7 @@ export async function listWorkflowRuns(
   const name = workflowFile.split('/').pop() || workflowFile;
   const r = await gh<GhRunList>(
     token,
-    `/repos/${owner}/${repo}/actions/workflows/${encodeURIComponent(name)}/runs?event=workflow_dispatch&per_page=${perPage}`,
+    `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/workflows/${encodeURIComponent(name)}/runs?event=workflow_dispatch&per_page=${perPage}`,
   );
   return r.workflow_runs || [];
 }
@@ -1118,7 +1137,7 @@ export async function getRun(
   repo: string,
   runId: number,
 ): Promise<GhRun> {
-  return gh<GhRun>(token, `/repos/${owner}/${repo}/actions/runs/${runId}`);
+  return gh<GhRun>(token, `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/runs/${runId}`);
 }
 
 /** 建立一個新 repo（雲端腳本自動開通專用公開 repo 用） */
@@ -1158,10 +1177,11 @@ export async function getFileContentWithSha(
   try {
     const data = await gh<{ content?: string; encoding?: string; sha?: string }>(
       token,
-      `/repos/${owner}/${repo}/contents/${enc}`,
+      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents/${enc}`,
     );
     const content =
       data.content && data.encoding === 'base64' ? fromBase64Utf8(data.content) : data.content || '';
+    assertTextContent(content, path);
     return { content, sha: data.sha || '' };
   } catch (e) {
     if (e instanceof GhHttpError && e.status === 404) return null;
@@ -1180,7 +1200,7 @@ export async function putRepoFile(
   sha?: string,
 ): Promise<void> {
   const enc = path.split('/').map((p) => encodeURIComponent(p)).join('/');
-  await gh<unknown>(token, `/repos/${owner}/${repo}/contents/${enc}`, {
+  await gh<unknown>(token, `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents/${enc}`, {
     method: 'PUT',
     body: JSON.stringify({
       message,

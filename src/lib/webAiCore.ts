@@ -1,5 +1,6 @@
 // ask_web_ai 決策核心（v0.50.87）：CEO 評估「品質收益 vs 等待成本」再決定
 // 要不要去問網頁版 ChatGPT/Gemini。純函式、無副作用，runtime 在 webAiAsk.ts。
+import { redactSecretText } from './secretPatterns.ts';
 // 使用者規則：除了明確要求/API 全掛/驗證未解等硬觸發，CEO 還要評估速度與
 // 品質，有需要就調用——不是只當 fallback，也不是每題都問（網頁版慢）。
 
@@ -132,9 +133,11 @@ export function decideWebAi(input: WebAiDecisionInput): WebAiDecision {
     return { ...base, invoke: false, score: 0, threshold: 0, reasons: ['簡單任務，API 模型已足夠，不值得等網頁版'] };
   }
 
-  // 品質收益分
+  // 品質收益分（difficulty 上限：短 prompt 自稱 hard 不採信，防灌分繞門檻）
+  const difficulty: Difficulty = input.difficulty === 'hard' && input.promptChars < 200 ? 'normal' : input.difficulty;
+  if (difficulty !== input.difficulty) reasons.push('prompt 很短，難度由 hard 封頂為 normal');
   let score = 0;
-  if (input.difficulty === 'hard') { score += 40; reasons.push('難題，強模型收益高'); }
+  if (difficulty === 'hard') { score += 40; reasons.push('難題，強模型收益高'); }
   else { score += 15; reasons.push('一般難度'); }
   if (input.promptChars >= 4000) { score += 20; reasons.push('長推理/長產出'); }
   else if (input.promptChars >= 1500) { score += 10; reasons.push('中長推理'); }
@@ -163,13 +166,6 @@ export function decideWebAi(input: WebAiDecisionInput): WebAiDecision {
  * 遮蔽量異常多（疑似整段是憑證）就整段擋下。
  */
 export function sanitizeWebAiPrompt(prompt: string): { text: string; masked: number; blocked: boolean } {
-  let masked = 0;
-  const sub = (re: RegExp, rep: string) => {
-    prompt = prompt.replace(re, () => { masked += 1; return rep; });
-  };
-  sub(/\b(sk|pk|rk|ghp|gho|github_pat|xox[baprs]|AIza|ya29)[-_A-Za-z0-9.]{8,}\b/g, '[已遮蔽金鑰]');
-  sub(/\bBearer\s+[A-Za-z0-9._\-+/=]{8,}/gi, 'Bearer [已遮蔽]');
-  sub(/\b(api[_-]?key|access[_-]?token|token|password|passwd|secret|authorization)\b\s*[:=]\s*\S+/gi, '$1=[已遮蔽]');
-  sub(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, '[已遮蔽私鑰]');
-  return { text: prompt, masked, blocked: masked >= 5 };
+  const r = redactSecretText(String(prompt ?? ''));
+  return { text: r.text, masked: r.count, blocked: r.count >= 5 };
 }

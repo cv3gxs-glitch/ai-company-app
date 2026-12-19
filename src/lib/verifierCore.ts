@@ -212,8 +212,19 @@ return SEVERITY_ALIASES[k] || SEVERITY_ALIASES[String(v?? '').trim()] || 'medium
 
 /** 解析驗證 JSON；解析不出來／verdict=issues 卻沒有任何具體問題 → null（呼叫端 fail-open） */
 export function parseVerifierVerdict(text: string): VerifierVerdict | null {
-const m = /\{[\s\S]*\}/.exec(text || '');
-if (!m) return null;
+const capped = String(text || '').slice(0, 20000).replace(/```(?:json)?/gi, '');
+const start = capped.indexOf('{');
+if (start < 0) return null;
+let depth = 0; let end = -1; let inStr = false; let esc = false;
+for (let i = start; i < capped.length; i++) {
+const ch = capped[i];
+if (inStr) { if (esc) esc = false; else if (ch === '\\') esc = true; else if (ch === '"') inStr = false; continue; }
+if (ch === '"') inStr = true;
+else if (ch === '{') depth++;
+else if (ch === '}' && --depth === 0) { end = i; break; }
+}
+if (end < 0) return null;
+const m = [capped.slice(start, end + 1)];
 let data: { verdict?: unknown; pass?: unknown; complete?: unknown; issues?: unknown; missing?: unknown};
 try {
 data = JSON.parse(m[0]) as typeof data;
@@ -349,7 +360,7 @@ const tier = (r: RankedCandidate): number => {
 const sameProvider =!!authorProvider &&
 (r.candidate.provider || '').toLowerCase() === authorProvider;
 if (!sameProvider && r.eligible) return 0;
-if (!sameProvider) return 1;
+if (!sameProvider && !r.candidate.paidIsolated) return 1;
 if (r.eligible) return 2;
 return 3;
 };

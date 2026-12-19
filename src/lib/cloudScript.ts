@@ -16,6 +16,7 @@
 import { Preferences } from '@capacitor/preferences';
 import { unzipSync } from 'fflate';
 import { makeAbortError } from './appError';
+import { scanSecrets } from './secretPatterns';
 import { loadCeoRepo, loadGhConn } from './ceoStore';
 import { recordDiag, recordError, redactSecrets } from './diagnostics';
 import {
@@ -122,7 +123,7 @@ jobs:
             *) cp cloud-script-out/script.txt cloud-script-out/script.sh; CMD="bash cloud-script-out/script.sh" ;;
           esac
           echo "===== CLOUD SCRIPT OUTPUT START ====="
-          timeout --signal=TERM "\${TIMEOUT_SECONDS}s" $CMD 2>&1 | tee cloud-script-out/output.raw.txt
+          timeout -k 10s --signal=TERM "\${TIMEOUT_SECONDS}s" $CMD 2>&1 | tee cloud-script-out/output.raw.txt
           CODE=\${PIPESTATUS[0]}
           echo "===== CLOUD SCRIPT OUTPUT END (exit $CODE) ====="
           head -c 1048576 cloud-script-out/output.raw.txt > cloud-script-out/output.txt
@@ -134,7 +135,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: cloud-script-output
-          path: cloud-script-out/
+          path: |
+            cloud-script-out/output.txt
+            cloud-script-out/exit-code.txt
           retention-days: 7
           if-no-files-found: ignore
 `;
@@ -223,6 +226,10 @@ export async function checkCloudScriptSetup(): Promise<CloudScriptSetup> {
     };
   }
   const wf = await getWorkflowStatus(conn.token, target.owner, target.repo, CLOUD_SCRIPT_WORKFLOW_FILE);
+  if (wf.exists && wf.state && wf.state !== 'active') {
+    return { state: 'error', slug: target.slug, source: target.source,
+      message: target.slug + ' 的 cloud-script workflow 狀態是 ' + wf.state + '（未啟用），請到 Actions 分頁 Enable 後再試。' };
+  }
   if (wf.exists) {
     return {
       state: 'ready',
@@ -325,7 +332,15 @@ export function isAdoptableCloudRepo(paths: string[], workflowContent: string | 
  * 既有 repo 是私有的就切公開（公開 Actions 分鐘無限，符合本 App 設計），
  * 切不動就警告額度問題但繼續。成功後把 slug 存進設定。
  */
-export async function provisionCloudScript(
+let provisionChain: Promise<unknown> = Promise.resolve();
+export function provisionCloudScript(
+  opts: { api?: ProvisionApi; stage?: (text: string) => void; sleepMs?: (ms: number) => Promise<void> } = {},
+): Promise<ProvisionResult> {
+  const run = provisionChain.then(() => provisionCloudScriptInner(opts));
+  provisionChain = run.catch(() => undefined);
+  return run;
+}
+async function provisionCloudScriptInner(
   opts: { api?: ProvisionApi; stage?: (text: string) => void; sleepMs?: (ms: number) => Promise<void> } = {},
 ): Promise<ProvisionResult> {
   const api = opts.api || defaultProvisionApi;
@@ -385,14 +400,9 @@ export async function provisionCloudScript(
     }
     const owner = login;
     const repo = slug.split('/')[1];
-    if (repoInfo.private) {
-      stage('把 ' + slug + ' 切成公開（Actions 分鐘無限）…');
-      try {
-        await api.setPublic(token, owner, repo);
-        warnings.push(slug + ' 原本是私有，已切成公開（公開 repo 的 Actions 分鐘無限）。');
-      } catch (e) {
-        warnings.push(slug + ' 是私有 repo 且切公開失敗（' + errMsg(e) + '）：雲端腳本會吃私有 repo 每月 2,000 分鐘免費額度。');
-      }
+    if (repoInfo.private && !created) {
+      // 絕不把使用者既有的私有 repo 切公開（可能含私人程式碼）；只有 App 新建的專用 repo 是公開
+      warnings.push(slug + ' 是既有私有 repo，維持私有不切公開：雲端腳本會吃私有 repo 每月 2,000 分鐘免費額度。想用無限分鐘請改用 App 自動建立的專用公開 repo（設定留空）。');
     }
     stage('寫入 cloud-script workflow…');
     const existing = await api.getFile(token, owner, repo, CLOUD_SCRIPT_WORKFLOW_PATH);
@@ -414,7 +424,7 @@ export async function provisionCloudScript(
       return { ok: false, slug, created, warnings, message: 'workflow 已寫入 ' + slug + '，但 GitHub 還沒索引到（或 Actions 被停用）。等一分鐘再按一次自動開通檢查；若 repo 的 Actions 分頁顯示停用，請先 Enable。' };
     }
     if (wf.state && wf.state !== 'active') {
-      warnings.push('workflow 狀態是 ' + wf.state + '，請到 ' + slug + ' 的 Actions 分頁把它 Enable。');
+      return { ok: false, slug, created, warnings, message: 'workflow 已寫入 ' + slug + '，但狀態是 ' + wf.state + '（未啟用）。請到 Actions 分頁把它 Enable 後再按一次自動開通。' };
     }
     await saveCloudScriptRepo(slug);
     recordDiag({ category: 'tool', source: 'cloudScript.provision', message: '雲端腳本自動開通完成：' + slug, meta: { created } });
@@ -603,6 +613,10 @@ export async function runCloudScript(
 ): Promise<CloudScriptResult> {
   const validated = validateScriptInput(args);
   if ('error' in validated) return { ok: false, text: 'run_cloud_script：' + validated.error };
+  const secretKinds = scanSecrets(validated.script);
+  if (secretKinds.length) {
+    return { ok: false, text: 'run_cloud_script：腳本裡偵測到疑似祕密（' + secretKinds.join('、') + '），雲端 repo 與 Actions log 可能公開，已擋下不送出。請把金鑰改成環境變數或移除後再跑。' };
+  }
 
   const taskId = 'cloud-script-' + Date.now().toString(36) + '-' + Math.floor(Math.random() * 46656).toString(36);
   const label = '雲端腳本（' + validated.language + '）';
@@ -614,6 +628,7 @@ export async function runCloudScript(
 
   // 使用者取消時要能同步取消雲端 run，不要讓它在背景繼續跑
   let activeRun: { token: string; target: CloudScriptTarget; runId: number } | null = null;
+  let dispatchedInfo: { token: string; target: CloudScriptTarget; runName: string } | null = null;
   try {
     const conn = await loadGhConn();
     if (!conn.token) {
@@ -667,6 +682,7 @@ export async function runCloudScript(
 
     const runName = taskId;
     const dispatchedAt = Date.now();
+    dispatchedInfo = { token: conn.token, target, runName };
     stage('把腳本送到 GitHub Actions（' + target.slug + '）…');
     const dispatched = await dispatchWorkflowInputs(
       conn.token,
@@ -710,10 +726,8 @@ export async function runCloudScript(
       await sleep(5000, opts.signal);
       try {
         const runs = await listWorkflowRuns(conn.token, target.owner, target.repo, CLOUD_SCRIPT_WORKFLOW_FILE, 10);
-        run =
-          runs.find((r) => (r.display_title || '').includes(runName)) ||
-          runs.find((r) => Date.parse(r.created_at) >= dispatchedAt - 30000) ||
-          null;
+        // 只認 run_name 唯一標籤，絕不用時間猜（會誤認別人的 run）
+        run = runs.find((r) => (r.display_title || '').includes(runName)) || null;
       } catch {
         /* 查詢偶爾失敗就下一輪再試 */
       }
@@ -804,6 +818,16 @@ export async function runCloudScript(
         void cancelWorkflowRun(activeRun.token, activeRun.target.owner, activeRun.target.repo, activeRun.runId).catch(
           () => false,
         );
+      } else if (dispatchedInfo) {
+        const info = dispatchedInfo;
+        void (async () => {
+          for (let i = 0; i < 6; i++) {
+            const runs = await listWorkflowRuns(info.token, info.target.owner, info.target.repo, CLOUD_SCRIPT_WORKFLOW_FILE, 10).catch(() => []);
+            const mine = runs.find((r) => (r.display_title || '').includes(info.runName));
+            if (mine) { await cancelWorkflowRun(info.token, info.target.owner, info.target.repo, mine.id).catch(() => false); return; }
+            await new Promise((r) => setTimeout(r, 5000));
+          }
+        })();
       }
       throw makeAbortError();
     }

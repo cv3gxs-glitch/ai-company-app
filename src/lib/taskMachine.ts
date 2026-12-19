@@ -123,7 +123,10 @@ function load(): TaskRecord[] {
 
 function save(records: TaskRecord[]): boolean {
   try {
-    let out = records;
+    // prune：終態超過 30 天的紀錄清掉
+    const cutoff = Date.now() - 30 * 86_400_000;
+    let out = records.filter((r) =>
+      !((r.state === 'succeeded' || r.state === 'failed' || r.state === 'cancelled') && r.updatedAt < cutoff));
     if (out.length > MAX_RECORDS) {
       // 超量時先丟最舊的終態紀錄，進行中的永遠保留
       const terminal = out
@@ -261,6 +264,24 @@ export function startTaskRecord(input: TaskRecordInput): void {
 }
 
 /** 更新目前步驟（只在 running 時、且節流）。 */
+const pendingSteps = new Map<string, string>();
+let stepFlushTimer: ReturnType<typeof setTimeout> | null = null;
+export function flushTaskSteps(): void {
+  if (stepFlushTimer) { clearTimeout(stepFlushTimer); stepFlushTimer = null; }
+  if (!pendingSteps.size) return;
+  try {
+    const records = load();
+    let changed = false;
+    for (const [id, step] of pendingSteps) {
+      const rec = records.find((r) => r.id === id);
+      if (rec && rec.state === 'running' && rec.step !== step) {
+        rec.step = step; rec.updatedAt = Date.now(); changed = true;
+      }
+    }
+    pendingSteps.clear();
+    if (changed) save(records);
+  } catch { pendingSteps.clear(); }
+}
 export function updateTaskStep(id: string, step: string): void {
   try {
     const records = load();
@@ -268,8 +289,14 @@ export function updateTaskStep(id: string, step: string): void {
     if (!rec || rec.state !== 'running') return;
     const now = Date.now();
     const cleaned = clean(step, MAX_LABEL);
-    if (rec.step === cleaned) return;
-    if (now - rec.updatedAt < STEP_THROTTLE_MS) return;
+    if (rec.step === cleaned && !pendingSteps.has(id)) return;
+    if (now - rec.updatedAt < STEP_THROTTLE_MS) {
+      // 節流內不丟棄：排 trailing flush，最後一步一定寫入
+      pendingSteps.set(id, cleaned);
+      if (!stepFlushTimer) stepFlushTimer = setTimeout(flushTaskSteps, STEP_THROTTLE_MS);
+      return;
+    }
+    pendingSteps.delete(id);
     rec.step = cleaned;
     rec.updatedAt = now;
     save(records);

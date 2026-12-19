@@ -30,6 +30,7 @@ export interface ArtifactRecord {
   locator: string;
   sizeBytes?: number;
   mime?: string;
+  contentHash?: string;
 }
 
 const STORE_KEY = 'ai-company-artifact-bus-v1';
@@ -133,6 +134,7 @@ export interface ArtifactInput {
   locator: string;
   sizeBytes?: number;
   mime?: string;
+  contentHash?: string;
 }
 
 export type RegisterResult =
@@ -160,7 +162,8 @@ export function registerArtifact(input: ArtifactInput): RegisterResult {
     if (!SOURCES.includes(input.source)) return { ok: false, reason: 'source 不合法' };
     if (!LOCATOR_TYPES.includes(input.locatorType)) return { ok: false, reason: 'locatorType 不合法' };
     const records = load();
-    const existing = records.find((r) => r.locatorType === input.locatorType && r.locator === locator);
+    const existing = records.find((r) => r.locatorType === input.locatorType && r.locator === locator) ||
+      (input.contentHash ? records.find((r) => r.contentHash === input.contentHash && r.kind === input.kind) : undefined);
     if (existing) return { ok: true, record: existing, deduped: true };
     const rec: ArtifactRecord = {
       id: makeId(),
@@ -177,6 +180,7 @@ export function registerArtifact(input: ArtifactInput): RegisterResult {
           ? Math.round(input.sizeBytes)
           : undefined,
       mime: input.mime ? clean(input.mime, 80) : undefined,
+      contentHash: input.contentHash ? clean(input.contentHash, 80) : undefined,
     };
     records.push(rec);
     save(records);
@@ -256,4 +260,12 @@ export function locatorForValue(
   }
   if (looksLikeBase64Payload(v)) return null;
   return { locatorType: 'file', locator: redactLocatorQuery(v) };
+}
+
+/** 內容 hash（FNV-1a，索引去重用，不存本體） */
+export function artifactContentHash(value: string): string {
+  let h = 0x811c9dc5;
+  const v = String(value || '');
+  for (let i = 0; i < v.length; i++) { h ^= v.charCodeAt(i); h = Math.imul(h, 0x01000193); }
+  return 'fnv' + (h >>> 0).toString(36) + '_' + v.length;
 }

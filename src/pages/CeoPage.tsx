@@ -985,7 +985,7 @@ export default function CeoPage({ keys, settings }: Props) {
       try {
         const info = await getRepo(token, parts.owner, parts.repo);
         if (!info.private) {
-          madePublic = true;
+          madePublic = false; // 本來就公開：下載後絕不改成私有
         } else {
           await addPendingRepoRestore(parts.owner, parts.repo);
           await setRepoVisibility(token, parts.owner, parts.repo, false);

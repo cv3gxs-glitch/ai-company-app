@@ -3,6 +3,7 @@
 // 內容：URL 驗證、注入頁面的 DOM 萃取／點擊／填表／送出／捲動腳本產生、
 // 登入牆與 captcha 偵測啟發式、付款／密碼表單偵測、快照格式化。
 // 實際 WebView 操作在 ceoBrowser.ts，原生外掛 CeoBrowserPlugin.java。
+import { redactSecretText } from './secretPatterns.ts';
 
 export interface BrowseElement {
   id: string;
@@ -19,6 +20,7 @@ export interface BrowseElement {
   formIndex: number;
   /** 這個欄位本身是密碼／付款欄位（值永遠不回傳、CEO 不可填） */
   sensitive?: boolean;
+  file?: boolean;
   /** 所在表單含密碼／付款欄位（送出要交給使用者） */
   formSensitive?: boolean;
 }
@@ -72,7 +74,7 @@ export function validateBrowseUrl(input: string): { ok: true; url: string } | { 
   if (/\s/.test(s)) return { ok: false, error: '網址不能含空白：' + s.slice(0, 80) };
   if (!/^[a-z][a-z0-9+.-]*:/i.test(s)) {
     // 看起來像網域（有點、或 localhost）就補 https，否則當成搜尋字串拒絕
-    if (/^[\w-]+(\.[\w-]+)+([/?#].*)?$/.test(s) || /^localhost([:/?#].*)?$/.test(s)) s = 'https://' + s;
+    if (/^[\w-]+(\.[\w-]+)+([/?#].*)?$/.test(s)) s = 'https://' + s;
     else return { ok: false, error: '不是完整網址（要含網域，例如 example.com 或 https://…）：' + s.slice(0, 80) };
   }
   let u: URL;
@@ -88,12 +90,24 @@ export function validateBrowseUrl(input: string): { ok: true; url: string } | { 
     return { ok: false, error: '網址裡含帳號密碼，拒絕開啟（避免釣魚與外洩）' };
   }
   if (!u.hostname) return { ok: false, error: '網址缺少主機名稱' };
+  if (isPrivateHost(u.hostname)) return { ok: false, error: '拒絕開啟本機/內網位址（' + u.hostname + '），避免 SSRF 與內網探測' };
   return { ok: true, url: u.toString() };
 }
 
+/** localhost／.local／私有與保留 IP */
+export function isPrivateHost(hostname: string): boolean {
+  const h = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (!h || h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local') || h.endsWith('.internal')) return true;
+  if (h === '::1' || h === '::' || /^fe[89ab]/.test(h) || /^f[cd]/.test(h)) return true;
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+  if (m) { const a = Number(m[1]); const b = Number(m[2]);
+    if (a === 0 || a === 10 || a === 127 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) ||
+        (a === 169 && b === 254) || (a === 100 && b >= 64 && b <= 127) || a >= 224) return true; }
+  return false;
+}
 // 付款／密碼欄位判定（與注入腳本裡的 SENS_RE 保持一致，改一邊要改兩邊）
 export const SENSITIVE_FIELD_RE =
-  /(cc-number|cc-csc|cc-exp|card[-_ ]?number|cardnum|credit[-_ ]?card|cvv|cvc|csc|信用卡|卡號|安全碼|有效期限)/i;
+  /(cc-number|cc-csc|cc-exp|cc-name|card[-_ ]?number|cardnum|credit[-_ ]?card|debit[-_ ]?card|cvv|cvc|csc|one[-_ ]?time[-_ ]?code|\botp\b|\bpin\b|iban|bank[-_ ]?account|account[-_ ]?number|routing|swift|ssn|social[-_ ]?security|national[-_ ]?id|identity[-_ ]?card|passport|expir|card[-_ ]?exp|exp[-_ ]?(date|month|year)|信用卡|金融卡|卡號|安全碼|有效期限|到期|驗證碼|一次性密碼|身分證|身份證|證件|護照|銀行帳|提款)/i;
 
 export function isSensitiveFieldMeta(meta: {
   type?: string;
@@ -184,8 +198,9 @@ export function clampTimeoutMs(v: unknown, fallback: number): number {
 /** 把快照整理成給模型看的文字：正文＋可互動元素清單（[eN] 編號供 click/fill 用） */
 export function formatSnapshot(snap: PageSnapshot, maxText = 8000): string {
   const lines: string[] = [];
-  lines.push('目前頁面：' + (snap.title || '(無標題)'));
-  lines.push('網址：' + snap.url);
+  const mask = (t: string) => redactSecretText(String(t || ''), { genericLongToken: true }).text;
+  lines.push('目前頁面：' + mask(snap.title || '(無標題)'));
+  lines.push('網址：' + mask(snap.url));
   const total = snap.scrollHeight || 0;
   if (total > snap.innerHeight + 40) {
     const pct = Math.min(100, Math.round(((snap.scrollY + snap.innerHeight) / total) * 100));
@@ -193,7 +208,7 @@ export function formatSnapshot(snap: PageSnapshot, maxText = 8000): string {
   }
   if (snap.hasPayment) lines.push('⚠ 這個頁面有付款欄位：CEO 不能填付款資料或送出付款表單，需要交給使用者。');
   else if (snap.hasPassword) lines.push('⚠ 這個頁面有密碼欄位：CEO 不能填密碼或送出登入表單，需要交給使用者。');
-  const body = (snap.text || '').trim();
+  const body = mask((snap.text || '').trim());
   lines.push('--- 頁面正文 ---');
   lines.push(body ? body.slice(0, maxText) : '(沒有擷取到正文，可能還在載入或需要登入)');
   if (body.length > maxText) lines.push('…(正文截斷，共 ' + body.length + ' 字；scroll 後再 read 看下一段)');
@@ -201,11 +216,11 @@ export function formatSnapshot(snap: PageSnapshot, maxText = 8000): string {
   if (!snap.elements.length) lines.push('(沒有找到可互動元素)');
   for (const e of snap.elements) {
     let line = '[' + e.id + '] ' + e.tag + (e.type && e.type !== e.tag ? '/' + e.type : '');
-    if (e.text) line += '「' + e.text + '」';
-    if (e.placeholder && e.placeholder !== e.text) line += ' placeholder=' + e.placeholder;
-    if (e.value) line += ' 目前值=' + e.value;
+    if (e.text) line += '「' + mask(e.text) + '」';
+    if (e.placeholder && e.placeholder !== e.text) line += ' placeholder=' + mask(e.placeholder);
+    if (e.value) line += ' 目前值=[已遮蔽 ' + e.value.length + ' 字]';
     if (e.checked !== undefined) line += e.checked ? ' 已勾選' : ' 未勾選';
-    if (e.href) line += ' → ' + e.href;
+    if (e.href) line += ' → ' + mask(e.href);
     if (e.disabled) line += ' (停用)';
     if (e.sensitive) line += ' (敏感欄位，不可填)';
     else if (e.formSensitive) line += ' (所在表單含密碼/付款，送出要交給使用者)';
@@ -245,8 +260,8 @@ export function snapshotFromRaw(raw: unknown): PageSnapshot | null {
     text: String(o.text || ''),
     elements,
     forms,
-    hasPassword: !!o.hasPassword,
-    hasPayment: !!o.hasPayment,
+    hasPassword: !!o.hasPassword || forms.some((f) => f.hasPassword),
+    hasPayment: !!o.hasPayment || forms.some((f) => f.hasPayment) || elements.some((e) => e.sensitive && e.type !== 'password'),
     captcha: { detected: !!captcha.detected, kind: String(captcha.kind || '') },
     readyState: String(o.readyState || ''),
     scrollY: Number(o.scrollY) || 0,
@@ -264,8 +279,9 @@ export function snapshotFromRaw(raw: unknown): PageSnapshot | null {
 const PAGE_HELPERS = `
 function __vis(el){try{var r=el.getBoundingClientRect();if(r.width<2||r.height<2)return false;var s=getComputedStyle(el);return s.display!=='none'&&s.visibility!=='hidden'&&s.opacity!=='0';}catch(e){return false;}}
 function __txt(el){try{var v=el.innerText||el.getAttribute('aria-label')||el.placeholder||el.title||el.value||'';return String(v).replace(/\\s+/g,' ').trim().slice(0,120);}catch(e){return '';}}
-var __SENS=/(cc-number|cc-csc|cc-exp|card[-_ ]?number|cardnum|credit[-_ ]?card|cvv|cvc|csc|信用卡|卡號|安全碼|有效期限)/i;
-function __sens(el){try{if((el.type||'').toLowerCase()==='password')return true;var hay=[el.name||'',el.id||'',el.getAttribute('autocomplete')||'',el.placeholder||'',el.getAttribute('aria-label')||''].join(' ');return __SENS.test(hay);}catch(e){return false;}}
+var __SENS=/(cc-number|cc-csc|cc-exp|cc-name|card[-_ ]?number|cardnum|credit[-_ ]?card|debit[-_ ]?card|cvv|cvc|csc|one[-_ ]?time[-_ ]?code|\botp\b|\bpin\b|iban|bank[-_ ]?account|account[-_ ]?number|routing|swift|ssn|social[-_ ]?security|national[-_ ]?id|identity[-_ ]?card|passport|expir|card[-_ ]?exp|exp[-_ ]?(date|month|year)|信用卡|金融卡|卡號|安全碼|有效期限|到期|驗證碼|一次性密碼|身分證|身份證|證件|護照|銀行帳|提款)/i;
+function __label(el){try{var t='';if(el.id){var lab=document.querySelector('label[for="'+el.id+'"]');if(lab)t+=' '+(lab.textContent||'');}var wrap=el.closest?el.closest('label'):null;if(wrap)t+=' '+(wrap.textContent||'');var lb=el.getAttribute('aria-labelledby');if(lb){lb.split(/\s+/).forEach(function(id){var n=document.getElementById(id);if(n)t+=' '+(n.textContent||'');});}return t;}catch(e){return '';}}
+function __sens(el){try{if((el.type||'').toLowerCase()==='password')return true;var hay=[el.name||'',el.id||'',el.getAttribute('autocomplete')||'',el.placeholder||'',el.getAttribute('aria-label')||'',__label(el)].join(' ');return __SENS.test(hay);}catch(e){return false;}}
 function __formSens(form){try{var els=form.elements||[];var pw=false,pay=false;for(var i=0;i<els.length;i++){var t=(els[i].type||'').toLowerCase();if(t==='password')pw=true;else if(__sens(els[i]))pay=true;}return {hasPassword:pw,hasPayment:pay};}catch(e){return {hasPassword:false,hasPayment:false};}}
 function __find(id,text){var el=null;if(id){el=document.querySelector('[data-ceo-id="'+id+'"]');if(el)return el;}if(text){var q=String(text).replace(/\\s+/g,' ').trim().toLowerCase();var sel='a[href],button,input,textarea,select,[role="button"],[role="link"],summary';var all=document.querySelectorAll(sel);var partial=null;for(var i=0;i<all.length;i++){var c=all[i];if(!__vis(c)||c.disabled||__sens(c))continue;var t=__txt(c).toLowerCase();if(t===q)return c;if(!partial&&t.indexOf(q)>=0)partial=c;}return partial;}return null;}
 function __isSubmit(el){try{var t=(el.type||'').toLowerCase();if(t==='submit'||t==='image')return true;if(el.tagName==='BUTTON'&&(!t||t==='submit')&&el.form)return true;return false;}catch(e){return false;}}
@@ -278,6 +294,7 @@ export function buildExtractScript(maxText = 12000, maxElements = 120): string {
     'var MAXT=' + Math.max(1000, Math.min(30000, maxText)) + ';' +
     'var MAXE=' + Math.max(10, Math.min(300, maxElements)) + ';' +
     `
+try{var stale=document.querySelectorAll('[data-ceo-id]');for(var si=0;si<stale.length;si++)stale[si].removeAttribute('data-ceo-id');}catch(e){}
 var forms=[];var formSensList=[];
 for(var fi=0;fi<Math.min(document.forms.length,20);fi++){
   var f=document.forms[fi];var fs=__formSens(f);formSensList.push(fs);
@@ -287,6 +304,13 @@ for(var fi=0;fi<Math.min(document.forms.length,20);fi++){
 }
 var sel='a[href],button,input,textarea,select,[role="button"],[role="link"],summary,[onclick]';
 var nodes=document.querySelectorAll(sel);var elements=[];var hasPassword=false;var hasPayment=false;
+try{var allIn=document.querySelectorAll('input,textarea,select');
+for(var ai=0;ai<allIn.length;ai++){var at=(allIn[ai].type||'').toLowerCase();if(at==='password')hasPassword=true;else if(at!=='hidden'&&__sens(allIn[ai]))hasPayment=true;}
+var frames=document.querySelectorAll('iframe');
+for(var fi2=0;fi2<frames.length;fi2++){var fsrc=String(frames[fi2].src||'')+' '+String(frames[fi2].title||'');
+if(/stripe|paypal|checkout|payment|adyen|braintree|squareup|ecpay|newebpay|linepay|jkopay/i.test(fsrc))hasPayment=true;}
+for(var ffi=0;ffi<formSensList.length;ffi++){if(formSensList[ffi].hasPassword)hasPassword=true;if(formSensList[ffi].hasPayment)hasPayment=true;}
+}catch(e){}
 for(var i=0;i<nodes.length&&elements.length<MAXE;i++){
   var el=nodes[i];var type=(el.type||'').toLowerCase();
   if(type==='hidden')continue;
@@ -309,6 +333,7 @@ for(var i=0;i<nodes.length&&elements.length<MAXE;i++){
   if(type==='checkbox'||type==='radio')item.checked=!!el.checked;
   if(el.disabled)item.disabled=true;
   if(sensitive)item.sensitive=true;
+  if(type==='file'){item.file=true;item.sensitive=true;}
   if(formSensitive)item.formSensitive=true;
   elements.push(item);
 }
@@ -316,12 +341,19 @@ var main=document.querySelector('main,article,[role="main"]');
 var bodyText='';
 try{bodyText=(main&&main.innerText&&main.innerText.trim().length>200)?main.innerText:(document.body?document.body.innerText:'');}catch(e){}
 bodyText=String(bodyText||'').replace(/[ \\t]+/g,' ').replace(/\\n{3,}/g,'\\n\\n').trim().slice(0,MAXT);
-var captchaKind='';
-var capSel='iframe[src*="recaptcha"],iframe[src*="hcaptcha"],iframe[src*="turnstile"],iframe[src*="challenges.cloudflare"],.g-recaptcha,.h-captcha,.cf-turnstile,[data-sitekey]';
-var capEl=document.querySelector(capSel);
-if(capEl){var cs=String(capEl.src||capEl.className||'');captchaKind=/hcaptcha/i.test(cs)?'hcaptcha':/turnstile|cloudflare/i.test(cs)?'turnstile':'recaptcha';}
+var captchaKind='';var capDetected=false;
+try{var capNodes=document.querySelectorAll('iframe[src*="recaptcha"],iframe[src*="hcaptcha"],iframe[src*="turnstile"],iframe[src*="challenges.cloudflare"],.g-recaptcha,.h-captcha,.cf-turnstile,[data-sitekey]');
+for(var ci=0;ci<capNodes.length;ci++){var cn=capNodes[ci];var cls=String(cn.className||'');
+if(/grecaptcha-badge/.test(cls))continue;
+var csrc=String(cn.src||'');
+if(/size=invisible/.test(csrc))continue;
+if(!cn.getAttribute('data-sitekey')&&!/bframe|challenge|hcaptcha|turnstile/.test(csrc)&&!/g-recaptcha|h-captcha|cf-turnstile/.test(cls))continue;
+if(!__vis(cn))continue;
+capDetected=true;var cs=csrc+' '+cls;
+captchaKind=/hcaptcha/i.test(cs)?'hcaptcha':/turnstile|cloudflare/i.test(cs)?'turnstile':'recaptcha';break;}
+}catch(e){}
 return JSON.stringify({url:location.href,title:document.title||'',text:bodyText,elements:elements,forms:forms,
-  hasPassword:hasPassword,hasPayment:hasPayment,captcha:{detected:!!capEl,kind:captchaKind},
+  hasPassword:hasPassword,hasPayment:hasPayment,captcha:{detected:capDetected,kind:captchaKind},
   readyState:document.readyState,scrollY:window.scrollY||0,
   scrollHeight:document.documentElement?document.documentElement.scrollHeight:0,innerHeight:window.innerHeight||0});
 }catch(e){return JSON.stringify({error:String(e&&e.message||e),url:location.href,title:document.title||''});}})()`
@@ -338,9 +370,13 @@ export function buildClickScript(opts: { elementId?: string; text?: string }): s
     `
 if(!el)return JSON.stringify({ok:false,error:'找不到元素（可能頁面已變動，請先 read 重新取得元素清單）'});
 if(el.disabled)return JSON.stringify({ok:false,error:'元素是停用狀態'});
+if((el.type||'').toLowerCase()==='file')return JSON.stringify({ok:false,blocked:'file-chooser',error:'這是檔案上傳欄位，檔案選擇器必須交給使用者'});
 if(__sens(el))return JSON.stringify({ok:false,blocked:'sensitive-field',error:'這是密碼/付款欄位，CEO 不能操作'});
-if(__isSubmit(el)&&el.form){var fs=__formSens(el.form);
+var clickText=__txt(el);
+if((__isSubmit(el)||/pay|checkout|付款|結帳/i.test(clickText))&&el.form){var fs=__formSens(el.form);
   if(fs.hasPassword||fs.hasPayment)return JSON.stringify({ok:false,blocked:fs.hasPayment?'payment-form':'password-form',error:'送出按鈕所在的表單含密碼/付款欄位，必須交給使用者親自送出'});}
+if(/^(pay|pay now|checkout|confirm payment|place order|付款|結帳|確認付款|送出訂單|立即購買)$/i.test(clickText.trim()))
+  return JSON.stringify({ok:false,blocked:'payment-click',error:'這是付款/結帳按鈕，必須交給使用者親自確認'});
 var label=__txt(el);var href=el.href?String(el.href).slice(0,300):'';
 try{el.scrollIntoView({block:'center'});}catch(e){}
 el.click();
@@ -359,6 +395,7 @@ export function buildFillScript(opts: { elementId?: string; text?: string; value
     'var el=__find(' + id + ',' + text + ');var value=' + value + ';' +
     `
 if(!el)return JSON.stringify({ok:false,error:'找不到欄位（請先 read 重新取得元素清單）'});
+if((el.type||'').toLowerCase()==='file')return JSON.stringify({ok:false,blocked:'file-chooser',error:'檔案上傳欄位必須交給使用者選檔'});
 if(__sens(el))return JSON.stringify({ok:false,blocked:'sensitive-field',error:'這是密碼/付款欄位，CEO 不能填寫，必須交給使用者'});
 var tag=el.tagName;var type=(el.type||'').toLowerCase();
 try{el.focus();}catch(e){}
@@ -382,7 +419,7 @@ if(tag==='SELECT'){
 try{el.dispatchEvent(new Event('input',{bubbles:true}));}catch(e){}
 try{el.dispatchEvent(new Event('change',{bubbles:true}));}catch(e){}
 try{el.dispatchEvent(new KeyboardEvent('keyup',{bubbles:true}));}catch(e){}
-return JSON.stringify({ok:true,value:String(el.value!==undefined?el.value:value).slice(0,80),label:__txt(el)});
+return JSON.stringify({ok:true,value:'[已遮蔽]',label:__txt(el)});
 }catch(e){return JSON.stringify({ok:false,error:String(e&&e.message||e)});}})()`
   );
 }
@@ -444,13 +481,14 @@ export const READY_STATE_SCRIPT =
 // 付款欄位存在就回報 blocked，絕不填寫；captcha 由呼叫端偵測後交接使用者。
 // ---------------------------------------------------------------------------
 
-export function buildSignupFillScript(opts: { email: string; password: string; name?: string }): string {
+export function buildSignupFillScript(opts: { email: string; password: string; name?: string; expectedOrigin?: string }): string {
   const email = JSON.stringify(String(opts.email || ''));
   const password = JSON.stringify(String(opts.password || ''));
   const name = JSON.stringify(String(opts.name || ''));
   return (
     '(function(){try{' +
     PAGE_HELPERS +
+    'var expectedOrigin=' + JSON.stringify(String(opts.expectedOrigin || '')) + ';if(expectedOrigin&&location.origin!==expectedOrigin)return JSON.stringify({ok:false,blocked:"origin-mismatch",error:"頁面已跳到不同網域，不填密碼"});' +
     'var email=' + email + ';var password=' + password + ';var displayName=' + name + ';' +
     `
 function setVal(el,value){
@@ -503,6 +541,7 @@ var best=null,bestScore=-1;
 for(var i=0;i<els.length;i++){
   var el=els[i];if(el.disabled)continue;
   var t=__txt(el).toLowerCase();var score=-1;
+  if(/continue with|sign in with|log in with|google|github|apple|microsoft|facebook|oauth|sso/.test(t))continue;
   if(/sign\\s?up|create account|register|get started|join|註冊|建立帳號|開始使用/.test(t))score=10;
   else if(/continue|next|submit|下一步|繼續|送出/.test(t))score=5;
   if(__isSubmit(el))score+=3;
@@ -563,6 +602,7 @@ var best=null,bestScore=-1;
 for(var i=0;i<els.length;i++){
   var el=els[i];if(el.disabled)continue;
   var t=__txt(el).toLowerCase();var score=-1;
+  if(/revoke|delete|remove|撤銷|刪除|移除/.test(t))continue;
   if(/create.*(api\\s?)?key|generate.*key|new key|建立.*金鑰|產生.*金鑰|新增.*key/.test(t))score=10;
   else if(/api\\s?keys?|金鑰/.test(t))score=5;
   if(score>bestScore){bestScore=score;best=el;}

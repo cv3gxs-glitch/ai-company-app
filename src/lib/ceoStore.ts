@@ -198,6 +198,7 @@ export interface CeoQueueItem {
   images?: string[];
   docsText?: string;
   docNames?: string[];
+  mode?: 'plan' | 'exec';
   at: number;
 }
 
@@ -462,7 +463,7 @@ async function offloadMessageMedia(id: string): Promise<void> {
         : m,
     ),
   });
-  void persistMessages();
+  void persistMessages().catch(() => undefined);
 }
 
 async function migrateOldMedia(): Promise<void> {
@@ -551,7 +552,7 @@ async function hydrateCeoOnce(): Promise<void> {
     if (queued.value) {
       try {
         const q = JSON.parse(queued.value);
-        if (Array.isArray(q)) queue = (q as CeoQueueItem[]).map((x) => ({ ...x, groupId: x.groupId || groups[0].id }));
+        if (Array.isArray(q)) queue = (q as CeoQueueItem[]).filter((x) => x && typeof x.text === 'string').map((x) => ({ ...x, groupId: x.groupId || groups[0].id, mode: x.mode === 'exec' ? 'exec' as const : x.mode === 'plan' ? 'plan' as const : undefined }));
         else backupCorruptValue(QUEUE_STORAGE, queued.value);
       } catch {
         backupCorruptValue(QUEUE_STORAGE, queued.value);
@@ -660,7 +661,7 @@ async function hydrateCeoOnce(): Promise<void> {
     const rawModel = model.value || '';
     const normalizedModel = rawModel === 'local' ? '' : rawModel;
     if (rawModel !== normalizedModel) {
-      void Preferences.set({ key: MODEL_STORAGE, value: normalizedModel }).catch(() => undefined);
+      void Preferences.set({ key: MODEL_STORAGE, value: normalizedModel }).catch(() => undefined).catch(() => undefined);
     }
     set({
       groups,
@@ -680,10 +681,10 @@ async function hydrateCeoOnce(): Promise<void> {
     });
     hydrated = true;
     if (compacted.changed) {
-      void persistTasks();
-      for (const id of compacted.dropped) void clearCeoCheckpoint(id);
+      void persistTasks().catch(() => undefined);
+      for (const id of compacted.dropped) void clearCeoCheckpoint(id).catch(() => undefined);
     }
-    void migrateOldMedia();
+    void migrateOldMedia().catch(() => undefined);
   } catch {
     /* 整個讀不到：仍然要讓畫面能送出訊息，不要卡在沒 hydrate 的狀態 */
     set({ hydrated: true });
@@ -694,7 +695,7 @@ async function hydrateCeoOnce(): Promise<void> {
 export function setCeoModelChoice(id: string): void {
   const next = id === 'local' ? '' : id;
   set({ modelChoice: next });
-  void Preferences.set({ key: MODEL_STORAGE, value: next }).catch(() => undefined);
+  void Preferences.set({ key: MODEL_STORAGE, value: next }).catch(() => undefined).catch(() => undefined);
 }
 
 /** 自動輪替：下一件任務要從哪一顆金鑰開始 */
@@ -729,6 +730,8 @@ export interface PendingRepoRestore {
   repo: string;
   since: number;
   lastError?: string;
+  /** 原本就是私有才需要還原；原本公開的 repo 絕不被改成私有 */
+  wasPrivate: boolean;
 }
 
 export async function loadPendingRepoRestores(): Promise<PendingRepoRestore[]> {
@@ -744,6 +747,7 @@ export async function loadPendingRepoRestores(): Promise<PendingRepoRestore[]> {
         repo: String(x.repo),
         since: Number(x.since) || Date.now(),
         lastError: x.lastError ? String(x.lastError) : undefined,
+        wasPrivate: x.wasPrivate !== false,
       }));
   } catch {
     return [];
@@ -758,11 +762,12 @@ async function savePendingRepoRestores(list: PendingRepoRestore[]): Promise<void
   }
 }
 
-export async function addPendingRepoRestore(owner: string, repo: string): Promise<void> {
+export async function addPendingRepoRestore(owner: string, repo: string, wasPrivate = true): Promise<void> {
+  if (!wasPrivate) return; // 原本公開：不登記還原，絕不改成私有
   if (!owner || !repo) return;
   const list = await loadPendingRepoRestores();
   if (list.some((x) => x.owner === owner && x.repo === repo)) return;
-  list.push({ owner, repo, since: Date.now() });
+  list.push({ owner, repo, since: Date.now(), wasPrivate: true });
   await savePendingRepoRestores(list);
 }
 
@@ -833,21 +838,21 @@ export function addCeoMessage(msg: Omit<CeoMsg, 'id' | 'at'> & { id?: string; at
   };
   const messages = trimMessages([...state.messages, full]);
   set({ messages });
-  void persistMessages();
-  void offloadMessageMedia(full.id);
+  void persistMessages().catch(() => undefined);
+  void offloadMessageMedia(full.id).catch(() => undefined);
   return full;
 }
 
 export function updateCeoMessage(id: string, patch: Partial<CeoMsg>): void {
   const messages = state.messages.map((m) => (m.id === id ? { ...m, ...patch } : m));
   set({ messages });
-  void persistMessages();
+  void persistMessages().catch(() => undefined);
 }
 
 export function deleteCeoMessage(id: string): void {
   recordTombstone('ceo-conversation', id);
   set({ messages: state.messages.filter((m) => m.id !== id) });
-  void persistMessages();
+  void persistMessages().catch(() => undefined);
 }
 
 export function appendMessageText(id: string, extra: string): void {
@@ -855,7 +860,7 @@ export function appendMessageText(id: string, extra: string): void {
     m.id === id ? { ...m, text: m.text ? m.text + '\n' + extra : extra } : m,
   );
   set({ messages });
-  void persistMessages();
+  void persistMessages().catch(() => undefined);
 }
 
 export function upsertCeoTask(task: CeoTask): void {
@@ -868,7 +873,7 @@ export function upsertCeoTask(task: CeoTask): void {
     ? state.tasks.map((t) => (t.id === task.id ? { ...resolved, updatedAt: Date.now() } : t))
     : [{ ...resolved, updatedAt: Date.now() }, ...state.tasks];
   set({ tasks: trimTasks(tasks) });
-  void persistTasks();
+  void persistTasks().catch(() => undefined);
 }
 
 export function patchCeoTask(id: string, patch: Partial<CeoTask>): CeoTask | null {
@@ -883,7 +888,7 @@ export function patchCeoTask(id: string, patch: Partial<CeoTask>): CeoTask | nul
   const simpleAssistantSuccess =
     found.kind === 'assistant' && found.status === 'success' && !found.plan && !found.commitSha;
   set({ tasks, unread: becameFinal && !simpleAssistantSuccess ? true : state.unread });
-  void persistTasks();
+  void persistTasks().catch(() => undefined);
   return found;
 }
 
@@ -982,7 +987,7 @@ export function clearCeoChat(): void {
     ...state.tasks.filter((t) => t.groupId === gid).map((t) => ({ kind: 'ceo-task' as const, id: t.id })),
   ]);
   const gone = state.tasks.filter((t) => t.groupId === gid).map((t) => t.id);
-  for (const id of gone) void clearCeoCheckpoint(id);
+  for (const id of gone) void clearCeoCheckpoint(id).catch(() => undefined);
   for (const q of state.queue.filter((q) => q.groupId === gid)) cancelTaskRecord(ceoQueueTaskId(q.id), '已取消排隊');
   set({
     messages: state.messages.filter((m) => m.groupId !== gid),
@@ -993,9 +998,9 @@ export function clearCeoChat(): void {
     activity: null,
     streamingText: '',
   });
-  void persistMessages();
-  void persistTasks();
-  void persistQueue();
+  void persistMessages().catch(() => undefined);
+  void persistTasks().catch(() => undefined);
+  void persistQueue().catch(() => undefined);
 }
 
 // ---- 對話分組 ----
@@ -1015,7 +1020,7 @@ async function persistGroups(): Promise<void> {
 export function setActiveCeoGroup(id: string): void {
   if (!state.groups.some((g) => g.id === id) || state.activeGroupId === id) return;
   set({ activeGroupId: id });
-  void persistGroups();
+  void persistGroups().catch(() => undefined);
 }
 
 export function addCeoGroup(): CeoMetaGroup {
@@ -1024,7 +1029,7 @@ export function addCeoGroup(): CeoMetaGroup {
   while (used.has(String(n))) n++;
   const g: CeoMetaGroup = { id: makeId('g_'), name: String(n), createdAt: Date.now() };
   set({ groups: [...state.groups, g], activeGroupId: g.id });
-  void persistGroups();
+  void persistGroups().catch(() => undefined);
   return g;
 }
 
@@ -1035,7 +1040,7 @@ export function renameCeoGroup(id: string, name: string): boolean {
   if (!state.groups.some((g) => g.id === id)) return false;
   if (state.groups.find((g) => g.id === id)?.name === nm) return true;
   set({ groups: state.groups.map((g) => (g.id === id ? { ...g, name: nm } : g)) });
-  void persistGroups();
+  void persistGroups().catch(() => undefined);
   return true;
 }
 
@@ -1051,7 +1056,7 @@ export function deleteCeoGroup(id: string): boolean {
     ...state.tasks.filter((t) => t.groupId === id).map((t) => ({ kind: 'ceo-task' as const, id: t.id })),
   ]);
   const gone = state.tasks.filter((t) => t.groupId === id).map((t) => t.id);
-  for (const tid of gone) void clearCeoCheckpoint(tid);
+  for (const tid of gone) void clearCeoCheckpoint(tid).catch(() => undefined);
   for (const q of state.queue.filter((q) => q.groupId === id)) cancelTaskRecord(ceoQueueTaskId(q.id), '已取消排隊');
   const activeGroupId = state.activeGroupId === id ? groups[0].id : state.activeGroupId;
   set({
@@ -1061,10 +1066,10 @@ export function deleteCeoGroup(id: string): boolean {
     tasks: state.tasks.filter((t) => t.groupId !== id),
     queue: state.queue.filter((q) => q.groupId !== id),
   });
-  void persistGroups();
-  void persistMessages();
-  void persistTasks();
-  void persistQueue();
+  void persistGroups().catch(() => undefined);
+  void persistMessages().catch(() => undefined);
+  void persistTasks().catch(() => undefined);
+  void persistQueue().catch(() => undefined);
   return true;
 }
 
@@ -1119,9 +1124,10 @@ export function enqueueCeoMessage(item: Omit<CeoQueueItem, 'id' | 'at'> & { grou
     images: item.images,
     docsText: item.docsText,
     docNames: item.docNames,
+    mode: item.mode,
   };
   set({ queue: [...state.queue, full] });
-  void persistQueue();
+  void persistQueue().catch(() => undefined);
   // TaskMachine：排隊訊息登記 queued，輪到它或被取消時再轉移（行為不變）
   registerQueued(full);
   return full;
@@ -1131,7 +1137,7 @@ export function shiftCeoQueue(): CeoQueueItem | null {
   if (state.queue.length === 0) return null;
   const [first, ...rest] = state.queue;
   set({ queue: rest });
-  void persistQueue();
+  void persistQueue().catch(() => undefined);
   // TaskMachine：出列開始處理（舊佇列沒有紀錄時先補建 queued 再轉 running）
   registerQueued(first);
   transitionTask(ceoQueueTaskId(first.id), 'running', { step: '開始處理' });
@@ -1140,7 +1146,7 @@ export function shiftCeoQueue(): CeoQueueItem | null {
 
 export function removeCeoQueued(id: string): void {
   set({ queue: state.queue.filter((q) => q.id !== id) });
-  void persistQueue();
+  void persistQueue().catch(() => undefined);
   cancelTaskRecord(ceoQueueTaskId(id), '已取消排隊');
 }
 
@@ -1148,7 +1154,7 @@ export function removeCeoQueued(id: string): void {
 export function clearCeoQueue(groupId?: string): void {
   const removed = groupId ? state.queue.filter((q) => q.groupId === groupId) : state.queue;
   set({ queue: groupId ? state.queue.filter((q) => q.groupId !== groupId) : [] });
-  void persistQueue();
+  void persistQueue().catch(() => undefined);
   for (const q of removed) cancelTaskRecord(ceoQueueTaskId(q.id), '已取消排隊');
 }
 
@@ -1254,8 +1260,8 @@ export async function clearCeoCheckpoint(taskId: string): Promise<void> {
 export function deleteCeoTask(id: string): void {
   if (state.busy && state.activeTaskId === id) return;
   set({ tasks: state.tasks.filter((t) => t.id !== id) });
-  void persistTasks();
-  void clearCeoCheckpoint(id);
+  void persistTasks().catch(() => undefined);
+  void clearCeoCheckpoint(id).catch(() => undefined);
 }
 
 /** 任務剛跑完（還在 busy 收尾中）時直接移除紀錄卡，例如成功的簡單問答 */
@@ -1263,8 +1269,8 @@ export function discardCeoTask(id: string): void {
   const next = state.tasks.filter((t) => t.id !== id);
   if (next.length === state.tasks.length) return;
   set({ tasks: next });
-  void persistTasks();
-  void clearCeoCheckpoint(id);
+  void persistTasks().catch(() => undefined);
+  void clearCeoCheckpoint(id).catch(() => undefined);
 }
 
 // ---- 設定讀寫（repo、GitHub 連線沿用編譯機的 key） ----

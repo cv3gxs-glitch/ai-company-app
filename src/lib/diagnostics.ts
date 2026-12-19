@@ -4,6 +4,7 @@
 
 import { classifyError, type AppErrorCategory } from './appError.ts';
 import { backupCorruptValue } from './storageCore.ts';
+import { redactSecretText } from './secretPatterns.ts';
 
 export interface DiagEntry {
   /** epoch ms */
@@ -19,38 +20,9 @@ const STORE_KEY = 'ai-company-diagnostics-v1';
 const MAX_ENTRIES = 300;
 const MAX_MESSAGE = 500;
 
-/** 遮蔽疑似金鑰/權杖/密碼，避免診斷匯出時外洩（v0.50.89 補 JSON 欄位、URL query、中文密碼、Gmail 應用程式密碼） */
+/** 遮蔽疑似金鑰/權杖/密碼（共用 secretPatterns，含通用長 token） */
 export function redactSecrets(text: string): string {
-  return String(text ?? '')
-    // JSON 欄位："apiKey": "..." / "client_secret": '...' / "refreshToken": "..."
-    .replace(
-      /("(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|token|password|passwd|secret|client[_-]?secret|authorization|x-api-key|app[_-]?password|private[_-]?key)"\s*:\s*)"[^"]*"/gi,
-      '$1"[已遮蔽]"',
-    )
-    .replace(
-      /('(?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|password|passwd|secret|authorization)'\s*:\s*)'[^']*'/gi,
-      "$1'[已遮蔽]'",
-    )
-    // URL query：?key= / &api_key= / &access_token= / &password= / &sig= ...
-    .replace(
-      /([?&](?:key|api[_-]?key|access[_-]?token|refresh[_-]?token|token|password|passwd|secret|auth|authorization|signature|sig)=)[^&#\s"']+/gi,
-      '$1[已遮蔽]',
-    )
-    // 中文：密碼：xxx / 密碼是 xxx / 金鑰為 xxx / 應用程式密碼 xxx
-    .replace(
-      /(應用程式密碼|帳號密碼|密碼|金鑰|密鑰|權杖|驗證碼)\s*(?:是|為|:|：|=)\s*(?![不錯誤失敗已未太短長正])([^\s，。；;、]{4,})/g,
-      '$1 [已遮蔽]',
-    )
-    // Gmail 應用程式密碼（四組四碼小寫字母，含無空白 16 碼在 gmail 脈絡下）
-    .replace(/\b[a-z]{4}(?: [a-z]{4}){3}\b/g, '[已遮蔽]')
-    .replace(/(gmail[^\n]{0,24}?)\b[a-z]{16}\b/gi, '$1[已遮蔽]')
-    .replace(/\b(sk|pk|rk|ghp|gho|ghs|github_pat|xox[baprs]|AIza|ya29)[-_A-Za-z0-9.]{8,}\b/g, '[已遮蔽]')
-    .replace(/\bBearer\s+[A-Za-z0-9._\-+/=]{8,}/gi, 'Bearer [已遮蔽]')
-    .replace(
-      /\b(api[_-]?key|access[_-]?token|refresh[_-]?token|token|password|passwd|secret|client[_-]?secret|authorization|x-api-key)\b\s*[:=]\s*\S+/gi,
-      '$1=[已遮蔽]',
-    )
-    .replace(/\b[A-Za-z0-9_\-]{32,}\b/g, '[已遮蔽]');
+  return redactSecretText(String(text ?? ''), { genericLongToken: true }).text;
 }
 
 function load(): DiagEntry[] {

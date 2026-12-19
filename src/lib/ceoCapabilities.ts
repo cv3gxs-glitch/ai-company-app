@@ -3,6 +3,7 @@
 
 import { isNative, LocalModel } from './native';
 import { keyImage, keyPurposes, keyVision, loadFinmind, type AppSettings, type KeyEntry } from './store';
+import { TOOL_NAMES } from './toolRegistry';
 
 export interface CapabilityEntry {
   id: string;
@@ -106,6 +107,6 @@ export function formatCapabilitySnapshot(s: CapSnapshot): string {
     lines.push('地端模型未下載：' + (missing.length ? missing.join('、') : '（無）'));
   }
   lines.push('財經資料（FinMind）：' + (s.hasFinmind ? '有設定 token，stock_data/圓桌/聊天可用' : '沒有設定 token（仍可抓，額度較低）'));
-  lines.push('內建工具：web_search、web_fetch、image_search、generate_image、generate_image_local、upscale_image、ocr_image、translate_text、text_to_speech、speak_text、voice_clone、rag_search、rag_add、roundtable、generate_video、image_to_video、live_translate、meeting_summary、ask_model、local_chat、capability_status、model_status、model_memory、download_model、remember');
+  lines.push('內建工具（toolRegistry）：' + TOOL_NAMES.join('、'));
   return lines.join('\n');
 }

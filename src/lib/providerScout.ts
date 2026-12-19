@@ -44,6 +44,8 @@ parseScoutExtraction,
 registerBlockReason,
 sanitizeRegistry,
 transitionCandidate,
+candidateUrlInSource,
+senderMatchesCandidate,
 validateLlmCandidate,
 type CandidateInput,
 type CandidateStatus,
@@ -170,7 +172,9 @@ return [];
 
 function saveRegistry(list: ProviderCandidate[]): void {
 try {
-localStorage.setItem(REGISTRY_KEY, JSON.stringify(list.slice(0, 200)));
+const pinned = list.filter((c) => c.status === 'registered' || c.status === 'dismissed');
+const rest = list.filter((c) => c.status !== 'registered' && c.status !== 'dismissed');
+localStorage.setItem(REGISTRY_KEY, JSON.stringify([...pinned, ...rest.slice(0, Math.max(0, 200 - pinned.length))]));
 } catch {
 /* 存不下就算了 */
 }
@@ -358,9 +362,11 @@ let inputs = await extractWithLightModel(materialParts.join('\n\n'), opts.signal
 if (!inputs.length) inputs = heuristicInputs;
 
 const now = Date.now();
+const material = materialParts.join('\n\n');
 const candidates = inputs
 .map((i) => normalizeCandidate(i, '偵察 ' + new Date(now).toLocaleDateString(), now))
-.filter((c): c is ProviderCandidate =>!!c);
+.filter((c): c is ProviderCandidate =>!!c)
+.filter((c) => candidateUrlInSource(c.signupUrl, material));
 const keys = await loadKeys();
 const known = knownProviderKeys(
 keys.map((k) => ({ label: k.label, baseUrl: k.baseUrl})),
@@ -466,6 +472,7 @@ stage('等驗證信寄到 Gmail…（第 ' + (attempt + 1) + ' 次檢查）');
 const { items, error} = await searchGmailRaw({ query: hostWord, days: 1, limit: 10});
 if (error && attempt === 0) return { error};
 const fresh = items
+.filter((it) => senderMatchesCandidate(it.from || '', candidate))
 .filter((it) => it.date >= sinceMs - 5 * 60_000)
 .filter((it) => /verif|confirm|activate|welcome|驗證|啟用|註冊/i.test(it.subject + ' ' + it.snippet))
 .sort((a, b) => b.date - a.date);
@@ -492,7 +499,16 @@ candidate: ProviderCandidate;
 * 半自動註冊一家候選供應商。成功：key 自動填入設定＋模型同步隔離試用。
 * captcha/簡訊/需要使用者：回 handoff，狀態留在 registering 供續跑（retry）。
 */
-export async function registerProvider(
+let registerChain: Promise<unknown> = Promise.resolve();
+export function registerProvider(
+candidateId: string,
+opts: { stage?: (t: string) => void; signal?: AbortSignal; email?: string} = {},
+): Promise<RegisterResult> {
+const run = registerChain.then(() => registerProviderInner(candidateId, opts));
+registerChain = run.catch(() => undefined);
+return run;
+}
+async function registerProviderInner(
 candidateId: string,
 opts: { stage?: (t: string) => void; signal?: AbortSignal; email?: string} = {},
 ): Promise<RegisterResult> {
@@ -541,7 +557,14 @@ return { ok: false, text, handoff, candidate: c};
 try {
 const password = await loadOrCreatePassword(candidate.id);
 const startedAt = Date.now();
-const signup = await runSignupForm(
+const resumeStage = candidate.resumeStage;
+const setResume = (stageName: 'verify' | 'keys' | undefined) => {
+const list = loadRegistry(); const idx = list.findIndex((c) => c.id === candidate!.id);
+if (idx >= 0) { list[idx] = { ...list[idx], resumeStage: stageName }; saveRegistry(list); }
+};
+const signup = resumeStage
+? { status: 'submitted' as const, text: '', url: candidate.signupUrl }
+: await runSignupForm(
 { url: candidate.signupUrl, email, password, name: email.split('@')[0]},
 deps,
 );
@@ -559,6 +582,11 @@ candidate: loadRegistry().find((c) => c.id === candidate!.id) || candidate,
 };
 }
 
+setResume('verify');
+// 綁卡複查：註冊後頁面才露出的信用卡牆一樣停
+if (/credit card|card number|billing|信用卡|綁卡/i.test(signup.text) && /required|enter|add|輸入|填寫/i.test(signup.text)) {
+return fail('這家註冊後要求信用卡，依規則停止不申請。');
+}
 // 信箱驗證：頁面提示要驗證、或先輪詢看看有沒有驗證信
 const pageText = signup.text;
 const needsVerify = /verif|confirm your|check your (e-?mail|inbox)|驗證信|確認信箱/i.test(pageText);
@@ -596,6 +624,7 @@ return fail(
 }
 
 // 找 API keys 頁並建立 key
+setResume('keys');
 transitionTask(taskId, 'running', { step: '建立 API key'});
 stage('尋找 API key 頁面…');
 let page = await browserReadText(deps).catch(() => ({ text: '', url: ''}));
@@ -660,6 +689,19 @@ missCount: 0,
 entryId = entry.id;
 nextKeys = [...keys, entry];
 }
+stage('驗證 API key（/models）…');
+try {
+const ctrl = new AbortController();
+const timer = setTimeout(() => ctrl.abort(), 15000);
+const vr = await fetch(endpoint.replace(/\/+$/, '') + '/models', {
+headers: { Authorization: 'Bearer ' + apiKey }, signal: ctrl.signal,
+});
+clearTimeout(timer);
+if (!vr.ok) return fail('API key 驗證失敗（/models HTTP ' + vr.status + '），不標記已註冊。確認端點後按「繼續申請」從找 key 階段續跑。');
+} catch (e) {
+if (opts.signal?.aborted) throw e;
+return fail('API key 驗證連不上端點（' + endpoint + '），不標記已註冊。確認端點後按「繼續申請」續跑。');
+}
 stage('同步這家的模型清單（隔離試用）…');
 try {
 const synced = await syncModels(nextKeys, { force: true});
@@ -675,6 +717,7 @@ if (idx >= 0) {
 list[idx] = {
 ...transitionCandidate(list[idx], 'registered', Date.now(), '已自動填入金鑰'),
 keyEntryId: entryId,
+resumeStage: undefined,
 endpoint: candidate.endpoint || endpoint,
 };
 saveRegistry(list);

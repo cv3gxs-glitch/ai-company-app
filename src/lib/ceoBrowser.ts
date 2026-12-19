@@ -364,10 +364,12 @@ const r = await evalScript(script, timeoutMs, deps.signal);
 if (!r) return { text: 'browse_web ' + action + ' 沒有收到頁面回應，請先 read 確認頁面狀態。'};
 if (r.blocked) {
 const reason =
-r.blocked === 'payment-form'
-? '表單含付款欄位，付款送出必須由你親自確認'
+r.blocked === 'payment-form' || r.blocked === 'payment-click'
+? '付款/結帳必須由你親自確認'
 : r.blocked === 'password-form'
 ? '表單含密碼欄位，登入送出必須由你親自完成'
+: r.blocked === 'file-chooser'
+? '檔案上傳需要你親自選檔'
 : '目標是密碼／付款欄位，CEO 不能操作';
 const snap = lastSnapshot;
 return makeHandoff(reason, snap, deps, 'browse_web ' + action + ' 被安全規則擋下：' + String(r.error || reason));
@@ -377,12 +379,13 @@ const lead =
 action === 'click'
 ? '已點擊「' + String(r.clicked || text || elementId) + '」。'
 : action === 'fill'
-? '已填入欄位，目前值：' + String(r.value?? '')
+? '已填入欄位（值已遮蔽）'
 : '已送出表單（' + String(r.via || '') + '）。';
 if (action === 'fill') {
 // 填表不換頁，不用整頁重讀；但更新快照讓元素編號保持有效
 const snap = await readSnapshot(deps, timeoutMs).catch(() => lastSnapshot);
 done('ok', snap?.url || '');
+if (snap) { const w = await wallCheck(snap, deps, lead + '\n' + formatSnapshot(snap, 3000)); if (w) return w; }
 return { text: lead + (snap? '\n' + formatSnapshot(snap, 3000): '')};
 }
 await settle(timeoutMs, deps.signal);
@@ -411,7 +414,7 @@ await sleep(600, deps.signal);
 const snap = await readSnapshot(deps, timeoutMs);
 const { formatted, artifactNote} = snapshotResult(snap, deps, '已捲動，現在看到的內容：');
 done('ok', snap.url);
-return { text: formatted + artifactNote};
+return (await wallCheck(snap, deps, formatted)) || { text: formatted + artifactNote};
 }
 
 if (action === 'back') {
@@ -438,6 +441,12 @@ return (await wallCheck(snap, deps, formatted)) || { text: formatted + artifactN
 
 if (action === 'screenshot') {
 deps.stage('擷取瀏覽器畫面…');
+const preSnap = await readSnapshot(deps, timeoutMs).catch(() => lastSnapshot);
+if (preSnap && (preSnap.hasPassword || preSnap.hasPayment || preSnap.captcha.detected ||
+    preSnap.elements.some((e) => e.sensitive))) {
+return makeHandoff('目前頁面含密碼/付款/驗證內容，截圖會把敏感畫面送給模型，已擋下', preSnap, deps,
+'browse_web screenshot 被安全規則擋下：敏感頁面不截圖。改用 read（文字已遮蔽）或 show 交給使用者。');
+}
 const r = await nativeCall(CeoBrowser.screenshot(), timeoutMs, deps.signal);
 if (!r.dataUrl || r.dataUrl.length < 2000) {
 return {
@@ -554,10 +563,14 @@ export async function runSignupForm(
       }
       deps.stage('填寫註冊表單…');
       const fill = await evalScript(
-        buildSignupFillScript({ email: opts.email, password: opts.password, name: opts.name }),
+        buildSignupFillScript({ email: opts.email, password: opts.password, name: opts.name, expectedOrigin: new URL(v.url).origin }),
         20000,
         deps.signal,
       );
+      if (fill?.blocked === 'origin-mismatch') {
+        const h = await makeHandoff('註冊頁跳到不同網域，為保護密碼不自動填寫，請你確認這個頁面', snap, deps, '註冊流程暫停。');
+        return { status: 'needs-user', text: h.text, url: snap.url, handoff: h.handoff };
+      }
       if (fill?.blocked === 'payment-form') {
         return { status: 'error', text: '這家註冊要求付款資料，依規則停止不申請。', url: snap.url };
       }

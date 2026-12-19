@@ -25,7 +25,7 @@ import {
   matchBuildRun,
   validateCheckpointIdentity,
 } from './ceoSafetyCore';
-import { compileErrorDigest, extractErrorLog } from './buildLog';
+import { classifyBuildError, compileErrorDigest, extractErrorLog } from './buildLog';
 import { isAbortError, makeAbortError } from './appError';
 import {
   cancelTaskRecord,
@@ -369,10 +369,15 @@ let stoppedByUser = false;
 /** 一次只准一個入口（送出／核准／改計畫／續跑／重試）真的開始跑，避免連按兩下並行 */
 let runLock = 0;
 let runLockAt = 0;
+let runLockOwner = '';
 
 export function stopCeo(): void {
   stoppedByUser = true;
   currentAbort?.abort();
+  if (isNative()) {
+    void LocalModel.cancelVideo().catch(() => undefined).catch(() => undefined);
+    void LocalModel.ceoStopKeepAlive().catch(() => undefined).catch(() => undefined);
+  }
 }
 
 /** 使用者明確取消（不是暫停）的任務：結束時清掉 checkpoint，不留暫存 */
@@ -1079,6 +1084,7 @@ async function classifyCeoIntent(
       choice: 'auto',
       maxTokens: 400,
       purpose: 'light',
+      signal: AbortSignal.timeout(20000),
     });
     recordPerf('意圖判斷', Date.now() - intentStartedAt);
     const raw = (res.text || '').trim();
@@ -1249,7 +1255,7 @@ async function currentCooldowns(): Promise<Record<string, number>> {
       changed = true;
     }
   }
-  if (changed) void saveCeoModelCooldown(cachedCooldowns);
+  if (changed) void saveCeoModelCooldown(cachedCooldowns).catch(() => undefined);
   return cachedCooldowns;
 }
 
@@ -2228,7 +2234,7 @@ function stageOf(ctx: RunCtx, text: string): void {
     const now = Date.now();
     if (now - ctx.lastNotifyAt > 1500) {
       ctx.lastNotifyAt = now;
-      void LocalModel.ceoKeepAlive({ title: 'CEO 工作中：' + ctx.task.title, text }).catch(() => undefined);
+      void LocalModel.ceoKeepAlive({ title: 'CEO 工作中：' + ctx.task.title, text }).catch(() => undefined).catch(() => undefined);
     }
   }
 }
@@ -2978,10 +2984,12 @@ async function ensureRepoPublicForBuild(ctx: RunCtx): Promise<void> {
   const alreadyPending = pendingList.some((x) => x.owner === ctx.owner && x.repo === ctx.repo);
   const info = await getRepo(ctx.token, ctx.owner, ctx.repo);
   if (!info.private) {
-    // 不管是自己之前切公開、上次中斷留下的，或本來就公開：這次編譯結束都要改回私有
-    if (!alreadyPending) await addPendingRepoRestore(ctx.owner, ctx.repo);
-    ctx.autoPublicApplied = true;
-    logTask(ctx.task.id, 'repo', `${ctx.owner}/${ctx.repo} 目前是公開的，這次編譯結束會改回私有`);
+    // wasPrivate 旗標：只有先前已登記待還原（原本私有、被我們切公開）才還原；
+    // 原本就公開的 repo 絕不改成私有
+    ctx.autoPublicApplied = alreadyPending;
+    logTask(ctx.task.id, 'repo', alreadyPending
+      ? `${ctx.owner}/${ctx.repo} 是先前切公開的私有 repo，這次編譯結束會改回私有`
+      : `${ctx.owner}/${ctx.repo} 本來就是公開的，編譯後維持公開不還原`);
     return;
   }
   await addPendingRepoRestore(ctx.owner, ctx.repo);
@@ -3020,10 +3028,12 @@ async function restoreRepoVisibility(ctx: RunCtx): Promise<void> {
   const conn = await loadGhConn();
   if (!conn.autoPublicOnBuild && !applied) return;
   // 不只依賴記憶體旗標：實際查一次 repo，現在是公開的就改回私有
-  let needRestore = applied;
+  const pending = await loadPendingRepoRestores().catch(() => []);
+  const wasPrivate = pending.some((x) => x.owner === ctx.owner && x.repo === ctx.repo && x.wasPrivate);
+  let needRestore = applied && wasPrivate;
   try {
     const info = await getRepo(ctx.token, ctx.owner, ctx.repo);
-    needRestore = !info.private;
+    needRestore = !info.private && wasPrivate;
     if (!needRestore) {
       await removePendingRepoRestore(ctx.owner, ctx.repo);
       return;
@@ -3177,7 +3187,7 @@ async function commitStaged(ctx: RunCtx, message: string): Promise<{ ok: boolean
     ctx.selfCheckDone = false;
     ctx.buildState = 'none';
     ctx.nudgeCount = 0;
-    void clearCeoCheckpoint(ctx.task.id);
+    void clearCeoCheckpoint(ctx.task.id).catch(() => undefined);
     const commitUrl = `https://github.com/${ctx.owner}/${ctx.repo}/commit/${r.commit}`;
     let detail: GhCommitDetail | null = null;
     try {
@@ -3260,7 +3270,7 @@ const BILLING_BLOCK_RE =
   /(payments? (?:have |has )?failed|spending limit|included minutes|free minutes|usage limit|billing|not been started because|Artifact storage quota|storage quota has been hit|Actions minutes)/i;
 
 function isBillingBlockedText(text: string): boolean {
-  return BILLING_BLOCK_RE.test(text || '');
+  return classifyBuildError(text || '') === 'billing' || BILLING_BLOCK_RE.test(text || '');
 }
 
 async function findRunForCommit(
@@ -3607,7 +3617,7 @@ async function waitForRunCompletion(ctx: RunCtx, run: GhRun, attemptNo: number):
       '失敗',
       ctx.task.commitSha ? 'commit ' + ctx.task.commitSha.slice(0, 7) : undefined,
     );
-    void notifyDone('CEO 任務停止', '同一個編譯錯誤修不好，先停下來了。');
+    void notifyDone('CEO 任務停止', '同一個編譯錯誤修不好，先停下來了。').catch(() => undefined);
     return { success: false, run: current, log, prompt: '', sameError, stopTask: true };
   }
   if (sameError && streak === 2 && isCohereCodeActive(ctx)) {
@@ -3768,7 +3778,7 @@ async function recordModelResult(
       : list.findIndex((k) => keyLabelOf(k) === res.label);
     if (idx >= 0) {
       ctx.modelOffset = idx;
-      void saveCeoAutoCursor(list[(idx + 1) % list.length].id);
+      void saveCeoAutoCursor(list[(idx + 1) % list.length].id).catch(() => undefined);
     }
   }
   const used = Array.from(new Set([...(ctx.task.modelsUsed || []), res.label]));
@@ -3933,7 +3943,13 @@ function createAgentToolHandlers(env: AgentToolEnv): Record<string, AgentToolHan
           return;
         }
         await saveCeoRepo(repo);
-        resultLines.push(`github_set_repo：已把 ${repo} 設為目前預設修改的 repo。`);
+        // 同步更新目前 ctx（不只預設值）：之後的讀寫/編譯都指向新 repo，暫存清掉避免跨 repo 污染
+        ctx.owner = own; ctx.repo = rep; ctx.branch = ''; ctx.repoInfo = null;
+        ctx.tree = []; ctx.treePaths = new Set(); ctx.basePaths = new Set(); ctx.baseShas = {};
+        ctx.headSha = ''; ctx.baseHeadSha = ''; ctx.stagedWrites = {}; ctx.stagedDeletes = new Set();
+        ctx.task = { ...ctx.task, repo };
+        patchCeoTask(taskId, { repo });
+        resultLines.push(`github_set_repo：已把 ${repo} 設為目前預設修改的 repo，本輪後續操作也改指向它（暫存已清）。`);
         logTask(taskId, 'tool', '設定 GitHub repo：' + repo);
         return;
       }
@@ -4832,7 +4848,7 @@ async function executePlanning(
         pendingQuestion: { question: askedQuestion, askedAt: Date.now() },
       });
       logTask(taskId, 'plan', '規劃前提問，等你回答後會接續規劃');
-      void notifyDone('CEO 有問題要問你', askedQuestion.slice(0, 160));
+      void notifyDone('CEO 有問題要問你', askedQuestion.slice(0, 160)).catch(() => undefined);
       return;
     }
     if (repeatWarn) {
@@ -4880,8 +4896,8 @@ async function executeTask(
   for (;;) {
     checkAbort(ctx.signal);
     iterations += 1;
-    if (iterations > 200) {
-      throw new Error('這輪執行的動作次數太多了，先停下來。請再送一次「繼續」或把需求拆小一點。');
+    if (iterations > 200 || ctx.totalActions > 300) {
+      throw new Error('這輪執行的動作次數太多了（' + ctx.totalActions + ' 個動作），先停下來。請再送一次「繼續」或把需求拆小一點。');
     }
     if (ctx.callsThisRun >= MAX_CALLS_PER_RUN || ctx.tokensThisRun >= MAX_TOKENS_PER_RUN) {
       const limitMsg =
@@ -4902,7 +4918,7 @@ async function executeTask(
         '用量到上限停止',
         '失敗',
       );
-      void notifyDone('CEO 任務暫停', '模型呼叫次數到上限，先停下來了。');
+      void notifyDone('CEO 任務暫停', '模型呼叫次數到上限，先停下來了。').catch(() => undefined);
       return;
     }
     stageOf(ctx, '思考中…');
@@ -4983,7 +4999,7 @@ async function executeTask(
             '失敗',
             ctx.task.commitSha ? 'commit ' + ctx.task.commitSha.slice(0, 7) : undefined,
           );
-          void notifyDone('CEO 任務停止', '編譯還沒成功，需要你看一下。');
+          void notifyDone('CEO 任務停止', '編譯還沒成功，需要你看一下。').catch(() => undefined);
           return;
         }
         ctx.nudgeCount += 1;
@@ -5164,7 +5180,7 @@ async function executeTask(
         pendingQuestion: { question, askedAt: Date.now() },
       });
       logTask(taskId, 'plan', handoffQuestion ? '瀏覽器交接，等你處理後回覆會接著做' : '執行中提問，等你回答後會接著做');
-      void notifyDone(handoffQuestion ? 'CEO 瀏覽器需要你處理' : 'CEO 有問題要問你', question.slice(0, 160));
+      void notifyDone(handoffQuestion ? 'CEO 瀏覽器需要你處理' : 'CEO 有問題要問你', question.slice(0, 160)).catch(() => undefined);
       return;
     }
 
@@ -5224,7 +5240,7 @@ async function executeTask(
         '成功',
         ctx.task.commitSha ? 'commit ' + ctx.task.commitSha.slice(0, 7) : undefined,
       );
-      void notifyDone('CEO 任務完成', '「' + ctx.task.title + '」完成了。');
+      void notifyDone('CEO 任務完成', '「' + ctx.task.title + '」完成了。').catch(() => undefined);
       dropFinishedAssistantCard(taskId);
       return;
     }
@@ -5313,7 +5329,7 @@ async function executeTask(
           '成功',
           'commit ' + committedSha.slice(0, 7) + (taskNow.files?.length ? '、' + taskNow.files.length + ' 個檔案' : ''),
         );
-        void notifyDone('CEO 任務完成', '「' + ctx.task.title + '」編好了，可以下載安裝。');
+        void notifyDone('CEO 任務完成', '「' + ctx.task.title + '」編好了，可以下載安裝。').catch(() => undefined);
         dropFinishedAssistantCard(taskId);
         return;
       }
@@ -5337,7 +5353,7 @@ async function executeTask(
           '失敗',
           ctx.task.commitSha ? 'commit ' + ctx.task.commitSha.slice(0, 7) : undefined,
         );
-        void notifyDone('CEO 任務停止', 'GitHub 額度或付款設定擋住編譯，需要你看一下。');
+        void notifyDone('CEO 任務停止', 'GitHub 額度或付款設定擋住編譯，需要你看一下。').catch(() => undefined);
         return;
       }
       const attemptsNow = ctx.task.attempts || 0;
@@ -5374,7 +5390,7 @@ async function executeTask(
           '失敗',
           ctx.task.commitSha ? 'commit ' + ctx.task.commitSha.slice(0, 7) : undefined,
         );
-        void notifyDone('CEO 任務停止', '自動修錯已達上限，需要你看一下。');
+        void notifyDone('CEO 任務停止', '自動修錯已達上限，需要你看一下。').catch(() => undefined);
         return;
       }
       if (finishSummary !== null) savedSummary = finishSummary;
@@ -5448,7 +5464,7 @@ async function beginRun(taskId: string, stage: string): Promise<AbortSignal> {
   currentAbort = new AbortController();
   if (isNative()) {
     const task = getCeoTask(taskId);
-    void LocalModel.requestNotificationPermission().catch(() => undefined);
+    void LocalModel.requestNotificationPermission().catch(() => undefined).catch(() => undefined);
     void LocalModel
       .ceoKeepAlive({ title: 'CEO 工作中：' + (task?.title || ''), text: stage })
       .catch(() => undefined);
@@ -5462,7 +5478,7 @@ function finishRun(): void {
   if (finishedTaskId) {
     const doneTask = getCeoTask(finishedTaskId);
     if (doneTask?.status === 'success' || cancelRequestedTaskId === finishedTaskId) {
-      void clearCeoCheckpoint(finishedTaskId);
+      void clearCeoCheckpoint(finishedTaskId).catch(() => undefined).catch(() => undefined);
     }
     if (cancelRequestedTaskId === finishedTaskId) cancelRequestedTaskId = '';
   }
@@ -5505,10 +5521,10 @@ function finishRun(): void {
   // 有排隊的訊息就接著處理下一則；使用者按停止的話不要偷偷開跑，等他自己按繼續送出
   if (!wasStopped && getCeoState().queue.length > 0) {
     setCeoRunGroup('');
-    window.setTimeout(() => void pumpQueue(), 0);
+    window.setTimeout(() => { void pumpQueue().catch(() => undefined); }, 0);
   } else if (!notified || wasStopped) {
     setCeoRunGroup('');
-    void cleanupKeepAlive();
+    void cleanupKeepAlive().catch(() => undefined);
   } else {
     setCeoRunGroup('');
   }
@@ -5518,7 +5534,7 @@ async function pumpQueue(): Promise<void> {
   if (pumping) return;
   if (getCeoState().busy) return;
   if (runLock > 0) {
-    window.setTimeout(() => void pumpQueue(), 80);
+    window.setTimeout(() => { void pumpQueue().catch(() => undefined); }, 80);
     return;
   }
   if (getCeoState().queue.length === 0) return;
@@ -5531,7 +5547,7 @@ async function pumpQueue(): Promise<void> {
     // 佇列裡的訊息在自己的分組跑，不硬切使用者正在看的組別
     setCeoRunGroup(next.groupId || '');
     const input: CeoRunInput = lastRunInput
-      ? { ...lastRunInput, images: next.images, docsText: next.docsText, docNames: next.docNames }
+      ? { ...lastRunInput, images: next.images, docsText: next.docsText, docNames: next.docNames, mode: next.mode ?? lastRunInput.mode }
       : { keys: [], settings: {} as AppSettings, images: next.images, docsText: next.docsText, docNames: next.docNames };
     try {
       await sendCeoMessage(next.text, input);
@@ -5548,7 +5564,7 @@ async function pumpQueue(): Promise<void> {
   } finally {
     pumping = false;
     if (getCeoState().queue.length > 0 && !getCeoState().busy) {
-      window.setTimeout(() => void pumpQueue(), 200);
+      window.setTimeout(() => { void pumpQueue().catch(() => undefined); }, 200);
     }
   }
 }
@@ -6121,6 +6137,7 @@ async function resumeCeoTaskLocked(taskId: string, input: CeoRunInput): Promise<
   }
   const task = getCeoTask(taskId);
   if (!task) return;
+  if (task.pendingQuestion) patchCeoTask(taskId, { pendingQuestion: undefined });
   if (task.status === 'waiting') {
     addCeoMessage({ role: 'assistant', text: '這份計畫還在等你確認：按「開始做」就會開始，或直接打字告訴我要怎麼改。', kind: 'note', taskId });
     return;
@@ -6597,7 +6614,7 @@ async function revertCeoToStableLocked(taskId: string, input: CeoRunInput): Prom
         /* ignore */
       }
       logTask(taskId, 'success', '還原完成並編譯成功');
-      void notifyDone('CEO 還原完成', '已還原到上次穩定版並編譯成功。');
+      void notifyDone('CEO 還原完成', '已還原到上次穩定版並編譯成功。').catch(() => undefined);
     } else {
       const failText = outcome.prompt || '還原後編譯失敗。';
       patchCeoTask(taskId, { status: 'failed', phase: '還原後編譯失敗', error: failText.slice(0, 500) });
@@ -6671,7 +6688,7 @@ async function handleTaskError(taskId: string, e: unknown, userFacing: boolean):
 /** 頁面打開時確認狀態已從手機儲存載入 */
 export async function ensureCeoHydrated(): Promise<void> {
   await hydrateCeo();
-  void recoverPendingRepoRestores();
+  void recoverPendingRepoRestores().catch(() => undefined);
   // TaskMachine：上一輪還在跑就被關掉的任務標 interrupted，並提示可按「繼續」續跑
   const activeId = getCeoState().busy ? getCeoState().activeTaskId : '';
   const stale = markStaleRunningInterrupted(activeId ? [activeId] : []);
@@ -6693,23 +6710,24 @@ export async function ensureCeoHydrated(): Promise<void> {
 // 對外入口：先同步上鎖（使用者連按兩下或送出途中按核准，第二次直接擋掉或排隊）
 // ---------------------------------------------------------------------------
 
-function tryBeginRun(): boolean {
+function tryBeginRun(): string | null {
   if (runLock > 0) {
-    // 狀態已不是忙碌但鎖還卡著（通常是前一個網路請求異常中斷留下的）：超時就自動釋放
     if (!getCeoState().busy && Date.now() - runLockAt > 60000) {
-      runLock = 0;
+      runLock = 0; runLockOwner = '';
     } else {
-      return false;
+      return null;
     }
   }
   runLock = 1;
   runLockAt = Date.now();
-  return true;
+  runLockOwner = 'run_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+  return runLockOwner;
 }
 
-function endRunLock(): void {
+function endRunLock(owner?: string): void {
+  if (owner && runLockOwner && owner !== runLockOwner) return; // 不是自己的鎖不釋放
   runLock = Math.max(0, runLock - 1);
-  if (runLock === 0) runLockAt = 0;
+  if (runLock === 0) { runLockAt = 0; runLockOwner = ''; }
 }
 
 export async function sendCeoMessage(text: string, input: CeoRunInput): Promise<void> {
@@ -6718,18 +6736,19 @@ export async function sendCeoMessage(text: string, input: CeoRunInput): Promise<
   if (!firstText) return;
   if (getCeoState().busy) {
     // 只排隊，不先寫進對話：輪到它時會正式記一則使用者訊息，避免重複兩次
-    enqueueCeoMessage({ text: firstText, images: input.images, docsText: input.docsText, docNames: input.docNames });
+    enqueueCeoMessage({ text: firstText, images: input.images, docsText: input.docsText, docNames: input.docNames, mode: input.mode });
     return;
   }
-  if (!tryBeginRun()) {
-    enqueueCeoMessage({ text: firstText, images: input.images, docsText: input.docsText, docNames: input.docNames });
-    window.setTimeout(() => void pumpQueue(), 60);
+  const lockOwner = tryBeginRun();
+  if (!lockOwner) {
+    enqueueCeoMessage({ text: firstText, images: input.images, docsText: input.docsText, docNames: input.docNames, mode: input.mode });
+    window.setTimeout(() => { void pumpQueue().catch(() => undefined); }, 60);
     return;
   }
   try {
     await sendCeoMessageLocked(firstText, input);
   } finally {
-    endRunLock();
+    endRunLock(lockOwner);
   }
 }
 
@@ -6752,7 +6771,7 @@ export async function runScheduledCeoTask(prompt: string, title: string): Promis
     kind: 'note',
   });
   enqueueCeoMessage({ text });
-  window.setTimeout(() => void pumpQueue(), 60);
+  window.setTimeout(() => { void pumpQueue().catch(() => undefined); }, 60);
 }
 
 export async function approveCeoPlan(taskId: string, input: CeoRunInput): Promise<void> {
@@ -6761,14 +6780,15 @@ export async function approveCeoPlan(taskId: string, input: CeoRunInput): Promis
     addCeoMessage({ role: 'assistant', text: '上一個任務還在跑，請稍等或先按停止。', kind: 'note' });
     return;
   }
-  if (!tryBeginRun()) {
+  const lockOwner = tryBeginRun();
+  if (!lockOwner) {
     addCeoMessage({ role: 'assistant', text: '上一個任務還在收尾，請等幾秒再按一次；如果一直沒反應，請把 App 關掉重開。', kind: 'note', taskId });
     return;
   }
   try {
     await approveCeoPlanLocked(taskId, input);
   } finally {
-    endRunLock();
+    endRunLock(lockOwner);
   }
 }
 
@@ -6778,14 +6798,15 @@ export async function reviseCeoPlan(taskId: string, feedback: string, input: Ceo
     addCeoMessage({ role: 'assistant', text: '還在處理中，請稍等或先按停止。', kind: 'note' });
     return;
   }
-  if (!tryBeginRun()) {
+  const lockOwner = tryBeginRun();
+  if (!lockOwner) {
     addCeoMessage({ role: 'assistant', text: '上一個任務還在收尾，請等幾秒再試；如果一直沒反應，請把 App 關掉重開。', kind: 'note', taskId });
     return;
   }
   try {
     await reviseCeoPlanLocked(taskId, feedback, input);
   } finally {
-    endRunLock();
+    endRunLock(lockOwner);
   }
 }
 
@@ -6795,14 +6816,15 @@ export async function resumeCeoTask(taskId: string, input: CeoRunInput): Promise
     addCeoMessage({ role: 'assistant', text: '上一個任務還在跑，請稍等或先按停止。', kind: 'note', taskId });
     return;
   }
-  if (!tryBeginRun()) {
+  const lockOwner = tryBeginRun();
+  if (!lockOwner) {
     addCeoMessage({ role: 'assistant', text: '上一個任務還在收尾，請等幾秒再按一次；如果一直沒反應，請把 App 關掉重開再按「繼續」。', kind: 'note', taskId });
     return;
   }
   try {
     await resumeCeoTaskLocked(taskId, input);
   } finally {
-    endRunLock();
+    endRunLock(lockOwner);
   }
 }
 
@@ -6812,14 +6834,15 @@ export async function retryCeoTask(taskId: string, input: CeoRunInput): Promise<
     addCeoMessage({ role: 'assistant', text: '上一個任務還在跑，請稍等或先按停止。', kind: 'note', taskId });
     return;
   }
-  if (!tryBeginRun()) {
+  const lockOwner = tryBeginRun();
+  if (!lockOwner) {
     addCeoMessage({ role: 'assistant', text: '上一個任務還在收尾，請等幾秒再按一次；如果一直沒反應，請把 App 關掉重開。', kind: 'note', taskId });
     return;
   }
   try {
     await retryCeoTaskLocked(taskId, input);
   } finally {
-    endRunLock();
+    endRunLock(lockOwner);
   }
 }
 
@@ -6829,14 +6852,15 @@ export async function takeoverCeoTask(taskId: string, input: CeoRunInput): Promi
     addCeoMessage({ role: 'assistant', text: '上一個任務還在跑，請稍等或先按停止。', kind: 'note', taskId });
     return;
   }
-  if (!tryBeginRun()) {
+  const lockOwner = tryBeginRun();
+  if (!lockOwner) {
     addCeoMessage({ role: 'assistant', text: '上一個任務還在收尾，請等幾秒再按一次；如果一直沒反應，請把 App 關掉重開。', kind: 'note', taskId });
     return;
   }
   try {
     await takeoverCeoTaskLocked(taskId, input);
   } finally {
-    endRunLock();
+    endRunLock(lockOwner);
   }
 }
 
@@ -6847,14 +6871,15 @@ export async function switchModelRetryCeoTask(taskId: string, keyId: string, inp
     addCeoMessage({ role: 'assistant', text: '上一個任務還在跑，請稍等或先按停止。', kind: 'note', taskId });
     return;
   }
-  if (!tryBeginRun()) {
+  const lockOwner = tryBeginRun();
+  if (!lockOwner) {
     addCeoMessage({ role: 'assistant', text: '上一個任務還在收尾，請等幾秒再按一次；如果一直沒反應，請把 App 關掉重開。', kind: 'note', taskId });
     return;
   }
   try {
     await takeoverCeoTaskLocked(taskId, input, keyId);
   } finally {
-    endRunLock();
+    endRunLock(lockOwner);
   }
 }
 
@@ -6864,14 +6889,15 @@ export async function revertCeoToStable(taskId: string, input: CeoRunInput): Pro
     addCeoMessage({ role: 'assistant', text: '上一個任務還在跑，請稍等或先按停止。', kind: 'note' });
     return;
   }
-  if (!tryBeginRun()) {
+  const lockOwner = tryBeginRun();
+  if (!lockOwner) {
     addCeoMessage({ role: 'assistant', text: '上一個任務還在收尾，請等幾秒再試。', kind: 'note', taskId });
     return;
   }
   try {
     await revertCeoToStableLocked(taskId, input);
   } finally {
-    endRunLock();
+    endRunLock(lockOwner);
   }
 }
 
