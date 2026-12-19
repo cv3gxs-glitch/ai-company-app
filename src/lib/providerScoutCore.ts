@@ -504,10 +504,12 @@ export function transitionCandidate(
 /** 能不能開始註冊：已註冊/註冊中/要綁卡一律擋（防重複帳號與綁卡） */
 export function registerBlockReason(c: ProviderCandidate): string | null {
   if (c.status === 'registered') return '這家已經註冊過了，不重複申請帳號。';
+  if (isBuiltinProvider(c)) return '這是內建供應商（' + canonicalProviderName(c.name) + '），已有金鑰就直接用，不用再申請；沒有金鑰請到設定頁填入，不要走偵察註冊。';
+  if (c.status === 'dismissed' && /付費|預付|prepay|billing/i.test(c.note || '')) return '這家之前偵測到需要付費/預付，已略過不申請。';
   if (c.status === 'registering') return '這家正在註冊中，等它完成。';
   if (c.creditCardRequired === true) return '這家需要綁信用卡，依規則跳過不申請。';
   if (!/^https:\/\//i.test(c.signupUrl)) return '候選註冊網址不是 https，不申請（避免明文送密碼）。';
-  if (/credit card required|requires? (a )?credit card|需要信用卡|需綁卡/i.test(c.freeQuota || '')) return '額度說明顯示需要信用卡，依規則跳過。';
+  if (/credit card required|requires? (a )?credit card|需要信用卡|需綁卡|pre-?pay|billing account|payment method required|預付/i.test(c.freeQuota || '')) return '額度說明顯示需要信用卡，依規則跳過。';
   const v = validateLlmCandidate(c);
   if (!v.ok) return '這不是 LLM 推論 API（' + v.reason + '），不申請。';
   return null;
@@ -668,4 +670,11 @@ export function senderMatchesCandidate(from: string, c: { host: string; signupUr
   const senderRoot = rootDomain(m[1]);
   const candRoot = rootDomain(c.host || hostOf(c.signupUrl));
   return !!candRoot && senderRoot === candRoot;
+}
+
+/** 已有同家金鑰（含 Gemini/AI Studio）就跳過註冊，絕不重複申請 */
+export function existingKeyForCandidate(c:{name:string;signupUrl?:string;endpoint?:string},entries:Array<{label:string;baseUrl:string;provider?:string;apiKey?:string}>):boolean{
+  const canon=canonicalProviderName(c.name);
+  const ids=providerIdentityKeys(c);
+  return entries.some(e=>!!(e.apiKey||'').trim() && ((e.provider && canonicalProviderName(e.provider)===canon) || [...providerIdentityKeys({name:e.label,baseUrl:e.baseUrl})].some(k=>ids.has(k))));
 }

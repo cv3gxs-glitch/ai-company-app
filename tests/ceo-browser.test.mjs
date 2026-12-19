@@ -287,3 +287,18 @@ check('Cohere 用途以 model id 為準', () => {
 });
 
 console.log('\n全部通過：' + passed + ' 組');
+
+// v0.50.101 付費/預付牆
+{
+  const { detectPaymentWall, isBillingClickText, buildClickScript } = await import('../src/lib/ceoBrowserCore.ts');
+  const shot = 'You have one or more billing accounts that are required to switch to prepay. Switch now to avoid service interruption. Go to Billing API Keys Create API key Billing tier Set up prepay Tier 1';
+  const w = detectPaymentWall(shot);
+  assert(w.wall && w.kind === 'prepay', 'AI Studio prepay banner detected');
+  assert(/需要付費\/預付/.test(w.message) && /不用你處理/.test(w.message), 'clear Chinese payment message');
+  assert(detectPaymentWall('Add a payment method to continue').wall, 'payment method wall');
+  assert(detectPaymentWall('Credit card required to start').wall, 'credit card wall');
+  assert(!detectPaymentWall('Free tier, no credit card required. Billing FAQ').wall, 'no-credit-card negation not wall');
+  assert(isBillingClickText('Go to Billing') && isBillingClickText('Set up prepay') && !isBillingClickText('Create API key'), 'billing click detection');
+  assert(buildClickScript({text:'Go to Billing'}).includes('payment-wall'), 'click script blocks billing');
+  console.log('payment-wall ok');
+}

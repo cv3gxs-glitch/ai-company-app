@@ -291,3 +291,14 @@ check('NVIDIA API Catalog 別名去重（已有 NVIDIA 條目）', () => {
 });
 
 console.log('\n' + passed + ' passed');
+
+// v0.50.101 Gemini 已有金鑰跳過 + 付費牆略過
+{
+  const { existingKeyForCandidate, registerBlockReason } = await import('../src/lib/providerScoutCore.ts');
+  const cand = { name:'Google AI Studio', signupUrl:'https://aistudio.google.com/app/api-keys', endpoint:'', freeQuota:'', creditCardRequired:null, openAiCompatible:true, notableModels:['gemini-2.5-flash'], score:50, status:'new', source:'t', discoveredAt:0, updatedAt:0, id:'x', host:'aistudio.google.com' };
+  assert(existingKeyForCandidate(cand,[{label:'Gemini',baseUrl:'https://generativelanguage.googleapis.com/v1beta/openai',provider:'gemini',apiKey:'k'}]), 'existing Gemini key skips registration');
+  assert(!existingKeyForCandidate(cand,[{label:'Gemini',baseUrl:'',provider:'gemini',apiKey:''}]), 'empty key does not skip');
+  assert(/內建供應商/.test(registerBlockReason(cand)||''), 'builtin Gemini blocked from scout registration');
+  assert(/付費\/預付/.test(registerBlockReason({...cand,name:'FooAI',signupUrl:'https://foo.ai/signup',host:'foo.ai',status:'dismissed',note:'需要付費/預付：prepay'})||''), 'dismissed payment wall stays blocked');
+  console.log('gemini-skip/payment-dismiss ok');
+}

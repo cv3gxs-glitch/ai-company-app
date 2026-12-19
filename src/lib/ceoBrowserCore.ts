@@ -166,6 +166,29 @@ export function detectLoginWall(snap: PageSnapshot): { wall: boolean; reason: st
   return { wall: false, reason: '' };
 }
 
+
+// ---------------------------------------------------------------------------
+// 付費/預付牆（v0.50.101）：全免費規則。偵測到 prepay/billing/payment
+// method/credit card 要求就停止，絕不點帳單/預付，也不交接使用者困惑處理。
+// ---------------------------------------------------------------------------
+export interface PaymentWall { wall: boolean; kind: string; reason: string; message: string }
+const PAYMENT_NEGATION_RE = /(no|not|without|never)\s+(a\s+)?(credit\s+card|payment|billing|prepay)[^.。\n]{0,40}(required|needed)?|免綁卡|不需要(信用卡|綁卡|付款)|無需(信用卡|綁卡|付款)/gi;
+const PAYMENT_WALL_RULES: Array<{kind:string;reason:string;re:RegExp}> = [
+ {kind:'prepay',reason:'頁面要求切換/設定預付（prepay）',re:/\bpre-?pay\b|預付|先儲值|儲值後才能|儲值才能/},
+ {kind:'billing',reason:'頁面要求帳單帳戶（billing account）',re:/billing accounts?[^.。\n]{0,80}(required|switch|set ?up|add)|required to switch to|go to billing|set ?up billing|add (a )?billing|billing (account|method|information)[^.。\n]{0,40}(required|needed)|設定帳單|新增帳單|需要[^.。\n]{0,20}帳單帳戶/},
+ {kind:'payment-method',reason:'頁面要求新增付款方式',re:/payment method[^.。\n]{0,40}(required|needed)|add (a )?payment method|enter payment|付款方式[^.。\n]{0,20}(需要|必填|新增|綁定)|新增付款|綁定付款/},
+ {kind:'credit-card',reason:'頁面要求信用卡/綁卡',re:/credit card[^.。\n]{0,40}(required|needed)|add (a )?credit card|enter (your )?card( number)?|信用卡[^.。\n]{0,20}(需要|必填|綁定)|需綁卡|綁信用卡|綁定信用卡/},
+ {kind:'paid-plan',reason:'頁面要求付費方案/訂閱',re:/paid plan required|subscription required|upgrade to (a )?(paid|pro)[^.。\n]{0,40}to continue|需要付費|付費方案才能|訂閱後才能|升級付費/},
+];
+export function detectPaymentWall(input: PageSnapshot | string): PaymentWall {
+  const raw = typeof input === 'string' ? input : [input.title,input.url,input.text,...input.elements.map(e=>e.text+' '+(e.href||''))].join('\n');
+  const hay = String(raw||'').toLowerCase().replace(PAYMENT_NEGATION_RE,' ').slice(0,20000);
+  for (const r of PAYMENT_WALL_RULES) if (r.re.test(hay)) return {wall:true,kind:r.kind,reason:r.reason,message:'這家需要付費/預付（'+r.reason+'），依全免費規則已停止申請，不會點帳單/預付，也不用你處理。'};
+  return {wall:false,kind:'',reason:'',message:''};
+}
+export const BILLING_CLICK_RE = /go to billing|set ?up prepay|switch to prepay|\bbilling\b|\bpre-?pay\b|add payment|payment method|帳單|預付|儲值|綁卡|付款方式/i;
+export function isBillingClickText(text:string,href=''):boolean{return BILLING_CLICK_RE.test(String(text||'')+' '+String(href||''));}
+
 export function detectCaptcha(snap: PageSnapshot): { detected: boolean; kind: string } {
   if (snap.captcha && snap.captcha.detected) return snap.captcha;
   const hay = (snap.title + '\n' + (snap.text || '').slice(0, 3000)).toLowerCase();
@@ -206,7 +229,7 @@ export function formatSnapshot(snap: PageSnapshot, maxText = 8000): string {
     const pct = Math.min(100, Math.round(((snap.scrollY + snap.innerHeight) / total) * 100));
     lines.push('捲動位置：約 ' + pct + '%（可用 scroll 繼續往下）');
   }
-  if (snap.hasPayment) lines.push('⚠ 這個頁面有付款欄位：CEO 不能填付款資料或送出付款表單，需要交給使用者。');
+  const pw=detectPaymentWall(snap); if(pw.wall) lines.push('⛔ '+pw.message); else if (snap.hasPayment) lines.push('⚠ 這個頁面有付款欄位：CEO 不能填付款資料或送出付款表單，需要交給使用者。');
   else if (snap.hasPassword) lines.push('⚠ 這個頁面有密碼欄位：CEO 不能填密碼或送出登入表單，需要交給使用者。');
   const body = mask((snap.text || '').trim());
   lines.push('--- 頁面正文 ---');
@@ -378,6 +401,7 @@ if((__isSubmit(el)||/pay|checkout|付款|結帳/i.test(clickText))&&el.form){var
 if(/^(pay|pay now|checkout|confirm payment|place order|付款|結帳|確認付款|送出訂單|立即購買)$/i.test(clickText.trim()))
   return JSON.stringify({ok:false,blocked:'payment-click',error:'這是付款/結帳按鈕，必須交給使用者親自確認'});
 var label=__txt(el);var href=el.href?String(el.href).slice(0,300):'';
+if(/go to billing|set ?up prepay|switch to prepay|\bbilling\b|\bpre-?pay\b|add payment|payment method|帳單|預付|儲值|綁卡|付款方式/i.test(label+' '+href))return JSON.stringify({ok:false,blocked:'payment-wall',error:'這是帳單/預付/付款按鈕，依全免費規則絕不點擊'});
 try{el.scrollIntoView({block:'center'});}catch(e){}
 el.click();
 return JSON.stringify({ok:true,clicked:label,tag:el.tagName.toLowerCase(),href:href});

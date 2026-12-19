@@ -44,6 +44,8 @@ registerBlockReason,
 sanitizeRegistry,
 transitionCandidate,
 candidateUrlInSource,
+existingKeyForCandidate,
+canonicalProviderName,
 senderMatchesCandidate,
 validateLlmCandidate,
 type CandidateInput,
@@ -482,7 +484,19 @@ const stage = opts.stage?? (() => undefined);
 let candidate = loadRegistry().find((c) => c.id === candidateId) || findCandidate(candidateId);
 if (!candidate) throw new Error('找不到這家候選供應商');
 const block = registerBlockReason(candidate);
-if (block) return { ok: false, text: block, candidate};
+if (block) {
+  if (/內建供應商|付費\/預付/.test(block) && candidate.status !== 'dismissed' && candidate.status !== 'registered') {
+    const c = updateCandidateStatus(candidate.id, 'dismissed', block) || candidate;
+    return { ok: false, text: block, candidate: c };
+  }
+  return { ok: false, text: block, candidate};
+}
+const existingKeys = await loadKeys().catch(() => [] as KeyEntry[]);
+if (existingKeyForCandidate(candidate, existingKeys)) {
+  const msg = '「' + candidate.name + '」已經有金鑰了（' + canonicalProviderName(candidate.name) + '），不用再申請，已跳過註冊。';
+  const c = candidate.status === 'dismissed' || candidate.status === 'registered' ? candidate : (updateCandidateStatus(candidate.id, 'dismissed', msg) || candidate);
+  return { ok: false, text: msg, candidate: c };
+}
 
 const cfg = loadScoutConfig();
 const gmail = await loadGmailCredentials();
@@ -520,6 +534,13 @@ message: '供應商註冊未完成：' + candidate!.name + '（' + maskSecrets(t
 return { ok: false, text, handoff, candidate: c};
 };
 
+const dismissPayment = (text: string): RegisterResult => {
+  const msg = /需要付費\/預付/.test(text) ? text : '這家需要付費/預付，依全免費規則已停止申請，不會點帳單/預付，也不用你處理。';
+  const c = updateCandidateStatus(candidate!.id, 'dismissed', '需要付費/預付：' + msg.slice(0, 160)) || candidate!;
+  transitionTask(taskId, 'failed', { error: msg, step: '需要付費/預付，已略過' });
+  recordDiag({ category:'tool', source:'providerScout.paymentWall', message:'供應商需要付費/預付已略過：'+candidate!.name });
+  return { ok:false, text:msg, candidate:c };
+};
 try {
 const password = await loadOrCreatePassword(candidate.id);
 const startedAt = Date.now();
@@ -534,6 +555,7 @@ const signup = resumeStage
 { url: candidate.signupUrl, email, password, name: email.split('@')[0]},
 deps,
 );
+if (signup.status === 'payment-wall') return dismissPayment(signup.text);
 if (signup.status === 'error') return fail(signup.text);
 if (signup.status === 'captcha' || signup.status === 'needs-user') {
 // 交接使用者處理後，狀態退回 approved 供按「繼續申請」續跑（不重複建帳號：
@@ -550,8 +572,8 @@ candidate: loadRegistry().find((c) => c.id === candidate!.id) || candidate,
 
 setResume('verify');
 // 綁卡複查：註冊後頁面才露出的信用卡牆一樣停
-if (/credit card|card number|billing|信用卡|綁卡/i.test(signup.text) && /required|enter|add|輸入|填寫/i.test(signup.text)) {
-return fail('這家註冊後要求信用卡，依規則停止不申請。');
+if (/pre-?pay|billing accounts?|go to billing|payment method|credit card|預付|帳單|付款方式|信用卡|綁卡/i.test(signup.text) && /required|switch|set ?up|add|enter|需要|設定|新增|綁定/i.test(signup.text)) {
+return dismissPayment('這家需要付費/預付（註冊後出現帳單/預付/付款要求），依全免費規則已停止申請，不會點帳單/預付，也不用你處理。');
 }
 // 信箱驗證：頁面提示要驗證、或先輪詢看看有沒有驗證信
 const pageText = signup.text;
@@ -574,6 +596,7 @@ const info = await pollVerificationEmail(candidate, startedAt, stage, opts.signa
 if (info.link) {
 stage('打開驗證連結…');
 const opened = await browserOpenAndRead(info.link, deps);
+if (opened.paymentWall && !extractApiKey(opened.text)) return dismissPayment(opened.text);
 if (opened.captcha) {
 updateCandidateStatus(candidate.id, 'failed', '驗證連結出現 captcha，等待使用者後續跑');
 return { ok: false, text: opened.text, handoff: opened.handoff, candidate};
@@ -593,12 +616,14 @@ return fail(
 setResume('keys');
 transitionTask(taskId, 'running', { step: '建立 API key'});
 stage('尋找 API key 頁面…');
-let page = await browserReadText(deps).catch(() => ({ text: '', url: ''}));
+let page: { text: string; url: string; paymentWall?: boolean } = await browserReadText(deps).catch(() => ({ text: '', url: ''}));
 let apiKey = extractApiKey(page.text);
+if (!apiKey && page.paymentWall) return dismissPayment(page.text);
 if (!apiKey) {
 const clicked = await browserClickCreateKey(deps);
 apiKey = extractApiKey(clicked.text);
 page = clicked;
+if (!apiKey && clicked.paymentWall) return dismissPayment(clicked.text);
 }
 if (!apiKey) {
 for (const url of guessKeyPageUrls(candidate)) {
@@ -609,9 +634,11 @@ updateCandidateStatus(candidate.id, 'failed', 'keys 頁出現 captcha，等待�
 return { ok: false, text: opened.text, handoff: opened.handoff, candidate};
 }
 apiKey = extractApiKey(opened.text);
+if (!apiKey && opened.paymentWall) return dismissPayment(opened.text);
 if (!apiKey) {
 const clicked = await browserClickCreateKey(deps);
 apiKey = extractApiKey(clicked.text);
+if (!apiKey && clicked.paymentWall) return dismissPayment(clicked.text);
 }
 if (apiKey) break;
 }

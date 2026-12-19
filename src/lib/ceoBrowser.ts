@@ -27,6 +27,8 @@ buildSubmitScript,
 clampTimeoutMs,
 detectCaptcha,
 detectLoginWall,
+detectPaymentWall,
+isBillingClickText,
 findElementByText,
 formatSnapshot,
 parseScriptResult,
@@ -75,6 +77,8 @@ text: string;
 images?: string[];
 /** 需要使用者親自處理（captcha／登入／密碼或付款送出）：CEO 任務暫停等回覆 */
 handoff?: { question: string; reason: string; url: string};
+/** 付費/預付牆：已停止，不交接使用者 */
+paymentWall?: { kind: string; reason: string };
 }
 
 let lastSnapshot: PageSnapshot | null = null;
@@ -223,6 +227,11 @@ snap: PageSnapshot,
 deps: BrowseDeps,
 formatted: string,
 ): Promise<BrowseResult | null> {
+const pw = detectPaymentWall(snap);
+if (pw.wall) {
+recordDiag({category:'tool',source:'ceoBrowser.paymentWall',message:pw.message,meta:{host:hostOf(snap.url),kind:pw.kind,taskId:deps.taskId||''}});
+return { text: formatted + '\n\n⛔ ' + pw.message, paymentWall:{kind:pw.kind,reason:pw.reason} };
+}
 const cap = detectCaptcha(snap);
 if (cap.detected) {
 return makeHandoff('頁面出現驗證（captcha' + (cap.kind? '：' + cap.kind: '') + '），CEO 不能代解驗證', snap, deps, formatted);
@@ -322,6 +331,9 @@ const known = elementId
 : lastSnapshot
 ? findElementByText(lastSnapshot.elements, text)
 : null;
+if (known && isBillingClickText(known.text, known.href)) {
+return { text:'browse_web click 已擋下：這是帳單/預付/付款按鈕，依全免費規則絕不點擊，也不用使用者處理。', paymentWall:{kind:'billing-click',reason:'帳單/預付按鈕'} };
+}
 if (known?.sensitive) {
 return makeHandoff(
 '目標是密碼／付款欄位，CEO 不能填寫或操作',
@@ -345,6 +357,9 @@ script = buildSubmitScript({ elementId, text});
 }
 const r = await evalScript(script, timeoutMs, deps.signal);
 if (!r) return { text: 'browse_web ' + action + ' 沒有收到頁面回應，請先 read 確認頁面狀態。'};
+if (r.blocked === 'payment-wall') {
+return { text:'browse_web ' + action + ' 已擋下：' + String(r.error || '帳單/預付/付款按鈕絕不點擊') + '。依全免費規則停止，不用使用者處理。', paymentWall:{kind:'billing-click',reason:String(r.error||'')} };
+}
 if (r.blocked) {
 const reason =
 r.blocked === 'payment-form' || r.blocked === 'payment-click'
@@ -507,7 +522,7 @@ return false;
 // ---------------------------------------------------------------------------
 
 export interface SignupStepResult {
-  status: 'submitted' | 'captcha' | 'needs-user' | 'error';
+  status: 'submitted' | 'captcha' | 'needs-user' | 'error' | 'payment-wall';
   text: string;
   url: string;
   handoff?: { question: string; reason: string; url: string };
@@ -539,6 +554,8 @@ export async function runSignupForm(
       await nativeCall(CeoBrowser.open({ url: v.url, timeoutMs: 30000 }), 35000, deps.signal);
       await settle(30000, deps.signal);
       let snap = await signupSnapshot(deps);
+      const pw0 = detectPaymentWall(snap);
+      if (pw0.wall) return { status:'payment-wall', text:pw0.message, url:snap.url };
       const cap = detectCaptcha(snap);
       if (cap.detected) {
         const h = await makeHandoff('註冊頁出現驗證（captcha），CEO 不能代解', snap, deps, '註冊流程暫停。');
@@ -555,7 +572,7 @@ export async function runSignupForm(
         return { status: 'needs-user', text: h.text, url: snap.url, handoff: h.handoff };
       }
       if (fill?.blocked === 'payment-form') {
-        return { status: 'error', text: '這家註冊要求付款資料，依規則停止不申請。', url: snap.url };
+        return { status: 'payment-wall', text: '這家需要付費/預付（註冊要求付款資料），依全免費規則已停止申請，不會點帳單/預付，也不用你處理。', url: snap.url };
       }
       if (!fill?.ok) {
         // 可能已登入直接進 onboarding，往下走 onboarding 處理
@@ -578,6 +595,8 @@ export async function runSignupForm(
         await settle(30000, deps.signal);
         snap = await signupSnapshot(deps);
       }
+      const pw2 = detectPaymentWall(snap);
+      if (pw2.wall) return { status:'payment-wall', text:pw2.message, url:snap.url };
       const cap2 = detectCaptcha(snap);
       if (cap2.detected) {
         const h = await makeHandoff('送出後出現驗證（captcha），CEO 不能代解', snap, deps, '註冊流程暫停。');
@@ -658,13 +677,15 @@ export async function runSignupForm(
 export async function browserOpenAndRead(
   url: string,
   deps: BrowseDeps,
-): Promise<{ text: string; url: string; captcha: boolean; handoff?: SignupStepResult['handoff'] }> {
+): Promise<{ text: string; url: string; captcha: boolean; paymentWall?: boolean; handoff?: SignupStepResult['handoff'] }> {
   const v = validateBrowseUrl(url);
   if (!v.ok) return { text: '網址不合法：' + v.error, url, captcha: false };
   const run = async () => {
     await nativeCall(CeoBrowser.open({ url: v.url, timeoutMs: 30000 }), 35000, deps.signal);
     await settle(30000, deps.signal);
     const snap = await signupSnapshot(deps);
+    const pw = detectPaymentWall(snap);
+    if (pw.wall) return { text: snapshotText(snap) + '\n⛔ ' + pw.message, url: snap.url, captcha: false, paymentWall: true };
     const cap = detectCaptcha(snap);
     if (cap.detected) {
       const h = await makeHandoff('頁面出現驗證（captcha），CEO 不能代解', snap, deps, '流程暫停。');
@@ -678,10 +699,11 @@ export async function browserOpenAndRead(
 }
 
 /** 讀目前頁面快照文字 */
-export async function browserReadText(deps: BrowseDeps): Promise<{ text: string; url: string }> {
+export async function browserReadText(deps: BrowseDeps): Promise<{ text: string; url: string; paymentWall?: boolean }> {
   const run = async () => {
     const snap = await signupSnapshot(deps);
-    return { text: snapshotText(snap), url: snap.url };
+    const pw = detectPaymentWall(snap);
+    return pw.wall ? { text: snapshotText(snap) + '\n⛔ ' + pw.message, url: snap.url, paymentWall: true } : { text: snapshotText(snap), url: snap.url };
   };
   const chained = browseChain.then(run);
   browseChain = chained.catch(() => undefined);
@@ -713,7 +735,7 @@ export async function browserFillVerificationCode(
 /** 點「建立 API key」類按鈕，回傳新頁面快照文字供萃取 key（原文不記錄） */
 export async function browserClickCreateKey(
   deps: BrowseDeps,
-): Promise<{ ok: boolean; text: string; url: string }> {
+): Promise<{ ok: boolean; text: string; url: string; paymentWall?: boolean }> {
   const run = async () => {
     const click = await evalScript(buildCreateKeyClickScript(), 20000, deps.signal);
     if (!click?.ok) {
@@ -726,6 +748,8 @@ export async function browserClickCreateKey(
     }
     await settle(30000, deps.signal);
     const snap = await signupSnapshot(deps);
+    const pw = detectPaymentWall(snap);
+    if (pw.wall) return { ok:false, text:snapshotText(snap) + '\n⛔ ' + pw.message, url:snap.url, paymentWall:true };
     return { ok: true, text: snapshotText(snap), url: snap.url };
   };
   const chained = browseChain.then(run);
