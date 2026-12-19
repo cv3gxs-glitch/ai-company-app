@@ -2,6 +2,7 @@ import { Capacitor } from '@capacitor/core';
 import { Clipboard } from '@capacitor/clipboard';
 import { Directory, Filesystem } from '@capacitor/filesystem';
 import { Share } from '@capacitor/share';
+import { saveBase64ToDownloads } from './downloads';
 
 export async function copyText(text: string): Promise<void> {
   try {
@@ -58,17 +59,19 @@ export async function shareAudio(uri: string, title = 'AI 語音'): Promise<void
 }
 
 /**
- * 把一張圖存到手機，然後打開分享面板（可以直接存到相簿、傳給別人）。
+ * 把一張圖存到手機公開 Downloads 資料夾（檔案管理員看得到）。
  * 網址來源的圖會先抓下來，dataURL 直接寫檔。
  */
 export async function saveImage(url: string, baseName = 'ai-company'): Promise<SavedImage> {
   if (Capacitor.isNativePlatform() && url.startsWith('file://')) {
-    try {
-      await Share.share({ title: baseName, files: [url], dialogTitle: baseName });
-      return { uri: url, where: '已開分享面板，選「儲存到裝置」就進相簿' };
-    } catch {
-      return { uri: url, where: '圖片已經存在 App 的資料夾裡' };
-    }
+    const read = await Filesystem.readFile({ path: url });
+    const ext = (url.split('.').pop() || 'png').toLowerCase().replace(/[^a-z0-9]/g, '') || 'png';
+    const r = await saveBase64ToDownloads(
+      baseName + '-' + Date.now() + '.' + ext,
+      read.data as string,
+      'image/' + (ext === 'jpg' ? 'jpeg' : ext),
+    );
+    return { uri: r.uri || url, where: '已存到手機 ' + r.path };
   }
   let base64: string;
   let ext = 'png';
@@ -96,17 +99,6 @@ export async function saveImage(url: string, baseName = 'ai-company'): Promise<S
     return { uri: '', where: '已下載到瀏覽器的下載資料夾' };
   }
 
-  const written = await Filesystem.writeFile({
-    path: 'AI智能公司/' + fileName,
-    data: base64,
-    directory: Directory.Cache,
-    recursive: true,
-  });
-
-  try {
-    await Share.share({ title: fileName, files: [written.uri] });
-    return { uri: written.uri, where: '已開分享面板，選「儲存到裝置」就進相簿' };
-  } catch {
-    return { uri: written.uri, where: '已存在 App 的快取資料夾：' + fileName };
-  }
+  const r = await saveBase64ToDownloads(fileName, base64, 'image/' + (ext === 'jpg' ? 'jpeg' : ext));
+  return { uri: r.uri || '', where: '已存到手機 ' + r.path };
 }

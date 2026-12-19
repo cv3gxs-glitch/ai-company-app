@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { isNative, LocalModel } from '../lib/native';
 import { t } from '../lib/i18n';
+import { saveBase64ToDownloads } from '../lib/downloads';
+import { datedDownloadName } from '../lib/downloadsCore';
 
 interface Props {
   onClose: () => void;
@@ -402,9 +404,34 @@ export default function VoiceClonePanel({ onClose, onError, onDone, inline = fal
                 <button className="ghost small" onClick={togglePlay}>
                   {playing ? `⏹ ${t('clone_stop')}` : `▶ ${t('clone_play')}`}
                 </button>
-                <a className="ghost small" href={resultUrl} download="我的聲音.wav">
+                <button
+                  className="ghost small"
+                  onClick={() =>
+                    void (async () => {
+                      try {
+                        const blob = await (await fetch(resultUrl)).blob();
+                        const buf = new Uint8Array(await blob.arrayBuffer());
+                        let bin = '';
+                        for (let i = 0; i < buf.length; i += 0x8000) {
+                          bin += String.fromCharCode.apply(
+                            null,
+                            Array.from(buf.subarray(i, i + 0x8000)) as unknown as number[],
+                          );
+                        }
+                        const r = await saveBase64ToDownloads(
+                          datedDownloadName('我的聲音', 'wav'),
+                          btoa(bin),
+                          'audio/wav',
+                        );
+                        setMsg('已存到手機 ' + r.path);
+                      } catch (e) {
+                        onError(e instanceof Error ? e.message : String(e));
+                      }
+                    })()
+                  }
+                >
                   {t('clone_download')}
-                </a>
+                </button>
               </div>
             </div>
           ) : null}

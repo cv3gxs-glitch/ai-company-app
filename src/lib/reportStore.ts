@@ -10,6 +10,8 @@ import { registerArtifact } from './artifactBus';
 import { recordDiag } from './diagnostics';
 import { isNative, LocalModel } from './native';
 import { reportFileName } from './reportArtifactCore';
+import { saveTextToDownloads } from './downloads';
+import { datedDownloadName } from './downloadsCore';
 
 export interface SavedReport {
   title: string;
@@ -112,21 +114,15 @@ function downloadBlob(report: ReportFileInput): void {
   window.setTimeout(() => URL.revokeObjectURL(url), 4000);
 }
 
-/** 下載：原生寫到文件資料夾並回傳位置；網頁觸發瀏覽器下載 */
+/** 下載：存到手機公開 Downloads 資料夾（檔案管理員看得到），回傳實際路徑 */
 export async function downloadReportFile(report: ReportFileInput): Promise<string> {
-  if (Capacitor.isNativePlatform()) {
-    if (!report.markdown) throw new Error('報告內容不在手邊，無法下載');
-    await Filesystem.writeFile({
-      path: 'AI智能公司/reports/' + report.fileName,
-      data: report.markdown,
-      directory: Directory.Documents,
-      recursive: true,
-      encoding: Encoding.UTF8,
-    });
-    return '已存到文件/AI智能公司/reports/' + report.fileName;
-  }
-  downloadBlob(report);
-  return '已開始下載 ' + report.fileName;
+  if (!report.markdown) throw new Error('報告內容不在手邊，無法下載');
+  const r = await saveTextToDownloads(
+    datedDownloadName(report.title, 'md'),
+    report.markdown,
+    'text/markdown;charset=utf-8',
+  );
+  return '已存到手機 ' + r.path;
 }
 
 /** 分享：原生開系統分享面板；網頁用 Web Share，沒有就誠實改下載並說明 */
